@@ -64,6 +64,23 @@ A loopback endpoint can run without credentials. When the server requires authen
 
 LIA accepts streamed content and tool call fragments, ignores separate reasoning content, and provides deadline, tool call, and output-token limits. The integration can be tested with a local fixture. Live Polystrata interoperability depends on the deployment's chat and tool-call configuration.
 
+## Diagnostic traces
+
+Each model-assisted scan and chat turn records a trace in the workspace's `traces.sqlite`. The existing conversation history still drives session resume. Trace records are for investigating how a run reached its result and where it stopped.
+
+```sh
+lia trace list
+lia trace export 1 > .lia/trace-1.jsonl
+```
+
+The JSON Lines export starts with a `lia.trace` record containing the format version and run settings. Each event has a sequence number, UTC timestamp, elapsed time, and event kind. Match `model.request` to `model.response` by round, then use the call ID to pair `tool.start` and `tool.finish`. The response records HTTP status, timings, and whether the body was truncated. In an SSE response, `stream_done` records the protocol end marker and `body_complete` records whether the HTTP body reached EOF. Model usage appears when the server reports it.
+
+`run.context` captures the system and user prompts, advertised skill catalog, log index counts, and tool schemas. A loaded skill's body and hash appear in the result of the `skill` call. The `context` events identify which earlier turns fit in the next request. Responses and tool results retain their captured contents and distinguish parse errors, rejected tool calls, and results shortened for the next model request. An event body carries its SHA-256, byte count, format, and content as UTF-8 or hex for non-UTF-8 bytes.
+
+Traces are local and can include selected evidence and model output. Treat an export as part of the investigation data when sharing it. The trace omits authentication headers and redacts known model API key strings from captured fields. An interrupted process can leave an unfinished run whose prior committed events are still available.
+
+Trace payloads are deduplicated by SHA-256 and stored compressed when that saves space. The DB also contains indexes and record metadata. The expanded JSON Lines export can be larger than the database.
+
 ## Extend log parsing and investigation skills
 
 `lia init ./lia-config` exports built-in prompts and skills. Edit the copies and pass `--skill-dir ./lia-config` to explicitly trust that directory. The catalog reads skill metadata up front and loads Markdown bodies on demand. The system instructions and loaded skill content and hashes are included in the saved model history.

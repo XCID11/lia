@@ -8,6 +8,7 @@ mod reference;
 mod runtime;
 mod skills;
 mod state;
+mod trace;
 mod web;
 
 use agent::{Agent, AgentConfig, Limits};
@@ -121,6 +122,11 @@ enum Command {
     Report { title: String, file: PathBuf },
     /// Write a saved Markdown report to stdout.
     ExportReport { id: i64 },
+    /// List model runs and export diagnostic traces.
+    Trace {
+        #[command(subcommand)]
+        command: TraceCommand,
+    },
     /// Inventory logs and save a triage report, optionally assisted by a model.
     Scan {
         #[command(flatten)]
@@ -152,6 +158,14 @@ enum Command {
     Skill { name: Option<String> },
     /// Export the built-in Markdown prompts and skills without overwriting files.
     Init { directory: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum TraceCommand {
+    /// List recorded model runs, including failed and incomplete runs.
+    List,
+    /// Write one run as versioned JSON Lines to stdout.
+    Export { run_id: i64 },
 }
 
 #[derive(Args)]
@@ -454,6 +468,18 @@ async fn main() -> Result<()> {
                 Some(name) => serde_json::to_value(catalog.load(name)?)?,
                 None => serde_json::to_value(catalog.list())?,
             });
+        }
+        Command::Trace { command } => {
+            let path = workspace.join(trace::FILE_NAME);
+            return match command {
+                TraceCommand::List => output(&trace::list(&path)?),
+                TraceCommand::Export { run_id } => {
+                    let mut out = io::BufWriter::new(io::stdout().lock());
+                    trace::export(&path, *run_id, &mut out)?;
+                    out.flush()?;
+                    Ok(())
+                }
+            };
         }
         Command::Inspect(input) => {
             let options = input.options(workspace.canonicalize().ok())?;

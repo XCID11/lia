@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +14,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{self, Instant};
 
+use crate::trace::TraceRun;
+
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     /// OpenAI-compatible base URL (ending in /v1) or full chat completions URL.
@@ -23,7 +27,7 @@ pub struct AgentConfig {
     pub limits: Limits,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Limits {
     pub deadline: Duration,
     pub max_rounds: usize,
@@ -107,6 +111,7 @@ impl Agent {
         history_db: &Path,
         session: &str,
         system: &str,
+        trace_context: &Value,
         prompt: &str,
         tools: &[Tool],
         cancelled: &AtomicBool,
@@ -117,97 +122,190 @@ impl Agent {
             (1..=128).contains(&session.len()),
             "invalid model session name"
         );
-        ensure!(!prompt.trim().is_empty(), "investigation prompt is empty");
         let started = Instant::now();
         let stop_at = started + self.config.limits.deadline;
-        check_running(stop_at, cancelled)?;
-        let allowed = validate_tools(tools)?;
-        let history = History::open(history_db)?;
-        let mut prior = history.recent(session, self.config.limits.max_request_bytes)?;
+        let key = model_key(self.config.api_key_env.as_deref());
+        let redact = Redact::new(
+            &self.config.endpoint,
+            &self.endpoint,
+            key.as_ref().ok().and_then(|key| key.as_deref()),
+        );
+        let safe_session = redact.text(session);
+        let run = TraceRun::start(
+            &history_db.with_file_name(crate::trace::FILE_NAME),
+            &safe_session,
+            &redact.value(&json!({
+                "lia_version": env!("CARGO_PKG_VERSION"),
+                "model": self.config.model,
+                "endpoint_origin": self.endpoint.origin().ascii_serialization(),
+                "temperature": self.config.temperature,
+                "allow_external": self.config.allow_external,
+                "authentication_configured": self.config.api_key_env.is_some(),
+                "limits": self.config.limits,
+                "system_sha256": format!("{:x}", Sha256::digest(system.as_bytes())),
+            })),
+        )?;
+        let audit = Audit { run, redact };
         let mut messages = vec![json!({"role": "user", "content": prompt})];
         let mut remaining_tokens = self.config.limits.max_output_tokens;
         let mut remaining_tools = self.config.limits.max_tool_calls;
-        let turn = history.start(session, system, &messages)?;
+        let mut history_turn = None;
         let result = async {
+            audit.body(
+                "run.context",
+                None,
+                None,
+                json!({}),
+                &serde_json::to_vec(&json!({
+                    "system_prompt": system,
+                    "user_prompt": prompt,
+                    "context": trace_context,
+                    "tool_declarations": tools,
+                }))?,
+                "application/json",
+            )?;
+            ensure!(!prompt.trim().is_empty(), "investigation prompt is empty");
+            check_running(stop_at, cancelled)?;
+            let key = key?;
+            let allowed = validate_tools(tools)?;
+            let history = History::open(history_db)?;
+            let mut prior = history.recent(&safe_session, self.config.limits.max_request_bytes)?;
+            let turn = history.start(
+                &safe_session,
+                &audit.redact.text(system),
+                &audit.messages(&messages),
+            )?;
+            history_turn = Some((history, turn));
+            let (history, turn) = history_turn.as_ref().context("missing model transcript")?;
+            audit.record(
+                "run.transcript",
+                None,
+                None,
+                &json!({"history_turn_id": turn}),
+            )?;
             for step in 0..self.config.limits.max_rounds {
+                let round = step + 1;
                 check_running(stop_at, cancelled)?;
                 let max_tokens = remaining_tokens.min(self.config.limits.max_tokens_per_response);
-                let request = self.request(system, tools, &mut prior, &messages, max_tokens)?;
-                let completion = tokio::select! {
-                    _ = wait_for_cancel(cancelled) => bail!("model run cancelled"),
-                    response = time::timeout_at(stop_at, self.complete(request, &mut on_delta)) => {
-                        response.context("model execution deadline exceeded")??
-                    }
-                };
-                check_running(stop_at, cancelled)?;
-                let output_tokens = completion.output_tokens.unwrap_or(max_tokens);
-                ensure!(output_tokens <= max_tokens, "model exceeded its output token limit");
-                remaining_tokens -= output_tokens;
-                let (message, calls, answer) = completion.finish()?;
+                let candidates = prior.turn_ids();
+                let request = self.request(system, tools, &mut prior.turns, &messages, max_tokens);
+                audit.record(
+                    "context",
+                    Some(round),
+                    None,
+                    &json!({
+                        "completed_history_turns": prior.completed,
+                        "candidate_turn_ids": candidates,
+                        "retained_turn_ids": prior.turn_ids(),
+                        "current_message_count": messages.len(),
+                        "request_bytes": request.as_ref().ok().map(Vec::len),
+                        "request_byte_limit": self.config.limits.max_request_bytes,
+                        "remaining_output_tokens": remaining_tokens,
+                        "remaining_tool_calls": remaining_tools,
+                    }),
+                )?;
+                let request = request?;
+                audit.body(
+                    "model.request",
+                    Some(round),
+                    None,
+                    json!({"max_tokens":max_tokens}),
+                    &request,
+                    "application/json",
+                )?;
+
+                let (message, calls, answer, output_tokens) = self
+                    .model_round(
+                        &audit,
+                        round,
+                        request,
+                        key.as_deref(),
+                        stop_at,
+                        cancelled,
+                        &mut on_delta,
+                    )
+                    .await?;
+                if output_tokens.is_some_and(|tokens| tokens > max_tokens) {
+                    return Err(RunStop::Limited("model exceeded its output token limit").into());
+                }
+                remaining_tokens -= output_tokens.unwrap_or(max_tokens);
                 messages.push(message);
-                history.update(turn, &messages, "running", None)?;
+                history.update(*turn, &audit.messages(&messages), "running", None)?;
                 if calls.is_empty() {
                     ensure!(!answer.trim().is_empty(), "model returned an empty answer");
                     return Ok(answer);
                 }
 
-                ensure!(
-                    calls.len() <= remaining_tools,
-                    "model tool-call budget exhausted"
-                );
-                ensure!(
-                    step + 1 < self.config.limits.max_rounds && remaining_tokens > 0,
-                    "model round or token budget exhausted before tool execution"
-                );
+                if calls.len() > remaining_tools {
+                    return Err(RunStop::Limited("model tool-call budget exhausted").into());
+                }
+                if round == self.config.limits.max_rounds || remaining_tokens == 0 {
+                    return Err(RunStop::Limited(
+                        "model round or token budget exhausted before tool execution",
+                    )
+                    .into());
+                }
                 for call in &calls {
-                    ensure!(
-                        allowed.contains(call.name.as_str()),
-                        "model requested a tool outside the declared allowlist"
-                    );
+                    if !allowed.contains(call.name.as_str()) {
+                        let reason = "model requested a tool outside the declared allowlist";
+                        audit.record(
+                            "tool.rejected",
+                            Some(round),
+                            Some(&call.id),
+                            &json!({
+                                "name": call.name,
+                                "reason": reason,
+                            }),
+                        )?;
+                        bail!(reason);
+                    }
                 }
                 for call in calls {
                     check_running(stop_at, cancelled)?;
-                    let result = execute(&call.name, call.arguments)
-                        .unwrap_or_else(|error| json!({"error": error.to_string()}));
-                    let mut content = serde_json::to_string(&result)?;
-                    if content.len() > self.config.limits.max_tool_result_bytes {
-                        content = json!({
-                            "error": "Tool result exceeded the byte limit. Request a narrower result.",
-                            "truncated": true
-                        })
-                        .to_string();
-                    }
+                    let content = self.execute_tool(&audit, round, &mut execute, call)?;
                     messages.push(json!({
                         "role": "tool",
-                        "tool_call_id": call.id,
-                        "content": content
+                        "tool_call_id": content.0,
+                        "content": content.1
                     }));
-                    history.update(turn, &messages, "running", None)?;
+                    history.update(*turn, &audit.messages(&messages), "running", None)?;
                     remaining_tools -= 1;
                     check_running(stop_at, cancelled)?;
                 }
             }
-            bail!("model round budget exhausted")
+            Err(RunStop::Limited("model round budget exhausted").into())
         }
         .await;
-        match result {
-            Ok(answer) => {
-                history.update(turn, &messages, "complete", None)?;
-                Ok(answer)
-            }
-            Err(error) => {
-                let reason = error.to_string();
-                history.update(turn, &messages, "failed", Some(&reason))?;
-                Err(error)
+        let error = result.as_ref().err().map(|error| format!("{error:#}"));
+        if let Some((history, turn)) = history_turn {
+            let safe_error = error.as_deref().map(|text| audit.redact.text(text));
+            if let Err(history_error) = history.update(
+                turn,
+                &audit.messages(&messages),
+                if result.is_ok() { "complete" } else { "failed" },
+                safe_error.as_deref(),
+            ) {
+                audit.finish(
+                    "failed",
+                    elapsed_ms(started),
+                    Some(&history_error.to_string()),
+                )?;
+                return Err(history_error);
             }
         }
+        audit.finish(
+            result.as_ref().err().map_or("completed", exit_status),
+            elapsed_ms(started),
+            error.as_deref(),
+        )?;
+        result
     }
 
     fn request(
         &self,
         system: &str,
         tools: &[Tool],
-        prior: &mut Vec<Vec<Value>>,
+        prior: &mut Vec<PriorTurn>,
         current: &[Value],
         max_tokens: usize,
     ) -> Result<Vec<u8>> {
@@ -217,7 +315,12 @@ impl Agent {
             .collect();
         loop {
             let mut messages = vec![json!({"role": "system", "content": system})];
-            messages.extend(prior.iter().rev().flatten().cloned());
+            messages.extend(
+                prior
+                    .iter()
+                    .rev()
+                    .flat_map(|turn| turn.messages.iter().cloned()),
+            );
             messages.extend_from_slice(current);
             let mut payload = json!({
                 "model": self.config.model,
@@ -235,36 +338,316 @@ impl Agent {
             if bytes.len() <= self.config.limits.max_request_bytes {
                 return Ok(bytes);
             }
-            ensure!(
-                prior.pop().is_some(),
-                "current messages and tool declarations exceed the request byte limit"
-            );
+            if prior.pop().is_none() {
+                return Err(RunStop::Limited(
+                    "current messages and tool declarations exceed the request byte limit",
+                )
+                .into());
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn model_round(
+        &self,
+        audit: &Audit,
+        round: usize,
+        request: Vec<u8>,
+        key: Option<&str>,
+        stop_at: Instant,
+        cancelled: &AtomicBool,
+        on_delta: &mut impl FnMut(&str),
+    ) -> Result<(Value, Vec<Call>, String, Option<usize>)> {
+        let mut capture = ProviderCapture::new();
+        let exchange = tokio::select! {
+            _ = wait_for_cancel(cancelled) => Err(RunStop::Cancelled.into()),
+            response = time::timeout_at(stop_at, self.complete(request, key, &mut capture, on_delta)) => {
+                response.unwrap_or_else(|_| Err(RunStop::Limited("model execution deadline exceeded").into()))
+            }
+        };
+        let output_tokens = capture.completion.output_tokens;
+        let partial = capture.completion.trace_snapshot();
+        let outcome = exchange.and_then(|()| std::mem::take(&mut capture.completion).finish());
+        let status = outcome.as_ref().err().map_or("completed", exit_status);
+        let data = json!({
+            "status": status,
+            "http_status": capture.http_status,
+            "content_type": capture.content_type,
+            "duration_ms": elapsed_ms(capture.started),
+            "headers_after_ms": capture.headers_after_ms,
+            "first_body_after_ms": capture.first_body_after_ms,
+            "outbound_started": capture.outbound_started,
+            "received_byte_count": capture.received_byte_count,
+            "body_complete": capture.body_complete,
+            "body_truncated": capture.body_truncated,
+            "stream_done": capture.stream_done,
+            "error": outcome.as_ref().err().map(|error| format!("{error:#}")),
+        });
+        let content_type = match capture.media_type() {
+            "application/json" => "application/json",
+            "text/event-stream" => "text/event-stream",
+            _ => "application/octet-stream",
+        };
+        audit.body(
+            "model.response",
+            Some(round),
+            None,
+            data,
+            &capture.body,
+            content_type,
+        )?;
+        let decoded = json!({
+            "message": outcome.as_ref().ok().map(|(message, _, _)| message),
+            "partial": partial,
+        });
+        audit.body(
+            "model.completion",
+            Some(round),
+            None,
+            json!({
+                "status":status,
+                "output_tokens": output_tokens,
+                "finish_reason": partial["finish_reason"],
+                "tool_call_count": partial["tool_calls"].as_array().map(Vec::len),
+            }),
+            &serde_json::to_vec(&decoded)?,
+            "application/json",
+        )?;
+        let (message, calls, answer) = outcome?;
+        check_running(stop_at, cancelled)?;
+        Ok((message, calls, answer, output_tokens))
+    }
+
+    fn execute_tool(
+        &self,
+        audit: &Audit,
+        round: usize,
+        execute: &mut impl FnMut(&str, Value) -> Result<Value>,
+        call: Call,
+    ) -> Result<(String, String)> {
+        audit.body(
+            "tool.start",
+            Some(round),
+            Some(&call.id),
+            json!({
+                "name": call.name,
+            }),
+            &serde_json::to_vec(&call.arguments)?,
+            "application/json",
+        )?;
+        let started = Instant::now();
+        let outcome = execute(&call.name, call.arguments);
+        let duration_ms = elapsed_ms(started);
+        let error = outcome.as_ref().err().map(|error| format!("{error:#}"));
+        let result = outcome.unwrap_or_else(|error| json!({"error": error.to_string()}));
+        let body = serde_json::to_string(&result)?;
+        let truncated = body.len() > self.config.limits.max_tool_result_bytes;
+        audit.body(
+            "tool.finish",
+            Some(round),
+            Some(&call.id),
+            json!({
+                "name": call.name,
+                "status": if error.is_some() { "failed" } else { "completed" },
+                "duration_ms": duration_ms,
+                "error": error,
+                "outbound_truncated": truncated,
+            }),
+            body.as_bytes(),
+            "application/json",
+        )?;
+        let content = if truncated {
+            json!({
+                "error": "Tool result exceeded the byte limit. Request a narrower result.",
+                "truncated": true
+            })
+            .to_string()
+        } else {
+            body
+        };
+        Ok((call.id, content))
     }
 
     async fn complete(
         &self,
         request: Vec<u8>,
+        key: Option<&str>,
+        capture: &mut ProviderCapture,
         on_delta: &mut impl FnMut(&str),
-    ) -> Result<Completion> {
+    ) -> Result<()> {
         let mut outgoing = self
             .client
             .post(self.endpoint.clone())
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream, application/json")
             .body(request);
-        if let Some(var) = &self.config.api_key_env {
-            let key = std::env::var(var).with_context(|| format!("{var} is required"))?;
-            ensure!(!key.trim().is_empty(), "{var} is empty");
+        if let Some(key) = key {
             outgoing = outgoing.bearer_auth(key);
         }
+        capture.outbound_started = true;
         let response = outgoing.send().await.map_err(reqwest::Error::without_url)?;
-        ensure!(
-            response.status().is_success(),
-            "model endpoint returned HTTP {}",
-            response.status()
-        );
-        receive(response, self.config.limits.max_response_bytes, on_delta).await
+        receive(
+            response,
+            self.config.limits.max_response_bytes,
+            capture,
+            on_delta,
+        )
+        .await
+    }
+}
+
+fn model_key(var: Option<&str>) -> Result<Option<String>> {
+    var.map(|var| {
+        let key = std::env::var(var).with_context(|| format!("{var} is required"))?;
+        ensure!(!key.trim().is_empty(), "{var} is empty");
+        Ok(key)
+    })
+    .transpose()
+}
+
+struct Audit {
+    run: TraceRun,
+    redact: Redact,
+}
+
+impl Audit {
+    fn record(
+        &self,
+        kind: &str,
+        round: Option<usize>,
+        call_id: Option<&str>,
+        data: &Value,
+    ) -> Result<()> {
+        let call_id = call_id.map(|id| self.redact.text(id));
+        self.run
+            .record(kind, round, call_id.as_deref(), &self.redact.value(data))
+    }
+
+    fn body(
+        &self,
+        kind: &str,
+        round: Option<usize>,
+        call_id: Option<&str>,
+        mut data: Value,
+        body: &[u8],
+        format: &str,
+    ) -> Result<()> {
+        let safe_body = self.redact.bytes(body);
+        data["captured_byte_count"] = json!(body.len());
+        data["stored_byte_count"] = json!(safe_body.len());
+        data["body_redacted"] = json!(matches!(safe_body, Cow::Owned(_)));
+        let call_id = call_id.map(|id| self.redact.text(id));
+        self.run.record_with_body(
+            kind,
+            round,
+            call_id.as_deref(),
+            &self.redact.value(&data),
+            &safe_body,
+            format,
+        )
+    }
+
+    fn finish(&self, status: &str, duration_ms: u64, error: Option<&str>) -> Result<()> {
+        self.run.finish_with_data(
+            status,
+            &self
+                .redact
+                .value(&json!({"duration_ms": duration_ms, "error": error})),
+        )
+    }
+
+    fn messages(&self, messages: &[Value]) -> Vec<Value> {
+        messages
+            .iter()
+            .map(|message| self.redact.value(message))
+            .collect()
+    }
+}
+
+struct Redact {
+    values: Vec<String>,
+    encoded: Vec<String>,
+}
+
+impl Redact {
+    fn new(endpoint_config: &str, endpoint: &Url, key: Option<&str>) -> Self {
+        let mut values = vec![endpoint.as_str().to_owned()];
+        let endpoint_config = endpoint_config.trim();
+        if endpoint_config.trim_end_matches('/') != endpoint.origin().ascii_serialization() {
+            values.push(endpoint_config.to_owned());
+        }
+        if let Some(key) = key {
+            values.push(key.to_owned());
+        }
+        values.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+        values.dedup();
+        let encoded = values
+            .iter()
+            .filter_map(|value| {
+                let quoted = serde_json::to_string(value).ok()?;
+                let encoded = &quoted[1..quoted.len() - 1];
+                (encoded != value).then(|| encoded.to_owned())
+            })
+            .collect();
+        Self { values, encoded }
+    }
+
+    fn text<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let mut result = Cow::Borrowed(text);
+        for secret in &self.values {
+            if result.contains(secret) {
+                result = Cow::Owned(result.replace(secret, "[REDACTED]"));
+            }
+        }
+        result
+    }
+
+    fn value(&self, value: &Value) -> Value {
+        if value.is_string() {
+            return json!(self.text(value.as_str().unwrap()));
+        }
+        match value {
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| self.value(item)).collect())
+            }
+            Value::Object(items) => Value::Object(
+                items
+                    .iter()
+                    .map(|(name, value)| (self.text(name).into_owned(), self.value(value)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    fn bytes<'a>(&self, body: &'a [u8]) -> Cow<'a, [u8]> {
+        let mut result = Cow::Borrowed(body);
+        for secret in self.encoded.iter().chain(&self.values) {
+            let needle = secret.as_bytes();
+            let mut remaining = result.as_ref();
+            let Some(mut offset) = remaining
+                .windows(needle.len())
+                .position(|window| window == needle)
+            else {
+                continue;
+            };
+            let mut out = Vec::new();
+            loop {
+                out.extend_from_slice(&remaining[..offset]);
+                out.extend_from_slice(b"[REDACTED]");
+                remaining = &remaining[offset + needle.len()..];
+                let Some(next) = remaining
+                    .windows(needle.len())
+                    .position(|window| window == needle)
+                else {
+                    break;
+                };
+                offset = next;
+            }
+            out.extend_from_slice(remaining);
+            result = Cow::Owned(out);
+        }
+        result
     }
 }
 
@@ -325,12 +708,42 @@ fn validate_tools(tools: &[Tool]) -> Result<HashSet<&str>> {
     Ok(allowed)
 }
 
+#[derive(Debug)]
+enum RunStop {
+    Cancelled,
+    Limited(&'static str),
+}
+
+impl fmt::Display for RunStop {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => out.write_str("model run cancelled"),
+            Self::Limited(reason) => out.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for RunStop {}
+
+fn exit_status(error: &anyhow::Error) -> &'static str {
+    match error.downcast_ref::<RunStop>() {
+        Some(RunStop::Cancelled) => "cancelled",
+        Some(RunStop::Limited(_)) => "limited",
+        None => "failed",
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 fn check_running(stop_at: Instant, cancelled: &AtomicBool) -> Result<()> {
-    ensure!(!cancelled.load(Ordering::Relaxed), "model run cancelled");
-    ensure!(
-        Instant::now() < stop_at,
-        "model execution deadline exceeded"
-    );
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(RunStop::Cancelled.into());
+    }
+    if Instant::now() >= stop_at {
+        return Err(RunStop::Limited("model execution deadline exceeded").into());
+    }
     Ok(())
 }
 
@@ -341,6 +754,22 @@ async fn wait_for_cancel(cancelled: &AtomicBool) {
 }
 
 struct History(Connection);
+
+struct PriorTurn {
+    id: i64,
+    messages: Vec<Value>,
+}
+
+struct PriorHistory {
+    completed: i64,
+    turns: Vec<PriorTurn>,
+}
+
+impl PriorHistory {
+    fn turn_ids(&self) -> Vec<i64> {
+        self.turns.iter().map(|turn| turn.id).collect()
+    }
+}
 
 impl History {
     fn open(path: &Path) -> Result<Self> {
@@ -364,26 +793,34 @@ impl History {
         Ok(Self(connection))
     }
 
-    fn recent(&self, session: &str, max_bytes: usize) -> Result<Vec<Vec<Value>>> {
+    fn recent(&self, session: &str, max_bytes: usize) -> Result<PriorHistory> {
+        let completed = self.0.query_row(
+            "SELECT count(*) FROM agent_turns WHERE session = ? AND status = 'complete'",
+            [session],
+            |row| row.get::<_, i64>(0),
+        )?;
         let mut statement = self.0.prepare(
-            "SELECT messages FROM agent_turns WHERE session = ? AND status = 'complete'
+            "SELECT id, messages FROM agent_turns WHERE session = ? AND status = 'complete'
                AND length(CAST(messages AS BLOB)) <= ?
              ORDER BY id DESC LIMIT 32",
         )?;
         let entries = statement.query_map(params![session, max_bytes as i64], |row| {
-            row.get::<_, String>(0)
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut turns = Vec::new();
         let mut bytes = 0;
         for entry in entries {
-            let entry = entry?;
+            let (id, entry) = entry?;
             bytes += entry.len();
             if bytes > max_bytes {
                 break;
             }
-            turns.push(serde_json::from_str(&entry)?);
+            turns.push(PriorTurn {
+                id,
+                messages: serde_json::from_str(&entry)?,
+            });
         }
-        Ok(turns)
+        Ok(PriorHistory { completed, turns })
     }
 
     fn start(&self, session: &str, system: &str, messages: &[Value]) -> Result<i64> {
@@ -432,6 +869,27 @@ struct Call {
 }
 
 impl Completion {
+    fn trace_snapshot(&self) -> Value {
+        let tools: Vec<_> = self
+            .fragments
+            .iter()
+            .map(|(position, call)| {
+                json!({
+                    "index": position,
+                    "id": call.id,
+                    "name": call.name,
+                    "arguments": call.arguments,
+                })
+            })
+            .collect();
+        json!({
+            "content": self.content,
+            "finish_reason": self.finish_reason,
+            "tool_calls": tools,
+            "output_tokens": self.output_tokens,
+        })
+    }
+
     fn consume(&mut self, envelope: Value, on_delta: &mut impl FnMut(&str)) -> Result<()> {
         ensure!(
             envelope.get("error").is_none(),
@@ -535,41 +993,101 @@ fn append(target: &mut String, value: &Value) {
     }
 }
 
+struct ProviderCapture {
+    started: Instant,
+    outbound_started: bool,
+    http_status: Option<u16>,
+    content_type: Option<String>,
+    headers_after_ms: Option<u64>,
+    first_body_after_ms: Option<u64>,
+    received_byte_count: usize,
+    body: Vec<u8>,
+    body_complete: bool,
+    body_truncated: bool,
+    stream_done: bool,
+    completion: Completion,
+}
+
+impl ProviderCapture {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            outbound_started: false,
+            http_status: None,
+            content_type: None,
+            headers_after_ms: None,
+            first_body_after_ms: None,
+            received_byte_count: 0,
+            body: Vec::new(),
+            body_complete: false,
+            body_truncated: false,
+            stream_done: false,
+            completion: Completion::default(),
+        }
+    }
+
+    fn media_type(&self) -> &str {
+        self.content_type
+            .as_deref()
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+    }
+}
+
 async fn receive(
     mut response: Response,
     max_bytes: usize,
+    capture: &mut ProviderCapture,
     on_delta: &mut impl FnMut(&str),
-) -> Result<Completion> {
-    let sse = response
+) -> Result<()> {
+    let status = response.status();
+    capture.http_status = Some(status.as_u16());
+    capture.headers_after_ms = Some(elapsed_ms(capture.started));
+    capture.content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"));
-    let mut bytes = 0;
-    let mut json_body = Vec::new();
+        .map(str::to_owned);
+    let sse = capture
+        .media_type()
+        .eq_ignore_ascii_case("text/event-stream");
     let mut stream = EventStream::default();
-    let mut completion = Completion::default();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(reqwest::Error::without_url)?
     {
-        bytes += chunk.len();
-        ensure!(bytes <= max_bytes, "model response exceeded the byte limit");
-        if sse {
-            if stream.push(&chunk, &mut completion, on_delta)? {
-                return Ok(completion);
+        capture
+            .first_body_after_ms
+            .get_or_insert_with(|| elapsed_ms(capture.started));
+        capture.received_byte_count += chunk.len();
+        let take = chunk.len().min(max_bytes - capture.body.len());
+        capture.body.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            capture.body_truncated = true;
+            if status.is_success() {
+                return Err(RunStop::Limited("model response exceeded the byte limit").into());
             }
-        } else {
-            json_body.extend_from_slice(&chunk);
+            break;
+        }
+        if status.is_success() && sse && stream.push(&chunk, &mut capture.completion, on_delta)? {
+            capture.stream_done = true;
+            return Ok(());
         }
     }
+    capture.body_complete = !capture.body_truncated;
+    ensure!(status.is_success(), "model endpoint returned HTTP {status}");
     if sse {
-        stream.push(b"\n\n", &mut completion, on_delta)?;
+        capture.stream_done = stream.push(b"\n\n", &mut capture.completion, on_delta)?;
     } else {
-        completion.consume(serde_json::from_slice(&json_body)?, on_delta)?;
+        capture
+            .completion
+            .consume(serde_json::from_slice(&capture.body)?, on_delta)?;
     }
-    Ok(completion)
+    Ok(())
 }
 
 #[derive(Default)]
@@ -672,9 +1190,11 @@ mod tests {
         let id = history.start("session", "system v1", &first).unwrap();
         history.update(id, &first, "complete", None).unwrap();
         history.start("session", "system v2", &second).unwrap();
-        assert_eq!(history.recent("session", 1000).unwrap(), vec![first]);
-        assert!(history.recent("session", 1).unwrap().is_empty());
-        assert!(history.recent("other", 1000).unwrap().is_empty());
+        let recent = history.recent("session", 1000).unwrap();
+        assert_eq!(recent.completed, 1);
+        assert_eq!(recent.turns[0].messages, first);
+        assert!(history.recent("session", 1).unwrap().turns.is_empty());
+        assert!(history.recent("other", 1000).unwrap().turns.is_empty());
     }
 
     #[tokio::test]
@@ -741,6 +1261,7 @@ mod tests {
                 &database,
                 "fixture",
                 "Analyze local evidence.",
+                &json!({"skill_catalog":[{"name":"querying"}]}),
                 "Find errors.",
                 &tools,
                 &AtomicBool::new(false),
@@ -772,8 +1293,8 @@ mod tests {
 
         let history = History::open(&database).unwrap();
         let turns = history.recent("fixture", 10_000).unwrap();
-        assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0][3]["content"], answer);
+        assert_eq!(turns.turns.len(), 1);
+        assert_eq!(turns.turns[0].messages[3]["content"], answer);
         let system: String = history
             .0
             .query_row(
@@ -783,5 +1304,191 @@ mod tests {
             )
             .unwrap();
         assert_eq!(system, "Analyze local evidence.");
+
+        let events = trace_events(&database);
+        let context = event(&events, "run.context");
+        assert_eq!(
+            event_json(context)["context"]["skill_catalog"][0]["name"],
+            "querying"
+        );
+        assert_eq!(event_json(event(&events, "model.request")), requests[0]);
+        let tool_finish = event(&events, "tool.finish");
+        assert_eq!(tool_finish["call_id"], "call-local-query");
+        assert_eq!(tool_finish["data"]["status"], "completed");
+        assert_eq!(event_json(tool_finish), json!({"items":[{"id":42}]}));
+        assert_eq!(events[0]["run"]["status"], "completed");
+    }
+
+    #[tokio::test]
+    async fn trace_preserves_http_errors_and_malformed_streams() {
+        use axum::{Router, http::StatusCode, routing::post};
+
+        let server_endpoint = "/private-fixture-path/chat/completions";
+        for (http_status, content_type, wire, message) in [
+            (
+                StatusCode::BAD_REQUEST,
+                "application/json",
+                r#"{"detail":"fixture error"}"#,
+                "HTTP 400",
+            ),
+            (
+                StatusCode::OK,
+                "text/event-stream",
+                "data: broken-json\n\n",
+                "expected value",
+            ),
+        ] {
+            let router = Router::new().route(
+                server_endpoint,
+                post(move || async move { (http_status, [("content-type", content_type)], wire) }),
+            );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let agent = Agent::new(AgentConfig {
+                endpoint: format!("{origin}{server_endpoint}"),
+                model: "fixture".into(),
+                api_key_env: None,
+                allow_external: false,
+                temperature: None,
+                limits: Limits::default(),
+            })
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let database = dir.path().join("investigation.sqlite");
+            let error = agent
+                .run(
+                    &database,
+                    "fixture",
+                    "System",
+                    &Value::Null,
+                    "Prompt",
+                    &[],
+                    &AtomicBool::new(false),
+                    |_, _| unreachable!(),
+                    |_| {},
+                )
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(message));
+            server.abort();
+            let events = trace_events(&database);
+            assert_eq!(events[0]["run"]["status"], "failed");
+            assert_eq!(events[0]["run"]["metadata"]["endpoint_origin"], origin);
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| event.to_string().contains(server_endpoint))
+            );
+            let response = event(&events, "model.response");
+            assert_eq!(response["data"]["http_status"], http_status.as_u16());
+            assert_eq!(response["data"]["status"], "failed");
+            assert_eq!(response["body"]["content"], wire);
+        }
+    }
+
+    #[tokio::test]
+    async fn trace_preserves_the_prefix_received_before_cancellation() {
+        use std::io::{Read, Write};
+
+        const WIRE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"trace prefix\"}}]}\n\n";
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, server_stopped) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = [0; 4096];
+            assert!(connection.read(&mut request).unwrap() > 0);
+            write!(connection,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{WIRE}\r\n",
+                WIRE.len()
+            ).unwrap();
+            let _ = server_stopped.recv_timeout(Duration::from_secs(3));
+        });
+        let agent = Agent::new(AgentConfig {
+            endpoint,
+            model: "fixture".into(),
+            api_key_env: None,
+            allow_external: false,
+            temperature: None,
+            limits: Limits {
+                deadline: Duration::from_secs(2),
+                ..Limits::default()
+            },
+        })
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("investigation.sqlite");
+        let cancelled = AtomicBool::new(false);
+        let error = agent
+            .run(
+                &database,
+                "fixture",
+                "System",
+                &Value::Null,
+                "Prompt",
+                &[],
+                &cancelled,
+                |_, _| unreachable!(),
+                |_| cancelled.store(true, Ordering::Relaxed),
+            )
+            .await
+            .unwrap_err();
+        let _ = stop.send(());
+        server.join().unwrap();
+        assert_eq!(exit_status(&error), "cancelled");
+        let events = trace_events(&database);
+        assert_eq!(events[0]["run"]["status"], "cancelled");
+        let response = event(&events, "model.response");
+        assert_eq!(response["data"]["status"], "cancelled");
+        assert_eq!(response["data"]["http_status"], 200);
+        assert_eq!(response["data"]["body_complete"], false);
+        assert_eq!(response["body"]["content"], WIRE);
+    }
+
+    #[test]
+    fn trace_masks_known_credentials_even_in_non_utf8_response_prefixes() {
+        let endpoint = "https://model.example/private-fixture-path/chat/completions";
+        let key = "fixture\\key";
+        let redact = Redact::new(endpoint, &Url::parse(endpoint).unwrap(), Some(key));
+        let payload = json!({"api":endpoint,"result":key});
+        let redacted = redact.value(&payload);
+        assert_eq!(redacted, json!({"api":"[REDACTED]","result":"[REDACTED]"}));
+        let mut binary = serde_json::to_vec(&payload).unwrap();
+        binary.push(0xff);
+        let cleansed = redact.bytes(&binary);
+        assert_eq!(
+            &cleansed[..cleansed.len() - 1],
+            serde_json::to_vec(&redacted).unwrap()
+        );
+        assert_eq!(cleansed.last(), Some(&0xff));
+    }
+
+    fn trace_events(history_path: &Path) -> Vec<Value> {
+        let mut bytes = Vec::new();
+        crate::trace::export(
+            &history_path.with_file_name(crate::trace::FILE_NAME),
+            1,
+            &mut bytes,
+        )
+        .unwrap();
+        std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn event<'a>(events: &'a [Value], kind: &str) -> &'a Value {
+        events.iter().find(|event| event["kind"] == kind).unwrap()
+    }
+
+    fn event_json(event: &Value) -> Value {
+        serde_json::from_str(event["body"]["content"].as_str().unwrap()).unwrap()
     }
 }

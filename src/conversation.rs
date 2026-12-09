@@ -133,17 +133,25 @@ pub async fn model_turn(
     state: &State,
     cancelled: &AtomicBool,
 ) -> Result<String> {
+    let document = catalog.system()?;
+    let skills = catalog.list();
     let system = format!(
         "{}\n\nAvailable local skills (load with skill):\n{}",
-        catalog.system()?.content,
-        serde_json::to_string(&catalog.list())?
+        document.content,
+        serde_json::to_string(&skills)?
     );
+    let trace_context = json!({
+        "system_document": document,
+        "skill_catalog": skills,
+        "log_index": query::overview(conn)?,
+    });
     let tools = tools();
     let result = agent
         .run(
             db,
             session,
             &system,
+            &trace_context,
             prompt,
             &tools,
             cancelled,
