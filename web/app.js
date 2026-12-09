@@ -1,0 +1,648 @@
+import { renderGraph } from "./graph.js";
+
+const views = {
+  overview: ["Overview", "Sources, evidence, and investigation progress."],
+  sources: ["Sources", "Imported files and their fingerprints."],
+  groups: ["Event groups", "Recurring events and representative records."],
+  timeline: ["Timeline", "Search log messages and follow records back to their source."],
+  findings: ["Findings", "Observations, hypotheses, and their supporting records."],
+  graph: ["Graph", "Explore relationships among entities and findings."],
+  classifications: ["Classifications", "Decisions, their evidence, and the import batches they cover."],
+  todos: ["To-do", "Track outstanding investigation work."],
+  activity: ["Activity", "Operations recorded by the investigation runtime."],
+  reports: ["Reports", "Saved reports for this workspace."],
+};
+
+const content = document.querySelector("#content");
+const refreshButton = document.querySelector("#refresh");
+const cancelButton = document.querySelector("#cancel-scan");
+const cancelError = document.querySelector("#cancel-error");
+const drawer = document.querySelector("#evidence");
+const drawerContent = document.querySelector("#evidence-content");
+const number = new Intl.NumberFormat();
+const pageSize = 40;
+
+let snapshot = {};
+let lastStateBody;
+let stateRequest;
+let stateError;
+let generation = 0;
+let evidenceGeneration = 0;
+let cleanupGraph;
+let activeView = "overview";
+let pageOffset = 0;
+let overviewCounts;
+let coverage;
+let coverageTime;
+let coverageError;
+let coverageLoading = false;
+let cancellationRequested = false;
+let recordFilter = { q: "", source: null, group: null, timeline: false, day: "" };
+
+function element(tag, className = "", ...children) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  for (const child of children.flat()) {
+    if (child != null) node.append(child instanceof Node ? child : String(child));
+  }
+  return node;
+}
+
+function button(label, action, className = "quiet-button") {
+  const node = element("button", className, label);
+  node.type = "button";
+  node.addEventListener("click", action);
+  return node;
+}
+
+function link(label, view) {
+  const node = element("a", "", label);
+  node.href = "#" + view;
+  return node;
+}
+
+function blank(value) {
+  return value == null || value === "" ? "—" : String(value);
+}
+
+function count(value) {
+  if (value == null) return "—";
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? number.format(parsed) : "—";
+}
+
+function list(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function label(value) {
+  return blank(value).replaceAll("_", " ").replace(/^./u, (first) => first.toUpperCase());
+}
+
+function pill(value) {
+  const key = String(value ?? "").toLowerCase().replaceAll(" ", "_");
+  const palette = {
+    benign: "good", done: "good", complete: "good", verified: "good", completed: "good",
+    suspicious: "danger", missing: "danger", changed: "danger", revoked: "danger",
+    undetermined: "warning", in_progress: "warning", blocked: "warning",
+  };
+  return element("span", "pill " + (palette[key] || ""), label(value));
+}
+
+function panel(title, body, view, flush = false) {
+  const heading = element("header", "panel-header", element("h2", "", title));
+  if (view) heading.append(link("View all", view));
+  return element("section", "panel", heading, element("div", "panel-body" + (flush ? " flush" : ""), body));
+}
+
+function empty(message, isError = false) {
+  return element("p", "empty" + (isError ? " error" : ""), message);
+}
+
+function table(columns, rows, render, emptyText) {
+  if (!rows.length) return empty(emptyText);
+  const header = element("tr", "", columns.map(([name, style]) => {
+    const th = element("th", style, name);
+    th.scope = "col";
+    return th;
+  }));
+  const body = element("tbody", "", rows.map((row) => element("tr", "", render(row).map(
+    (cell, index) => element("td", columns[index][1], cell),
+  ))));
+  return element("div", "table-wrap", element("table", "", element("thead", "", header), body));
+}
+
+function evidenceButtons(ids) {
+  return list(ids).map((id) => button("Record " + id, () => showEvidence(id)));
+}
+
+function description(label, value) {
+  const details = element("details", "", element("summary", "", label));
+  details.append(element("pre", "", typeof value === "string" ? value : JSON.stringify(value, null, 2)));
+  return details;
+}
+
+function connect(status, message) {
+  const target = document.querySelector("#connection");
+  target.className = "connection " + status;
+  target.lastElementChild.textContent = message;
+}
+
+async function cancelScan() {
+  cancellationRequested = true;
+  cancelButton.disabled = true;
+  cancelError.hidden = true;
+  try {
+    const response = await fetch("/api/scan/cancel", {
+      method: "POST",
+      mode: "same-origin",
+      referrerPolicy: "same-origin",
+      headers: { "X-LIA-Action": "cancel-scan" },
+    });
+    if (!response.ok) {
+      const detail = await response.json().catch(() => null);
+      throw new Error(detail?.error ?? "Could not cancel the scan.");
+    }
+    connect("busy", "Cancelling scan");
+  } catch (error) {
+    cancellationRequested = false;
+    cancelError.textContent = error.message;
+    cancelError.hidden = false;
+  }
+  await refreshState();
+}
+
+async function fetchJson(path, parameters = {}) {
+  const url = new URL(path, location.origin);
+  for (const [key, value] of Object.entries(parameters)) {
+    if (value != null && value !== "") url.searchParams.set(key, String(value));
+  }
+  const response = await fetch(url);
+  if (!response.ok) {
+    const failure = await response.json().catch(() => null);
+    throw new Error(failure?.error || "Request failed (" + response.status + ").");
+  }
+  return response.json();
+}
+
+function readLogs(resource, params) {
+  return fetchJson("/api/logs/" + resource, params);
+}
+
+async function refreshState() {
+  if (stateRequest) return stateRequest;
+  stateRequest = (async () => {
+    try {
+      const next = await fetchJson("/api/state");
+      const body = JSON.stringify(next);
+      const changed = lastStateBody !== body || Boolean(stateError);
+      if (changed) {
+        lastStateBody = body;
+        snapshot = next;
+        document.querySelector("#workspace-name").textContent = next.workspace || "Workspace";
+      }
+      stateError = null;
+      if (next.runtime_status !== "scanning") cancellationRequested = false;
+      cancelButton.hidden = !next.can_cancel_scan;
+      cancelButton.disabled = cancellationRequested;
+      const status = {
+        scanning: ["busy", cancellationRequested ? "Cancelling scan" : "Scanning"],
+        ready: ["ready", "Workspace online"],
+        failed: ["offline", "Scan failed"],
+        cancelled: ["idle", "Scan cancelled"],
+      }[next.runtime_status] ?? ["ready", "Workspace online"];
+      connect(...status);
+      return changed;
+    } catch (error) {
+      const changed = stateError !== error.message;
+      stateError = error.message;
+      cancelButton.disabled = true;
+      connect("offline", "Workspace unavailable");
+      return changed;
+    } finally {
+      stateRequest = null;
+    }
+  })();
+  return stateRequest;
+}
+
+const groupColumns = [
+  ["Event pattern"], ["Records", "cell-number"], ["First seen", "cell-nowrap"],
+  ["Last seen", "cell-nowrap"], ["Evidence"],
+];
+function groupTable(groups, compact = false) {
+  const columns = compact ? [groupColumns[0], groupColumns[1], groupColumns[4]] : groupColumns;
+  return table(columns, groups, (group) => {
+    const pattern = typeof group.key === "string"
+      ? element("code", "", group.key + (group.key_truncated ? "…" : ""))
+      : element("span", "hint", "Pattern preview unavailable");
+    const first = [[pattern, group.key_sha256
+      ? element("div", "hint", timelineLink("Browse group", { group: group.key_sha256 }))
+      : null], count(group.count)];
+    if (!compact) first.push(blank(group.first_seen), blank(group.last_seen));
+    const id = group.representative_id;
+    first.push(id == null ? "—" : button("Record " + id, () => showEvidence(id)));
+    return first;
+  }, "No event groups are available.");
+}
+
+function timelineLink(name, filter) {
+  const node = link(name, "timeline");
+  node.addEventListener("click", () => {
+    recordFilter = { q: "", source: null, group: null, timeline: false, day: recordFilter.day, ...filter };
+    if (activeView === "timeline") {
+      pageOffset = 0;
+      void render();
+    }
+  });
+  return node;
+}
+
+function sourcesTable(sources) {
+  return table([["Source"], ["Format"], ["Storage"], ["Records", "cell-number"], [""]], sources, (source) => {
+    let storage = "—";
+    if (source.materialized === true) {
+      storage = pill("Materialized");
+    } else if (source.cached_records > 0) {
+      storage = pill("Partial (" + count(source.cached_records) + " / " + count(source.records) + ")");
+    } else if (source.cached_records === 0 || source.materialized === false) {
+      storage = pill("Reference");
+    }
+    return [
+      [element("div", "item-title", blank(source.path)),
+        source.filtered || source.parse_failures
+          ? element("div", "hint", count(source.filtered || 0) + " filtered · " + count(source.parse_failures || 0) + " parse failures")
+          : null,
+        source.sha256 && description("SHA-256", source.sha256)],
+      blank(source.format) + (source.compressed ? " / GZIP" : ""),
+      storage, count(source.records), timelineLink("Browse records", { source: source.id }),
+    ];
+  }, "No source files have been imported.");
+}
+
+function messageText(raw, available, truncated, variant) {
+  if (available === false || typeof raw !== "string") {
+    return element("p", "log-message-status", "Record text unavailable");
+  }
+  if (!raw) return element("p", "log-message-status", "Empty record");
+  return element("pre", variant, raw + (truncated ? "…" : ""));
+}
+
+function recordsTable(records) {
+  return table([
+    ["ID", "cell-mono cell-nowrap"], ["Timestamp", "cell-nowrap"], ["Source"], ["Log message"],
+  ], records, (record) => [
+    button("#" + record.id, () => showEvidence(record.id), "link-button"),
+    record.timestamp ?? [blank(record.original_timestamp),
+      record.original_timestamp ? element("div", "hint", "Unnormalized") : null],
+    [element("div", "", blank(record.path ?? record.source_id)), element("div", "hint",
+      record.start_line ? "Line " + record.start_line : "")],
+    messageText(record.raw, record.raw_available, record.raw_truncated, "cell-log"),
+  ], "No records match these filters.");
+}
+
+function recordFilters() {
+  const form = element("form", "filter-bar");
+  const text = element("input");
+  text.type = "search";
+  text.placeholder = "Search message text";
+  text.maxLength = 128;
+  text.value = recordFilter.q;
+  const day = element("input");
+  day.type = "date";
+  day.value = recordFilter.day;
+  const order = element("select", "", element("option", "", "Import order"), element("option", "", "Timestamped records"));
+  order.options[0].value = "false";
+  order.options[1].value = "true";
+  order.value = String(recordFilter.timeline);
+  const search = element("button", "primary-button", "Search");
+  form.append(
+    element("label", "", "Message contains", text),
+    element("label", "", "UTC day", day),
+    element("label", "", "Show", order),
+    search,
+  );
+  if (recordFilter.source != null) {
+    form.append(button("Clear source #" + recordFilter.source, () => {
+      recordFilter.source = null;
+      pageOffset = 0;
+      void render();
+    }));
+  }
+  if (recordFilter.group) {
+    form.append(button("Clear group filter", () => {
+      recordFilter.group = null;
+      pageOffset = 0;
+      void render();
+    }));
+  }
+  if (recordFilter.day) {
+    form.append(button("Clear UTC day", () => {
+      recordFilter.day = "";
+      pageOffset = 0;
+      void render();
+    }));
+  }
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    recordFilter.q = text.value;
+    recordFilter.day = day.value;
+    recordFilter.timeline = order.value === "true";
+    pageOffset = 0;
+    void render();
+  });
+  return form;
+}
+
+function pager(size, truncated) {
+  const previous = button("Previous", () => {
+    pageOffset = Math.max(0, pageOffset - pageSize);
+    void render();
+  });
+  previous.disabled = pageOffset === 0;
+  const next = button("Next", () => {
+    pageOffset += pageSize;
+    void render();
+  });
+  next.disabled = !truncated || pageOffset + pageSize > 1_000_000;
+  const range = size ? count(pageOffset + 1) + "–" + count(pageOffset + size) : "0 results";
+  return element("div", "pager", element("span", "hint", range), previous, next);
+}
+
+function listPanel(items, renderItem, emptyText) {
+  return items.length
+    ? element("ul", "item-list", items.map((item) => element("li", "", renderItem(item))))
+    : empty(emptyText);
+}
+
+function todos(items, compact = false) {
+  return listPanel(items, (todo) => [
+    element("div", "item-title", todo.title),
+    element("div", "item-meta", pill(todo.status), todo.updated_at),
+    !compact && todo.description ? element("p", "item-body", todo.description) : null,
+    !compact && todo.completion_reason ? element("p", "item-body", todo.completion_reason) : null,
+    !compact && todo.finding_id ? link("Finding #" + todo.finding_id, "findings") : null,
+  ], compact ? "No open tasks." : "No tasks have been recorded.");
+}
+
+function findings(items) {
+  return listPanel(items, (finding) => [
+    element("div", "item-title", finding.title),
+    element("div", "item-meta", pill(finding.kind), finding.created_at),
+    element("p", "item-body", finding.body),
+    element("div", "item-tag-row", evidenceButtons(finding.evidence)),
+  ], "No findings have been recorded.");
+}
+
+function classifications(items) {
+  return listPanel(items, (decision) => [
+    element("div", "item-meta", pill(decision.status), decision.revoked_at && pill("Revoked"), decision.created_at),
+    element("p", "item-body", decision.reason),
+    element("p", "item-meta", count(decision.count) + " records · Through batch " + blank(decision.max_batch_id) + " · " + blank(decision.actor)),
+    decision.scope && description("View selection", decision.scope),
+    decision.revoked_at && element("p", "item-meta", "Revoked " + decision.revoked_at + " · " + blank(decision.revoked_by)),
+    element("div", "item-tag-row", evidenceButtons(decision.evidence)),
+  ], "No classification decisions have been recorded.");
+}
+
+function activity(items, compact = false) {
+  return listPanel(items, (operation) => [
+    element("div", "item-title", blank(operation.tool)),
+    element("div", "item-meta", operation.started_at, operation.duration_ms == null ? null : count(operation.duration_ms) + " ms",
+      operation.result_count == null ? null : count(operation.result_count) + " results",
+      operation.truncated ? pill("Truncated") : null, operation.error ? pill("Error") : null),
+    operation.error ? element("p", "item-body", operation.error) : null,
+    !compact && operation.arguments ? description("View arguments", operation.arguments) : null,
+    !compact ? element("div", "item-tag-row", evidenceButtons(operation.references)) : null,
+  ], "No activity has been recorded.");
+}
+
+function reportView(markdown) {
+  const article = element("article", "report-content");
+  let code = null;
+  let bullets = null;
+  for (const line of String(markdown ?? "").split("\n")) {
+    if (line.startsWith("```")) {
+      if (code) {
+        article.append(element("pre", "", code.join("\n")));
+        code = null;
+      } else code = [];
+      bullets = null;
+    } else if (code) {
+      code.push(line);
+    } else if (/^#{1,6}\s/.test(line)) {
+      const [hashes, ...heading] = line.trim().split(/\s+/);
+      article.append(element("h" + Math.min(6, hashes.length + 1), "", heading.join(" ")));
+      bullets = null;
+    } else if (/^[-*]\s/.test(line)) {
+      if (!bullets) {
+        bullets = element("ul");
+        article.append(bullets);
+      }
+      bullets.append(element("li", "", line.slice(2)));
+    } else {
+      if (line.trim()) article.append(element("p", "", line));
+      bullets = null;
+    }
+  }
+  if (code) article.append(element("pre", "", code.join("\n")));
+  return article;
+}
+
+function reports(items) {
+  return listPanel(items, (report) => {
+    const details = element("details", "", element("summary", "", "Read report"), reportView(report.markdown));
+    return [
+      element("div", "item-title", report.title), element("div", "item-meta", report.created_at), details,
+    ];
+  }, "No reports have been saved.");
+}
+
+function stateData() {
+  const entries = list(snapshot[activeView]);
+  const renderers = { findings, classifications, todos, activity, reports };
+  if (activeView === "graph") {
+    const target = element("div");
+    content.replaceChildren(target);
+    cleanupGraph = renderGraph(target, snapshot, { showEvidence });
+  } else {
+    const name = views[activeView][0];
+    const total = snapshot.counts?.[activeView];
+    content.replaceChildren(panel(
+      total > entries.length ? name + " · Latest " + count(entries.length) + " of " + count(total) : name,
+      renderers[activeView](entries), null, true,
+    ));
+  }
+  if (stateError) content.prepend(element("p", "empty error state-message", stateError));
+}
+
+function overviewMetrics() {
+  const counts = snapshot.counts || {};
+  return element("div", "metrics", [
+    ["Imported records", overviewCounts?.records],
+    ["Source files", overviewCounts?.sources],
+    ["Findings", counts.findings],
+    ["Active classifications", counts.active_classifications],
+  ].map(([name, total]) => element("div", "metric",
+    element("span", "metric-label", name),
+    element("strong", "metric-value", count(total)),
+  )));
+}
+
+async function calculateCoverage() {
+  coverageLoading = true;
+  coverageError = null;
+  updateOverview();
+  try {
+    const result = await readLogs("coverage");
+    if (!result.available) {
+      coverageError = result.reason || "Coverage is unavailable for this workspace.";
+      return;
+    }
+    coverage = result;
+    coverageTime = new Date();
+  } catch (error) {
+    coverageError = error.message;
+  } finally {
+    coverageLoading = false;
+    if (activeView === "overview") updateOverview();
+  }
+}
+
+function coveragePanel() {
+  const control = button(coverageLoading ? "Calculating…" : "Calculate coverage", () => void calculateCoverage());
+  control.disabled = coverageLoading || refreshButton.disabled;
+  let body;
+  if (coverage) {
+    const progress = element("progress", "coverage-progress");
+    progress.setAttribute("aria-label", "Reviewed records");
+    progress.max = Math.max(Number(coverage.records), 1);
+    progress.value = Number(coverage.reviewed);
+    const distribution = element("div", "coverage-distribution", [
+      ["Benign", coverage.benign], ["Suspicious", coverage.suspicious],
+      ["Undetermined", coverage.undetermined], ["Unreviewed", coverage.unreviewed],
+    ].map(([name, total]) => element("div", "", pill(name), element("strong", "", count(total)))));
+    body = element("div", "coverage-body",
+      element("div", "coverage-header",
+        element("strong", "", count(coverage.reviewed) + " of " + count(coverage.records) + " records reviewed"), control),
+      progress, distribution,
+      element("p", "hint", "Calculated " + coverageTime.toLocaleString()),
+    );
+  } else {
+    body = element("div", "coverage-header",
+      element("p", "hint", "Measure the distinct records covered by current classifications."), control);
+  }
+  return panel("Classification coverage", [body, coverageError ? empty(coverageError, true) : null]);
+}
+
+function updateOverview(maybeGroups) {
+  const existingGroups = content.querySelector("#overview-groups");
+  const groupPanel = existingGroups && maybeGroups === undefined
+    ? existingGroups
+    : panel("Event groups", maybeGroups || empty("Loading event groups…"), "groups", true);
+  groupPanel.id = "overview-groups";
+
+  const open = list(snapshot.todos).filter((todo) => ["pending", "in_progress"].includes(todo.status)).slice(0, 5);
+  const history = panel("Recent activity", activity(list(snapshot.activity).slice(0, 4), true), "activity", true);
+  history.classList.add("wide");
+  const coverage = coveragePanel();
+  coverage.classList.add("wide");
+  content.replaceChildren(overviewMetrics(), element("div", "overview-grid", groupPanel,
+    panel("Open tasks", todos(open, true), "todos", true), coverage, history));
+  if (stateError) content.prepend(element("p", "empty error state-message", stateError));
+}
+
+async function render() {
+  const token = ++generation;
+  cleanupGraph?.();
+  cleanupGraph = null;
+  refreshButton.disabled = true;
+  try {
+    if (activeView === "overview") {
+      updateOverview(empty("Loading event groups…"));
+      await refreshState();
+      if (token !== generation) return;
+      updateOverview();
+      const logs = await readLogs("overview");
+      if (token !== generation) return;
+      overviewCounts = logs;
+      updateOverview();
+      const groups = await readLogs("groups", { limit: 6 });
+      if (token !== generation) return;
+      updateOverview(groupTable(list(groups.items), true));
+      return;
+    }
+    if (activeView === "sources" || activeView === "groups" || activeView === "timeline") {
+      const current = activeView;
+      const filters = current === "timeline" ? recordFilters() : null;
+      const title = { sources: "Imported files", groups: "Patterns", timeline: "Log records" }[current];
+      const body = element("div", "", filters, empty("Loading…"));
+      content.replaceChildren(panel(title, body, null, true));
+      try {
+        const resource = current === "timeline" ? "records" : current;
+        const params = { offset: pageOffset, limit: pageSize, ...(filters ? recordFilter : {}) };
+        const data = await readLogs(resource, params);
+        if (token !== generation) return;
+        const items = list(data.items);
+        const output = { sources: sourcesTable, groups: groupTable, timeline: recordsTable }[current](items);
+        body.replaceChildren(filters || document.createDocumentFragment(), output, pager(items.length, data.truncated));
+      } catch (error) {
+        if (token === generation) body.replaceChildren(filters || document.createDocumentFragment(), empty(error.message, true));
+      }
+    } else {
+      await refreshState();
+      if (token === generation) stateData();
+    }
+  } catch (error) {
+    if (token === generation) updateOverview(empty(error.message, true));
+  } finally {
+    if (token === generation) {
+      refreshButton.disabled = false;
+      if (activeView === "overview") updateOverview();
+    }
+  }
+}
+
+async function showEvidence(id) {
+  const token = ++evidenceGeneration;
+  if (!drawer.open) drawer.showModal();
+  drawerContent.replaceChildren(empty("Loading source evidence…"));
+  try {
+    const data = await readLogs("evidence", { id });
+    if (token !== evidenceGeneration || !drawer.open) return;
+    const rows = [
+      ["Record", data.id ?? id], ["Source", data.path], ["Start line", data.start_line],
+      ["End line", data.end_line], ["Byte offset", data.byte_offset], ["Byte length", data.byte_length],
+      ["Position space", data.offset_space], ["SHA-256", data.sha256], ["Source status", data.status],
+    ];
+    const meta = element("dl", "evidence-meta");
+    for (const [name, value] of rows) {
+      if (value == null) continue;
+      meta.append(element("dt", "", name), element("dd", "", name === "Source status" ? pill(value) : value));
+    }
+    drawerContent.replaceChildren(meta, messageText(data.raw, data.payload_available, false, "log-full"));
+  } catch (error) {
+    if (token !== evidenceGeneration || !drawer.open) return;
+    drawerContent.replaceChildren(empty(error.message, true), button("Retry", () => showEvidence(id)));
+  }
+}
+
+function navigate() {
+  const route = location.hash.slice(1);
+  if (route === "main") return;
+  activeView = Object.hasOwn(views, route) ? route : "overview";
+  pageOffset = 0;
+  const [title, subtitle] = views[activeView];
+  document.querySelector("#title").textContent = title;
+  document.querySelector("#breadcrumb").textContent = title;
+  document.querySelector("#subtitle").textContent = subtitle;
+  document.title = title + " · LIA";
+  for (const anchor of document.querySelectorAll("#navigation a")) {
+    if (anchor.hash === "#" + activeView) anchor.setAttribute("aria-current", "page");
+    else anchor.removeAttribute("aria-current");
+  }
+  void render();
+}
+
+window.addEventListener("hashchange", navigate);
+refreshButton.addEventListener("click", () => void render());
+cancelButton.addEventListener("click", () => void cancelScan());
+navigate();
+void refreshState();
+
+window.setInterval(async () => {
+  if (document.hidden) return;
+  const token = generation;
+  const wasScanning = snapshot.runtime_status === "scanning";
+  if (!await refreshState() || token !== generation || refreshButton.disabled || drawer.open) return;
+  if (wasScanning && snapshot.runtime_status !== "scanning"
+      && ["overview", "sources", "groups", "timeline"].includes(activeView)) {
+    void render();
+    return;
+  }
+  if (activeView === "overview") updateOverview();
+  if (["activity", "classifications", "findings", "todos", "reports"].includes(activeView)
+      && !content.contains(document.activeElement) && !content.querySelector("details[open]")) {
+    stateData();
+  }
+}, 4000);

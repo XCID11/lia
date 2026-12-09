@@ -1,0 +1,631 @@
+use std::{
+    collections::VecDeque,
+    fs::{File, Metadata},
+    io::{self, BufReader, Read, Seek, SeekFrom},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread::{self, ThreadId},
+    time::UNIX_EPOCH,
+};
+
+use anyhow::{Result, anyhow};
+use duckdb::{
+    Connection,
+    arrow::{
+        array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray, StringBuilder},
+        datatypes::DataType,
+    },
+    vscalar::{ArrowFunctionSignature, VArrowScalar},
+};
+use flate2::bufread::MultiGzDecoder;
+
+use crate::ingest::{ReferenceParser, decode_message};
+
+const READ_AHEAD: usize = 2 * 1024 * 1024;
+const READ_CHUNK: usize = 128 * 1024;
+const MAX_RECORD_BYTES: i64 = 16 * 1024 * 1024;
+const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+const MAX_READERS: usize = 8;
+static READ_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+type ScalarResult = Result<Arc<dyn Array>, Box<dyn std::error::Error>>;
+type GzipDecoder = MultiGzDecoder<BufReader<File>>;
+
+pub(crate) fn register(conn: &Connection) -> Result<()> {
+    conn.register_scalar_function::<RawRecord>("lia_reference_raw")?;
+    conn.register_scalar_function::<ParsedFields>("lia_reference_fields")?;
+    conn.register_scalar_function::<Normalized>("lia_reference_normalize")?;
+    Ok(())
+}
+
+pub(crate) fn interrupt() {
+    READ_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+fn check_interrupted(generation: u64) -> io::Result<()> {
+    if generation != READ_GENERATION.load(Ordering::Relaxed) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "source read interrupted",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn modified_unix_ns(metadata: &Metadata) -> Option<i64> {
+    let time = metadata.modified().ok()?;
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_nanos()).ok(),
+        Err(error) => i64::try_from(error.duration().as_nanos())
+            .ok()?
+            .checked_neg(),
+    }
+}
+
+pub(crate) struct SourceReader {
+    stream: Stream,
+    offset: u64,
+    window_start: u64,
+    window_len: usize,
+    window: Vec<u8>,
+}
+
+enum Stream {
+    Plain(File),
+    Gzip(Option<Box<GzipDecoder>>),
+}
+
+impl SourceReader {
+    pub(crate) fn open(path: &Path, compressed: bool) -> io::Result<Self> {
+        if !matches!(path.symlink_metadata(), Ok(meta) if meta.is_file())
+            || path.canonicalize()? != path
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source path changed",
+            ));
+        }
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source is not a file",
+            ));
+        }
+        let stream = if compressed {
+            Stream::Gzip(Some(Box::new(MultiGzDecoder::new(BufReader::new(file)))))
+        } else {
+            Stream::Plain(file)
+        };
+        let window_size = if compressed {
+            READ_AHEAD
+        } else {
+            metadata.len().clamp(1, READ_AHEAD as u64) as usize
+        };
+        Ok(Self {
+            stream,
+            offset: 0,
+            window_start: 0,
+            window_len: 0,
+            window: vec![0; window_size],
+        })
+    }
+
+    pub(crate) fn metadata(&self) -> io::Result<Metadata> {
+        match &self.stream {
+            Stream::Plain(file) => file.metadata(),
+            Stream::Gzip(stream) => stream
+                .as_ref()
+                .ok_or_else(|| io::Error::other("source decoder could not be reopened"))?
+                .get_ref()
+                .get_ref()
+                .metadata(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_record(
+        &mut self,
+        offset: i64,
+        length: i64,
+        max_record_bytes: i64,
+    ) -> io::Result<String> {
+        self.read_record_at_generation(
+            offset,
+            length,
+            max_record_bytes,
+            READ_GENERATION.load(Ordering::Relaxed),
+        )
+    }
+
+    fn read_record_at_generation(
+        &mut self,
+        offset: i64,
+        length: i64,
+        max_record_bytes: i64,
+        generation: u64,
+    ) -> io::Result<String> {
+        check_interrupted(generation)?;
+        if offset < 0 || length < 0 || !(1..=MAX_RECORD_BYTES).contains(&max_record_bytes) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid record bounds",
+            ));
+        }
+        let offset = offset as u64;
+        let count = length.min(max_record_bytes) as usize;
+        let truncated = length > max_record_bytes;
+        let start = offset
+            .checked_sub(self.window_start)
+            .filter(|start| *start <= self.window_len as u64);
+        if let Some(start) = start {
+            let start = start as usize;
+            if start + count <= self.window_len {
+                return Ok(
+                    decode_message(&self.window[start..start + count], truncated).into_owned(),
+                );
+            }
+            if self.offset == self.window_start + self.window_len as u64 {
+                // Keep the tail when a record crosses the read-ahead boundary.
+                // Rewinding a gzip decoder would otherwise replay the whole prefix.
+                self.window.copy_within(start..self.window_len, 0);
+                self.window_len -= start;
+            } else {
+                self.seek_to(offset, generation)?;
+                self.window_len = 0;
+            }
+        } else {
+            self.seek_to(offset, generation)?;
+            self.window_len = 0;
+        }
+        self.window_start = offset;
+
+        if count > self.window.len() {
+            let mut bytes = vec![0; count];
+            bytes[..self.window_len].copy_from_slice(&self.window[..self.window_len]);
+            let n = fill_interrupted(&mut self.stream, &mut bytes[self.window_len..], generation)?;
+            self.offset += n as u64;
+            if n != count - self.window_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short original record",
+                ));
+            }
+            return Ok(decode_message(&bytes, truncated).into_owned());
+        }
+        let n = fill_interrupted(
+            &mut self.stream,
+            &mut self.window[self.window_len..],
+            generation,
+        )?;
+        self.window_len += n;
+        self.offset += n as u64;
+        if count > self.window_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short original record",
+            ));
+        }
+        Ok(decode_message(&self.window[..count], truncated).into_owned())
+    }
+
+    fn seek_to(&mut self, offset: u64, generation: u64) -> io::Result<()> {
+        match &mut self.stream {
+            Stream::Plain(file) => {
+                file.seek(SeekFrom::Start(offset))?;
+                self.offset = offset;
+            }
+            Stream::Gzip(stream) => {
+                if offset < self.offset {
+                    let mut file = (*stream
+                        .take()
+                        .ok_or_else(|| io::Error::other("source decoder could not be reopened"))?)
+                    .into_inner();
+                    file.rewind()?;
+                    *stream = Some(Box::new(MultiGzDecoder::new(file)));
+                    self.offset = 0;
+                }
+                let mut block = [0; READ_CHUNK];
+                while self.offset < offset {
+                    let length = (offset - self.offset).min(READ_CHUNK as u64) as usize;
+                    let skipped =
+                        fill_interrupted(&mut self.stream, &mut block[..length], generation)?;
+                    self.offset += skipped as u64;
+                    if skipped != length {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "short original stream",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn fill_interrupted(
+    stream: &mut impl Read,
+    buffer: &mut [u8],
+    generation: u64,
+) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        check_interrupted(generation)?;
+        let end = (filled + READ_CHUNK).min(buffer.len());
+        match stream.read(&mut buffer[filled..end]) {
+            Ok(0) => break,
+            Ok(length) => filled += length,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+impl Read for Stream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(file) => file.read(buffer),
+            Self::Gzip(decoder) => decoder
+                .as_mut()
+                .ok_or_else(|| io::Error::other("source decoder could not be reopened"))?
+                .read(buffer),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Revision<'a> {
+    path: &'a str,
+    size: u64,
+    mtime: i64,
+    compressed: bool,
+}
+
+impl Revision<'_> {
+    fn matches(self, metadata: &Metadata) -> bool {
+        metadata.is_file()
+            && metadata.len() == self.size
+            && modified_unix_ns(metadata) == Some(self.mtime)
+    }
+
+    fn on_disk(self) -> bool {
+        let path = Path::new(self.path);
+        path.symlink_metadata()
+            .is_ok_and(|metadata| self.matches(&metadata))
+            && path.canonicalize().is_ok_and(|canonical| canonical == path)
+    }
+
+    fn open(self) -> Option<SourceReader> {
+        let reader = SourceReader::open(Path::new(self.path), self.compressed).ok()?;
+        reader
+            .metadata()
+            .is_ok_and(|meta| self.matches(&meta))
+            .then_some(reader)
+    }
+}
+
+struct CacheEntry {
+    path: String,
+    size: u64,
+    mtime: i64,
+    compressed: bool,
+    thread: Option<ThreadId>,
+    reader: Option<SourceReader>,
+}
+
+impl CacheEntry {
+    fn revision(&self) -> Revision<'_> {
+        Revision {
+            path: &self.path,
+            size: self.size,
+            mtime: self.mtime,
+            compressed: self.compressed,
+        }
+    }
+}
+
+struct RawRecord;
+
+impl VArrowScalar for RawRecord {
+    type State = Mutex<VecDeque<CacheEntry>>;
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![
+                DataType::Utf8,
+                DataType::Int64,
+                DataType::Boolean,
+                DataType::Int64,
+                DataType::Int64,
+                DataType::Int64,
+                DataType::Int64,
+            ],
+            DataType::Utf8,
+        )]
+    }
+
+    fn volatile() -> bool {
+        true
+    }
+
+    fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
+        let generation = READ_GENERATION.load(Ordering::Relaxed);
+        let paths = column::<StringArray>(&input, 0)?;
+        let sizes = column::<Int64Array>(&input, 1)?;
+        let compressed = column::<BooleanArray>(&input, 2)?;
+        let modified = column::<Int64Array>(&input, 3)?;
+        let offsets = column::<Int64Array>(&input, 4)?;
+        let lengths = column::<Int64Array>(&input, 5)?;
+        let caps = column::<Int64Array>(&input, 6)?;
+        let mut cache = state
+            .lock()
+            .map_err(|_| io::Error::other("source reader cache was poisoned"))?;
+        let mut result = StringBuilder::new();
+        let mut total_bytes = 0;
+        let mut previous = None;
+        let mut checked_files = Vec::new();
+        let thread_id = thread::current().id();
+        for row in 0..input.num_rows() {
+            check_interrupted(generation)?;
+            if input.columns().iter().any(|column| column.is_null(row)) || sizes.value(row) < 0 {
+                result.append_null();
+                continue;
+            }
+            let rev = Revision {
+                path: paths.value(row),
+                size: sizes.value(row) as u64,
+                mtime: modified.value(row),
+                compressed: compressed.value(row),
+            };
+            let offset = offsets.value(row);
+            let length = lengths.value(row);
+            if !rev.compressed && (offset as u64).saturating_add(length as u64) > rev.size {
+                result.append_null();
+                continue;
+            }
+            if previous != Some(rev) {
+                let owner = rev.compressed.then_some(thread_id);
+                let mut entry = cache
+                    .iter()
+                    .position(|entry| entry.revision() == rev && entry.thread == owner)
+                    .and_then(|i| cache.remove(i))
+                    .unwrap_or_else(|| CacheEntry {
+                        path: rev.path.to_owned(),
+                        size: rev.size,
+                        mtime: rev.mtime,
+                        compressed: rev.compressed,
+                        thread: owner,
+                        reader: None,
+                    });
+                let valid = checked_files
+                    .iter()
+                    .find(|(revision, _)| *revision == rev)
+                    .map(|(_, value)| *value)
+                    .unwrap_or_else(|| {
+                        let valid = rev.on_disk();
+                        checked_files.push((rev, valid));
+                        valid
+                    });
+                if !valid {
+                    entry.reader = None;
+                } else if entry.reader.is_none() {
+                    entry.reader = rev.open();
+                }
+                if cache.len() >= MAX_READERS {
+                    cache.pop_back();
+                }
+                cache.push_front(entry);
+                previous = Some(rev);
+            }
+            let entry = cache.front_mut().expect("selected source is cached");
+            let record = entry.reader.as_mut().map(|reader| {
+                reader.read_record_at_generation(offset, length, caps.value(row), generation)
+            });
+            match record {
+                Some(Ok(raw)) => {
+                    total_bytes += raw.len();
+                    if total_bytes > MAX_BATCH_BYTES {
+                        return Err("Log excerpts exceeded the query batch byte budget; narrow the record or source range.".into());
+                    }
+                    result.append_value(raw);
+                }
+                Some(Err(error)) => {
+                    entry.reader = None;
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        return Err(error.into());
+                    }
+                    result.append_null();
+                }
+                None => result.append_null(),
+            }
+        }
+        Ok(Arc::new(result.finish()))
+    }
+}
+
+fn column<T: Array + 'static>(input: &RecordBatch, index: usize) -> Result<&T> {
+    input
+        .column(index)
+        .as_any()
+        .downcast_ref()
+        .ok_or_else(|| anyhow!("Unexpected scalar argument type at index {index}"))
+}
+
+struct ParsedFields;
+
+impl VArrowScalar for ParsedFields {
+    type State = ();
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Boolean,
+            ],
+            DataType::Utf8,
+        )]
+    }
+
+    fn invoke(_: &(), input: RecordBatch) -> ScalarResult {
+        let raw = column::<StringArray>(&input, 0)?;
+        let formats = column::<StringArray>(&input, 1)?;
+        let options = column::<StringArray>(&input, 2)?;
+        let headers = column::<StringArray>(&input, 3)?;
+        let unreadable = column::<BooleanArray>(&input, 4)?;
+        let mut current = None;
+        let mut parser = None;
+        strings(input.num_rows(), |row| {
+            if input.columns().iter().any(|column| column.is_null(row)) {
+                return Ok(None);
+            }
+            let source = (options.value(row), formats.value(row), headers.value(row));
+            if current != Some(source) {
+                parser = Some(ReferenceParser::new(source.0, source.1, source.2)?);
+                current = Some(source);
+            }
+            Ok(Some(
+                parser
+                    .as_ref()
+                    .expect("parser loaded")
+                    .fields(raw.value(row), unreadable.value(row))?,
+            ))
+        })
+    }
+}
+
+struct Normalized;
+
+impl VArrowScalar for Normalized {
+    type State = ();
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8, DataType::Utf8],
+            DataType::Utf8,
+        )]
+    }
+
+    fn invoke(_: &(), input: RecordBatch) -> ScalarResult {
+        let raw = column::<StringArray>(&input, 0)?;
+        let options = column::<StringArray>(&input, 1)?;
+        let mut current = None;
+        let mut parser = None;
+        strings(input.num_rows(), |row| {
+            if raw.is_null(row) || options.is_null(row) {
+                return Ok(None);
+            }
+            let opts = options.value(row);
+            if current != Some(opts) {
+                parser = Some(ReferenceParser::new(opts, "text", "")?);
+                current = Some(opts);
+            }
+            Ok(Some(
+                parser
+                    .as_ref()
+                    .expect("parser loaded")
+                    .normalize(raw.value(row)),
+            ))
+        })
+    }
+}
+
+fn strings(rows: usize, mut value_at: impl FnMut(usize) -> Result<Option<String>>) -> ScalarResult {
+    let generation = READ_GENERATION.load(Ordering::Relaxed);
+    let mut result = StringBuilder::new();
+    let mut bytes = 0;
+    for row in 0..rows {
+        check_interrupted(generation)?;
+        match value_at(row)? {
+            Some(value) => {
+                bytes += value.len();
+                if bytes > MAX_BATCH_BYTES {
+                    return Err("Parsed text exceeded the query batch byte budget; narrow the record or source range.".into());
+                }
+                result.append_value(value);
+            }
+            None => result.append_null(),
+        }
+    }
+    Ok(Arc::new(result.finish()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, io::Write};
+
+    use anyhow::Context;
+    use duckdb::{AccessMode, Config, params};
+    use flate2::{Compression, write::GzEncoder};
+
+    use super::*;
+
+    #[test]
+    fn a_read_only_catalog_can_resolve_records_from_a_clone() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let database = folder.path().join("logs.duckdb");
+        Connection::open(&database)?.execute_batch("CREATE TABLE records (id BIGINT)")?;
+        let config = Config::default()
+            .access_mode(AccessMode::ReadOnly)?
+            .enable_external_access(false)?;
+        let conn = Connection::open_with_flags(&database, config)?;
+        register(&conn)?;
+        let source = folder.path().join("evidence.log");
+        fs::write(&source, b"first\r\nsecond\nthird\n")?;
+        let source = source.canonicalize()?;
+        let path = source.to_str().context("source path is UTF-8")?;
+        let metadata = source.metadata()?;
+        let mtime = modified_unix_ns(&metadata).context("source modification time")?;
+        let size = metadata.len() as i64;
+        let sql = "SELECT lia_reference_raw(?, ?, false, ?, ?, ?, 1024::BIGINT)";
+        let reader = conn.try_clone()?;
+        let first: Option<String> =
+            reader.query_row(sql, params![path, size, mtime, 0_i64, 7_i64], |r| r.get(0))?;
+        assert_eq!(first.as_deref(), Some("first"));
+        let second: Option<String> =
+            reader.query_row(sql, params![path, size, mtime, 7_i64, 7_i64], |r| r.get(0))?;
+        assert_eq!(second.as_deref(), Some("second"));
+        let mismatch: Option<String> =
+            reader.query_row(sql, params![path, size, mtime - 1, 0_i64, 7_i64], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(mismatch, None);
+
+        fs::remove_file(&source)?;
+        let missing: Option<String> =
+            reader.query_row(sql, params![path, size, mtime, 0_i64, 7_i64], |r| r.get(0))?;
+        assert_eq!(missing, None);
+        Ok(())
+    }
+
+    #[test]
+    fn gzip_supports_boundary_overlap_and_forward_and_backward_ranges() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let source = folder.path().join("evidence.log.gz");
+        let mut file = GzEncoder::new(File::create(&source)?, Compression::fast());
+        let start = READ_AHEAD - 3;
+        file.write_all(&vec![b'a'; start])?;
+        file.write_all(b"middle\r\nlast\n")?;
+        file.finish()?;
+
+        let mut reader = SourceReader::open(&source.canonicalize()?, true)?;
+        assert_eq!(reader.read_record(0, start as i64, 3)?, "aaa");
+        assert_eq!(reader.read_record(start as i64, 8, 8)?, "middle");
+        assert_eq!(reader.read_record(start as i64 + 8, 5, 5)?, "last");
+        assert_eq!(reader.read_record(1, 3, 3)?, "aaa");
+        let stale = READ_GENERATION.load(Ordering::Relaxed).wrapping_sub(1);
+        let error = reader
+            .read_record_at_generation(start as i64, 8, 8, stale)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        Ok(())
+    }
+}

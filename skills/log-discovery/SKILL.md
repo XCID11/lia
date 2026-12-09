@@ -1,0 +1,12 @@
+---
+name: log-discovery
+description: Inventory unfamiliar log sources, assess their coverage, and identify a useful starting point for forensic triage.
+---
+
+# Discover sources
+
+1. Inspect source names, sizes, formats, encodings, and a small sample. Identify the available timestamps and candidate event identifiers.
+2. Record likely source roles and timestamp ranges. Label ranges estimated from samples as estimates. Files may contain out-of-order records.
+3. Treat the user-reported event and time as leads to corroborate. Start with a bounded window around a lead and include surrounding events. Without a lead, summarize recurring patterns and unusual distributions to decide where to look.
+4. Expand the window or consult other supplied sources when a lead sits at a boundary or lacks context.
+5. Record sources that could not be inspected, gaps in coverage, and the starting scope.

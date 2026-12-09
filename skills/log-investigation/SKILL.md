@@ -1,0 +1,12 @@
+---
+name: log-investigation
+description: Follow a lead through nearby events and related sources, build a timeline, and test competing explanations using record evidence.
+---
+
+# Investigate a lead
+
+1. Form a testable hypothesis from a specific observation. Record its source, record ID, and timestamp uncertainty.
+2. Search before and after the observed time and compare nearby events. Widen the search when the source or selected window provides insufficient context.
+3. Search related sources using identifiers such as a user, host, session, or path. Check whether identifiers are shared, reassigned, or only unique within one source.
+4. Build a timeline and document the evidence for each relationship. Proximity alone provides weak evidence of causation. Check independent evidence and look for a plausible competing explanation.
+5. Save findings, supporting and conflicting records, and the next concrete tasks. Record search bounds and gaps to make the work repeatable.

@@ -1,0 +1,201 @@
+use crate::{
+    coverage, ingest, query, reference,
+    state::{Activity, State},
+    web,
+};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use duckdb::{AccessMode, Config, Connection};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+pub(crate) fn utc_day_window(day: NaiveDate) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+    let next = day.succ_opt().context("day outside supported range")?;
+    Ok((
+        day.and_time(NaiveTime::MIN).and_utc(),
+        next.and_time(NaiveTime::MIN).and_utc(),
+    ))
+}
+
+pub struct Workspace {
+    pub root: PathBuf,
+    _lock: File,
+}
+
+impl Workspace {
+    pub fn acquire(path: &Path, create: bool) -> Result<Option<Self>> {
+        if create {
+            fs::create_dir_all(path)
+                .with_context(|| format!("Create workspace {}", path.display()))?;
+        }
+        let root = path
+            .canonicalize()
+            .with_context(|| format!("Open workspace {}", path.display()))?;
+        ensure!(root.is_dir(), "workspace must be a directory");
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(root.join(".lia.lock"))?;
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => Ok(Some(Self { root, _lock: lock })),
+            Err(error) if error.kind() == fs2::lock_contended_error().kind() => Ok(None),
+            Err(error) => Err(error).context("Lock workspace"),
+        }
+    }
+
+    pub fn require(path: &Path, create: bool) -> Result<Self> {
+        Self::acquire(path, create)?
+            .ok_or_else(|| anyhow!("workspace is busy; use lia view to access a running dashboard"))
+    }
+
+    pub fn connect(&self, read_only: bool, memory: &str, threads: i64) -> Result<Connection> {
+        ensure!((1..=64).contains(&threads), "threads must be 1–64");
+        let access = if read_only {
+            AccessMode::ReadOnly
+        } else {
+            AccessMode::ReadWrite
+        };
+        let db = self.root.join("logs.duckdb");
+        let open = |access| {
+            let config = Config::default()
+                .access_mode(access)?
+                .enable_autoload_extension(false)?
+                .enable_external_access(false)?
+                .threads(threads)?
+                .max_memory(memory)?;
+            Connection::open_with_flags(&db, config)
+                .with_context(|| format!("Open {}", db.display()))
+        };
+        let mut connection = open(access)?;
+        if read_only && ingest::needs_migration(&connection)? {
+            drop(connection);
+            // The caller holds the same exclusive workspace lock used during import.
+            ingest::init(&open(AccessMode::ReadWrite)?)?;
+            connection = open(AccessMode::ReadOnly)?;
+        } else if !read_only {
+            ingest::init(&connection)?;
+        }
+        reference::register(&connection)?;
+        Ok(connection)
+    }
+
+    pub fn state_path(&self) -> PathBuf {
+        self.root.join("investigation.sqlite")
+    }
+}
+
+pub fn audited(
+    state: &State,
+    tool: &str,
+    arguments: &Value,
+    run: impl FnOnce() -> Result<Value>,
+) -> Result<Value> {
+    let started_at = Utc::now().to_rfc3339();
+    let start = Instant::now();
+    let result = run();
+    let value = result.as_ref().ok();
+    let rows = value.and_then(|v| v["items"].as_array());
+    let references: Vec<i64> = rows
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            if tool == "query" {
+                row["id"].as_i64()
+            } else {
+                row["representative_id"].as_i64()
+            }
+        })
+        .take(100)
+        .chain(value.and_then(|v| v["record_id"].as_i64()))
+        .collect();
+    let count = rows
+        .map(|r| r.len() as i64)
+        .or_else(|| value.and_then(|v| v["records"].as_i64()));
+    let error = result.as_ref().err().map(|e| format!("{e:#}"));
+    state.record_activity(Activity {
+        tool,
+        arguments,
+        started_at: &started_at,
+        duration_ms: start.elapsed().as_millis().min(i64::MAX as u128) as i64,
+        result_count: count,
+        references: &references,
+        truncated: value.is_some_and(|v| v["truncated"] == true),
+        error: error.as_deref(),
+    })?;
+    result
+}
+
+pub fn web_reader(
+    connection: Connection,
+    state_path: PathBuf,
+    cancelled: Arc<AtomicBool>,
+) -> web::LogReader {
+    let connection = Mutex::new(connection);
+    Arc::new(move |resource, input| {
+        let conn = connection
+            .lock()
+            .map_err(|_| anyhow!("log reader lock poisoned"))?;
+        ensure!(!cancelled.load(Ordering::Relaxed), "dashboard is stopping");
+        let window = input.day.map(utc_day_window).transpose()?;
+        let search = query::Search {
+            from: window.map(|(from, _)| from.to_rfc3339()),
+            to: window.map(|(_, to)| to.to_rfc3339()),
+            text: input.q.clone().filter(|text| !text.is_empty()),
+            source: input.source,
+            id: input.id,
+            group: input.group.clone().map(|key_sha256| query::GroupScope {
+                mode: query::GroupMode::Normalized,
+                key_sha256,
+            }),
+        };
+        let limit = input.limit.clamp(1, 100);
+        match resource {
+            "overview" => query::overview(&conn),
+            "coverage" => coverage::summary(&conn, &State::open_read_only(&state_path)?),
+            "sources" => query::sources(&conn, limit, input.offset),
+            "records" => query::records(
+                &conn,
+                &search,
+                limit,
+                input.offset,
+                input.timeline.unwrap_or(false),
+            ),
+            "groups" => query::groups(
+                &conn,
+                &search,
+                &query::GroupMode::Normalized,
+                limit,
+                input.offset,
+            ),
+            "evidence" => {
+                let id = input.id.context("evidence requires a record ID")?;
+                let record = ingest::read_evidence_with_cancel(&conn, id, &cancelled)?;
+                let mut raw: String = record.raw_message.chars().take(16_384).collect();
+                let truncated = record.truncated || raw.len() < record.raw_message.len();
+                if truncated {
+                    raw.push_str("\n[Excerpt truncated]");
+                }
+                Ok(json!({
+                    "id": record.record_id, "source_id": record.source_id, "path": record.path,
+                    "sha256": record.sha256, "offset_space": record.offset_space,
+                    "byte_offset": record.byte_offset, "byte_length": record.byte_length,
+                    "start_line": record.start_line, "end_line": record.end_line,
+                    "raw": record.payload_available.then_some(raw),
+                    "payload_available": record.payload_available,
+                    "status": record.original_status, "truncated": truncated,
+                }))
+            }
+            _ => bail!("unknown resource"),
+        }
+    })
+}
