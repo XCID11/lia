@@ -18,6 +18,7 @@ pub(crate) const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 struct Source {
     path: String,
     options: String,
+    format: String,
     sha256: String,
     records: i64,
     cached_records: i64,
@@ -31,13 +32,14 @@ fn source(conn: &Connection, source_id: i64) -> Result<Source> {
     conn.query_row(
         "SELECT path, options, sha256, records,
                 CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
-                materialized, byte_size, compressed, file_identity
+                materialized, byte_size, compressed, file_identity, format
          FROM sources WHERE id = ?",
         [source_id],
         |row| {
             Ok(Source {
                 path: row.get(0)?,
                 options: row.get(1)?,
+                format: row.get(9)?,
                 sha256: row.get(2)?,
                 records: row.get(3)?,
                 cached_records: row.get(4)?,
@@ -186,6 +188,7 @@ pub fn materialize(
         let fingerprint = ingest::visit_payloads(
             path,
             &source.options,
+            &source.format,
             known_prefix,
             cancelled,
             |offset, length, raw| {

@@ -29,6 +29,7 @@ const SKILLS: &[(&str, &str)] = &[
         "log-classification",
         include_str!("../skills/log-classification/SKILL.md"),
     ),
+    ("evtxecmd", include_str!("../skills/evtxecmd/SKILL.md")),
     ("reporting", include_str!("../skills/reporting/SKILL.md")),
 ];
 
@@ -412,9 +413,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let embedded = SkillCatalog::new(None)?;
         let export = export_defaults(dir.path())?;
-        assert_eq!(export.created.len(), 6);
+        assert_eq!(export.created.len(), 7);
         assert!(export.existing.is_empty());
-        assert_eq!(embedded.list().len(), 5);
+        assert_eq!(embedded.list().len(), 6);
 
         let local = SkillCatalog::new(Some(dir.path()))?;
         assert_eq!(local.system()?.sha256, embedded.system()?.sha256);
@@ -422,10 +423,14 @@ mod tests {
             local.load("reporting")?.sha256,
             embedded.load("reporting")?.sha256
         );
+        assert_eq!(
+            local.load("evtxecmd")?.sha256,
+            embedded.load("evtxecmd")?.sha256
+        );
 
         fs::write(dir.path().join(SYSTEM_PATH), "# My prompt")?;
         let export = export_defaults(dir.path())?;
-        assert_eq!(export.existing.len(), 6);
+        assert_eq!(export.existing.len(), 7);
         assert!(export.created.is_empty());
         assert_eq!(local.system()?.content, "# My prompt");
         assert_eq!(local.system()?.source, "local:prompts/SYSTEM.md");

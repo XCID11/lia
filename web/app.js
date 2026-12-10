@@ -151,6 +151,13 @@ function evidenceButtons(ids) {
   return list(ids).map((id) => button("Record " + id, () => showEvidence(id)));
 }
 
+function savedQueryButton(id, className) {
+  const label = `[Q${id}]`;
+  const target = button(label, () => void showSavedQuery(id), className);
+  target.setAttribute("aria-label", `${label} Open saved query`);
+  return target;
+}
+
 function description(label, value) {
   const details = element("details", "", element("summary", "", label));
   details.append(element("pre", "", typeof value === "string" ? value : JSON.stringify(value, null, 2)));
@@ -430,7 +437,7 @@ function findings(items, selected = null) {
     element("div", "item-meta", pill(finding.kind), finding.provenance && pill(finding.provenance),
       finding.review_status && pill(finding.review_status), finding.created_at),
     element("p", "item-body", finding.body),
-    element("div", "item-tag-row", evidenceButtons(finding.evidence)),
+    element("div", "item-tag-row", evidenceButtons(finding.evidence), list(finding.query_ids).map((id) => savedQueryButton(id))),
   ], selected ? "Finding #" + selected + " is unavailable." : "No findings have been recorded.");
 }
 
@@ -459,15 +466,21 @@ function activity(items, compact = false) {
 function reportLine(line, start, citations) {
   const content = [];
   for (const citation of citations) {
-    const label = (citation.kind === "evidence" ? "[E" : "[F") + citation.id + "]";
+    const prefix = { evidence: "E", finding: "F", query: "Q" }[citation.kind];
+    if (!prefix) continue;
+    const label = `[${prefix}${citation.id}]`;
     if (citation.start < start || !line.startsWith(label, citation.start)) continue;
     content.push(line.slice(start, citation.start));
+    start = citation.start + label.length;
+    if (citation.kind === "query") {
+      content.push(savedQueryButton(citation.id, "link-button"));
+      continue;
+    }
     const target = citation.kind === "evidence"
       ? button(label, () => void showEvidence(citation.id), "link-button")
       : link(label, "findings/" + citation.id);
     target.setAttribute("aria-label", `${label} ${citation.kind === "evidence" ? "Open evidence" : "Open finding"}`);
     content.push(target);
-    start = citation.start + label.length;
   }
   content.push(line.slice(start));
   return content;
@@ -782,6 +795,53 @@ function openDrawer(title, body) {
     document.body.classList.add("drawer-open");
   }
   drawer.scrollTop = 0;
+}
+
+async function showSavedQuery(id) {
+  const token = ++evidenceGeneration;
+  const title = `Saved query Q${id}`;
+  openDrawer(title, empty("Loading saved query…"));
+  try {
+    const data = await fetchJson("/api/case/saved-queries", { id });
+    if (token !== evidenceGeneration || !drawer.open) return;
+    const { selector, revision, measurement = {} } = data.payload ?? {};
+    const counts = data.kind === "count" ? [
+      ["With timestamp", count(measurement.with_timestamp)],
+      ["Without timestamp", count(measurement.without_timestamp)],
+    ] : [];
+    const resultLabel = { query: "Selected records", count: "Matching records", group: "Captured groups" }[data.kind];
+    const meta = element("dl", "evidence-meta", [
+      ["Captured", data.captured_at],
+      [resultLabel ?? "Results", count(data.result_count)],
+      ...counts,
+    ].flatMap(([name, value]) => [element("dt", "", name), element("dd", "", value)]));
+    // The result is a capture. Opening an E citation checks its original separately.
+    const scope = element("p", "item-meta", "Historical measurement. Open a record to verify its original evidence.");
+    const partialPage = measurement.truncated || measurement.more_uncaptured_buckets
+      ? element("p", "query-notice", "The saved result covers a page of matches.") : null;
+    const incomplete = incompleteNotice({ ...measurement, complete: data.complete }, "Incomplete at capture");
+    const items = list(measurement.items);
+    const matches = data.kind === "query" && items.length > 0
+      ? element("div", "item-tag-row", evidenceButtons(items.map((item) => item.id))) : null;
+    const buckets = items.map((item, index) => ({ ...item, rank: (measurement.start_offset ?? 0) + index + 1 }));
+    const groups = data.kind === "group" && items.length > 0
+      ? table([["Rank", "cell-number"], ["Count", "cell-number"], ["Representative", ""]], buckets,
+        (item) => [count(item.rank), count(item.count), item.representative_id != null
+          ? evidenceButtons([item.representative_id]) : "—"], "No captured groups.") : null;
+    const details = description("Saved selector and coverage", {
+      selector, revision,
+      bucket_scope: measurement.bucket_scope,
+      omitted: measurement.omitted,
+      inventory_scope: measurement.inventory_scope,
+      source_scope: measurement.source_scope,
+    });
+    openDrawer(title, element("div", "", meta, scope, partialPage, incomplete, matches, groups, details));
+  } catch (error) {
+    if (token !== evidenceGeneration || !drawer.open) return;
+    const retry = button("Retry", () => void showSavedQuery(id));
+    drawerContent.replaceChildren(empty(error.message, true), retry);
+    retry.focus();
+  }
 }
 
 async function showEvidence(id, offset = 0, previousOffsets = [], snapshotToken = null) {

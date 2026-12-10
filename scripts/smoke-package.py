@@ -23,9 +23,24 @@ INVESTIGATION_PROMPT = "Write a report about the indexed synthetic evidence."
 INVESTIGATION_ANSWER = "The packaged investigation saved its evidence report."
 REPORT_TITLE = "Packaged evidence report"
 REPORT_PATH = "package-evidence.md"
-REPORT_MARKDOWN = "# Packaged evidence report\n\nThe fixture original line is recorded in [E1]."
+COUNT_TEXT = "text absent from the fixture"
+REPORT_MARKDOWN = (
+    "# Packaged evidence report\n\nThe fixture original line is recorded in [E1]. "
+    "The saved count [Q1] shows zero matches for the selected text and supports Finding [F1]."
+)
+EXPIRED_CALL = "fixture-expired-evidence"
+COUNT_CALL = "fixture-save-count"
+FINDING_CALL = "fixture-save-finding"
 DRAFT_CALL = "fixture-draft-report"
 REPORT_CALL = "fixture-finalize-report"
+REPORT_STEPS = (
+    (EXPIRED_CALL, "lia_read", {"id": 1, "offset": 8, "snapshot": "expired"}),
+    (COUNT_CALL, "lia_count", {"text": COUNT_TEXT, "save": True}),
+    (FINDING_CALL, "lia_finding", {"kind": "fact", "title": "Fixture count",
+                                  "body": "The scoped text search returned zero rows.", "query_ids": [1]}),
+    (DRAFT_CALL, "lia_work_write", {"path": REPORT_PATH, "content": REPORT_MARKDOWN}),
+    (REPORT_CALL, "lia_finalize_report", {"path": REPORT_PATH, "title": REPORT_TITLE}),
+)
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -50,12 +65,7 @@ class Provider(BaseHTTPRequestHandler):
             elif self.server.skip_report or REPORT_CALL in calls:
                 delta = {"role": "assistant", "content": INVESTIGATION_ANSWER}
             else:
-                if DRAFT_CALL in calls:
-                    call, tool = REPORT_CALL, "lia_finalize_report"
-                    args = {"path": REPORT_PATH, "title": REPORT_TITLE}
-                else:
-                    call, tool = DRAFT_CALL, "lia_work_write"
-                    args = {"path": REPORT_PATH, "content": REPORT_MARKDOWN}
+                call, tool, args = next(step for step in REPORT_STEPS if step[0] not in calls)
                 delta = {"role": "assistant", "tool_calls": [{
                     "index": 0, "id": call, "type": "function",
                     "function": {"name": tool, "arguments": json.dumps(args)},
@@ -99,6 +109,7 @@ def verify_archive(archive, root):
     assert (app / "pi" / "extension" / "compaction.ts").is_file()
     assert (app / "pi" / "prompts" / "SYSTEM.md").is_file()
     assert (app / "pi" / "skills" / "log-discovery" / "SKILL.md").is_file()
+    assert (app / "pi" / "skills" / "evtxecmd" / "SKILL.md").is_file()
     assert (app / "config" / "skills").is_dir()
     assert (app / "config" / "prompts").is_dir()
     assert set(item.name for item in (app / "config").iterdir()) == {"skills", "prompts"}
@@ -171,15 +182,21 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert not (case / ".lia-web.json").exists(), "Dashboard descriptor survived noninteractive Pi exit."
 
     requests = server.fixture_requests[before:]
-    assert len(requests) == 3, requests
-    first, _, last = [verify_provider_request(request, EXPLICIT_TOKEN) for request in requests]
+    assert len(requests) == len(REPORT_STEPS) + 1, requests
+    payloads = [verify_provider_request(request, EXPLICIT_TOKEN) for request in requests]
+    first, last = payloads[0], payloads[-1]
     objectives = [str(message.get("content", "")) for message in first["messages"] if message["role"] == "user"]
     assert any(INVESTIGATION_PROMPT in prompt and "lia_finalize_report" in prompt for prompt in objectives), objectives
-    receipt = next(message for message in last["messages"] if message.get("tool_call_id") == REPORT_CALL)["content"]
-    if isinstance(receipt, list):
-        receipt = receipt[0]["text"]
-    saved = json.loads(receipt)
+    expired = read_tool_reply(last, EXPIRED_CALL)
+    assert expired["status"] == "failed" and expired["code"] == "evidence_snapshot_expired", expired
+    assert expired["restart_offset"] == 0 and "result" not in expired, expired
+    counted = read_tool_reply(last, COUNT_CALL)
+    assert counted["status"] == "completed" and counted["result"]["query_id"] == 1, counted
+    finding = read_tool_reply(last, FINDING_CALL)
+    assert finding["status"] == "completed" and finding["result"]["id"] == 1, finding
+    saved = read_tool_reply(last, REPORT_CALL)
     assert saved["status"] == "completed" and saved["result"]["verified_evidence"] == 1, saved
+    assert saved["result"]["query_count"] == 1, saved
 
     report = (case / "reports" / REPORT_PATH).read_text(encoding="utf-8")
     assert (case / "work" / REPORT_PATH).read_text(encoding="utf-8") == REPORT_MARKDOWN
@@ -188,6 +205,10 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert body == REPORT_MARKDOWN, body
     metadata = json.loads(footer.removesuffix("\n```\n"))
     assert metadata["direct_evidence"] == [1], metadata
+    assert metadata["direct_queries"] == [1] and metadata["findings"][0]["query_ids"] == [1], metadata
+    measurement = metadata["queries"][0]
+    assert measurement["query_id"] == 1 and measurement["kind"] == "count", measurement
+    assert measurement["result_count"] == 0 and measurement["selector"]["text"] == COUNT_TEXT, measurement
     assert len(metadata["evidence"]) == 1, metadata
     citation = metadata["evidence"][0]
     assert citation["record_id"] == 1 and citation["original_status"] == "verified", citation
@@ -205,6 +226,11 @@ def run_investigation(args, source, case, original_sha, env, server):
     verify_incomplete_trace(args, env, "length")
     assert not (case / ".lia-web.json").exists()
     assert (case / "reports" / REPORT_PATH).read_text(encoding="utf-8") == report
+
+
+def read_tool_reply(payload, call):
+    content = next(message["content"] for message in payload["messages"] if message.get("tool_call_id") == call)
+    return json.loads(content[0]["text"] if isinstance(content, list) else content)
 
 
 def verify_incomplete_trace(args, env, stop_reason):

@@ -6,6 +6,7 @@ mod ingest;
 mod inventory;
 mod materialize;
 mod pi_runtime;
+mod projection;
 mod query;
 mod reference;
 mod report;
@@ -1576,7 +1577,7 @@ fn case_api(
                 .iter()
                 .find(|tool| tool.name == request.tool)
                 .context("Unknown case tool")?;
-            if tool.mutating {
+            if tool.mutates(&request.arguments) {
                 let kind = if core_tools::sqlite_mutation(&request.tool) {
                     state::OperationKind::Sqlite
                 } else {
@@ -1640,7 +1641,7 @@ async fn launch_pi(
     if let Some(prompt) = prompt {
         command.arg("--print").arg(format!(
             "Investigate the user's objective below. Read the reporting skill before drafting. Save a Markdown draft with lia_work_write, then call lia_finalize_report before finishing. \
-             Cite records as [E42] and findings as [F12] using their actual IDs. Record an explicit no-findings result when appropriate. \
+             Cite records as [E42], findings as [F12], and saved searches or aggregates as [Q3] using their actual IDs. Record an explicit no-findings result when appropriate. \
              Include remaining scope and limitations.\n\nInvestigation objective\n{prompt}"
         ));
         command.stdin(std::process::Stdio::null());

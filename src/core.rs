@@ -226,13 +226,23 @@ impl Api {
                         value["status"] = json!("uncertain");
                         value["error"] = json!("The previous attempt may have changed the case. Verify its outcome before issuing another operation.");
                     }
-                    Ok(value)
+                    Ok(with_failure_code(value))
                 }
                 Err(error) => {
+                    if let Some(page) = error.downcast_ref::<crate::runtime::EvidencePageError>() {
+                        let mut reply = page.response();
+                        reply["status"] = json!("failed");
+                        reply["operation_id"] = json!(id);
+                        return Ok(reply);
+                    }
                     let status = if error.downcast_ref::<crate::state::OperationUncertain>().is_some() { "uncertain" }
                         else if error.downcast_ref::<crate::state::OperationConflict>().is_some() { "conflict" }
                         else { "failed" };
-                    Ok(failure(status, &id, &bounded_error(&error)))
+                    let mut reply = failure(status, &id, &bounded_error(&error));
+                    if error.downcast_ref::<serde_json::Error>().is_some_and(serde_json::Error::is_data) {
+                        reply["code"] = json!("invalid_arguments");
+                    }
+                    Ok(reply)
                 }
             }
         })
@@ -257,7 +267,7 @@ impl Api {
                     "The case has an unfinalized operation. Verify its outcome before issuing another operation."
                 );
             }
-            return Ok(value);
+            return Ok(with_failure_code(value));
         }
         Ok(failure(
             "unknown",
@@ -511,7 +521,21 @@ fn bounded_error(error: &anyhow::Error) -> String {
 }
 
 fn failure(status: &str, id: &str, message: &str) -> Value {
-    json!({"status": status, "operation_id": id, "error": message})
+    with_failure_code(json!({"status": status, "operation_id": id, "error": message}))
+}
+
+fn with_failure_code(mut reply: Value) -> Value {
+    if let Some(status) = reply["status"].as_str()
+        && status != "completed"
+        && reply["code"].is_null()
+    {
+        reply["code"] = json!(if status == "failed" {
+            "tool_failed"
+        } else {
+            status
+        });
+    }
+    reply
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -539,6 +563,53 @@ pub fn matches_secret(expected: &str, provided: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn evidence_paging_failures_never_return_a_success_result() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let api = Arc::new(Api::new(
+            "fixture".to_owned(),
+            directory.path().join(crate::trace::FILE_NAME),
+            json!([{"name":"read"}]),
+            |request, _| match request.arguments["offset"].as_u64() {
+                Some(0) => Ok(json!({"status":"completed","result":{"record_id":1}})),
+                Some(1) => Err(crate::runtime::EvidencePageError::SnapshotExpired.into()),
+                _ => Err(crate::runtime::EvidencePageError::InvalidOffset.into()),
+            },
+            |_| Ok(None),
+            || {},
+        )?);
+        for (offset, code) in [
+            (1, "evidence_snapshot_expired"),
+            (2, "invalid_evidence_offset"),
+        ] {
+            let reply = api
+                .clone()
+                .call(ToolRequest {
+                    session: "fixture-session".into(),
+                    operation_id: format!("read-{offset}"),
+                    tool: "read".into(),
+                    arguments: json!({"offset":offset}),
+                })
+                .await?;
+            assert_eq!(reply["status"], "failed");
+            assert_eq!(reply["code"], code);
+            assert_eq!(reply["restart_offset"], 0);
+            assert!(reply.get("result").is_none());
+        }
+        let reply = api
+            .call(ToolRequest {
+                session: "fixture-session".into(),
+                operation_id: "read-0".into(),
+                tool: "read".into(),
+                arguments: json!({"offset":0}),
+            })
+            .await?;
+        assert_eq!(reply["status"], "completed");
+        assert_eq!(reply["result"]["record_id"], 1);
+        assert!(reply.get("code").is_none());
+        Ok(())
+    }
 
     #[test]
     fn trace_captures_bounded_structured_provider_bodies_without_core_credentials() -> Result<()> {

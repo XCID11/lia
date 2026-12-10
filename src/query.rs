@@ -12,7 +12,7 @@ use std::{
     ops::Range,
 };
 
-use crate::reference;
+use crate::{projection, reference};
 
 const MAX_PAGE: usize = 200;
 const MAX_OFFSET: usize = 1_000_000;
@@ -1314,6 +1314,18 @@ pub fn records_page(
     timeline: bool,
     after_id: Option<i64>,
 ) -> Result<Value> {
+    records_page_projected(conn, search, limit, offset, timeline, after_id, None)
+}
+
+pub(crate) fn records_page_projected(
+    conn: &Connection,
+    search: &Search,
+    limit: usize,
+    offset: usize,
+    timeline: bool,
+    after_id: Option<i64>,
+    projection: Option<&projection::Selection>,
+) -> Result<Value> {
     if search.text.is_some() || search.predicate.is_some() {
         let generation = reference::read_generation();
         // The probes, projected rows and scope counters must see the same
@@ -1322,28 +1334,37 @@ pub fn records_page(
         let page = records_page_inner(
             &tx,
             search,
-            limit,
-            offset,
+            (limit, offset),
             timeline,
             after_id,
             Some(generation),
+            projection,
         )?;
         reference::check_interrupted(generation)?;
         tx.commit()?;
         return Ok(page);
     }
-    records_page_inner(conn, search, limit, offset, timeline, after_id, None)
+    records_page_inner(
+        conn,
+        search,
+        (limit, offset),
+        timeline,
+        after_id,
+        None,
+        projection,
+    )
 }
 
 fn records_page_inner(
     conn: &Connection,
     search: &Search,
-    limit: usize,
-    offset: usize,
+    page_size: (usize, usize),
     timeline: bool,
     after_id: Option<i64>,
     generation: Option<u64>,
+    projection: Option<&projection::Selection>,
 ) -> Result<Value> {
+    let (limit, offset) = page_size;
     check_page(limit, offset)?;
     let mut params = Vec::new();
     let mut metadata = search.metadata_predicate(&mut params, timeline)?;
@@ -1393,17 +1414,38 @@ fn records_page_inner(
             limit + 1
         )
     };
-    let raw = preview(2049);
     let timestamp = timestamp_label("normalized_timestamp", "normalized_submicro_ns");
-    let (fields, fields_deferred) = if search.id.is_some() {
-        (fields(), "false".to_owned())
+    let (raw, fields, fields_deferred) = if projection.is_some() {
+        (
+            "NULL::VARCHAR".to_owned(),
+            "NULL::VARCHAR".to_owned(),
+            "false".to_owned(),
+        )
+    } else if search.id.is_some() {
+        (preview(2049), fields(), "false".to_owned())
     } else {
         let preview_fields = referenced_fields(&preview(FIELD_PREVIEW_BYTES));
         (
+            preview(2049),
             format!("CASE WHEN NOT {KNOWN_UNPARSED} THEN coalesce(records.parsed_fields,
                    CASE WHEN records.byte_length <= {FIELD_PREVIEW_BYTES} THEN {preview_fields} END) END"),
             format!("NOT {KNOWN_UNPARSED} AND records.parsed_fields IS NULL AND records.byte_length > {FIELD_PREVIEW_BYTES}"),
         )
+    };
+    let projected = if let Some(selection) = projection {
+        let spec = selection.spec()?;
+        params.extend([Param::Text(spec.clone()), Param::Text(spec)]);
+        let parser = "sources.format, sources.options, coalesce(sources.headers, ''), ?";
+        format!(
+            "CASE WHEN NOT {KNOWN_UNPARSED} AND NOT records.truncated THEN
+               CASE WHEN records.parsed_fields IS NOT NULL OR records.raw_message IS NOT NULL THEN
+                 lia_cached_projection(coalesce(records.parsed_fields, records.raw_message),
+                   records.parsed_fields IS NOT NULL, {parser})
+               ELSE lia_reference_projection({REFERENCE_ARGS}, {parser}) END
+             END"
+        )
+    } else {
+        "NULL::VARCHAR".to_owned()
     };
     if let Some(generation) = generation {
         reference::check_interrupted(generation)?;
@@ -1413,34 +1455,60 @@ fn records_page_inner(
          SELECT records.id, source_id, path, start_line, end_line,
                 {timestamp}, original_timestamp, {raw}, truncated, records.batch_id,
                 LEFT({fields}, 4097), {fields_deferred}, records.parse_failed, records.malformed,
-                normalized_timestamp IS NOT NULL AND normalized_submicro_ns IS NULL
+                normalized_timestamp IS NOT NULL AND normalized_submicro_ns IS NULL, {projected}
          FROM {RECORDS_FROM} SEMI JOIN selected ON selected.id = records.id
          ORDER BY {order}",
     ))?;
-    let mut rows = statement.query_map(params_from_iter(params), |row| {
-        let (raw, excerpt_truncated) = bounded(row.get(7)?, 2048);
-        let (fields, fields_truncated) = bounded(row.get(10)?, 4096);
-        let parse_failed: Option<bool> = row.get(12)?;
-        let malformed: bool = row.get(13)?;
-        Ok(json!({
-            "id": row.get::<_, i64>(0)?,
-            "source_id": row.get::<_, i64>(1)?,
-            "path": row.get::<_, String>(2)?,
-            "start_line": row.get::<_, i64>(3)?,
-            "end_line": row.get::<_, i64>(4)?,
-            "timestamp": row.get::<_, Option<String>>(5)?,
-            "original_timestamp": row.get::<_, Option<String>>(6)?,
-            "raw": raw,
-            "raw_available": raw.is_some(),
-            "raw_truncated": raw.is_some() && (row.get::<_, bool>(8)? || excerpt_truncated),
-            "batch_id": row.get::<_, i64>(9)?,
-            "parsed_fields": fields.filter(|_| !fields_truncated).and_then(|text| serde_json::from_str::<Value>(&text).ok()),
-            "parsed_fields_truncated": fields_truncated,
-            "parsed_fields_deferred": row.get::<_, bool>(11)?,
-            "parse_failed": if malformed { Some(true) } else { parse_failed },
-            "timestamp_microsecond_only": row.get::<_, bool>(14)?,
-        }))
-    })?.collect::<duckdb::Result<Vec<_>>>()?;
+    let mut rows = statement
+        .query_map(params_from_iter(params), |row| {
+            let parse_failed: Option<bool> = row.get(12)?;
+            let malformed: bool = row.get(13)?;
+            let truncated = row.get::<_, bool>(8)?;
+            let mut item = json!({
+                "id": row.get::<_, i64>(0)?,
+                "source_id": row.get::<_, i64>(1)?,
+                "path": row.get::<_, String>(2)?,
+                "start_line": row.get::<_, i64>(3)?,
+                "end_line": row.get::<_, i64>(4)?,
+                "timestamp": row.get::<_, Option<String>>(5)?,
+                "original_timestamp": row.get::<_, Option<String>>(6)?,
+                "batch_id": row.get::<_, i64>(9)?,
+                "parse_failed": if malformed { Some(true) } else { parse_failed },
+                "timestamp_microsecond_only": row.get::<_, bool>(14)?,
+            });
+            if projection.is_some() {
+                let data: Option<String> = row.get(15)?;
+                let selected = match data {
+                    Some(data) => serde_json::from_str(&data).map_err(|err| {
+                        duckdb::Error::FromSqlConversionFailure(
+                            15,
+                            duckdb::types::Type::Text,
+                            Box::new(err),
+                        )
+                    })?,
+                    None if truncated => projection::unavailable("record_truncated"),
+                    None if malformed || parse_failed == Some(true) => {
+                        projection::unavailable("parse_failed")
+                    }
+                    None => projection::unavailable("unavailable"),
+                };
+                projection::attach_projection(&mut item, selected);
+            } else {
+                let (raw, excerpt_truncated) = bounded(row.get(7)?, 2048);
+                let (fields, fields_truncated) = bounded(row.get(10)?, 4096);
+                item["raw_available"] = json!(raw.is_some());
+                item["raw_truncated"] = json!(raw.is_some() && (truncated || excerpt_truncated));
+                item["raw"] = json!(raw);
+                item["parsed_fields"] = fields
+                    .filter(|_| !fields_truncated)
+                    .and_then(|text| serde_json::from_str(&text).ok())
+                    .unwrap_or(Value::Null);
+                item["parsed_fields_truncated"] = json!(fields_truncated);
+                item["parsed_fields_deferred"] = json!(row.get::<_, bool>(11)?);
+            }
+            Ok(item)
+        })?
+        .collect::<duckdb::Result<Vec<_>>>()?;
     if let Some(generation) = generation {
         reference::check_interrupted(generation)?;
     }
@@ -1456,7 +1524,9 @@ fn records_page_inner(
     };
     let (from, to) = search.date_bounds()?;
     let mut result = page(&mut rows, limit, offset);
-    result["preview_coverage"] = preview_coverage(&rows, "raw_available");
+    if projection.is_none() {
+        result["preview_coverage"] = preview_coverage(&rows, "raw_available");
+    }
     if after_id.is_some() || offset + limit > MAX_OFFSET {
         result["next_offset"] = Value::Null;
     }
@@ -1550,7 +1620,10 @@ pub(crate) fn groups_with_status_counts(
     review_counts: GroupReviewCounts,
 ) -> Result<Value> {
     let rows = ranked_groups_with_status_counts(conn, search, mode, limit, offset, review_counts)?;
-    let coverage = group_coverage(conn, search, mode)?;
+    let mut coverage = group_coverage(conn, search, mode)?;
+    if offset == 0 && rows.is_empty() {
+        explain_empty_field_group(conn, search, mode, &mut coverage)?;
+    }
     group_page(conn, mode, rows, limit, offset, coverage)
 }
 
@@ -1695,6 +1768,29 @@ pub(crate) fn group_page(
         .extend(pagination);
     coverage["preview_coverage"] = preview_coverage(&rows, "key_available");
     Ok(coverage)
+}
+
+pub(crate) fn explain_empty_field_group(
+    conn: &Connection,
+    search: &Search,
+    mode: &GroupMode,
+    coverage: &mut Value,
+) -> Result<()> {
+    if mode.uses_fields() {
+        let mut params = Vec::new();
+        let filter = search.predicate(&mut params, false, false)?;
+        let has_matches = conn.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM {RECORDS_FROM} WHERE {filter})"),
+            params_from_iter(params),
+            |row| row.get::<_, bool>(0),
+        )?;
+        coverage["empty_reason"] = json!(if has_matches {
+            "group_fields_unavailable"
+        } else {
+            "no_matching_records"
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn group_coverage(
@@ -2335,6 +2431,33 @@ mod tests {
                 .to_string()
                 .contains("must contain valid JSON")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_field_groups_distinguish_missing_group_keys_from_no_matching_records() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("security.jsonl");
+        fs::write(&source, "{\"EventId\":4624}\n")?;
+        let conn = import(&source, Default::default())?;
+        let mode = GroupMode::Field {
+            field: "LogonType".into(),
+        };
+        let no_keys = groups(&conn, &Search::default(), &mode, 10, 0)?;
+        assert_eq!(no_keys["items"], json!([]));
+        assert_eq!(no_keys["empty_reason"], "group_fields_unavailable");
+        let no_matches = groups(
+            &conn,
+            &Search {
+                text: Some("does not occur".into()),
+                ..Default::default()
+            },
+            &mode,
+            10,
+            0,
+        )?;
+        assert_eq!(no_matches["items"], json!([]));
+        assert_eq!(no_matches["empty_reason"], "no_matching_records");
         Ok(())
     }
 

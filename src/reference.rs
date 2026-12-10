@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ingest::{ReferenceParser, decode_message},
+    projection::{self, SelectedValue, Selection},
     query::Predicate,
 };
 
@@ -119,6 +120,11 @@ pub(crate) fn register(conn: &Connection) -> Result<()> {
         "lia_cached_field_paths_preview",
     )?;
     conn.register_scalar_function::<ParsedFields>("lia_reference_fields")?;
+    conn.register_scalar_function_with_state::<ReferenceProjection>(
+        "lia_reference_projection",
+        &cache,
+    )?;
+    conn.register_scalar_function::<CachedProjection>("lia_cached_projection")?;
     conn.register_scalar_function::<Normalized>("lia_reference_normalize")?;
     Ok(())
 }
@@ -1695,7 +1701,7 @@ fn validate_group_field_names(fields: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn parse_pointer(path: &str) -> Result<Vec<String>> {
+pub(crate) fn parse_pointer(path: &str) -> Result<Vec<String>> {
     let segments = path
         .strip_prefix('/')
         .context("Field paths must be JSON Pointers starting with /")?;
@@ -1718,7 +1724,7 @@ fn parse_pointer(path: &str) -> Result<Vec<String>> {
         .collect()
 }
 
-fn array_index(segment: &str) -> Option<usize> {
+pub(crate) fn array_index(segment: &str) -> Option<usize> {
     if segment == "0" || segment.starts_with(|c: char| ('1'..='9').contains(&c)) {
         segment.parse().ok()
     } else {
@@ -1732,30 +1738,18 @@ struct TupleField {
 }
 
 impl TupleField {
-    fn in_value<'a>(&self, mut value: &'a Value, paths: bool) -> Option<TupleValue<'a>> {
+    fn in_value<'a>(&self, value: &'a Value, paths: bool) -> Option<TupleValue<'a>> {
         if !paths {
             return value.get(&self.name).map(TupleValue::Parsed);
         }
-        for segment in &self.segments {
-            value = match value {
-                Value::Object(fields) => fields.get(segment)?,
-                Value::Array(items) => items.get(array_index(segment)?)?,
-                _ => return None,
-            };
-        }
-        Some(TupleValue::Parsed(value))
+        projection::value_at(value, &self.segments).map(TupleValue::Parsed)
     }
 
     fn in_cached<'a>(
         &self,
         fields: &CachedFields<'a>,
     ) -> serde_json::Result<Option<TupleValue<'a>>> {
-        let mut value = fields.get(&self.segments[0]);
-        for segment in &self.segments[1..] {
-            let Some(raw) = value else { return Ok(None) };
-            value = CachedFields::parse(raw.get(), true)?.and_then(|members| members.get(segment));
-        }
-        Ok(value.map(|value| TupleValue::Canonical(value.get())))
+        Ok(fields.at_path(&self.segments)?.map(TupleValue::Canonical))
     }
 }
 
@@ -1778,6 +1772,15 @@ impl<'a> CachedFields<'a> {
             Self::Object(fields) => fields.get(segment).copied(),
             Self::Array(items) => items.get(array_index(segment)?).copied(),
         }
+    }
+
+    fn at_path(&self, path: &[String]) -> serde_json::Result<Option<&'a str>> {
+        let mut value = self.get(&path[0]);
+        for segment in &path[1..] {
+            let Some(raw) = value else { return Ok(None) };
+            value = Self::parse(raw.get(), true)?.and_then(|members| members.get(segment));
+        }
+        Ok(value.map(RawValue::get))
     }
 }
 
@@ -1982,6 +1985,110 @@ impl<const PREVIEW: bool, const TUPLE: bool, const PATHS: bool> VArrowScalar
             }
             let fields = parsers.at(row)?.fields_value(bytes, false);
             Ok(Some(encode_field::<PREVIEW>(fields.get(name))?))
+        })
+    }
+}
+
+struct ProjectionArguments<'a> {
+    specs: &'a StringArray,
+    loaded: Option<(&'a str, Selection)>,
+}
+
+impl<'a> ProjectionArguments<'a> {
+    fn new(input: &'a RecordBatch, start: usize) -> Result<Self> {
+        Ok(Self {
+            specs: column(input, start)?,
+            loaded: None,
+        })
+    }
+
+    fn at(&mut self, row: usize) -> Result<&Selection> {
+        let spec = self.specs.value(row);
+        if self.loaded.as_ref().is_none_or(|(key, _)| *key != spec) {
+            self.loaded = Some((spec, Selection::new(serde_json::from_str(spec)?)?));
+        }
+        Ok(&self.loaded.as_ref().expect("field selection loaded").1)
+    }
+}
+
+struct ReferenceProjection;
+
+impl VArrowScalar for ReferenceProjection {
+    type State = ReaderCache;
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        range_signature([const { DataType::Utf8 }; 4], DataType::Utf8)
+    }
+
+    fn volatile() -> bool {
+        true
+    }
+
+    fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
+        let mut parsers = ParserArguments::new(&input, 9)?;
+        let mut selection = ProjectionArguments::new(&input, 12)?;
+        text_records(state, &input, |reader, range, row, generation| {
+            let parser = parsers.at(row).map_err(io::Error::other)?;
+            let selection = selection.at(row).map_err(io::Error::other)?;
+            reader
+                .with_bytes(
+                    range.offset,
+                    range.captured,
+                    generation,
+                    |bytes| -> Result<String> {
+                        if range.truncated {
+                            return Ok(projection::unavailable("record_truncated").to_string());
+                        }
+                        let message = decode_message(bytes, false);
+                        Ok(selection.project_record(parser, &message)?.to_string())
+                    },
+                )?
+                .map_err(io::Error::other)
+        })
+    }
+}
+
+struct CachedProjection;
+
+impl VArrowScalar for CachedProjection {
+    type State = ();
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        let mut parameters = vec![DataType::Utf8, DataType::Boolean];
+        parameters.extend([const { DataType::Utf8 }; 4]);
+        vec![ArrowFunctionSignature::exact(parameters, DataType::Utf8)]
+    }
+
+    fn invoke(_: &(), input: RecordBatch) -> ScalarResult {
+        let payload = column::<StringArray>(&input, 0)?;
+        let parsed = column::<BooleanArray>(&input, 1)?;
+        let mut parsers = ParserArguments::new(&input, 2)?;
+        let mut selection = ProjectionArguments::new(&input, 5)?;
+        strings(input.num_rows(), |row| {
+            if input.columns().iter().any(|column| column.is_null(row)) {
+                return Ok(None);
+            }
+            let selection = selection.at(row)?;
+            let bytes = payload.value(row);
+            let result = if parsed.value(row) {
+                let data = CachedFields::parse(bytes, true)?;
+                selection.select(|name, pointer| {
+                    let Some(fields) = &data else {
+                        return Ok(None);
+                    };
+                    let value = match (fields, pointer) {
+                        (_, Some(path)) => fields.at_path(path)?,
+                        (CachedFields::Object(fields), None) => {
+                            fields.get(name).map(|raw| raw.get())
+                        }
+                        (CachedFields::Array(_), None) => None,
+                    };
+                    Ok(value.map(SelectedValue::Cached))
+                })?
+            } else {
+                selection.project_record(parsers.at(row)?, bytes)?
+            };
+            Ok(Some(result.to_string()))
         })
     }
 }

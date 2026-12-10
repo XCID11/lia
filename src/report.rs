@@ -7,14 +7,16 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const FOOTER_PREFIX: &str = "\n\n## LIA case and evidence references\n\n```json\n";
 pub(crate) const FOOTER_SUFFIX: &str = "\n```\n";
-pub(crate) const FOOTER_VERSION: u8 = 2;
+pub(crate) const FOOTER_VERSION: u8 = 3;
 
-static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([EF])([+-]?[0-9]+)\]").unwrap());
+static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([EFQ])([+-]?[0-9]+)\]").unwrap());
 
 #[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CitationIds {
     pub(crate) evidence: BTreeSet<i64>,
     pub(crate) findings: BTreeSet<i64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) queries: BTreeSet<i64>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -22,6 +24,7 @@ pub(crate) struct CitationIds {
 enum Kind {
     Evidence,
     Finding,
+    Query,
 }
 
 struct Marker {
@@ -38,6 +41,10 @@ pub(crate) struct Citations {
 
 impl Citations {
     pub(crate) fn parse(markdown: &str) -> Result<Self> {
+        Self::parse_body(markdown, true)
+    }
+
+    fn parse_body(markdown: &str, include_queries: bool) -> Result<Self> {
         let mut result = Self::default();
         let mut text: Option<Range<usize>> = None;
         let mut hidden = 0;
@@ -51,7 +58,7 @@ impl Citations {
                 continue;
             }
             if let Some(previous) = text.take() {
-                result.scan_text(markdown, previous)?;
+                result.scan_text(markdown, previous, include_queries)?;
             }
             if visible {
                 text = Some(range);
@@ -67,13 +74,21 @@ impl Citations {
             }
         }
         if let Some(range) = text {
-            result.scan_text(markdown, range)?;
+            result.scan_text(markdown, range, include_queries)?;
         }
         Ok(result)
     }
 
-    fn scan_text(&mut self, markdown: &str, range: Range<usize>) -> Result<()> {
+    fn scan_text(
+        &mut self,
+        markdown: &str,
+        range: Range<usize>,
+        include_queries: bool,
+    ) -> Result<()> {
         for candidate in MARKER.captures_iter(&markdown[range.clone()]) {
+            if !include_queries && &candidate[1] == "Q" {
+                continue;
+            }
             let matched = candidate.get(0).unwrap();
             let start = range.start + matched.start();
             if markdown.as_bytes()[..start]
@@ -92,16 +107,23 @@ impl Citations {
             });
             let Some(id) = id else {
                 bail!(
-                    "Invalid report citation {}. Use [E42] or [F12] with a positive integer and no leading zeros.",
+                    "Invalid report citation {}. Use [E42], [F12] or [Q3] with a positive integer and no leading zeros.",
                     matched.as_str().chars().take(32).collect::<String>()
                 );
             };
-            let kind = if &candidate[1] == "E" {
-                self.ids.evidence.insert(id);
-                Kind::Evidence
-            } else {
-                self.ids.findings.insert(id);
-                Kind::Finding
+            let kind = match &candidate[1] {
+                "E" => {
+                    self.ids.evidence.insert(id);
+                    Kind::Evidence
+                }
+                "F" => {
+                    self.ids.findings.insert(id);
+                    Kind::Finding
+                }
+                _ => {
+                    self.ids.queries.insert(id);
+                    Kind::Query
+                }
             };
             self.markers.push(Marker { kind, id, start });
         }
@@ -123,8 +145,11 @@ impl Citations {
             "no_findings cannot be combined with Finding citations"
         );
         ensure!(
-            no_findings || !findings.is_empty() || !direct_evidence.is_empty(),
-            "Provide Finding or evidence citations, or set no_findings when the report has no findings or cited records."
+            no_findings
+                || !findings.is_empty()
+                || !direct_evidence.is_empty()
+                || !self.ids.queries.is_empty(),
+            "Provide Finding, record or saved query citations, or set no_findings for an explicit no-finding report."
         );
         if let Some(id) = self.ids.findings.difference(findings).next() {
             bail!("Report cites [F{id}], which is missing from finding_ids");
@@ -177,10 +202,10 @@ pub(crate) fn view_links(markdown: &str) -> Vec<ReportLink> {
     let Ok(footer) = serde_json::from_str::<Footer>(metadata) else {
         return Vec::new();
     };
-    if footer.version != FOOTER_VERSION {
+    if !matches!(footer.version, 2 | FOOTER_VERSION) {
         return Vec::new();
     }
-    let Ok(citations) = Citations::parse(body) else {
+    let Ok(citations) = Citations::parse_body(body, footer.version >= 3) else {
         return Vec::new();
     };
     if citations.ids != footer.citations {
@@ -246,6 +271,29 @@ mod tests {
         );
         assert!(view_links(body).is_empty());
         assert!(view_links(&report.replace("[E108]", "[E10]")).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_query_citations_work_with_legacy_report_links_intact() -> Result<()> {
+        let body =
+            "# Evidence\n\nThe scoped count is recorded in [Q3] and the example in [E1]. `[Q7]`.";
+        let citations = Citations::parse(body)?;
+        assert_eq!(citations.ids.queries, BTreeSet::from([3]));
+        let metadata = json!({"version":FOOTER_VERSION,"citations":citations.ids});
+        let report = format!("{body}{FOOTER_PREFIX}{metadata}{FOOTER_SUFFIX}");
+        let links = serde_json::to_value(view_links(&report))?;
+        assert_eq!(links[0]["kind"], "query");
+        assert_eq!(links[0]["id"], "3");
+        assert_eq!(links[1]["kind"], "evidence");
+        assert!(view_links(&report.replace("[Q3]", "[Q4]")).is_empty());
+
+        let legacy = json!({"version":2,"citations":{"evidence":[1],"findings":[]}});
+        let legacy_report = format!("{body}{FOOTER_PREFIX}{legacy}{FOOTER_SUFFIX}");
+        let links = serde_json::to_value(view_links(&legacy_report))?;
+        assert_eq!(links.as_array().unwrap().len(), 1);
+        assert_eq!(links[0]["kind"], "evidence");
+        assert!(Citations::parse("Invalid [Q0]").is_err());
         Ok(())
     }
 

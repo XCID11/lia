@@ -254,6 +254,20 @@ fn render_evidence_page(
     next_offset: Option<usize>,
     verified_at: Option<DateTime<Utc>>,
 ) -> Value {
+    let mut result = evidence_receipt(evidence, verified_at);
+    result["raw_message"] = json!(raw.unwrap_or_default());
+    result["truncated"] = json!(evidence.truncated || next_offset.is_some());
+    result["offset"] = json!(offset);
+    result["next_offset"] = json!(next_offset);
+    result["snapshot"] = Value::Null;
+    result
+}
+
+pub(crate) fn evidence_metadata(evidence: &ingest::Evidence) -> Value {
+    evidence_receipt(evidence, verification_time(evidence))
+}
+
+fn evidence_receipt(evidence: &ingest::Evidence, verified_at: Option<DateTime<Utc>>) -> Value {
     json!({
         "record_id": evidence.record_id,
         "source_id": evidence.source_id,
@@ -268,15 +282,10 @@ fn render_evidence_page(
         "byte_length": evidence.byte_length,
         "start_line": evidence.start_line,
         "end_line": evidence.end_line,
-        "raw_message": raw.unwrap_or_default(),
         "payload_available": evidence.payload_available,
         "materialized": evidence.materialized,
-        "truncated": evidence.truncated || next_offset.is_some(),
         "original_record_truncated": evidence.truncated,
         "original_status": evidence.original_status,
-        "offset": offset,
-        "next_offset": next_offset,
-        "snapshot": Value::Null,
         "verified_at": verified_at,
         "verification_mode": if verified_at.is_some() { "fresh" } else { "unverified" },
     })

@@ -12,3 +12,5 @@ description: Group recurring events, review variation within groups, and classif
 5. Check the affected count, import boundary, and omitted scope. Track exceptions separately. Review new imports and revise a prior decision when evidence changes.
 
 Preserve the exact selector and evidence behind each decision so another investigator can reconstruct its coverage.
+
+For a count or group result worth carrying forward, use `save: true` with `lia_count` or `lia_group`. List saved measurements with `lia_case_state` and `queries: true`, or request the returned `query_id`. Page its saved rows using the returned offset as `query_offset`. A saved group covers its captured window. Check scope and omissions and read evidence records before applying the same decision to a subset.

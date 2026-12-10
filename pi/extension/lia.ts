@@ -16,6 +16,7 @@ interface CoreTool {
   description: string;
   parameters: ObjectValue;
   mutating: boolean;
+  mutatingIf?: string;
 }
 
 interface Operation {
@@ -346,11 +347,21 @@ class CaseTrace {
 }
 
 function modelResult(value: ObjectValue, isError = false) {
+  if (isError) {
+    const status = typeof value.status === "string" && value.status !== "completed" ? value.status : "failed";
+    value = {
+      ...value, status,
+      code: value.code ?? (status === "failed" ? "tool_failed" : status),
+      error: value.error ?? "The tool did not complete. Check its operation status before retrying a write.",
+    };
+    delete value.result;
+  }
   let text = JSON.stringify(value);
   if (Buffer.byteLength(text) > MAX_MODEL_RESULT_BYTES) {
     isError = true;
     text = JSON.stringify({
-      status: value.status,
+      status: "failed",
+      code: "result_too_large",
       operation_id: value.operation_id,
       error: "Response exceeded the model result limit. Request fewer records or a narrower scope.",
     });
@@ -524,12 +535,17 @@ export default async function lia(pi: ExtensionAPI) {
     for (const tool of info.tools) {
       if (!object(tool) || typeof tool.name !== "string" || !/^[a-z][a-z0-9_]{0,54}$/.test(tool.name)
         || typeof tool.description !== "string" || !object(tool.parameters) || tool.parameters.type !== "object"
-        || typeof tool.mutating !== "boolean" || names.has(`lia_${tool.name}`)) {
+        || typeof tool.mutating !== "boolean"
+        || (tool.mutating_if !== undefined && typeof tool.mutating_if !== "string")
+        || names.has(`lia_${tool.name}`)) {
         throw new Error("LIA Core returned incompatible tool declarations.");
       }
       if (tool.name === "save_report") continue;
       names.add(`lia_${tool.name}`);
-      tools.push({ name: tool.name, description: tool.description, parameters: tool.parameters, mutating: tool.mutating });
+      tools.push({
+        name: tool.name, description: tool.description, parameters: tool.parameters,
+        mutating: tool.mutating, mutatingIf: tool.mutating_if,
+      });
     }
   } catch {
     names.clear();
@@ -753,27 +769,29 @@ export default async function lia(pi: ExtensionAPI) {
       label: `LIA ${tool.name.replaceAll("_", " ")}`,
       description: tool.description,
       parameters: Type.Unsafe<ObjectValue>(tool.parameters),
-      annotations: { readOnlyHint: !tool.mutating },
+      annotations: { readOnlyHint: !tool.mutating && !tool.mutatingIf },
       executionMode: "sequential",
       async execute(toolCallId, args, signal, _onUpdate, ctx) {
-        const id = tool.mutating ? mutationId(caseId, toolCallId, ctx) : randomUUID();
+        const mutating = tool.mutating || (tool.mutatingIf !== undefined && args[tool.mutatingIf] === true);
+        const id = mutating ? mutationId(caseId, toolCallId, ctx) : randomUUID();
         const operation = { id, tool: tool.name, provider_call_sha256: sha256(toolCallId), status: "submitted" };
-        if (tool.mutating) saveOperation(operation);
+        if (mutating) saveOperation(operation);
         let reply: ObjectValue;
         try {
           reply = await core.tool(tool.name, args, ctx.sessionManager.getSessionId(), id, signal);
         } catch {
           const stopping = signal?.aborted && await core.cancel(id);
           reply = {
-            status: tool.mutating ? "uncertain" : "failed",
+            status: mutating ? "uncertain" : "failed",
+            code: signal?.aborted ? "operation_interrupted" : "core_unavailable",
             error: signal?.aborted
               ? (stopping ? "Cancellation requested. Check the operation status." : "Case tool interrupted. Check the operation status.")
               : "LIA Core connection was interrupted.",
           };
         }
-        const status = typeof reply.status === "string" ? reply.status : (tool.mutating ? "uncertain" : "failed");
-        if (tool.mutating) saveOperation({ ...operation, status });
-        traceEvent("tool.status", { tool: tool.name, operation_id: id, status });
+        const status = typeof reply.status === "string" ? reply.status : (mutating ? "uncertain" : "failed");
+        if (mutating) saveOperation({ ...operation, status });
+        traceEvent("tool.status", { tool: tool.name, operation_id: id, status, code: reply.code });
         return modelResult({ ...reply, status, operation_id: id }, status !== "completed");
       },
     });
@@ -822,7 +840,7 @@ export default async function lia(pi: ExtensionAPI) {
         if (operation && (reply.status === "completed" || reply.status === "failed")) {
           saveOperation({ ...operation, status: reply.status });
         }
-        return modelResult({ ...reply, operation_id: id }, typeof reply.error === "string");
+        return modelResult({ ...reply, operation_id: id }, reply.status !== "completed");
       } catch {
         return modelResult({ error: "The LIA Core operation status could not be retrieved.", operation_id: id }, true);
       }

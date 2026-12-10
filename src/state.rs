@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::types::Type;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
@@ -12,8 +12,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 7;
 const MAX_EVIDENCE: usize = 100;
+pub(crate) const MAX_QUERY_EVIDENCE: usize = 20;
 const MAX_SNAPSHOT_ITEMS: i64 = 100;
 const MAX_DASHBOARD_ACTIVITY: i64 = 20;
 const MAX_SNAPSHOT_REPORTS: i64 = 10;
@@ -22,6 +23,9 @@ const FINDING_PREVIEW_BYTES: usize = 1024;
 pub(crate) const MAX_REPORT_BYTES: usize = 262_144;
 const MAX_RECEIPT_BYTES: usize = 65_536;
 const MAX_OPERATION_AUDIT_INPUT_BYTES: usize = 16_000;
+const MAX_AGGREGATE_BYTES: usize = 96 * 1024;
+const MAX_AGGREGATE_STORAGE_BYTES: i64 = 32 * 1024 * 1024;
+const MAX_SAVED_AGGREGATES: i64 = 4096;
 
 const SCHEMA: &str = "
 CREATE TABLE classifications (
@@ -145,6 +149,23 @@ ALTER TABLE todos ADD COLUMN model_session TEXT
     CHECK ((provenance = 'model') = (model_session IS NOT NULL));
 ";
 
+const ADD_SAVED_QUERIES: &str = "
+CREATE TABLE saved_queries (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('query','count','group')),
+    captured_at TEXT NOT NULL,
+    result_count INTEGER NOT NULL CHECK (result_count >= 0),
+    complete INTEGER NOT NULL CHECK (complete IN (0,1)),
+    payload TEXT NOT NULL CHECK (json_valid(payload)),
+    payload_bytes INTEGER NOT NULL CHECK (payload_bytes > 0)
+);
+";
+
+const ADD_FINDING_QUERY_EVIDENCE: &str = "
+ALTER TABLE nodes ADD COLUMN query_ids TEXT NOT NULL DEFAULT '[]'
+    CHECK (json_valid(query_ids) AND json_type(query_ids) = 'array');
+";
+
 const EFFECTIVE_REVIEW_STATUS: &str = "coalesce((
     SELECT CASE action WHEN 'confirm' THEN 'reviewed' WHEN 'dismiss' THEN 'dismissed'
                        WHEN 'reopen' THEN 'unreviewed' END
@@ -162,9 +183,11 @@ const ACTIVITY_OPERATIONS_JOIN: &str = "LEFT JOIN (
     SELECT operation_id,activity_id,status,finished_at,result FROM case_operations
 ) o ON o.operation_id=json_extract(activity.arguments,'$.operation_id') AND o.activity_id=activity.id";
 const ACTIVITY_RESULT_ID: &str =
-    "CASE WHEN activity.tool IN ('finding','entity','relate','todo','classify','save_report','finalize_report')
-    AND json_valid(o.result) THEN CASE WHEN typeof(json_extract(o.result,'$.id'))='integer'
-    THEN json_extract(o.result,'$.id') END END";
+    "CASE WHEN json_valid(o.result) THEN CASE
+     WHEN activity.tool IN ('query','count','group') AND json_type(o.result,'$.query_id')='integer'
+          THEN json_extract(o.result,'$.query_id')
+     WHEN activity.tool IN ('finding','entity','relate','todo','classify','save_report','finalize_report')
+          AND json_type(o.result,'$.id')='integer' THEN json_extract(o.result,'$.id') END END";
 const SOURCE_METADATA_ACTIVITY: &str = "error IS NULL AND (
     tool IN ('import','index_source','inspect_source','source_no_finding','materialize','unmaterialize','source_visibility')
     OR CASE WHEN tool='inventory' AND json_valid(arguments) THEN (
@@ -263,6 +286,8 @@ impl std::error::Error for OperationUncertain {}
 pub enum StateItemNotFound {
     Todo(i64),
     Report(i64),
+    Node(i64),
+    SavedQuery(i64),
 }
 
 impl fmt::Display for StateItemNotFound {
@@ -270,11 +295,27 @@ impl fmt::Display for StateItemNotFound {
         match self {
             Self::Todo(id) => write!(f, "To-do {id} does not exist"),
             Self::Report(id) => write!(f, "Report {id} does not exist"),
+            Self::Node(id) => write!(f, "Node {id} does not exist"),
+            Self::SavedQuery(id) => write!(f, "Saved query Q{id} does not exist"),
         }
     }
 }
 
 impl std::error::Error for StateItemNotFound {}
+
+pub(crate) struct NodeCitations<'a> {
+    pub(crate) records: &'a [i64],
+    pub(crate) queries: &'a [i64],
+}
+
+impl<'a> NodeCitations<'a> {
+    fn records(records: &'a [i64]) -> Self {
+        Self {
+            records,
+            queries: &[],
+        }
+    }
+}
 
 pub struct CaseStateQuery<'a> {
     pub finding_id: Option<i64>,
@@ -330,6 +371,12 @@ impl State {
             if version == 4 {
                 backfill_model_creators(&transaction)?;
             }
+        }
+        if version < 6 {
+            transaction.execute_batch(ADD_SAVED_QUERIES)?;
+        }
+        if version < 7 {
+            transaction.execute_batch(ADD_FINDING_QUERY_EVIDENCE)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         transaction.execute_batch(&format!(
@@ -346,6 +393,99 @@ impl State {
             return Ok(None);
         }
         Ok(operation_row(&self.db, id)?.map(|(receipt, _)| receipt))
+    }
+
+    pub fn aggregation_revision(&self, includes_classification: bool) -> Result<Value> {
+        self.with_read_transaction(|db| {
+            let classifications = if includes_classification {
+                let (latest, revoked): (i64, i64) = db.query_row(
+                    "SELECT coalesce(max(id),0), count(revoked_at) FROM classifications",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                json!({"latest_id":latest,"revoked":revoked})
+            } else {
+                Value::Null
+            };
+            Ok(json!({"source_activity_id":latest_metadata_activity(db)?,"classifications":classifications}))
+        })
+    }
+
+    pub fn save_query(
+        &self,
+        kind: &str,
+        captured_at: DateTime<Utc>,
+        result_count: i64,
+        complete: bool,
+        payload: &Value,
+    ) -> Result<i64> {
+        let payload = serde_json::to_string(payload)?;
+        ensure!(
+            payload.len() <= MAX_AGGREGATE_BYTES,
+            "Saved query exceeds the 96 KiB capture limit"
+        );
+        let bytes = i64::try_from(payload.len())?;
+        self.with_write_transaction(|db| {
+            let (count, stored): (i64, i64) = db.query_row(
+                "SELECT count(*), coalesce(sum(payload_bytes),0) FROM saved_queries",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            ensure!(
+                count < MAX_SAVED_AGGREGATES
+                    && stored.saturating_add(bytes) <= MAX_AGGREGATE_STORAGE_BYTES,
+                "Saved query storage is full. Read previous captures or run a live query without saving."
+            );
+            db.execute(
+                "INSERT INTO saved_queries(kind,captured_at,result_count,complete,payload,payload_bytes)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![kind, captured_at.to_rfc3339(), result_count, complete, payload, bytes],
+            )?;
+            Ok(db.last_insert_rowid())
+        })
+    }
+
+    pub fn saved_queries(&self, limit: usize, before: Option<i64>) -> Result<Value> {
+        validate_before_page(limit, before)?;
+        if schema_version(&self.db)? < 6 {
+            return Ok(before_page(Vec::new(), limit));
+        }
+        let rows = collect(
+            &self.db,
+            "SELECT id,kind,captured_at,result_count,complete FROM saved_queries
+             WHERE (?1 IS NULL OR id<?1) ORDER BY id DESC LIMIT ?2",
+            params![before, i64::try_from(limit)? + 1],
+            |row| {
+                Ok(
+                    json!({"id":row.get::<_, i64>(0)?,"kind":row.get::<_, String>(1)?,
+                    "captured_at":row.get::<_, String>(2)?,"result_count":row.get::<_, i64>(3)?,
+                    "complete":row.get::<_, bool>(4)?}),
+                )
+            },
+        )?;
+        Ok(before_page(rows, limit))
+    }
+
+    pub fn saved_query(&self, id: i64) -> Result<Value> {
+        ensure!(id > 0, "Saved query ID must be positive");
+        ensure!(
+            schema_version(&self.db)? >= 6,
+            StateItemNotFound::SavedQuery(id)
+        );
+        let (kind, date, count, complete, payload): (String, String, i64, bool, String) = self
+            .db
+            .query_row(
+                "SELECT kind,captured_at,result_count,complete,payload FROM saved_queries WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()?
+            .ok_or(StateItemNotFound::SavedQuery(id))?;
+        let payload: Value = serde_json::from_str(&payload)?;
+        Ok(
+            json!({"id":id,"kind":kind,"captured_at":date,"result_count":count,
+            "complete":complete,"payload":payload}),
+        )
     }
 
     pub fn run_operation(
@@ -625,18 +765,18 @@ impl State {
         body: &str,
         evidence: &[i64],
     ) -> Result<i64> {
-        self.record_finding_with_session(kind, title, body, evidence, None)
+        self.record_finding_with_session(kind, title, body, NodeCitations::records(evidence), None)
     }
 
-    pub fn record_model_finding(
+    pub(crate) fn record_model_finding(
         &self,
         kind: &str,
         title: &str,
         body: &str,
-        evidence: &[i64],
+        citations: NodeCitations<'_>,
         session: &str,
     ) -> Result<i64> {
-        self.record_finding_with_session(kind, title, body, evidence, Some(session))
+        self.record_finding_with_session(kind, title, body, citations, Some(session))
     }
 
     fn record_finding_with_session(
@@ -644,21 +784,18 @@ impl State {
         kind: &str,
         title: &str,
         body: &str,
-        evidence: &[i64],
+        citations: NodeCitations<'_>,
         session: Option<&str>,
     ) -> Result<i64> {
         ensure!(
             matches!(kind, "fact" | "hypothesis" | "finding" | "evidence"),
             "Finding kind must be fact, hypothesis, finding, or evidence"
         );
-        self.record_node(
-            "finding",
-            kind,
-            title,
-            body,
-            evidence_json(evidence, true)?,
-            session,
-        )
+        ensure!(
+            !citations.records.is_empty() || !citations.queries.is_empty(),
+            "A Finding needs at least one evidence record or saved query."
+        );
+        self.record_node("finding", kind, title, body, citations, session)
     }
 
     pub fn record_entity(
@@ -696,7 +833,7 @@ impl State {
             kind,
             title,
             body,
-            evidence_json(evidence, false)?,
+            NodeCitations::records(evidence),
             session,
         )
     }
@@ -707,7 +844,7 @@ impl State {
         kind: &str,
         title: &str,
         body: &str,
-        evidence: String,
+        citations: NodeCitations<'_>,
         session: Option<&str>,
     ) -> Result<i64> {
         required(title, "Title", 512)?;
@@ -718,21 +855,35 @@ impl State {
         } else {
             "reviewed"
         };
-        self.db.execute(
-            "INSERT INTO nodes(category,kind,title,body,evidence,provenance,review_status,model_session)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![category, kind, title, body, evidence, provenance, review_status, session],
-        )?;
-        Ok(self.db.last_insert_rowid())
+        let evidence = evidence_json(citations.records, false)?;
+        self.with_write_transaction(|db| {
+            let query_ids = merge_saved_query_evidence(db, &[], citations.queries)?;
+            db.execute(
+                "INSERT INTO nodes(category,kind,title,body,evidence,provenance,review_status,model_session,query_ids)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![category, kind, title, body, evidence, provenance, review_status, session, serde_json::to_string(&query_ids)?],
+            )?;
+            Ok(db.last_insert_rowid())
+        })
     }
 
-    pub fn edit_node(
+    pub(crate) fn node_category(&self, id: i64) -> Result<String> {
+        ensure!(id > 0, "Node ID must be positive");
+        self.db
+            .query_row("SELECT category FROM nodes WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .ok_or_else(|| StateItemNotFound::Node(id).into())
+    }
+
+    pub(crate) fn edit_node(
         &self,
         id: i64,
         category: &str,
         title: Option<&str>,
         body: Option<&str>,
-        evidence: &[i64],
+        citations: NodeCitations<'_>,
         actor: &str,
     ) -> Result<Value> {
         ensure!(
@@ -741,8 +892,15 @@ impl State {
         );
         ensure!(id > 0, "Node ID must be positive");
         ensure!(
-            title.is_some() || body.is_some() || !evidence.is_empty(),
-            "Supply a title, body, or evidence to edit a node"
+            title.is_some()
+                || body.is_some()
+                || !citations.records.is_empty()
+                || !citations.queries.is_empty(),
+            "Supply a title, body, or evidence to edit a node."
+        );
+        ensure!(
+            category == "finding" || citations.queries.is_empty(),
+            "Saved query evidence can be attached to a Finding."
         );
         required(actor, "Edit actor", 256)?;
         if let Some(title) = title {
@@ -753,22 +911,24 @@ impl State {
         }
 
         self.with_write_transaction(|db| {
-            let (old_title, old_body, old_evidence, mut review): (String, String, Vec<i64>, String) = db.query_row(
-                &format!("SELECT title,body,evidence,{EFFECTIVE_REVIEW_STATUS} FROM nodes WHERE id=?1 AND category=?2"),
+            let (old_title, old_body, old_evidence, old_queries, mut review): (String, String, Vec<i64>, Vec<i64>, String) = db.query_row(
+                &format!("SELECT title,body,evidence,query_ids,{EFFECTIVE_REVIEW_STATUS} FROM nodes WHERE id=?1 AND category=?2"),
                 params![id, category],
-                |row| Ok((row.get(0)?, row.get(1)?, read_json(row, 2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, read_json(row, 2)?, read_json(row, 3)?, row.get(4)?)),
             ).optional()?.with_context(|| format!("No {category} with ID {id}"))?;
             let title = title.unwrap_or(&old_title);
             let body = body.unwrap_or(&old_body);
-            let evidence = merge_edit_evidence(&old_evidence, evidence)?;
+            let evidence = merge_edit_evidence(&old_evidence, citations.records)?;
+            let query_ids = merge_saved_query_evidence(db, &old_queries, citations.queries)?;
             let title_changed = title != old_title;
             let body_changed = body != old_body;
             let evidence_changed = evidence != old_evidence;
-            let changed = title_changed || body_changed || evidence_changed;
+            let queries_changed = query_ids != old_queries;
+            let changed = title_changed || body_changed || evidence_changed || queries_changed;
             if changed {
                 db.execute(
-                    "UPDATE nodes SET title=?2,body=?3,evidence=?4 WHERE id=?1",
-                    params![id,title,body,serde_json::to_string(&evidence)?],
+                    "UPDATE nodes SET title=?2,body=?3,evidence=?4,query_ids=?5 WHERE id=?1",
+                    params![id,title,body,serde_json::to_string(&evidence)?,serde_json::to_string(&query_ids)?],
                 )?;
                 if category == "finding" && review != "unreviewed" {
                     db.execute(
@@ -783,11 +943,16 @@ impl State {
                         "title":title_changed.then_some(old_title),
                         "body":body_changed.then_some(old_body),
                         "evidence":evidence_changed.then_some(old_evidence),
+                        "query_ids":queries_changed.then_some(old_queries),
                     }
                 }), &evidence)?;
             }
             let review = (category == "finding").then_some(review);
-            Ok(json!({"id":id,"changed":changed,"evidence_count":evidence.len(),"review_status":review}))
+            let mut result = json!({"id":id,"changed":changed,"evidence_count":evidence.len(),"review_status":review});
+            if !query_ids.is_empty() {
+                result["query_ids"] = json!(query_ids);
+            }
+            Ok(result)
         })
     }
 
@@ -1860,13 +2025,10 @@ fn activity_rows(
                     "finished_at":row.get::<_, Option<String>>(11)?});
             }
             if let Some(id) = row.get::<_, Option<i64>>(12)?.filter(|id| *id > 0) {
-                item["result"] = if matches!(
-                    item["tool"].as_str(),
-                    Some("save_report" | "finalize_report")
-                ) {
-                    json!({"report_id":id})
-                } else {
-                    json!({"id":id})
+                item["result"] = match item["tool"].as_str() {
+                    Some("save_report" | "finalize_report") => json!({"report_id":id}),
+                    Some("query" | "count" | "group") => json!({"query_id":id}),
+                    _ => json!({"id":id}),
                 };
             }
             if compact {
@@ -2123,14 +2285,17 @@ fn nodes(db: &Connection, category: &str) -> Result<Vec<Value>> {
 }
 
 fn node_columns(db: &Connection) -> Result<String> {
-    Ok(match schema_version(db)? {
+    let version = schema_version(db)?;
+    let mut columns = match version {
         1 => "id,kind,title,body,evidence,created_at,'legacy','unreviewed',NULL".to_owned(),
         2 => "id,kind,title,body,evidence,created_at,provenance,review_status,model_session"
             .to_owned(),
         _ => format!(
             "id,kind,title,body,evidence,created_at,provenance,{EFFECTIVE_REVIEW_STATUS},model_session"
         ),
-    })
+    };
+    columns.push_str(if version >= 7 { ",query_ids" } else { ",'[]'" });
+    Ok(columns)
 }
 
 fn review_row(row: &Row<'_>) -> rusqlite::Result<Value> {
@@ -2167,6 +2332,7 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<Value> {
         "provenance": row.get::<_, String>(6)?,
         "review_status": row.get::<_, String>(7)?,
         "model_session": row.get::<_, Option<String>>(8)?,
+        "query_ids": read_json::<Vec<i64>>(row, 9)?,
     }))
 }
 
@@ -2336,6 +2502,32 @@ fn merge_edit_evidence(before: &[i64], extra: &[i64]) -> Result<Vec<i64>> {
     Ok(ids)
 }
 
+fn merge_saved_query_evidence(db: &Connection, before: &[i64], extra: &[i64]) -> Result<Vec<i64>> {
+    ensure!(
+        extra.len() <= MAX_QUERY_EVIDENCE && extra.iter().all(|&id| id > 0),
+        "Use at most {MAX_QUERY_EVIDENCE} positive saved query IDs."
+    );
+    let mut ids = before.to_vec();
+    if extra.is_empty() {
+        return Ok(ids);
+    }
+    let mut find = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM saved_queries WHERE id=?1)")?;
+    for &id in extra {
+        if !ids.contains(&id) {
+            ensure!(
+                find.query_row([id], |row| row.get::<_, bool>(0))?,
+                StateItemNotFound::SavedQuery(id)
+            );
+            ids.push(id);
+        }
+    }
+    ensure!(
+        ids.len() <= MAX_QUERY_EVIDENCE,
+        "A Finding can cite at most {MAX_QUERY_EVIDENCE} saved queries."
+    );
+    Ok(ids)
+}
+
 fn record_edit_activity(
     db: &Connection,
     tool: &str,
@@ -2385,6 +2577,8 @@ mod tests {
         db.execute_batch(ADD_FINDING_REVIEWS)?;
         db.execute_batch(ADD_CASE_OPERATIONS)?;
         db.execute_batch(ADD_RECORD_PROVENANCE)?;
+        db.execute_batch(ADD_SAVED_QUERIES)?;
+        db.execute_batch(ADD_FINDING_QUERY_EVIDENCE)?;
         db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(State { db })
     }
@@ -2892,7 +3086,7 @@ mod tests {
                     "finding",
                     None,
                     Some("Updated body"),
-                    &[8, 7],
+                    NodeCitations::records(&[8, 7]),
                     "pi:fixture",
                 )
             },
@@ -2915,7 +3109,14 @@ mod tests {
             original_body
         );
         assert_eq!(
-            state.edit_node(finding, "finding", None, None, &[7], "pi:fixture")?["changed"],
+            state.edit_node(
+                finding,
+                "finding",
+                None,
+                None,
+                NodeCitations::records(&[7]),
+                "pi:fixture"
+            )?["changed"],
             false
         );
         assert!(
@@ -2925,7 +3126,7 @@ mod tests {
                     "entity",
                     Some("wrong category"),
                     None,
-                    &[],
+                    NodeCitations::records(&[]),
                     "pi:fixture"
                 )
                 .is_err()
@@ -2936,7 +3137,7 @@ mod tests {
             "entity",
             Some("Updated account"),
             Some(&original_body),
-            &[8],
+            NodeCitations::records(&[8]),
             "pi:fixture",
         )?;
         state.edit_relation(
@@ -3120,6 +3321,10 @@ mod tests {
         let read = State::open_read_only(&path)?;
         assert_eq!(read.snapshot()?["findings"][0]["provenance"], "legacy");
         assert_eq!(
+            read.finding_page_by_id(1)?["items"][0]["query_ids"],
+            json!([])
+        );
+        assert_eq!(
             read.findings(Some(&[1]), 10, 0, None)?["items"][0]["title"],
             "old title"
         );
@@ -3131,6 +3336,10 @@ mod tests {
 
         let write = State::open(&path)?;
         assert_eq!(schema_version(&write.db)?, SCHEMA_VERSION);
+        assert_eq!(
+            read.finding_page_by_id(1)?["items"][0]["query_ids"],
+            json!([])
+        );
         let revised = write.revise_classification(1, "benign", "revised", &[1], "analyst")?;
         assert_eq!(write.classification_members(revised)?, None);
         assert_eq!(
@@ -3184,8 +3393,13 @@ mod tests {
     fn finding_reviews_preserve_provenance_and_paginate_decisions() -> Result<()> {
         let state = in_memory()?;
         let manual = state.record_finding("fact", "Analyst observation", "", &[7])?;
-        let model =
-            state.record_model_finding("hypothesis", "Proposed finding", "", &[7, 9], "s1")?;
+        let model = state.record_model_finding(
+            "hypothesis",
+            "Proposed finding",
+            "",
+            NodeCitations::records(&[7, 9]),
+            "s1",
+        )?;
         let entity = state.record_entity("host", "A host", "", &[9])?;
         for (id, action, actor, reason) in [
             (model, "reopen", "analyst", "Already open"),
@@ -3257,8 +3471,13 @@ mod tests {
     fn model_entities_relations_and_tasks_retain_creator_after_analyst_edits() -> Result<()> {
         let state = in_memory()?;
         let analyst = state.record_entity("host", "Analyst account", "", &[1])?;
-        let finding =
-            state.record_model_finding("fact", "Observed log", "", &[1], "current-chat")?;
+        let finding = state.record_model_finding(
+            "fact",
+            "Observed log",
+            "",
+            NodeCitations::records(&[1]),
+            "current-chat",
+        )?;
         let entity =
             state.record_model_entity("account", "Seen in log", "", &[1], "current-chat")?;
         let relation = state.record_model_relation(
@@ -3276,7 +3495,7 @@ mod tests {
             "entity",
             None,
             Some("Extended explanation"),
-            &[],
+            NodeCitations::records(&[]),
             "analyst",
         )?;
         state.edit_relation(relation, Some("Other interpretation"), &[], "analyst")?;
@@ -3405,7 +3624,7 @@ mod tests {
         drop(read);
 
         let after = State::open(&path)?;
-        assert_eq!(schema_version(&after.db)?, 5);
+        assert_eq!(schema_version(&after.db)?, SCHEMA_VERSION);
         let read_entity = |id| {
             Ok::<_, anyhow::Error>(
                 after.graph_page("entities", Some(id), 1, None)?["items"][0].clone(),
@@ -3456,7 +3675,7 @@ mod tests {
             "hypothesis",
             "Check this",
             &"あ".repeat(700),
-            &[7, 11],
+            NodeCitations::records(&[7, 11]),
             "session a",
         )?;
         write.record_entity("host", "Unrelated", "", &[90])?;

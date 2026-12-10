@@ -470,7 +470,13 @@ async fn case_page(
 ) -> Response {
     if !matches!(
         resource.as_str(),
-        "todos" | "todo-history" | "reports" | "activity" | "graph" | "classifications"
+        "todos"
+            | "todo-history"
+            | "reports"
+            | "activity"
+            | "graph"
+            | "classifications"
+            | "saved-queries"
     ) {
         return error(StatusCode::NOT_FOUND, "Unknown case resource.");
     }
@@ -486,7 +492,7 @@ async fn case_page(
                     "open" | "pending" | "in_progress" | "completed" | "skipped"
                 )
         })
-        || (resource == "todo-history" && query.id.is_none())
+        || (matches!(resource.as_str(), "todo-history" | "saved-queries") && query.id.is_none())
         || (matches!(resource.as_str(), "activity" | "graph" | "classifications")
             && query.id.is_some())
         || (resource == "graph" && query.before.is_some())
@@ -512,6 +518,7 @@ async fn case_page(
                 Ok(report)
             }
             ("reports", None) => state.report_page(limit, query.before),
+            ("saved-queries", Some(id)) => state.saved_query(id),
             ("activity", None) => state.activity_page(limit, query.before),
             ("graph", None) => state.dashboard_graph(),
             ("classifications", None) => state.classification_page(limit, query.before),
@@ -824,7 +831,17 @@ mod tests {
     #[tokio::test]
     async fn dashboard_and_extension_credentials_have_separate_scope() -> Result<()> {
         let case = tempfile::tempdir()?;
-        crate::state::State::open(&case.path().join("investigation.sqlite"))?;
+        let store = crate::state::State::open(&case.path().join("investigation.sqlite"))?;
+        let query = store.save_query(
+            "count",
+            chrono::Utc::now(),
+            4,
+            false,
+            &json!({"selector":{"source":1},"revision":{"max_batch_id":1},"measurement":{
+                "records":4,"with_timestamp":3,"without_timestamp":1,"complete":false,
+            }}),
+        )?;
+        drop(store);
         let core = Arc::new(crate::core::Api::new(
             "case-fixture".to_owned(),
             case.path().join(crate::trace::FILE_NAME),
@@ -875,6 +892,28 @@ mod tests {
         let entry = client.get(&base).send().await?;
         assert_eq!(entry.status(), StatusCode::OK);
         assert!(!entry.headers().contains_key(header::SET_COOKIE));
+        let saved_query = format!("{base}/api/case/saved-queries?id={query}");
+        assert_eq!(
+            client
+                .get(&saved_query)
+                .bearer_auth(core.token())
+                .send()
+                .await?
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let saved: Value = client
+            .get(&saved_query)
+            .header(header::AUTHORIZATION, &credential)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(saved["id"], query);
+        assert_eq!(saved["result_count"], 4);
+        assert_eq!(saved["complete"], false);
+        assert_eq!(saved["payload"]["selector"]["source"], 1);
         assert_eq!(
             client
                 .post(format!("{base}/api/dashboard/stop"))

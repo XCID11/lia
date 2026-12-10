@@ -87,6 +87,12 @@ function savedState(snapshot: unknown, operations: unknown[], redact: Options["r
   const findings = rows(findingPage.items).slice(0, SAVED_ITEMS);
   const todos = rows(fields.open_todos).slice(0, SAVED_ITEMS);
   const evidence = findings.flatMap((finding) => Array.isArray(finding.evidence) ? finding.evidence.map(id).filter((value) => value !== undefined) : []);
+  const citedQueries = findings.flatMap((finding) => Array.isArray(finding.query_ids) ? finding.query_ids.map(id).filter((value) => value !== undefined) : []);
+  const queries = rows(fields.recent_queries).slice(0, 3).flatMap((query) => {
+    const known = id(query.id);
+    if (!known || (query.kind !== "query" && query.kind !== "count" && query.kind !== "group")) return [];
+    return [`- Q${known}: saved ${query.kind === "query" ? "search" : query.kind}`];
+  });
   function itemLines(items: JsonObject[], prefix: string): string[] {
     return items.flatMap((item) => {
       const known = id(item.id);
@@ -100,7 +106,7 @@ function savedState(snapshot: unknown, operations: unknown[], redact: Options["r
     const tool = line(operation.tool, 40, redact);
     return [`- ${operation.id}${tool ? ` (${tool})` : ""}`];
   });
-  return { available, findings: itemLines(findings, "F"), todos: itemLines(todos, "T"), evidence, uncertain };
+  return { available, findings: itemLines(findings, "F"), todos: itemLines(todos, "T"), evidence, queries, citedQueries, uncertain };
 }
 
 function outline(state: ReturnType<typeof savedState>, otherEvidence: string[] = []): string {
@@ -111,6 +117,9 @@ function outline(state: ReturnType<typeof savedState>, otherEvidence: string[] =
     "Pending:", ...(state.available ? (state.todos.length ? state.todos : ["- No open tasks returned."]) : [unavailable]),
     "Relevant evidence:", evidence.length ? `- ${evidence.map((record) => `E${record}`).join(", ")}` : "- None selected in this checkpoint.",
   ];
+  if (state.queries.length) sections.push("Saved query evidence (retrieve with lia_case_state and query_id):", ...state.queries);
+  const cited = [...new Set(state.citedQueries)].slice(0, 8);
+  if (cited.length) sections.push(`Queries cited by findings: ${cited.map((query) => `Q${query}`).join(", ")}`);
   if (state.uncertain.length) sections.push("Unresolved operations (check with lia_operation before retrying):", ...state.uncertain);
   return sections.join("\n");
 }

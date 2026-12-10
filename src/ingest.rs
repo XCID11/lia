@@ -8,7 +8,7 @@ use duckdb::types::{TimeUnit, Value as DatabaseValue};
 use duckdb::{Connection, OptionalExt, params};
 use flate2::read::MultiGzDecoder;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -26,6 +26,14 @@ const SAMPLE_BYTES: usize = 1_024;
 const PREVIEW_INPUT_BYTES: usize = 64 * 1024;
 const PREVIEW_COMPRESSED_BUDGET: u64 = 512 * 1024;
 const PREVIEW_CHECKED_RECORDS: usize = 20;
+const SCHEMA_FIELD_LIMIT: usize = 64;
+const PREVIEW_FIELD_LIMIT: usize = 20;
+const SCHEMA_PATH_BYTES: usize = 256;
+const SCHEMA_DEPTH: usize = 6;
+const SCHEMA_NODES_PER_RECORD: usize = 256;
+const SCHEMA_VALUES_PER_FIELD: usize = 3;
+const SCHEMA_VALUE_BYTES: usize = 96;
+const NATIVE_TIMESTAMP_FIELDS: [&str; 5] = ["timestamp", "time", "ts", "@timestamp", "TimeCreated"];
 const MAX_IMPORT_SCOPE_PAGE: usize = 20;
 const MAX_IMPORT_SCOPE_OFFSET: usize = 1_000_000;
 const MAX_IMPORT_SCOPE_FILTER_BYTES: usize = 512;
@@ -770,6 +778,23 @@ pub(crate) fn preview_import(
     options: &ImportOptions,
     cancelled: &AtomicBool,
 ) -> Result<Value> {
+    parser_sample(path, options, true, cancelled)
+}
+
+pub(crate) fn sample_field_schema(
+    path: &Path,
+    options: &ImportOptions,
+    cancelled: &AtomicBool,
+) -> Result<Value> {
+    parser_sample(path, options, false, cancelled)
+}
+
+fn parser_sample(
+    path: &Path,
+    options: &ImportOptions,
+    preview: bool,
+    cancelled: &AtomicBool,
+) -> Result<Value> {
     let parser = Parser::new(options)?;
     let sample = source_sample(path, 0, PREVIEW_INPUT_BYTES, cancelled)?;
     let format = infer_format(
@@ -809,8 +834,22 @@ pub(crate) fn preview_import(
     let mut samples = Vec::new();
     let mut ended = false;
     let mut partial_frame = header_at_cutoff;
+    let mut schema = FieldSchema::new(preview);
+    let mut clock_fields = BTreeSet::new();
+    let mut clock_bases = [0; 3];
+    let configured_clock = options
+        .parser
+        .as_ref()
+        .and_then(|parser| parser.timestamp_field.as_deref());
+    let clock_paths_truncated =
+        configured_clock.is_some_and(|field| field.len() > SCHEMA_PATH_BYTES);
     if !header_at_cutoff {
         let headers = headers?;
+        if parser.rule.is_none()
+            && let Some(headers) = headers.as_deref()
+        {
+            schema.add_header_fields(headers);
+        }
         while records < PREVIEW_CHECKED_RECORDS {
             match frames.next(&mut frame, cancelled) {
                 Ok(false) => {
@@ -852,7 +891,18 @@ pub(crate) fn preview_import(
             failures += usize::from(failed);
             unknown += usize::from(parsed.normalized_timestamp.is_none());
             oversized += usize::from(frame.truncated);
-            if samples.len() < SAMPLE_RECORDS {
+            match parsed.timestamp_basis {
+                TimestampBasis::Source => clock_bases[0] += 1,
+                TimestampBasis::ConfiguredOffset => clock_bases[1] += 1,
+                TimestampBasis::Unknown => clock_bases[2] += 1,
+            }
+            if !failed {
+                schema.add_record(&parsed.fields);
+                clock_fields.extend(parser.timestamp_field(&parsed.fields).filter(|field| {
+                    field.len() <= SCHEMA_PATH_BYTES && parsed.fields.get(*field).is_some()
+                }));
+            }
+            if preview && samples.len() < SAMPLE_RECORDS {
                 let excerpt = message
                     .char_indices()
                     .nth(256)
@@ -876,15 +926,249 @@ pub(crate) fn preview_import(
             }
         }
     }
-    Ok(json!({
+    let timestamp_field = configured_clock
+        .filter(|_| !clock_paths_truncated)
+        .or_else(|| {
+            if clock_fields.len() == 1 {
+                clock_fields.first().copied()
+            } else {
+                None
+            }
+        });
+    let mut result = json!({
         "scope_basis":"parser_sample", "path":path, "byte_size":sample.file_size, "format":format,
+        "parser_rule": match options.parser.as_ref().map(|parser| &parser.rule) {
+            Some(ParserRule::Regex { .. }) => "regex",
+            Some(ParserRule::Delimited { .. }) => "delimited",
+            Some(ParserRule::KeyValue) => "key_value",
+            Some(ParserRule::Native) | None => "native",
+        },
+        "timestamp_field":timestamp_field,
+        "sampled_timestamp_fields":clock_fields,
+        "timestamp_fields_truncated":clock_paths_truncated,
+        "timestamp_basis_counts":{"source":clock_bases[0],"configured_offset":clock_bases[1],"unknown":clock_bases[2]},
         "offset_space":offset_space, "sampled_bytes":extent, "sampled_records":records,
         "sampled_matching_records":matching, "sampled_filtered_records":records-matching,
         "sampled_parse_failures":failures, "sampled_unknown_timestamps":unknown, "sampled_oversized_records":oversized,
         "complete":ended && !sample.more, "sample_has_more_bytes":sample.more,
         "sample_partial_frame_omitted":partial_frame, "sample_record_limit_reached":records == PREVIEW_CHECKED_RECORDS,
-        "compressed_input_limit_reached":sample.input_limit_reached, "samples":samples,
-    }))
+        "compressed_input_limit_reached":sample.input_limit_reached,
+    });
+    let fields = schema.finish(records - failures);
+    if preview {
+        result["field_schema"] = Value::Object(fields);
+        result["samples"] = json!(samples);
+    } else {
+        result
+            .as_object_mut()
+            .expect("parser sample is an object")
+            .extend(fields);
+    }
+    Ok(result)
+}
+
+#[derive(Default, Serialize)]
+struct FieldObservation {
+    types: BTreeSet<&'static str>,
+    sampled_present: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    declared: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sample_values: Vec<FieldExample>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sample_values_limited: bool,
+}
+
+#[derive(PartialEq, Serialize)]
+struct FieldExample {
+    value: Value,
+    truncated: bool,
+}
+
+struct FieldSchema {
+    fields: BTreeMap<String, FieldObservation>,
+    headers: Option<Vec<String>>,
+    limit: usize,
+    examples: bool,
+    truncated: bool,
+    presence_complete: bool,
+}
+
+impl FieldSchema {
+    fn new(preview: bool) -> Self {
+        Self {
+            fields: BTreeMap::new(),
+            headers: None,
+            limit: if preview {
+                PREVIEW_FIELD_LIMIT
+            } else {
+                SCHEMA_FIELD_LIMIT
+            },
+            examples: !preview,
+            truncated: false,
+            presence_complete: true,
+        }
+    }
+
+    fn field(&mut self, path: String) -> Option<&mut FieldObservation> {
+        if path.len() > SCHEMA_PATH_BYTES
+            || (self.fields.len() == self.limit && !self.fields.contains_key(&path))
+        {
+            self.truncated = true;
+            return None;
+        }
+        Some(self.fields.entry(path).or_default())
+    }
+
+    fn add_header_fields(&mut self, headers: &[String]) {
+        let mut declared = Vec::new();
+        for name in headers.iter().take(self.limit) {
+            if name.len() > SCHEMA_PATH_BYTES {
+                self.truncated = true;
+                continue;
+            }
+            if let Some(field) = self.field(append_pointer("", name)) {
+                field.declared = true;
+                field.types.insert("string");
+                declared.push(name.clone());
+            }
+        }
+        self.truncated |= headers.len() > self.limit;
+        self.headers = Some(declared);
+    }
+
+    fn add_record(&mut self, fields: &Value) {
+        let mut budget = SCHEMA_NODES_PER_RECORD;
+        self.children("", fields, 0, &mut budget);
+    }
+
+    fn children(&mut self, parent: &str, value: &Value, depth: usize, budget: &mut usize) {
+        match value {
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    if !self.observe(parent, key, value, depth, budget) {
+                        break;
+                    }
+                }
+            }
+            Value::Array(values) => {
+                for (index, value) in values.iter().enumerate() {
+                    if !self.observe(parent, &index.to_string(), value, depth, budget) {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn observe(
+        &mut self,
+        parent: &str,
+        key: &str,
+        value: &Value,
+        depth: usize,
+        budget: &mut usize,
+    ) -> bool {
+        if depth == SCHEMA_DEPTH {
+            self.truncated = true;
+            return false;
+        }
+        if *budget == 0 {
+            self.truncated = true;
+            self.presence_complete = false;
+            return false;
+        }
+        *budget -= 1;
+        if key.len() > SCHEMA_PATH_BYTES {
+            self.truncated = true;
+            return true;
+        }
+        let path = append_pointer(parent, key);
+        let examples = self.examples;
+        if let Some(field) = self.field(path.clone()) {
+            field.types.insert(field_type(value));
+            field.sampled_present += 1;
+            if examples
+                && let Some(example) = field_example(value)
+                && !field.sample_values.contains(&example)
+            {
+                if field.sample_values.len() < SCHEMA_VALUES_PER_FIELD {
+                    field.sample_values.push(example);
+                } else {
+                    field.sample_values_limited = true;
+                }
+            }
+            self.children(&path, value, depth + 1, budget);
+        }
+        true
+    }
+
+    fn finish(self, parsed_records: usize) -> Map<String, Value> {
+        let fields = self
+            .fields
+            .into_iter()
+            .map(|(path, field)| {
+                let missing = self
+                    .presence_complete
+                    .then_some(parsed_records - field.sampled_present);
+                let mut value =
+                    serde_json::to_value(field).expect("field observation is serializable");
+                value["path"] = json!(path);
+                value["sampled_missing"] = json!(missing);
+                value
+            })
+            .collect::<Vec<_>>();
+        let mut result = Map::from_iter([
+            ("fields".to_owned(), json!(fields)),
+            ("sampled_parsed_records".to_owned(), json!(parsed_records)),
+            (
+                "sampled_presence_complete".to_owned(),
+                json!(self.presence_complete),
+            ),
+            ("fields_truncated".to_owned(), json!(self.truncated)),
+        ]);
+        if let Some(headers) = self.headers {
+            result.insert("headers".to_owned(), json!(headers));
+        }
+        result
+    }
+}
+
+fn append_pointer(parent: &str, key: &str) -> String {
+    format!("{parent}/{}", key.replace('~', "~0").replace('/', "~1"))
+}
+
+fn field_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn field_example(value: &Value) -> Option<FieldExample> {
+    match value {
+        Value::Object(_) | Value::Array(_) => None,
+        Value::String(text) => {
+            let mut end = text.len().min(SCHEMA_VALUE_BYTES);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            Some(FieldExample {
+                value: json!(&text[..end]),
+                truncated: end < text.len(),
+            })
+        }
+        value => Some(FieldExample {
+            value: value.clone(),
+            truncated: false,
+        }),
+    }
 }
 
 struct SourceSample {
@@ -1687,9 +1971,17 @@ fn backfill_group_index(
         let mut next = next_target()?;
         let mut appender =
             conn.appender_to_catalog_and_db("lia_group_index_stage", "temp", "main")?;
+        let indexed_format: String = conn.query_row(
+            "SELECT format FROM sources WHERE id=?",
+            [source_id],
+            |row| row.get(0),
+        )?;
+        let mut framing = parser.options.clone();
+        framing.format = Some(indexed_format.parse()?);
+        let framing = Parser::new(&framing)?;
         visit_verified_payloads(
             path,
-            parser,
+            &framing,
             expected_sha256,
             cancelled,
             |offset, length, raw| {
@@ -2189,11 +2481,14 @@ pub(crate) struct IndexedPayloadPrefix<'a> {
 pub(crate) fn visit_payloads(
     path: &Path,
     options_json: &str,
+    format: &str,
     known_prefix: Option<IndexedPayloadPrefix<'_>>,
     cancelled: &AtomicBool,
     visit: impl FnMut(i64, i64, &str) -> Result<()>,
 ) -> Result<SourceFingerprint> {
-    let options = serde_json::from_str(options_json).context("Reading stored import options")?;
+    let mut options: ImportOptions =
+        serde_json::from_str(options_json).context("Reading stored import options")?;
+    options.format = Some(format.parse()?);
     let parser = Parser::new(&options)?;
     stream_payloads(path, &parser, known_prefix, cancelled, visit)
 }
@@ -3162,22 +3457,98 @@ fn infer_format(
 }
 
 fn detect_format(sample: &[u8]) -> LogFormat {
-    let sample = sample.strip_prefix(b"\xef\xbb\xbf").unwrap_or(sample);
-    let line = sample
-        .split(|byte| *byte == b'\n')
-        .find(|line| line.iter().any(|byte| !byte.is_ascii_whitespace()))
-        .unwrap_or_default();
-    if line
-        .iter()
-        .copied()
-        .find(|byte| !byte.is_ascii_whitespace())
-        == Some(b'{')
-        && serde_json::from_slice::<Value>(line).is_ok()
-    {
-        LogFormat::Jsonl
-    } else {
-        LogFormat::Text
+    let sample = sample
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(sample)
+        .trim_ascii_start();
+    if let Some(format) = detect_json_format(sample) {
+        return format;
     }
+    for (format, delimiter) in [(LogFormat::Tsv, b'\t'), (LogFormat::Csv, b',')] {
+        if detect_delimited_format(sample, delimiter) {
+            return format;
+        }
+    }
+    LogFormat::Text
+}
+
+fn detect_json_format(sample: &[u8]) -> Option<LogFormat> {
+    match sample.first()? {
+        b'{' => {
+            let line = sample.split(|byte| *byte == b'\n').next()?;
+            if serde_json::from_slice::<IgnoredAny>(line).is_ok() {
+                return Some(LogFormat::Jsonl);
+            }
+            serde_json::from_slice::<IgnoredAny>(sample)
+                .ok()
+                .map(|_| LogFormat::Json)
+        }
+        b'[' => {
+            match serde_json::from_slice::<IgnoredAny>(sample) {
+                Ok(_) => return Some(LogFormat::Json),
+                Err(error) if error.is_eof() => {}
+                Err(_) => return None,
+            }
+            let rest = sample[1..].trim_ascii_start();
+            let mut first = serde_json::Deserializer::from_slice(rest).into_iter::<IgnoredAny>();
+            first.next()?.ok()?;
+            let separator = rest[first.byte_offset()..].trim_ascii_start().first()?;
+            (*separator == b',').then_some(LogFormat::Json)
+        }
+        _ => None,
+    }
+}
+
+fn detect_delimited_format(sample: &[u8], delimiter: u8) -> bool {
+    if !sample
+        .split(|byte| *byte == b'\n')
+        .next()
+        .is_some_and(|line| line.contains(&delimiter))
+    {
+        return false;
+    }
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .has_headers(false)
+        .from_reader(sample);
+    let mut rows = reader.records();
+    let (Some(Ok(headers)), Some(Ok(first))) = (rows.next(), rows.next()) else {
+        return false;
+    };
+    (2..=512).contains(&headers.len())
+        && headers.iter().all(plausible_header)
+        && headers.iter().collect::<BTreeSet<_>>().len() == headers.len()
+        && (headers.iter().any(|header| {
+            let name = header.trim();
+            NATIVE_TIMESTAMP_FIELDS
+                .iter()
+                .any(|candidate| name.eq_ignore_ascii_case(candidate))
+                || [
+                    "id",
+                    "eventid",
+                    "event_id",
+                    "recordnumber",
+                    "channel",
+                    "message",
+                    "level",
+                    "name",
+                ]
+                .iter()
+                .any(|candidate| name.eq_ignore_ascii_case(candidate))
+        }) || first.iter().any(|field| !plausible_header(field)))
+}
+
+fn plausible_header(value: &str) -> bool {
+    let mut words = value.split_whitespace().peekable();
+    words.peek().is_some()
+        && value.len() <= SCHEMA_PATH_BYTES
+        && words.all(|word| {
+            word.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '@' | '(' | '['))
+                && word.chars().all(|c| {
+                    c.is_alphanumeric()
+                        || matches!(c, '_' | '@' | '.' | '-' | '/' | '(' | ')' | '[' | ']' | '%')
+                })
+        })
 }
 
 #[derive(Default)]
@@ -3673,18 +4044,7 @@ impl Parser {
         let original_timestamp = fields
             .as_ref()
             .and_then(|fields| {
-                let value = if let Some(field) = self
-                    .options
-                    .parser
-                    .as_ref()
-                    .and_then(|parser| parser.timestamp_field.as_deref())
-                {
-                    fields.get(field)?
-                } else {
-                    ["timestamp", "time", "ts", "@timestamp", "TimeCreated"]
-                        .iter()
-                        .find_map(|field| fields.get(field))?
-                };
+                let value = fields.get(self.timestamp_field(fields)?)?;
                 match value {
                     Value::String(text) => Some(text.clone()),
                     Value::Number(number) => Some(number.to_string()),
@@ -3721,6 +4081,18 @@ impl Parser {
             normalized_timestamp: timestamp.map(|(value, _)| value),
             timestamp_basis: timestamp.map_or(TimestampBasis::Unknown, |(_, basis)| basis),
         }
+    }
+
+    fn timestamp_field(&self, fields: &Value) -> Option<&str> {
+        self.options
+            .parser
+            .as_ref()
+            .and_then(|parser| parser.timestamp_field.as_deref())
+            .or_else(|| {
+                NATIVE_TIMESTAMP_FIELDS
+                    .into_iter()
+                    .find(|field| fields.get(*field).is_some())
+            })
     }
 
     fn matches(&self, message: &str, timestamp: Option<DateTime<Utc>>) -> bool {
@@ -3868,6 +4240,13 @@ impl ReferenceParser {
         self.parser
             .parse(raw, self.format, self.headers.as_deref(), unreadable)
             .fields
+    }
+
+    pub(crate) fn projectable_fields(&self, raw: &str) -> Option<Value> {
+        let parsed = self
+            .parser
+            .parse(raw, self.format, self.headers.as_deref(), false);
+        (!parsed.failed).then_some(parsed.fields)
     }
 
     pub(crate) fn normalize(&self, raw: &str) -> String {
@@ -4399,6 +4778,166 @@ mod tests {
             )?;
             assert_eq!(precise, 2);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_sampling_detects_headered_csv_without_renaming_or_parser_options() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("windows-export.log");
+        let time = "2026-01-02 03:04:05.123456789";
+        fs::write(
+            &path,
+            format!("\u{feff}TimeCreated,Event ID,Message\r\n{time},4625,\"one\r\ntwo\"\r\n"),
+        )?;
+        let options = ImportOptions::default();
+        let cancelled = AtomicBool::new(false);
+        let sample = sample_field_schema(&path, &options, &cancelled)?;
+        assert_eq!(sample["format"], "csv");
+        assert_eq!(
+            sample["headers"],
+            json!(["TimeCreated", "Event ID", "Message"])
+        );
+        assert_eq!(sample["parser_rule"], "native");
+        assert_eq!(sample["timestamp_field"], "TimeCreated");
+        assert_eq!(sample["timestamp_basis_counts"]["unknown"], 1);
+        assert_eq!(sample["sampled_parsed_records"], 1);
+        assert_eq!(sample["fields"][0]["path"], "/Event ID");
+        assert_eq!(sample["fields"][0]["types"], json!(["string"]));
+        assert_eq!(sample["fields"][0]["sample_values"][0]["value"], "4625");
+        assert_eq!(sample["fields"][0]["sampled_missing"], 0);
+        assert_eq!(sample["fields"][0]["declared"], true);
+
+        let preview = preview_import(&path, &options, &cancelled)?;
+        assert_eq!(preview["samples"][0]["timestamp"], Value::Null);
+        assert_eq!(preview["samples"][0]["original_timestamp"], time);
+        assert!(
+            preview["field_schema"]["fields"][0]
+                .get("sample_values")
+                .is_none()
+        );
+        assert_eq!(preview["field_schema"]["fields"][0]["path"], "/Event ID");
+        let mut conn = database()?;
+        let summary = import(&mut conn, &[path], &options)?;
+        assert_eq!((summary.records, summary.unknown_timestamps), (1, 1));
+        let format: String = conn.query_row("SELECT format FROM sources", [], |row| row.get(0))?;
+        assert_eq!(format, "csv");
+        Ok(())
+    }
+
+    #[test]
+    fn native_json_schema_samples_escaped_nested_paths_types_and_exact_values() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.capture");
+        let data = json!([
+            {"winlog":{"a/b":[null, "甲".repeat(40)], "~":9007199254740993_u64}},
+            {"winlog":{"a/b":[true]}},
+            {"other":"missing"},
+        ]);
+        fs::write(&path, serde_json::to_vec_pretty(&data)?)?;
+        let cancelled = AtomicBool::new(false);
+        let sampled = sample_field_schema(&path, &ImportOptions::default(), &cancelled)?;
+        assert_eq!(sampled["format"], "json");
+        assert_eq!(sampled["sampled_parsed_records"], 3);
+        assert_eq!(sampled["sampled_presence_complete"], true);
+        let fields = sampled["fields"].as_array().unwrap();
+        let field = |path| fields.iter().find(|field| field["path"] == path).unwrap();
+        let variants = field("/winlog/a~1b/0");
+        assert_eq!(variants["types"], json!(["boolean", "null"]));
+        assert_eq!(variants["sampled_present"], 2);
+        assert_eq!(variants["sampled_missing"], 1);
+        assert_eq!(
+            variants["sample_values"],
+            json!([
+                {"value":null,"truncated":false}, {"value":true,"truncated":false}
+            ])
+        );
+        let clipped = &field("/winlog/a~1b/1")["sample_values"][0];
+        assert_eq!(clipped["value"], "甲".repeat(32));
+        assert_eq!(clipped["truncated"], true);
+        assert_eq!(
+            field("/winlog/~0")["sample_values"][0]["value"],
+            9007199254740993_u64
+        );
+        assert!(field("/winlog").get("sample_values").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn schema_reports_unknown_absence_when_traversal_cuts_off_a_record() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.ndjson");
+        fs::write(
+            &path,
+            format!(
+                "{{\"zeta\":1}}\n{}\n",
+                json!({"alphabet":vec![0; 320], "zeta":2})
+            ),
+        )?;
+        let sampled =
+            sample_field_schema(&path, &ImportOptions::default(), &AtomicBool::new(false))?;
+        assert_eq!(sampled["sampled_parsed_records"], 2);
+        assert_eq!(sampled["sampled_presence_complete"], false);
+        assert_eq!(sampled["fields_truncated"], true);
+        let fields = sampled["fields"].as_array().unwrap();
+        assert_eq!(fields.len(), SCHEMA_FIELD_LIMIT);
+        let already_seen = fields
+            .iter()
+            .find(|field| field["path"] == "/zeta")
+            .unwrap();
+        assert_eq!(already_seen["sampled_present"], 1);
+        assert_eq!(already_seen["sampled_missing"], Value::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_payloads_keep_stored_framing_when_native_detection_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy.log");
+        let content = "TimeCreated,Message\n2026-01-02T03:04:05Z,\"first\nsecond\"\n";
+        fs::write(&path, content)?;
+        assert_eq!(detect_format(content.as_bytes()), LogFormat::Csv);
+        assert_eq!(detect_format(b"[\"worker\"] started\n"), LogFormat::Text);
+        assert_eq!(
+            detect_format(b"Name\tEvent ID\nWorker\t4625\n"),
+            LogFormat::Tsv
+        );
+
+        let options = ImportOptions::default();
+        let options_json = serde_json::to_string(&options)?;
+        let mut captured = Vec::new();
+        visit_payloads(
+            &path,
+            &options_json,
+            "text",
+            None,
+            &AtomicBool::new(false),
+            |_, _, raw| {
+                captured.push(raw.to_owned());
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            captured,
+            [
+                "TimeCreated,Message",
+                "2026-01-02T03:04:05Z,\"first",
+                "second\""
+            ]
+        );
+        let mut conn = database()?;
+        let legacy = ImportOptions {
+            format: Some(LogFormat::Text),
+            ..Default::default()
+        };
+        import(&mut conn, std::slice::from_ref(&path), &legacy)?;
+        conn.execute("UPDATE sources SET options=?", [options_json])?;
+        let grouped = ImportOptions {
+            group_index: true,
+            ..Default::default()
+        };
+        let summary = import(&mut conn, &[path], &grouped)?;
+        assert_eq!((summary.records, summary.backfilled_group_keys), (0, 3));
         Ok(())
     }
 
