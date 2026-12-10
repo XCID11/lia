@@ -153,6 +153,8 @@ After the Pi migration, a Linux x86-64 release build scanned 1 GiB of synthetic 
 
 On the same Linux release build, a 10 GiB synthetic file of 1,310,720 fixed-width records with one repeated timestamp was indexed without a group accelerator in 30.3 seconds. Searching for the last record's literal took 6.50 seconds, ID lookup took 0.12 seconds, and SHA-256 verification of the cited original took 9.12 seconds. The case occupied 2.58 MiB and peak RSS across the run was 159 MiB. The repeated metadata compresses well and the timings describe this fixture.
 
+In a separate Linux release test with the bundled Pi, grouping 100,000 synthetic JSONL records by one field produced 45 buckets. The first capture took 772 ms of Core time. For three equivalent continuation pages, the median was 1,202 ms with a live aggregate and 4 ms with captured ranks. The bucket keys, counts, and representative record IDs matched.
+
 In a case with 120 synthetic entries each for findings, entities, relations, classifications, tasks, and activity, ordinary dashboard refresh responses dropped from approximately 5.22 MB to 3.6 kB. Relationship details and classification pages load when opened.
 
 The following earlier measurements used precomputed normalized group keys and synthetic timestamped text logs on Linux x86-64 with a 4-vCPU quota and 32 GiB of RAM. DuckDB used 2 threads, a 512 MB buffer budget, and its bundled dev build. LIA, regex, regex-automata, and SHA-256 used dev builds with optimization level 3. Workspace sizes exclude the source files.

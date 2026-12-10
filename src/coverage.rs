@@ -49,7 +49,7 @@ fn indexed_summary(conn: &Connection, state: &State) -> Result<Value> {
                 if let Some(scope) = scope.as_object_mut() {
                     scope.remove("selection_coverage");
                 }
-                let selector: Search = serde_json::from_value(scope)
+                let selector = Search::from_audit_scope(scope)
                     .with_context(|| format!("Read legacy classification {}", rule.id))?;
                 if selector.source.is_some() || selector.id.is_some() {
                     let contributes: bool = conn.query_row(

@@ -930,7 +930,7 @@ async fn main() -> Result<()> {
             audited(
                 &state,
                 "query",
-                &json!({"scope": search, "limit": page.limit, "offset": page.offset, "timeline": timeline, "after_id": after_id}),
+                &json!({"scope": search.audit_scope()?, "limit": page.limit, "offset": page.offset, "timeline": timeline, "after_id": after_id}),
                 || {
                     runtime::with_inventory_coverage(
                         &conn,
@@ -953,7 +953,7 @@ async fn main() -> Result<()> {
             audited(
                 &state,
                 "group",
-                &json!({"scope": search, "grouping": mode, "limit": page.limit, "offset": page.offset}),
+                &json!({"scope": search.audit_scope()?, "grouping": mode, "limit": page.limit, "offset": page.offset}),
                 || {
                     runtime::with_inventory_coverage(
                         &conn,
@@ -1367,7 +1367,7 @@ fn classify(conn: &duckdb::Connection, state: &State, command: Classify) -> Resu
         } => {
             query::validate_evidence(conn, &decision.evidence)?;
             let search = search.selector()?;
-            let mut scope = serde_json::to_value(&search)?;
+            let mut scope = search.audit_scope()?;
             audited(
                 state,
                 "classify",

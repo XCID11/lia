@@ -959,17 +959,12 @@ enum CompiledExpr {
 }
 
 impl CompiledExpr {
-    fn new<T>(predicate: &Predicate<T>, canonical: fn(&T) -> Result<String>) -> Result<Self> {
+    fn new(predicate: &Predicate<String>) -> Result<Self> {
         let mut remaining = MAX_PREDICATE_NODES;
-        Self::build(predicate, 1, &mut remaining, canonical)
+        Self::build(predicate, 1, &mut remaining)
     }
 
-    fn build<T>(
-        predicate: &Predicate<T>,
-        depth: usize,
-        remaining: &mut usize,
-        canonical: fn(&T) -> Result<String>,
-    ) -> Result<Self> {
+    fn build(predicate: &Predicate<String>, depth: usize, remaining: &mut usize) -> Result<Self> {
         ensure!(
             depth <= MAX_PREDICATE_DEPTH && *remaining > 0,
             "Compound selector supports at most {MAX_PREDICATE_NODES} terms and depth {MAX_PREDICATE_DEPTH}"
@@ -999,14 +994,10 @@ impl CompiledExpr {
                     (1..=256).contains(&field.len()),
                     "Field name must be 1–256 bytes"
                 );
-                let expected = canonical(value)?;
-                ensure!(
-                    expected.len() <= 4096,
-                    "Field match value exceeds 4096 bytes"
-                );
+                ensure!(value.len() <= 4096, "Field match value exceeds 4096 bytes");
                 Self::Field {
                     field: field.clone(),
-                    expected,
+                    expected: value.clone(),
                 }
             }
             Predicate::And { terms } | Predicate::Or { terms } => {
@@ -1016,7 +1007,7 @@ impl CompiledExpr {
                 );
                 let compiled = terms
                     .iter()
-                    .map(|term| Self::build(term, depth + 1, remaining, canonical))
+                    .map(|term| Self::build(term, depth + 1, remaining))
                     .collect::<Result<_>>()?;
                 if matches!(predicate, Predicate::And { .. }) {
                     Self::And(compiled)
@@ -1024,12 +1015,9 @@ impl CompiledExpr {
                     Self::Or(compiled)
                 }
             }
-            Predicate::Not { term } => Self::Not(Box::new(Self::build(
-                term,
-                depth + 1,
-                remaining,
-                canonical,
-            )?)),
+            Predicate::Not { term } => {
+                Self::Not(Box::new(Self::build(term, depth + 1, remaining)?))
+            }
         })
     }
 
@@ -1059,8 +1047,8 @@ impl CompiledExpr {
     }
 }
 
-pub(crate) fn validate_predicate(predicate: &Predicate) -> Result<()> {
-    CompiledExpr::new(predicate, |value| Ok(serde_json::to_string(value)?)).map(|_| ())
+pub(crate) fn validate_predicate(predicate: &Predicate<String>) -> Result<()> {
+    CompiledExpr::new(predicate).map(|_| ())
 }
 
 struct CompiledPredicate {
@@ -1090,7 +1078,7 @@ impl PredicateState {
         // while forwarding the bound selector to the batch evaluator.
         let predicate: Predicate<String> = serde_json::from_str(spec)?;
         let result = Arc::new(CompiledPredicate {
-            expr: CompiledExpr::new(&predicate, |value| Ok(value.clone()))?,
+            expr: CompiledExpr::new(&predicate)?,
             uses_fields: predicate.uses_fields(),
         });
         *compiled = Some((spec.to_owned(), result.clone()));

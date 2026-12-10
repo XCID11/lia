@@ -7,6 +7,7 @@ use duckdb::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     ops::Range,
 };
@@ -17,6 +18,7 @@ const MAX_PAGE: usize = 200;
 const MAX_OFFSET: usize = 1_000_000;
 const MAX_MEMBERSHIP_RANGES: usize = 1_000_000;
 const MAX_GROUP_SCOPES: usize = 8;
+const MAX_PREDICATE_SPEC_BYTES: usize = 8192;
 const EARLY_TEXT_CANDIDATES: usize = 4096;
 const FIELD_PREVIEW_BYTES: usize = 8192;
 const KNOWN_UNPARSED: &str = "(records.malformed OR records.parse_failed IS TRUE)";
@@ -97,7 +99,7 @@ pub struct Search {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Predicate<T = Value> {
+pub enum Predicate<T = FieldOperand> {
     Text { text: String },
     Regex { pattern: String },
     Field { field: String, value: T },
@@ -106,7 +108,60 @@ pub enum Predicate<T = Value> {
     Not { term: Box<Self> },
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct FieldOperand {
+    decoded: Value,
+    #[serde(skip)]
+    exact: Option<String>,
+}
+
+impl FieldOperand {
+    fn canonical(&self) -> Result<String> {
+        match self.exact.as_ref() {
+            Some(exact) => Ok(exact.clone()),
+            None => Ok(serde_json::to_string(&self.decoded)?),
+        }
+    }
+
+    fn from_canonical(exact: &str) -> Result<Self> {
+        ensure!(exact.len() <= 4096, "Field match value exceeds 4096 bytes");
+        Ok(Self {
+            decoded: serde_json::from_str(exact)?,
+            exact: Some(exact.to_owned()),
+        })
+    }
+}
+
 impl<T> Predicate<T> {
+    fn map_fields<U>(&self, convert: impl Fn(&T) -> Result<U> + Copy) -> Result<Predicate<U>> {
+        Ok(match self {
+            Self::Text { text } => Predicate::Text { text: text.clone() },
+            Self::Regex { pattern } => Predicate::Regex {
+                pattern: pattern.clone(),
+            },
+            Self::Field { field, value } => Predicate::Field {
+                field: field.clone(),
+                value: convert(value)?,
+            },
+            Self::And { terms } => Predicate::And {
+                terms: terms
+                    .iter()
+                    .map(|term| term.map_fields(convert))
+                    .collect::<Result<_>>()?,
+            },
+            Self::Or { terms } => Predicate::Or {
+                terms: terms
+                    .iter()
+                    .map(|term| term.map_fields(convert))
+                    .collect::<Result<_>>()?,
+            },
+            Self::Not { term } => Predicate::Not {
+                term: Box::new(term.map_fields(convert)?),
+            },
+        })
+    }
+
     fn uses(&self, matches: fn(&Self) -> bool) -> bool {
         matches(self)
             || match self {
@@ -128,38 +183,14 @@ impl<T> Predicate<T> {
 }
 
 impl Predicate {
-    fn canonical_values(&self) -> Result<Predicate<String>> {
-        Ok(match self {
-            Self::Text { text } => Predicate::Text { text: text.clone() },
-            Self::Regex { pattern } => Predicate::Regex {
-                pattern: pattern.clone(),
-            },
-            Self::Field { field, value } => Predicate::Field {
-                field: field.clone(),
-                value: serde_json::to_string(value)?,
-            },
-            Self::And { terms } => Predicate::And {
-                terms: terms
-                    .iter()
-                    .map(Self::canonical_values)
-                    .collect::<Result<_>>()?,
-            },
-            Self::Or { terms } => Predicate::Or {
-                terms: terms
-                    .iter()
-                    .map(Self::canonical_values)
-                    .collect::<Result<_>>()?,
-            },
-            Self::Not { term } => Predicate::Not {
-                term: Box::new(term.canonical_values()?),
-            },
-        })
-    }
-
     fn sql(&self, params: &mut Vec<Param>, require_original: bool) -> Result<String> {
-        reference::validate_predicate(self)?;
-        let spec = serde_json::to_string(&self.canonical_values()?)?;
-        ensure!(spec.len() <= 8192, "Compound selector exceeds 8192 bytes");
+        let canonical = self.map_fields(FieldOperand::canonical)?;
+        let spec = serde_json::to_string(&canonical)?;
+        ensure!(
+            spec.len() <= MAX_PREDICATE_SPEC_BYTES,
+            "Compound selector exceeds {MAX_PREDICATE_SPEC_BYTES} bytes"
+        );
+        reference::validate_predicate(&canonical)?;
         params.extend([Param::Text(spec.clone()), Param::Text(spec)]);
         let cached_present = if self.uses_text() {
             "records.raw_message IS NOT NULL"
@@ -211,6 +242,7 @@ pub(crate) struct BucketSelection {
     key_sha256: String,
     scope: Search,
     grouping: GroupMode,
+    canonical_where: Option<Predicate<String>>,
 }
 
 impl BucketSelection {
@@ -219,6 +251,7 @@ impl BucketSelection {
             mode: self.grouping,
             key_sha256: self.key_sha256,
         })?;
+        scope.restore_canonical_where(self.canonical_where)?;
         scope.add_predicate(predicate);
         Ok(scope)
     }
@@ -468,6 +501,59 @@ impl GroupMode {
 }
 
 impl Search {
+    /// Record the exact selector used to make a decision or export a result.
+    pub(crate) fn audit_scope(&self) -> Result<Value> {
+        let mut scope = serde_json::to_value(self)?;
+        let Some(predicate) = &self.predicate else {
+            return Ok(scope);
+        };
+        let needs_exact = Cell::new(false);
+        let canonical = predicate.map_fields(|field| {
+            let exact = field.canonical()?;
+            if !needs_exact.get() {
+                let decoded: Value = serde_json::from_str(&exact)?;
+                needs_exact.set(field.exact.is_some() || serde_json::to_string(&decoded)? != exact);
+            }
+            Ok(exact)
+        })?;
+        if needs_exact.get() {
+            let fields = scope
+                .as_object_mut()
+                .context("Search scope must be an object")?;
+            fields.remove("where");
+            fields.insert("canonical_where".into(), serde_json::to_value(canonical)?);
+        }
+        Ok(scope)
+    }
+
+    pub(crate) fn from_audit_scope(mut scope: Value) -> Result<Self> {
+        let exact = scope
+            .as_object_mut()
+            .context("Search scope must be an object")?
+            .remove("canonical_where")
+            .map(serde_json::from_value)
+            .transpose()?;
+        let mut search: Self = serde_json::from_value(scope)?;
+        search.restore_canonical_where(exact)?;
+        Ok(search)
+    }
+
+    fn restore_canonical_where(&mut self, canonical: Option<Predicate<String>>) -> Result<()> {
+        if let Some(canonical) = canonical {
+            ensure!(
+                self.predicate.is_none(),
+                "Search scope must use either where or canonical_where"
+            );
+            ensure!(
+                serde_json::to_vec(&canonical)?.len() <= MAX_PREDICATE_SPEC_BYTES,
+                "Compound selector exceeds {MAX_PREDICATE_SPEC_BYTES} bytes"
+            );
+            self.predicate =
+                Some(canonical.map_fields(|value| FieldOperand::from_canonical(value))?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn within_bucket(mut self, group: GroupScope) -> Result<Self> {
         ensure!(
             self.can_add_bucket(),
@@ -1355,8 +1441,16 @@ pub(crate) fn group_coverage(
     result["grouping"] = serde_json::to_value(mode)?;
     // Replaying a key also requires the source, text, and dates used to form it.
     // A nested group additionally requires the existing group predicate.
-    result["scope"] = serde_json::to_value(search)?;
-    result["bucket_scope"] = json!({"scope":result["scope"],"grouping":mode});
+    let scope = search.audit_scope()?;
+    let mut bucket = json!({"scope":scope,"grouping":mode});
+    if let Some(canonical) = bucket["scope"]
+        .as_object_mut()
+        .and_then(|scope| scope.remove("canonical_where"))
+    {
+        bucket["canonical_where"] = canonical;
+    }
+    result["scope"] = scope;
+    result["bucket_scope"] = bucket;
     result["membership_replayable"] = json!(search.can_add_bucket());
     Ok(result)
 }
@@ -1907,6 +2001,96 @@ mod tests {
             key_sha256: before["items"][0]["key_sha256"].as_str().unwrap().into(),
         })?;
         assert_eq!(count_records(&conn, &select)?["records"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn bucket_scope_replays_nested_exact_fields_without_rounding() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("replay.jsonl");
+        fs::write(
+            &source,
+            concat!(
+                "{\"measurement\":{\"values\":[2.948412878275928e-227]},\"result\":\"matched\",\"origin\":\"alpha\"}\n",
+                "{\"measurement\":{\"values\":[2.948412878275928e-227]},\"result\":\"matched\",\"origin\":\"beta\"}\n",
+                "{\"measurement\":{\"values\":[0]},\"result\":\"matched\",\"origin\":\"alpha\"}\n",
+            ),
+        )?;
+        let conn = import(&source, Default::default())?;
+        let search: Search = serde_json::from_str(
+            r#"{"where":{"op":"and","terms":[
+            {"op":"text","text":"matched"},
+            {"op":"or","terms":[
+                {"op":"field","field":"measurement","value":{"values":[2.948412878275928e-227]}},
+                {"op":"field","field":"origin","value":"inapplicable"}
+            ]}
+        ]}}"#,
+        )?;
+        let grouped = groups(
+            &conn,
+            &search,
+            &GroupMode::Field {
+                field: "result".into(),
+            },
+            10,
+            0,
+        )?;
+        assert_eq!(grouped["items"][0]["count"], 2);
+        let mut initial = grouped["bucket_scope"].clone();
+        assert!(initial.get("canonical_where").is_some());
+        assert!(initial["scope"].get("where").is_none());
+        initial["key_sha256"] = grouped["items"][0]["key_sha256"].clone();
+        let wire = serde_json::to_string(&initial)?;
+        let select = serde_json::from_str::<BucketSelection>(&wire)?.selector(None)?;
+        assert_eq!(count_records(&conn, &select)?["records"], 2);
+
+        let nested = groups(
+            &conn,
+            &select,
+            &GroupMode::Field {
+                field: "origin".into(),
+            },
+            10,
+            0,
+        )?;
+        let mut next = nested["bucket_scope"].clone();
+        assert!(next.get("canonical_where").is_some());
+        next["key_sha256"] = nested["items"][0]["key_sha256"].clone();
+        let extra: Predicate =
+            serde_json::from_str(r#"{"op":"not","term":{"op":"text","text":"beta"}}"#)?;
+        let selected = serde_json::from_str::<BucketSelection>(&serde_json::to_string(&next)?)?
+            .selector(Some(extra))?;
+        assert_eq!(
+            records(&conn, &selected, 10, 0, false)?["items"][0]["id"],
+            1
+        );
+        assert_eq!(
+            classification_scope(&conn, &selected, false)?.members,
+            vec![(1, 1)]
+        );
+        let audited = selected.audit_scope()?;
+        assert!(audited.get("canonical_where").is_some());
+        assert!(audited.get("where").is_none());
+        let stored = serde_json::to_string(&audited)?;
+        let recovered = Search::from_audit_scope(serde_json::from_str(&stored)?)?;
+        assert_eq!(
+            classification_scope(&conn, &recovered, false)?.members,
+            vec![(1, 1)]
+        );
+
+        let ordinary: Search =
+            serde_json::from_str(r#"{"where":{"op":"field","field":"origin","value":"alpha"}}"#)?;
+        let ordinary = groups(
+            &conn,
+            &ordinary,
+            &GroupMode::Field {
+                field: "result".into(),
+            },
+            10,
+            0,
+        )?;
+        assert!(ordinary["bucket_scope"].get("canonical_where").is_none());
+        assert_eq!(ordinary["bucket_scope"]["scope"]["where"]["value"], "alpha");
         Ok(())
     }
 

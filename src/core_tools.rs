@@ -239,13 +239,14 @@ impl Context<'_> {
         );
         let truncated = bytes_limited || page["truncated"] == true;
         let next = if truncated { capture.last_id } else { None };
+        let scope = search.audit_scope()?;
         ensure!(
             !self.cancelled.load(Ordering::Relaxed),
             "Record export cancelled before writing"
         );
         let stored = self.files.write_work(&args.path, &text, None, protected)?;
         Ok(json!({
-            "file":stored, "scope_basis":"indexed_record_excerpts","scope":search,
+            "file":stored, "scope_basis":"indexed_record_excerpts","scope":scope,
             "timeline":timeline,"records":capture.records,"first_record_id":capture.first_id,"last_record_id":capture.last_id,
             "earliest_timestamp":capture.first_timestamp,"latest_timestamp":capture.last_timestamp,
             "capture":{
@@ -330,7 +331,7 @@ impl Context<'_> {
             .and_then(|name| name.to_str())
             .unwrap_or("case");
         let details = json!({
-            "version":FOOTER_VERSION, "case":case_name, "case_id":self.case_id, "recorded_at":Utc::now(), "scope":search,
+            "version":FOOTER_VERSION, "case":case_name, "case_id":self.case_id, "recorded_at":Utc::now(), "scope":search.audit_scope()?,
             "source_scope":query::source_scope(self.conn,&search)?,
             "inventory_scope":inventory::coverage(self.conn,search.source)?,
             "no_findings":args.no_findings,"citations":citations.ids,
@@ -466,6 +467,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "key_sha256":{"type":"string"},
             "scope":{"type":"object","description":"Copy scope from bucket_scope."},
             "grouping":{"type":"object","description":"Copy grouping from bucket_scope."},
+            "canonical_where":{"type":"object","description":"Copy canonical_where from bucket_scope when present to retain exact field values."},
         }
     });
     let group_filters = json!({
@@ -1596,7 +1598,7 @@ fn classify(
             validate_evidence(conn, &evidence)?;
             let search = selector.unpaged_selector()?;
             let selection = query::classification_scope(conn, &search, all)?;
-            let mut scope = serde_json::to_value(&search)?;
+            let mut scope = search.audit_scope()?;
             scope["selection_coverage"] = selection.coverage.clone();
             let id = state.record_classification(
                 &scope,
