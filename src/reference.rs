@@ -600,13 +600,13 @@ struct CacheEntry {
     compressed: bool,
     sha256: String,
     identity: String,
-    thread: Option<ThreadId>,
+    thread: ThreadId,
     observed: Option<FileSnapshot>,
     reader: Option<SourceReader>,
 }
 
 impl CacheEntry {
-    fn new(revision: Revision<'_>, thread: Option<ThreadId>) -> Self {
+    fn new(revision: Revision<'_>, thread: ThreadId) -> Self {
         Self {
             path: revision.path.to_owned(),
             size: revision.size,
@@ -1923,7 +1923,6 @@ fn visit_records<T>(
             continue;
         }
         if previous != Some(rev) {
-            let owner = rev.compressed.then_some(thread_id);
             let position = checked_files
                 .iter()
                 .position(|(revision, _)| *revision == rev);
@@ -1939,11 +1938,11 @@ fn visit_records<T>(
             };
             let mut entry = cache
                 .iter()
-                .position(|entry| entry.revision() == rev && entry.thread == owner)
+                .position(|entry| entry.revision() == rev && entry.thread == thread_id)
                 .and_then(|i| cache.remove(i))
-                .unwrap_or_else(|| CacheEntry::new(rev, owner));
-            // Gzip has independent reader positions per worker. Another reader
-            // already authenticated the same strong file generation and hash.
+                .unwrap_or_else(|| CacheEntry::new(rev, thread_id));
+            // Workers keep separate read-ahead windows and share verification
+            // when a reader already authenticated the same strong file generation.
             let verified = snapshot.as_ref().is_some_and(|observed| {
                 observed.identity.is_some()
                     && cache.iter().any(|entry| {
