@@ -26,6 +26,9 @@ const SAMPLE_BYTES: usize = 1_024;
 const PREVIEW_INPUT_BYTES: usize = 64 * 1024;
 const PREVIEW_COMPRESSED_BUDGET: u64 = 512 * 1024;
 const PREVIEW_CHECKED_RECORDS: usize = 20;
+const MAX_IMPORT_SCOPE_PAGE: usize = 20;
+const MAX_IMPORT_SCOPE_OFFSET: usize = 1_000_000;
+const MAX_IMPORT_SCOPE_FILTER_BYTES: usize = 512;
 pub(crate) const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +201,148 @@ fn remember_selection(conn: &Connection, source: i64, selector: &str, batch: i64
 fn remember_previous_selection(conn: &Connection, source: &IndexedSource) -> Result<()> {
     let options = serde_json::from_str(&source.options).context("Reading stored import options")?;
     remember_selection(conn, source.id, &selection_key(&options), source.batch_id)
+}
+
+#[derive(Serialize)]
+struct ImportScopeRevision {
+    batch_id: i64,
+    sha256: Option<String>,
+    byte_size: Option<i64>,
+}
+
+/// Describe the latest saved proof for each selector on one source lineage.
+/// Match proofs to indexed bytes by digest and size, since another selector
+/// can have introduced a later batch for the same original bytes.
+pub(crate) fn source_import_scope_details(
+    conn: &Connection,
+    source_id: i64,
+    limit: usize,
+    offset: usize,
+) -> Result<Value> {
+    ensure!(source_id > 0, "source must be positive");
+    ensure!(
+        (1..=MAX_IMPORT_SCOPE_PAGE).contains(&limit),
+        "limit must be 1–{MAX_IMPORT_SCOPE_PAGE}"
+    );
+    ensure!(
+        offset <= MAX_IMPORT_SCOPE_OFFSET,
+        "offset must be at most {MAX_IMPORT_SCOPE_OFFSET}"
+    );
+    let (path, active, archived, indexed_records, filtered_records, indexed_revision, options) =
+        conn.query_row(
+            "SELECT path, active, archived, records, filtered, batch_id, sha256, byte_size, options
+             FROM sources WHERE id = ?",
+            [source_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    ImportScopeRevision {
+                        batch_id: row.get(5)?,
+                        sha256: Some(row.get(6)?),
+                        byte_size: Some(row.get(7)?),
+                    },
+                    row.get::<_, String>(8)?,
+                ))
+            },
+        )
+        .optional()?
+        .with_context(|| format!("Unknown source {source_id}"))?;
+
+    let mut statement = conn.prepare(
+        "SELECT scope.selector, scope.revision_batch, revision.sha256, revision.byte_size
+         FROM source_import_scopes scope
+         LEFT JOIN source_revisions revision
+           ON revision.source_id = scope.source_id AND revision.batch_id = scope.revision_batch
+         WHERE scope.source_id = ?
+         ORDER BY scope.revision_batch, scope.selector
+         LIMIT ? OFFSET ?",
+    )?;
+    let mut rows = statement.query(params![source_id, limit + 1, offset])?;
+    let mut scopes = Vec::with_capacity(limit);
+    while scopes.len() < limit {
+        let Some(row) = rows.next()? else {
+            break;
+        };
+        let revision = ImportScopeRevision {
+            batch_id: row.get(1)?,
+            sha256: row.get(2)?,
+            byte_size: row.get(3)?,
+        };
+        let revision_coverage = if revision.sha256.is_none() || revision.byte_size.is_none() {
+            "unknown"
+        } else if revision.sha256 == indexed_revision.sha256
+            && revision.byte_size == indexed_revision.byte_size
+        {
+            "indexed_revision"
+        } else {
+            "earlier_revision"
+        };
+        scopes.push(import_scope_item(
+            &row.get::<_, String>(0)?,
+            &revision,
+            revision_coverage,
+            "scope_proof",
+        )?);
+    }
+    let has_more = scopes.len() == limit && rows.next()?.is_some();
+    if scopes.is_empty() && offset == 0 {
+        // Cases that predate selector proofs still have their latest stored
+        // import options. Report that selector with its distinct provenance.
+        scopes.push(import_scope_item(
+            &options,
+            &indexed_revision,
+            "indexed_revision",
+            "legacy_source_options",
+        )?);
+    }
+    Ok(json!({
+        "source_id": source_id,
+        "path": path,
+        "active": active,
+        "archived": archived,
+        "indexed_records": indexed_records,
+        "filtered_records": filtered_records,
+        "all_records_selected": filtered_records == 0,
+        "indexed_revision": indexed_revision,
+        "import_scopes": scopes,
+        "truncated": has_more,
+        "next_offset": has_more.then_some(offset + limit),
+    }))
+}
+
+fn import_scope_item(
+    options: &str,
+    revision: &ImportScopeRevision,
+    revision_coverage: &'static str,
+    provenance: &'static str,
+) -> Result<Value> {
+    let options: ImportOptions =
+        serde_json::from_str(options).context("Reading stored import selector")?;
+    let contains = options.contains.as_deref().map(import_scope_filter_preview);
+    let regex = options.regex.as_deref().map(import_scope_filter_preview);
+    Ok(json!({
+        "from": options.since,
+        "to": options.until,
+        "contains": contains,
+        "contains_truncated": contains != options.contains.as_deref(),
+        "regex": regex,
+        "regex_truncated": regex != options.regex.as_deref(),
+        "revision": revision,
+        "revision_coverage": revision_coverage,
+        "provenance": provenance,
+    }))
+}
+
+fn import_scope_filter_preview(value: &str) -> &str {
+    let mut end = value.len().min(MAX_IMPORT_SCOPE_FILTER_BYTES);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
 }
 
 #[derive(Debug, Serialize)]
@@ -4659,6 +4804,132 @@ mod tests {
         )?;
         assert_eq!(parser_update.scope_replacements[0].reason, "parser_changed");
         assert_eq!(parser_update.scope_replacements[0].previous_source_id, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn import_scope_details_separate_same_bytes_from_earlier_revisions() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("app.log");
+        let files = std::slice::from_ref(&path);
+        fs::write(
+            &path,
+            concat!(
+                "2026-12-01T11:00:00Z start alpha\n",
+                "2026-12-05T11:00:00Z gap\n",
+                "2026-12-07T11:00:00Z end beta\n",
+            ),
+        )?;
+        let first = ImportOptions {
+            since: Some("2026-12-01T00:00:00Z".parse()?),
+            until: Some("2026-12-04T00:00:00Z".parse()?),
+            contains: Some("alpha".into()),
+            regex: Some("start".into()),
+            ..ImportOptions::default()
+        };
+        let second = ImportOptions {
+            since: Some("2026-12-07T00:00:00Z".parse()?),
+            until: Some("2026-12-10T00:00:00Z".parse()?),
+            regex: Some("end beta$".into()),
+            ..ImportOptions::default()
+        };
+        let mut conn = database()?;
+        assert_eq!(import(&mut conn, files, &first)?.records, 1);
+        assert_eq!(import(&mut conn, files, &second)?.records, 1);
+
+        let page = source_import_scope_details(&conn, 1, 1, 0)?;
+        assert_eq!(page["indexed_records"], 2);
+        assert_eq!(page["filtered_records"], 1);
+        assert_eq!(page["all_records_selected"], false);
+        assert_eq!(page["truncated"], true);
+        assert_eq!(page["next_offset"], 1);
+        let first_proof = &page["import_scopes"][0];
+        assert_eq!(first_proof["from"], "2026-12-01T00:00:00Z");
+        assert_eq!(first_proof["to"], "2026-12-04T00:00:00Z");
+        assert_eq!(first_proof["contains"], "alpha");
+        assert_eq!(first_proof["regex"], "start");
+        assert_eq!(first_proof["provenance"], "scope_proof");
+        assert_eq!(first_proof["revision_coverage"], "indexed_revision");
+        assert_eq!(first_proof["revision"]["batch_id"], 1);
+        assert_eq!(page["indexed_revision"]["batch_id"], 2);
+        assert_eq!(
+            first_proof["revision"]["sha256"],
+            page["indexed_revision"]["sha256"]
+        );
+        let next = source_import_scope_details(&conn, 1, 1, 1)?;
+        assert_eq!(next["truncated"], false);
+        assert_eq!(next["next_offset"], Value::Null);
+        assert_eq!(next["import_scopes"][0]["from"], "2026-12-07T00:00:00Z");
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(b"2026-12-08T11:00:00Z end beta\n")?;
+        assert_eq!(import(&mut conn, files, &second)?.appended_sources, 1);
+        archive_source(&conn, 1)?;
+        fs::remove_file(&path)?;
+        let after_append = source_import_scope_details(&conn, 1, 20, 0)?;
+        assert_eq!(after_append["archived"], true);
+        assert_eq!(after_append["active"], false);
+        assert_eq!(after_append["indexed_records"], 3);
+        assert_eq!(after_append["filtered_records"], 1);
+        assert_eq!(
+            after_append["import_scopes"][0]["revision"],
+            first_proof["revision"]
+        );
+        assert_eq!(
+            after_append["import_scopes"][0]["revision_coverage"],
+            "earlier_revision"
+        );
+        assert_eq!(
+            after_append["import_scopes"][1]["revision_coverage"],
+            "indexed_revision"
+        );
+        assert_eq!(
+            after_append["import_scopes"][1]["revision"],
+            after_append["indexed_revision"]
+        );
+        assert_ne!(
+            after_append["indexed_revision"]["sha256"],
+            page["indexed_revision"]["sha256"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn import_scope_details_bound_long_filters_and_mark_legacy_options() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("app.log");
+        let contains = format!("{}あ", "z".repeat(MAX_IMPORT_SCOPE_FILTER_BYTES - 1));
+        fs::write(&path, format!("{contains}\n"))?;
+        let mut conn = database()?;
+        let options = ImportOptions {
+            contains: Some(contains),
+            ..ImportOptions::default()
+        };
+        import(&mut conn, &[path], &options)?;
+        conn.execute("DROP TABLE source_import_scopes", [])?;
+        init(&conn)?;
+
+        let details = source_import_scope_details(&conn, 1, 1, 0)?;
+        assert_eq!(details["all_records_selected"], true);
+        assert_eq!(details["truncated"], false);
+        let scope = &details["import_scopes"][0];
+        assert_eq!(scope["provenance"], "legacy_source_options");
+        assert_eq!(scope["revision"], details["indexed_revision"]);
+        assert_eq!(
+            scope["contains"],
+            "z".repeat(MAX_IMPORT_SCOPE_FILTER_BYTES - 1)
+        );
+        assert_eq!(scope["contains_truncated"], true);
+        assert_eq!(scope["regex"], Value::Null);
+        assert_eq!(scope["regex_truncated"], false);
+        assert_eq!(
+            source_import_scope_details(&conn, 1, 1, 1)?["import_scopes"],
+            json!([])
+        );
+        assert!(source_import_scope_details(&conn, 2, 20, 0).is_err());
+        assert!(source_import_scope_details(&conn, 1, 21, 0).is_err());
         Ok(())
     }
 

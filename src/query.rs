@@ -4,7 +4,7 @@ use duckdb::{
     Connection, params_from_iter,
     types::{TimeUnit, Value as Param},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
@@ -95,17 +95,109 @@ pub struct Search {
     pub(crate) group_filters: Vec<GroupScope>,
     #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
     pub predicate: Option<Predicate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<Vec<RecordStatus>>,
+    #[serde(skip)]
+    pub(crate) classified_ids: Option<ClassifiedIds>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordStatus {
+    Benign,
+    Suspicious,
+    Undetermined,
+    Unreviewed,
+}
+
+impl RecordStatus {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Benign,
+        Self::Suspicious,
+        Self::Undetermined,
+        Self::Unreviewed,
+    ];
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ClassifiedIds {
+    // Unreviewed is the complement of the effective reviewed ranges.
+    pub(crate) negate: bool,
+    pub(crate) ranges: ClassifiedRanges,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ClassifiedRanges {
+    Inline(Membership),
+    Staged,
+}
+
+impl ClassifiedIds {
+    fn predicate(&self, params: &mut Vec<Param>) -> String {
+        let sql = match &self.ranges {
+            ClassifiedRanges::Inline(ranges) if ranges.is_empty() => "FALSE".to_owned(),
+            ClassifiedRanges::Inline(ranges) => {
+                for &(first, last) in ranges {
+                    params.extend([Param::BigInt(first), Param::BigInt(last)]);
+                }
+                format!(
+                    "({})",
+                    vec!["records.id BETWEEN ? AND ?"; ranges.len()].join(" OR ")
+                )
+            }
+            ClassifiedRanges::Staged => {
+                "(records.id IN (SELECT id FROM temp.main.lia_classification_ids))".to_owned()
+            }
+        };
+        if self.negate {
+            format!("NOT {sql}")
+        } else {
+            sql
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 pub enum Predicate<T = FieldOperand> {
-    Text { text: String },
-    Regex { pattern: String },
-    Field { field: String, value: T },
-    And { terms: Vec<Self> },
-    Or { terms: Vec<Self> },
-    Not { term: Box<Self> },
+    Text {
+        text: String,
+    },
+    Regex {
+        pattern: String,
+    },
+    Field {
+        field: String,
+        #[serde(
+            default,
+            deserialize_with = "present_operand",
+            skip_serializing_if = "Option::is_none"
+        )]
+        value: Option<T>,
+        #[serde(
+            default,
+            deserialize_with = "present_operand",
+            skip_serializing_if = "Option::is_none"
+        )]
+        value_json: Option<String>,
+    },
+    And {
+        terms: Vec<Self>,
+    },
+    Or {
+        terms: Vec<Self>,
+    },
+    Not {
+        term: Box<Self>,
+    },
+}
+
+fn present_operand<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    // A present JSON null is an ordinary typed value, so deserialize T before wrapping it.
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -133,31 +225,70 @@ impl FieldOperand {
     }
 }
 
+fn canonical_json_operand(input: &str) -> Result<String> {
+    ensure!(input.len() <= 4096, "Field value_json exceeds 4096 bytes");
+    let value: Value =
+        serde_json::from_str(input).context("Field value_json must contain valid JSON")?;
+    Ok(serde_json::to_string(&value)?)
+}
+
+pub(crate) fn has_unsafe_json_integer(value: &Value) -> bool {
+    const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+    match value {
+        Value::Number(number) => {
+            number
+                .as_i64()
+                .is_some_and(|value| value.unsigned_abs() > MAX_SAFE_INTEGER)
+                || number
+                    .as_u64()
+                    .is_some_and(|value| value > MAX_SAFE_INTEGER)
+        }
+        Value::Array(items) => items.iter().any(has_unsafe_json_integer),
+        Value::Object(fields) => fields.values().any(has_unsafe_json_integer),
+        _ => false,
+    }
+}
+
 impl<T> Predicate<T> {
-    fn map_fields<U>(&self, convert: impl Fn(&T) -> Result<U> + Copy) -> Result<Predicate<U>> {
+    fn map_fields<U>(
+        &self,
+        convert: impl Fn(&T) -> Result<U> + Copy,
+        parse: impl Fn(&str) -> Result<U> + Copy,
+    ) -> Result<Predicate<U>> {
         Ok(match self {
             Self::Text { text } => Predicate::Text { text: text.clone() },
             Self::Regex { pattern } => Predicate::Regex {
                 pattern: pattern.clone(),
             },
-            Self::Field { field, value } => Predicate::Field {
+            Self::Field {
+                field,
+                value,
+                value_json,
+            } => Predicate::Field {
                 field: field.clone(),
-                value: convert(value)?,
+                value: Some(match (value, value_json) {
+                    (Some(value), None) => convert(value)?,
+                    (None, Some(input)) => parse(input)?,
+                    _ => {
+                        anyhow::bail!("Field predicate requires exactly one of value or value_json")
+                    }
+                }),
+                value_json: None,
             },
             Self::And { terms } => Predicate::And {
                 terms: terms
                     .iter()
-                    .map(|term| term.map_fields(convert))
+                    .map(|term| term.map_fields(convert, parse))
                     .collect::<Result<_>>()?,
             },
             Self::Or { terms } => Predicate::Or {
                 terms: terms
                     .iter()
-                    .map(|term| term.map_fields(convert))
+                    .map(|term| term.map_fields(convert, parse))
                     .collect::<Result<_>>()?,
             },
             Self::Not { term } => Predicate::Not {
-                term: Box::new(term.map_fields(convert)?),
+                term: Box::new(term.map_fields(convert, parse)?),
             },
         })
     }
@@ -184,7 +315,7 @@ impl<T> Predicate<T> {
 
 impl Predicate {
     fn sql(&self, params: &mut Vec<Param>, require_original: bool) -> Result<String> {
-        let canonical = self.map_fields(FieldOperand::canonical)?;
+        let canonical = self.map_fields(FieldOperand::canonical, canonical_json_operand)?;
         let spec = serde_json::to_string(&canonical)?;
         ensure!(
             spec.len() <= MAX_PREDICATE_SPEC_BYTES,
@@ -501,6 +632,26 @@ impl GroupMode {
 }
 
 impl Search {
+    pub(crate) fn restrict_classification(
+        &mut self,
+        extra: Option<Vec<RecordStatus>>,
+    ) -> Result<()> {
+        if let Some(extra) = extra {
+            ensure!(
+                extra.len() <= RecordStatus::ALL.len(),
+                "Choose up to four classification statuses"
+            );
+            let intact = self.classification.as_deref().unwrap_or(&RecordStatus::ALL);
+            self.classification = Some(
+                RecordStatus::ALL
+                    .into_iter()
+                    .filter(|status| intact.contains(status) && extra.contains(status))
+                    .collect(),
+            );
+        }
+        Ok(())
+    }
+
     /// Record the exact selector used to make a decision or export a result.
     pub(crate) fn audit_scope(&self) -> Result<Value> {
         let mut scope = serde_json::to_value(self)?;
@@ -508,14 +659,24 @@ impl Search {
             return Ok(scope);
         };
         let needs_exact = Cell::new(false);
-        let canonical = predicate.map_fields(|field| {
-            let exact = field.canonical()?;
-            if !needs_exact.get() {
-                let decoded: Value = serde_json::from_str(&exact)?;
-                needs_exact.set(field.exact.is_some() || serde_json::to_string(&decoded)? != exact);
-            }
-            Ok(exact)
-        })?;
+        let canonical = predicate.map_fields(
+            |field| {
+                let exact = field.canonical()?;
+                if !needs_exact.get() {
+                    let decoded: Value = serde_json::from_str(&exact)?;
+                    needs_exact.set(
+                        field.exact.is_some()
+                            || has_unsafe_json_integer(&field.decoded)
+                            || serde_json::to_string(&decoded)? != exact,
+                    );
+                }
+                Ok(exact)
+            },
+            |input| {
+                needs_exact.set(true);
+                canonical_json_operand(input)
+            },
+        )?;
         if needs_exact.get() {
             let fields = scope
                 .as_object_mut()
@@ -548,8 +709,10 @@ impl Search {
                 serde_json::to_vec(&canonical)?.len() <= MAX_PREDICATE_SPEC_BYTES,
                 "Compound selector exceeds {MAX_PREDICATE_SPEC_BYTES} bytes"
             );
-            self.predicate =
-                Some(canonical.map_fields(|value| FieldOperand::from_canonical(value))?);
+            self.predicate = Some(canonical.map_fields(
+                |value| FieldOperand::from_canonical(value),
+                |_| anyhow::bail!("Copy canonical_where with its existing value operands"),
+            )?);
         }
         Ok(())
     }
@@ -598,6 +761,11 @@ impl Search {
             && self.to.is_none()
             && self.group_scope_count() == 0
             && self.predicate.is_none()
+            && self.classification.as_ref().is_none_or(|statuses| {
+                RecordStatus::ALL
+                    .iter()
+                    .all(|status| statuses.contains(status))
+            })
     }
 
     fn uses_content(&self) -> bool {
@@ -659,6 +827,16 @@ impl Search {
                 parts.push(format!("{column} = ?"));
                 params.push(Param::BigInt(value));
             }
+        }
+        if self.classification.is_some() {
+            parts.push(
+                self.classified_ids
+                    .as_ref()
+                    .context(
+                        "Classification selector has not been resolved against saved decisions",
+                    )?
+                    .predicate(params),
+            );
         }
         Ok(parts.join(" AND "))
     }
@@ -1964,6 +2142,89 @@ mod tests {
             duckdb::params![message, serde_json::to_string(&parsed)?],
         )?;
         assert_eq!(count_records(&conn, &search)?["records"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn json_field_operand_keeps_64_bit_types_across_replay_and_cache() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("identifiers.jsonl");
+        let matching =
+            r#"{"token":{"ids":[18446744073709551615,-9223372036854775808]},"result":"first"}"#;
+        fs::write(
+            &source,
+            format!(
+                "{matching}\n{}",
+                concat!(
+                    "{\"token\":{\"ids\":[18446744073709551614,-9223372036854775808]},\"result\":\"second\"}\n",
+                    "{\"token\":{\"ids\":[\"18446744073709551615\",-9223372036854775808]},\"result\":\"third\"}\n",
+                    "{\"token\":null,\"result\":\"fourth\"}\n",
+                )
+            ),
+        )?;
+        let conn = import(&source, Default::default())?;
+        let operand = r#" { "ids": [18446744073709551615,-9223372036854775808] } "#;
+        let search: Search = serde_json::from_value(json!({"where":{
+            "op":"field","field":"token","value_json":operand
+        }}))?;
+        assert_eq!(records(&conn, &search, 10, 0, false)?["items"][0]["id"], 1);
+        assert_eq!(count_records(&conn, &search)?["records"], 1);
+        let grouped = groups(
+            &conn,
+            &search,
+            &GroupMode::Field {
+                field: "result".into(),
+            },
+            10,
+            0,
+        )?;
+        let mut bucket = grouped["bucket_scope"].clone();
+        assert_eq!(
+            bucket["canonical_where"]["value"],
+            operand.trim().replace(' ', "")
+        );
+        bucket["key_sha256"] = grouped["items"][0]["key_sha256"].clone();
+        let replay = serde_json::from_value::<BucketSelection>(bucket)?.selector(None)?;
+        assert_eq!(
+            classification_scope(&conn, &replay, false)?.members,
+            vec![(1, 1)]
+        );
+
+        let typed: Search = serde_json::from_value(json!({"where":{
+            "op":"field","field":"token","value":serde_json::from_str::<Value>(operand)?
+        }}))?;
+        assert!(typed.audit_scope()?.get("canonical_where").is_some());
+        conn.execute(
+            "UPDATE records SET raw_message=?, parsed_fields=? WHERE id=1",
+            duckdb::params![matching, matching],
+        )?;
+        assert_eq!(count_records(&conn, &replay)?["records"], 1);
+
+        let null: Search = serde_json::from_value(json!({"where":{
+            "op":"field","field":"token","value":null
+        }}))?;
+        assert_eq!(records(&conn, &null, 10, 0, false)?["items"][0]["id"], 4);
+        for where_clause in [
+            json!({"op":"field","field":"token"}),
+            json!({"op":"field","field":"token","value":null,"value_json":"null"}),
+        ] {
+            let invalid: Search = serde_json::from_value(json!({"where":where_clause}))?;
+            let error = count_records(&conn, &invalid).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("exactly one of value or value_json")
+            );
+        }
+        let invalid: Search = serde_json::from_value(json!({"where":{
+            "op":"field","field":"token","value_json":"null null"
+        }}))?;
+        assert!(
+            count_records(&conn, &invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("must contain valid JSON")
+        );
         Ok(())
     }
 

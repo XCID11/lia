@@ -481,6 +481,16 @@ impl State {
         Ok(result)
     }
 
+    fn with_read_transaction<T>(&self, run: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        if !self.db.is_autocommit() {
+            return run(&self.db);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let result = run(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
     pub fn open_read_only(path: &Path) -> Result<Self> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("Open investigation database {}", path.display()))?;
@@ -556,19 +566,18 @@ impl State {
     }
 
     pub fn classifications(&self) -> Result<Vec<Classification>> {
-        let db = self.db.unchecked_transaction()?;
-        let membership = membership_flag(&db)?;
-        let active = collect(
-            &db,
-            &format!(
-                "SELECT {CLASSIFICATION_COLUMNS}, {membership} FROM classifications
-                 WHERE revoked_at IS NULL ORDER BY id"
-            ),
-            [],
-            classification_row,
-        )?;
-        db.commit()?;
-        Ok(active)
+        self.with_read_transaction(|db| {
+            let membership = membership_flag(db)?;
+            collect(
+                db,
+                &format!(
+                    "SELECT {CLASSIFICATION_COLUMNS}, {membership} FROM classifications
+                     WHERE revoked_at IS NULL ORDER BY id"
+                ),
+                [],
+                classification_row,
+            )
+        })
     }
 
     pub fn classification_page(&self, limit: usize, before: Option<i64>) -> Result<Value> {
@@ -582,23 +591,22 @@ impl State {
     }
 
     pub fn classification_members(&self, id: i64) -> Result<Option<Vec<(i64, i64)>>> {
-        let db = self.db.unchecked_transaction()?;
-        let select = if schema_version(&db)? == 1 {
-            "SELECT record_count,NULL,NULL FROM classifications WHERE id=?1"
-        } else {
-            "SELECT c.record_count,c.membership_id,m.ranges FROM classifications c
-             LEFT JOIN classification_memberships m ON m.id=c.membership_id WHERE c.id=?1"
-        };
-        let (count, membership_id, ranges) = db
-            .query_row(select, [id], |row| {
+        let (count, membership_id, ranges) = self.with_read_transaction(|db| {
+            let select = if schema_version(db)? == 1 {
+                "SELECT record_count,NULL,NULL FROM classifications WHERE id=?1"
+            } else {
+                "SELECT c.record_count,c.membership_id,m.ranges FROM classifications c
+                 LEFT JOIN classification_memberships m ON m.id=c.membership_id WHERE c.id=?1"
+            };
+            db.query_row(select, [id], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, Option<i64>>(1)?,
                     row.get::<_, Option<Vec<u8>>>(2)?,
                 ))
             })
-            .with_context(|| format!("Read members of classification {id}"))?;
-        db.commit()?;
+            .with_context(|| format!("Read members of classification {id}"))
+        })?;
         if membership_id.is_none() {
             return Ok(None);
         }
@@ -2974,6 +2982,54 @@ mod tests {
         assert_eq!(saved["counts"]["active_classifications"], 0);
         assert_eq!(saved["counts"]["classifications"], 2);
         assert_eq!(saved["classifications"][1]["revoked_by"], "reviewer");
+        Ok(())
+    }
+
+    #[test]
+    fn classification_status_reads_compose_with_atomic_receipts() -> Result<()> {
+        let state = in_memory()?;
+        let original = state.record_classification(
+            &json!({"source":1}),
+            1,
+            2,
+            "undetermined",
+            "Initial decision",
+            &[1],
+            "analyst",
+            &[(1, 2)],
+        )?;
+        let request = json!({"classification":["undetermined"]});
+        let saved = state.run_operation(
+            "classify.followup",
+            "classify",
+            &request,
+            OperationKind::Sqlite,
+            || {
+                let active = state.classifications()?;
+                assert_eq!(active.len(), 1);
+                assert_eq!(active[0].id, original);
+                let members = state
+                    .classification_members(original)?
+                    .context("Frozen members")?;
+                let id = state.record_classification(
+                    &request,
+                    1,
+                    2,
+                    "benign",
+                    "Verified prior uncertainty",
+                    &[1],
+                    "fixture",
+                    &members,
+                )?;
+                Ok(json!({"id":id}))
+            },
+        )?;
+        assert_eq!(saved.status, OperationStatus::Completed);
+        assert_eq!(state.classifications()?.len(), 2);
+        assert_eq!(
+            state.classification_members(saved.result.unwrap()["id"].as_i64().unwrap())?,
+            Some(vec![(1, 2)])
+        );
         Ok(())
     }
 

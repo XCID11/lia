@@ -12,7 +12,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use duckdb::{
     Config, Connection,
     arrow::{
@@ -989,7 +989,15 @@ impl CompiledExpr {
                     .build()?;
                 Self::Regex(regex)
             }
-            Predicate::Field { field, value } => {
+            Predicate::Field {
+                field,
+                value,
+                value_json,
+            } => {
+                let value = value
+                    .as_ref()
+                    .filter(|_| value_json.is_none())
+                    .context("Compiled field predicate requires a canonical value")?;
                 ensure!(
                     (1..=256).contains(&field.len()),
                     "Field name must be 1–256 bytes"

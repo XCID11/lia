@@ -19,7 +19,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ingest::{ImportOptions, LogFormat};
-use query::{BucketSelection, GroupMode, GroupScope, Search, TimeInterval};
+use query::{BucketSelection, GroupMode, GroupScope, RecordStatus, Search, TimeInterval};
 use runtime::{Workspace, audited};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -30,6 +30,7 @@ use std::{
     io::{self, Write},
     net::Ipv4Addr,
     path::{Path, PathBuf},
+    process::{ExitCode, ExitStatus},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -121,7 +122,13 @@ enum Command {
         page: Page,
     },
     /// List imported sources and parsing counters.
-    Sources(Page),
+    Sources {
+        /// Show the saved import scopes for this indexed source ID.
+        #[arg(long)]
+        source: Option<i64>,
+        #[command(flatten)]
+        page: Page,
+    },
     /// Resolve evidence records and verify each original source once.
     Read {
         #[arg(required = true, num_args = 1..=16)]
@@ -365,6 +372,9 @@ struct SearchArgs {
     /// Structured Boolean predicate as JSON.
     #[arg(long = "where", value_name = "JSON", value_parser = parse_search_predicate)]
     predicate: Option<Box<query::Predicate>>,
+    /// Include records with any of these effective classification states.
+    #[arg(long, value_delimiter = ',')]
+    classification: Vec<RecordStatus>,
     /// SHA-256 group key from the group command.
     #[arg(long)]
     group: Option<String>,
@@ -423,22 +433,27 @@ impl SearchArgs {
 
     fn filter(self, legacy_mode: GroupMode) -> Result<Search> {
         let predicate = self.predicate.map(|value| *value);
-        if let Some(within) = self.within {
-            return within.selector(predicate);
+        let mut search = if let Some(within) = self.within {
+            within.selector(predicate)?
+        } else {
+            Search {
+                text: self.text,
+                source: self.source,
+                id: self.id,
+                from: self.from,
+                to: self.to,
+                group: self.group.map(|digest| GroupScope {
+                    mode: legacy_mode,
+                    key_sha256: digest,
+                }),
+                predicate,
+                ..Search::default()
+            }
+        };
+        if !self.classification.is_empty() {
+            search.restrict_classification(Some(self.classification))?;
         }
-        Ok(Search {
-            text: self.text,
-            source: self.source,
-            id: self.id,
-            from: self.from,
-            to: self.to,
-            group: self.group.map(|digest| GroupScope {
-                mode: legacy_mode,
-                key_sha256: digest,
-            }),
-            predicate,
-            ..Search::default()
-        })
+        Ok(search)
     }
 
     fn selector(self) -> Result<Search> {
@@ -582,7 +597,42 @@ enum Todo {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            match error.downcast_ref::<InvestigationExit>() {
+                Some(InvestigationExit::Incomplete) => ExitCode::from(2),
+                Some(InvestigationExit::Cancelled) => ExitCode::from(130),
+                None => ExitCode::FAILURE,
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum InvestigationExit {
+    Incomplete,
+    Cancelled,
+}
+
+impl std::fmt::Display for InvestigationExit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Incomplete => {
+                "Pi finished without saving a new report. Committed investigation state is available in the case."
+            }
+            Self::Cancelled => {
+                "Investigation cancelled. Committed investigation state is available in the case."
+            }
+        })
+    }
+}
+
+impl std::error::Error for InvestigationExit {}
+
+async fn run() -> Result<()> {
     let Cli {
         workspace,
         skill_dir,
@@ -769,7 +819,11 @@ async fn main() -> Result<()> {
             };
             let discovered = audited(&state, "inventory", &json!({"paths": input.paths}), || {
                 inventory::refresh(&conn, &input.paths, &options, &cancelled)
-            })?;
+            });
+            if prompt.is_some() && shutdown.load(Ordering::Relaxed) {
+                return Err(InvestigationExit::Cancelled.into());
+            }
+            let discovered = discovered?;
             eprintln!("{}", terminal_text(&discovered.to_string()));
         }
         let previous_report = if prompt.is_some() {
@@ -807,11 +861,17 @@ async fn main() -> Result<()> {
         )
         .await;
         api.close().await;
-        let result = result.and_then(|()| {
-            if prompt.is_some() && !shutdown.load(Ordering::Relaxed) {
-                let saved = state.report_page(1, None)?["items"][0]["id"].as_i64()
+        // Capture the investigation outcome before waiting for the dashboard
+        // to close. A later terminal interrupt only stops viewing.
+        let result = result.and_then(|exit| {
+            if prompt.is_some() {
+                if exit == PiExit::Cancelled {
+                    return Err(InvestigationExit::Cancelled.into());
+                }
+                let saved = state.report_page(1, None)?["items"][0]["id"]
+                    .as_i64()
                     .filter(|id| Some(*id) != previous_report)
-                    .context("Pi finished without saving a new report. Committed investigation state is available in the case.")?;
+                    .ok_or(InvestigationExit::Incomplete)?;
                 eprintln!("Saved report #{saved}");
             }
             Ok(())
@@ -926,12 +986,13 @@ async fn main() -> Result<()> {
             timeline,
             after_id,
         } => {
-            let search = search.selector()?;
+            let mut search = search.selector()?;
             audited(
                 &state,
                 "query",
                 &json!({"scope": search.audit_scope()?, "limit": page.limit, "offset": page.offset, "timeline": timeline, "after_id": after_id}),
                 || {
+                    let _filter = coverage::prepare_filter(&conn, &state, &mut search)?;
                     runtime::with_inventory_coverage(
                         &conn,
                         &search,
@@ -949,12 +1010,13 @@ async fn main() -> Result<()> {
         }
         Command::Group { search, page } => {
             let mode = search.mode();
-            let search = search.filter(GroupMode::Normalized)?;
+            let mut search = search.filter(GroupMode::Normalized)?;
             audited(
                 &state,
                 "group",
                 &json!({"scope": search.audit_scope()?, "grouping": mode, "limit": page.limit, "offset": page.offset}),
                 || {
+                    let _filter = coverage::prepare_filter(&conn, &state, &mut search)?;
                     runtime::with_inventory_coverage(
                         &conn,
                         &search,
@@ -963,7 +1025,12 @@ async fn main() -> Result<()> {
                 },
             )?
         }
-        Command::Sources(page) => query::sources(&conn, page.limit, page.offset)?,
+        Command::Sources { source, page } => match source {
+            Some(source) => {
+                ingest::source_import_scope_details(&conn, source, page.limit.min(20), page.offset)?
+            }
+            None => query::sources(&conn, page.limit, page.offset)?,
+        },
         Command::Read { ids, context } => audited(
             &state,
             "read",
@@ -1366,13 +1433,14 @@ fn classify(conn: &duckdb::Connection, state: &State, command: Classify) -> Resu
             all,
         } => {
             query::validate_evidence(conn, &decision.evidence)?;
-            let search = search.selector()?;
+            let mut search = search.selector()?;
             let mut scope = search.audit_scope()?;
             audited(
                 state,
                 "classify",
                 &json!({"scope": scope, "status": decision.status.as_str(), "allow_all": all}),
                 || {
+                    let _filter = coverage::prepare_filter(conn, state, &mut search)?;
                     let selection = query::classification_scope(conn, &search, all)?;
                     scope["selection_coverage"] = selection.coverage.clone();
                     let id = state.record_classification(
@@ -1535,18 +1603,21 @@ async fn launch_pi(
     stopping: &tokio::sync::Notify,
     shutdown: &AtomicBool,
     prompt: Option<&str>,
-) -> Result<()> {
+) -> Result<PiExit> {
+    let signaled = stopping.notified();
+    tokio::pin!(signaled);
+    signaled.as_mut().enable();
+    if shutdown.load(Ordering::Relaxed) {
+        return Ok(PiExit::Cancelled);
+    }
     let launch = pi_runtime::Launch::new(
         &workspace.root,
         &dashboard.address.base(),
         api.token(),
         skill_dir,
     )?;
-    let signaled = stopping.notified();
-    tokio::pin!(signaled);
-    signaled.as_mut().enable();
     if shutdown.load(Ordering::Relaxed) {
-        return Ok(());
+        return Ok(PiExit::Cancelled);
     }
     eprintln!("Pi profile {}", launch.profile_dir().display());
     let mut command = launch.command();
@@ -1562,19 +1633,45 @@ async fn launch_pi(
         .kill_on_drop(true)
         .spawn()
         .context("Start bundled Pi")?;
-    tokio::select! {
-        status = child.wait() => {
-            let status = status.context("Wait for bundled Pi")?;
-            ensure!(status.success() || shutdown.load(Ordering::Relaxed), "Bundled Pi exited with {status}");
-        }
+    let status = tokio::select! {
+        biased;
         _ = &mut signaled => {
             dashboard.interrupt.interrupt();
-            if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
-                child.kill().await.context("Stop bundled Pi")?;
+            match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                Ok(waited) => { waited.context("Wait for bundled Pi after interruption")?; }
+                Err(_) => child.kill().await.context("Stop bundled Pi")?,
             }
+            return Ok(PiExit::Cancelled);
         }
+        status = child.wait() => status.context("Wait for bundled Pi")?,
+    };
+    if shutdown.load(Ordering::Relaxed) || interrupted_pi(status) {
+        return Ok(PiExit::Cancelled);
     }
-    Ok(())
+    ensure!(status.success(), "Bundled Pi exited with {status}");
+    Ok(PiExit::Completed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PiExit {
+    Completed,
+    Cancelled,
+}
+
+fn interrupted_pi(status: ExitStatus) -> bool {
+    if status.code() == Some(130) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // SIGINT can reach the Pi child before the parent's signal handler runs.
+        std::os::unix::process::ExitStatusExt::signal(&status) == Some(2)
+    }
+    #[cfg(windows)]
+    {
+        // STATUS_CONTROL_C_EXIT if Windows interrupts the child directly.
+        status.code() == Some(-1_073_741_510)
+    }
 }
 
 struct Dashboard {

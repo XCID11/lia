@@ -1,8 +1,11 @@
 use crate::{
     case_files::CaseFiles,
+    coverage,
     ingest::{self, ImportOptions, LogFormat, ParserDefinition, ParserRule},
     inventory, materialize,
-    query::{self, BucketSelection, GroupMode, GroupScope, Predicate, Search, TimeInterval},
+    query::{
+        self, BucketSelection, GroupMode, GroupScope, Predicate, RecordStatus, Search, TimeInterval,
+    },
     report::{Citations, FOOTER_PREFIX, FOOTER_SUFFIX, FOOTER_VERSION},
     runtime::{
         EvidencePageError, EvidencePager, evidence_page, finding_scope, utc_day_window,
@@ -51,7 +54,7 @@ impl Context<'_> {
     pub(crate) fn execute(&mut self, name: &str, args: &Value) -> Result<Value> {
         if matches!(
             name,
-            "inspect_source" | "index_source" | "materialize" | "unmaterialize"
+            "inspect_source" | "index_source" | "materialize" | "unmaterialize" | "classify"
         ) {
             self.groups.capture = None;
         }
@@ -138,7 +141,8 @@ impl Context<'_> {
                 !matches!(name.as_str(), "offset" | "capture" | "snapshot") && !value.is_null()
             });
         let capture = group.capture.unwrap_or_default();
-        let (search, mode) = group.selector()?;
+        let (mut search, mode) = group.selector()?;
+        let _filter = coverage::prepare_filter(self.conn, self.state, &mut search)?;
         if !capture {
             let result = query::groups(self.conn, &search, &mode, GROUP_PAGE_SIZE, offset)?;
             return Ok(model_group_page(
@@ -185,11 +189,12 @@ impl Context<'_> {
             (1..=EXPORT_MAX_RECORDS).contains(&limit),
             "Export limit must be 1–100 records"
         );
-        let search = args
+        let mut search = args
             .selector
             .map(QueryArgs::unpaged_selector)
             .transpose()?
             .unwrap_or_default();
+        let _filter = coverage::prepare_filter(self.conn, self.state, &mut search)?;
         let timeline = args.timeline.unwrap_or_default();
         let mut page = with_inventory_coverage(
             self.conn,
@@ -449,20 +454,21 @@ pub(crate) fn tools() -> Vec<Tool> {
     let evidence_ids = json!({"type":"array","maxItems":20,"items":{"type":"integer","minimum":1}});
     let compound = json!({
         "type":"object","additionalProperties":false,"required":["op"],
-        "description":"Compose content and typed field filters. Each node uses its op's operand: text, pattern, field and value, terms, or term.",
+        "description":"Compose content and typed field filters. For op field give a field and exactly one of value or value_json.",
         "properties":{
             "op":{"type":"string","enum":["text","regex","field","and","or","not"]},
             "text":{"type":"string","description":"Case-insensitive literal for op text."},
             "pattern":{"type":"string","description":"Rust regular expression for op regex."},
             "field":{"type":"string","description":"Literal top-level field name for op field."},
             "value":{"description":"Exact typed JSON value for op field, including null."},
+            "value_json":{"type":"string","maxLength":4096,"description":"JSON text for op field. Use it for signed or unsigned 64-bit integers, also inside arrays and objects, to keep their precision through Pi. Example: \"9007199254740993\" compares an integer."},
             "terms":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","description":"Child predicate node."}},
             "term":{"type":"object","description":"Child predicate for op not."}
         }
     });
     let within = json!({
         "type":"object","additionalProperties":false,"required":["key_sha256","scope","grouping"],
-        "description":"Select a previous bucket. Copy the response's bucket_scope and add the bucket's key_sha256. Add a where filter to narrow the parent scope.",
+        "description":"Select a previous bucket. Copy the response's bucket_scope and add the bucket's key_sha256. Add where or classification to narrow the parent scope.",
         "properties":{
             "key_sha256":{"type":"string"},
             "scope":{"type":"object","description":"Copy scope from bucket_scope."},
@@ -470,10 +476,14 @@ pub(crate) fn tools() -> Vec<Tool> {
             "canonical_where":{"type":"object","description":"Copy canonical_where from bucket_scope when present to retain exact field values."},
         }
     });
+    let classification = json!({"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,
+        "items":{"type":"string","enum":["benign","suspicious","undetermined","unreviewed"]},
+        "description":"Include indexed records with any of these effective states. The latest active decision wins. Unreviewed means no active decision applies."});
     let group_filters = json!({
         "text":{"type":"string","description":"Case-insensitive literal text filter."},
         "where":compound,
         "within":within,
+        "classification":classification,
         "source":{"type":"integer","minimum":1,"description":"Indexed source ID."},
         "from":{"type":"string","description":"Inclusive RFC3339 lower bound."},
         "to":{"type":"string","description":"Exclusive RFC3339 upper bound."},
@@ -510,7 +520,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         }
     });
     let mut query_properties = json!({
-        "text":{"type":"string"}, "where":compound, "within":within, "source":{"type":"integer","minimum":1}, "id":{"type":"integer","minimum":1},
+        "text":{"type":"string"}, "where":compound, "within":within, "classification":classification, "source":{"type":"integer","minimum":1}, "id":{"type":"integer","minimum":1},
         "from":{"type":"string"}, "to":{"type":"string"},
         "group":{"type":"string","description":"Bucket key_sha256. A digest without group_scope uses normalized grouping."},
         "group_scope":{"type":"object","additionalProperties":false,"properties":group_filters,
@@ -563,8 +573,9 @@ pub(crate) fn tools() -> Vec<Tool> {
         ("source_no_finding", "Record no relevant finding for one objective. Use the exact objective and SHA-256 from a complete inspect_source result in this session, and provide a reason.", json!({
             "id":{"type":"integer","minimum":1},"objective":{"type":"string"},"sha256":{"type":"string"},"note":{"type":"string"}
         }), json!(["id","objective","sha256","note"])),
-        ("sources", "List indexed source revisions and parser counters, paginated.", json!({
-            "offset":{"type":"integer","minimum":0}
+        ("sources", "List indexed source revisions. Set source to show its saved import conditions and indexed revisions.", json!({
+            "source":{"type":"integer","minimum":1,"description":"Select one indexed source ID to page its import scopes."},
+            "offset":{"type":"integer","minimum":0,"description":"Offset into sources or the selected source's import scopes."}
         }), json!([])),
         ("case_state", "Read saved findings and open tasks. Use text to find earlier findings, finding_id for a finding's body and citations, or todo_id alone for a task's details.", json!({
             "source":{"type":"integer","description":"Optional indexed source ID filtering findings."},
@@ -1048,6 +1059,7 @@ struct QueryArgs {
     #[serde(rename = "where")]
     predicate: Option<Predicate>,
     within: Option<BucketSelection>,
+    classification: Option<Vec<RecordStatus>>,
     source: Option<i64>,
     id: Option<i64>,
     from: Option<String>,
@@ -1080,9 +1092,11 @@ impl QueryArgs {
                     && self.group.is_none()
                     && self.group_scope.is_none()
                     && self.field_match.is_none(),
-                "Use within to inherit source, time and group conditions, then add a where filter if needed"
+                "Use within to inherit source, time and group conditions, then add where or classification filters if needed"
             );
-            return within.selector(self.predicate);
+            let mut search = within.selector(self.predicate)?;
+            search.restrict_classification(self.classification)?;
+            return Ok(search);
         }
         ensure!(
             self.group.is_none() || self.field_match.is_none(),
@@ -1132,6 +1146,7 @@ impl QueryArgs {
             });
         }
         search.add_predicate(self.predicate);
+        search.restrict_classification(self.classification)?;
         Ok(search)
     }
 }
@@ -1143,6 +1158,7 @@ struct GroupArgs {
     #[serde(rename = "where")]
     predicate: Option<Predicate>,
     within: Option<BucketSelection>,
+    classification: Option<Vec<RecordStatus>>,
     source: Option<i64>,
     from: Option<String>,
     to: Option<String>,
@@ -1182,28 +1198,30 @@ impl GroupArgs {
                     && self.source.is_none()
                     && self.from.is_none()
                     && self.to.is_none(),
-                "Use within to inherit source, time and group conditions, then add a where filter if needed"
+                "Use within to inherit source, time and group conditions, then add where or classification filters if needed"
             );
-            return Ok((within.selector(self.predicate)?, mode));
+            let mut search = within.selector(self.predicate)?;
+            search.restrict_classification(self.classification)?;
+            return Ok((search, mode));
         }
-        Ok((
-            Search {
-                text: self.text,
-                predicate: self.predicate,
-                source: self.source,
-                from: self.from,
-                to: self.to,
-                ..Default::default()
-            },
-            mode,
-        ))
+        let mut search = Search {
+            text: self.text,
+            predicate: self.predicate,
+            source: self.source,
+            from: self.from,
+            to: self.to,
+            ..Default::default()
+        };
+        search.restrict_classification(self.classification)?;
+        Ok((search, mode))
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OffsetArgs {
+struct SourcesArgs {
     offset: Option<usize>,
+    source: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -1281,8 +1299,12 @@ fn execute(
             })
         }
         "sources" => {
-            let input: OffsetArgs = serde_json::from_value(args.clone())?;
-            query::sources(conn, 20, input.offset.unwrap_or_default())
+            let input: SourcesArgs = serde_json::from_value(args.clone())?;
+            let offset = input.offset.unwrap_or_default();
+            match input.source {
+                Some(source) => ingest::source_import_scope_details(conn, source, 20, offset),
+                None => query::sources(conn, 20, offset),
+            }
         }
         "inspect_source" => {
             let input: InspectArgs = serde_json::from_value(args.clone())?;
@@ -1321,6 +1343,11 @@ fn execute(
                 serde_json::from_str(&stored)?
             };
             let mut preview = ingest::preview_import(&path, &options, cancelled)?;
+            if let Some(samples) = preview["samples"].as_array_mut() {
+                for sample in samples {
+                    preserve_model_integers(sample, "fields", "fields_json");
+                }
+            }
             preview["inventory_id"] = json!(input.id);
             Ok(preview)
         }
@@ -1365,7 +1392,8 @@ fn execute(
             let offset = query.offset.unwrap_or_default();
             let after_id = query.after_id;
             let timeline = query.timeline.unwrap_or_default();
-            let search = query.selector()?;
+            let mut search = query.selector()?;
+            let _filter = coverage::prepare_filter(conn, state, &mut search)?;
             let mut result = query::records_page(conn, &search, 10, offset, timeline, after_id)?;
             if let Some(items) = result["items"].as_array_mut() {
                 for item in items {
@@ -1376,6 +1404,8 @@ fn execute(
                     {
                         item["parsed_fields"] = Value::Null;
                         item["parsed_fields_truncated"] = json!(true);
+                    } else {
+                        preserve_model_integers(item, "parsed_fields", "parsed_fields_json");
                     }
                 }
             }
@@ -1383,11 +1413,12 @@ fn execute(
         }
         "count" => {
             let input: CountArgs = serde_json::from_value(args.clone())?;
-            let search = input
+            let mut search = input
                 .selector
                 .map(QueryArgs::unpaged_selector)
                 .transpose()?
                 .unwrap_or_default();
+            let _filter = coverage::prepare_filter(conn, state, &mut search)?;
             with_inventory_coverage(conn, &search, query::count_records(conn, &search)?)
         }
         "read" => {
@@ -1596,7 +1627,8 @@ fn classify(
             all,
         } => {
             validate_evidence(conn, &evidence)?;
-            let search = selector.unpaged_selector()?;
+            let mut search = selector.unpaged_selector()?;
+            let _filter = coverage::prepare_filter(conn, state, &mut search)?;
             let selection = query::classification_scope(conn, &search, all)?;
             let mut scope = search.audit_scope()?;
             scope["selection_coverage"] = selection.coverage.clone();
@@ -1738,6 +1770,16 @@ fn shorten(value: &mut Value, field: &str, flag: &str, max_chars: usize) {
     {
         value[field] = json!(&text[..end]);
         value[flag] = json!(true);
+    }
+}
+
+// Call after the response field's existing size check. Pi reads JSON numbers as JavaScript Numbers.
+fn preserve_model_integers(item: &mut Value, field: &str, exact_field: &str) {
+    if let Some(fields) = item.get(field)
+        && query::has_unsafe_json_integer(fields)
+    {
+        item[exact_field] = Value::String(fields.to_string());
+        item[field] = Value::Null;
     }
 }
 

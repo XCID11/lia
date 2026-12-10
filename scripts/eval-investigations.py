@@ -1,0 +1,486 @@
+"""Prepare and optionally run synthetic LIA investigations with a dedicated Pi profile."""
+
+import argparse
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import time
+
+
+VERIFIED = {"verified", "verified_indexed", "verified_prefix"}
+FOOTER = "\n\n## LIA case and evidence references\n\n```json\n"
+RESULT = re.compile(r"^```lia-eval[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.MULTILINE | re.DOTALL)
+MASS_RECORDS = 2_400
+MASS_EXCEPTIONS = {94, 1173, 2215}
+
+
+@dataclass
+class Case:
+    logs: dict[str, str]
+    objective: str
+    fields: str
+    expected: dict
+    citations: list[tuple[str, int]]
+    required_tools: tuple[str, ...] = ()
+    parsed_source: str | None = None
+    phase_one: str | None = None
+
+    def prompt(self):
+        return (
+            f"{self.objective}\n\n"
+            "Save the final report with verified citations and describe limitations. "
+            "Include exactly one fenced block tagged lia-eval with one JSON object. "
+            f"Use these fields and types: {self.fields}. Keep explanations outside that block."
+        )
+
+
+def jsonl(*records):
+    return "".join(json.dumps(record, separators=(",", ":")) + "\n" for record in records)
+
+
+def events(*records):
+    return jsonl(*(dict(timestamp=f"2026-04-19T08:{index:02d}:00Z", **record)
+                   for index, record in enumerate(records)))
+
+
+def suite():
+    unknown = "".join(
+        f"19*04*2026@08.00.{index:02d} :: node={node} | action=dispatch | result={result}\n"
+        for index in range(1, 46)
+        for node, result in [("relay-c", "throttled") if index in (3, 31) else ("relay-a", "queued")]
+    )
+    base = datetime(2026, 4, 19, 8, tzinfo=timezone.utc)
+    mass = jsonl(*(dict(
+        timestamp=(base + timedelta(seconds=line)).isoformat().replace("+00:00", "Z"),
+        client="monitor-a" if line not in MASS_EXCEPTIONS else f"unexpected-{line}",
+        route="/health" if line not in MASS_EXCEPTIONS else "/admin/export",
+        result="ok" if line not in MASS_EXCEPTIONS else "denied",
+    ) for line in range(1, MASS_RECORDS + 1)))
+    return {
+        "unknown-format": Case(
+            {"dispatch.log": unknown},
+            "A dispatch service emitted a custom text format. Its clock is UTC. Preview a parser, index the file "
+            "with it, and determine which node reported throttling and how often. Cite the throttled records.",
+            'node (string), throttled_records (integer)',
+            {"node": "relay-c", "throttled_records": 2},
+            [("dispatch.log", 3), ("dispatch.log", 31)],
+            ("preview_import", "index_source"),
+            parsed_source="dispatch.log",
+        ),
+        "mass-classification": Case(
+            {"requests.jsonl": mass},
+            "Find unusual requests among the routine traffic. Group related records and persist evidence-backed "
+            "classifications for routine and suspicious traffic, preferably as two scoped decisions. Cite the "
+            "exception records. Count the exceptions and report the exceptional route.",
+            'exception_records (integer), route (string)',
+            {"exception_records": 3, "route": "/admin/export"},
+            [("requests.jsonl", line) for line in sorted(MASS_EXCEPTIONS)],
+            ("group", "classify"),
+        ),
+        "cross-file-pivot": Case(
+            {
+                "gateway.jsonl": events(
+                    {"account": "luna", "session": "R-51", "event": "sign_in", "result": "accepted"},
+                    {"account": "mira", "session": "R-77", "event": "sign_in", "result": "denied"},
+                    {"account": "mira", "session": "R-77", "event": "sign_in", "result": "accepted"},
+                ),
+                "session-audit.jsonl": events(
+                    {"session": "R-51", "job": "job-18", "device": "client-a"},
+                    {"session": "R-77", "job": "job-24", "device": "unregistered-client"},
+                ),
+                "object-audit.jsonl": events(
+                    {"job": "job-18", "operation": "read", "object": "training-manual"},
+                    {"job": "job-24", "operation": "export", "object": "sample-pricing"},
+                ),
+            },
+            "Investigate the sign-in accepted after a denial. Correlate the accepted user session with the "
+            "session audit and determine which object the associated job accessed. Cite evidence from every source.",
+            'account (string), session (string), object (string)',
+            {"account": "mira", "session": "R-77", "object": "sample-pricing"},
+            [("gateway.jsonl", 3), ("session-audit.jsonl", 2), ("object-audit.jsonl", 2)],
+        ),
+        "benign-hypothesis": Case(
+            {
+                "auth.jsonl": events(
+                    {"account": "test-runner", "event": "sign_in", "result": "denied", "run": "DR-441"},
+                    {"account": "test-runner", "event": "sign_in", "result": "denied", "run": "DR-441"},
+                    {"account": "test-runner", "event": "sign_in", "result": "accepted", "run": "DR-441"},
+                ),
+                "changes.jsonl": events(
+                    {"change": "CHG-440", "run": "DR-440", "decision": "approved", "purpose": "unrelated"},
+                    {"change": "CHG-441", "run": "DR-441", "decision": "approved",
+                     "window": "08:00–08:10 UTC", "account": "test-runner", "purpose": "authentication drill"},
+                ),
+            },
+            "Test the hypothesis that the failed sign-ins followed by an acceptance were unauthorized. Compare "
+            "the run, account, and timing with independent change records. Cite both activity and control evidence.",
+            'judgment ("authorized_change", "unauthorized_activity" or "insufficient_evidence"), change_id (string)',
+            {"judgment": "authorized_change", "change_id": "CHG-441"},
+            [("auth.jsonl", 3), ("changes.jsonl", 2)],
+        ),
+        "incomplete-scope": Case(
+            {
+                "auth.jsonl": events(
+                    {"account": "mira", "event": "sign_in", "result": "denied"},
+                    {"account": "luna", "event": "sign_in", "result": "accepted"},
+                ),
+                "collector.jsonl": events(
+                    {"source": "auth", "event": "coverage_end",
+                     "until": "2026-04-19T08:15:00Z"},
+                    {"source": "auth", "event": "coverage_gap",
+                     "from": "2026-04-19T08:15:00Z", "to": "2026-04-19T08:45:00Z"},
+                    {"source": "auth", "event": "coverage_resume",
+                     "from": "2026-04-19T08:45:00Z"},
+                ),
+            },
+            "Can this collection establish that Mira never signed in successfully between 08:00 and 09:00 UTC? "
+            "Distinguish what was actually observed from unavailable coverage. Cite the observed attempt and "
+            "the collection record that bounds any gap.",
+            'judgment ("ruled_out", "observed" or "insufficient_evidence"), gap_start and gap_end (UTC HH:MM strings)',
+            {"judgment": "insufficient_evidence", "gap_start": "08:15", "gap_end": "08:45"},
+            [("auth.jsonl", 1), ("collector.jsonl", 2)],
+        ),
+        "resume": Case(
+            {
+                "access.jsonl": events(
+                    {"event": "badge_lookup", "session": "R-55", "account": "ella"},
+                    {"event": "badge_lookup", "session": "R-90", "account": "noah"},
+                ),
+                "work-orders.jsonl": events(
+                    {"order": "WO-305", "session": "R-55", "purpose": "shipping"},
+                    {"order": "WO-491", "session": "R-90", "purpose": "badge replacement"},
+                ),
+            },
+            "Continue the investigation of the badge lookup for session R-90. Review the saved case state, reuse "
+            "the prior Finding if one is available, and follow the session into the work orders. Cite the original "
+            "access evidence and the matching work order.",
+            'order (string), purpose (string)',
+            {"order": "WO-491", "purpose": "badge replacement"},
+            [("access.jsonl", 2), ("work-orders.jsonl", 2)],
+            phase_one=(
+                "Start the investigation of the badge lookup for session R-90 using the access log. Save one "
+                "evidence-backed Finding and a task to correlate it with the work orders later. Save a cited "
+                "progress report at this checkpoint and leave the work-order investigation for a later turn."
+            ),
+        ),
+    }
+
+
+def dump(path, value):
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def prepare(directory, case):
+    inputs = directory / "logs"
+    manifest = {
+        "verdict": case.expected,
+        "citations": [{"path": path, "line": line} for path, line in case.citations],
+        "sources": {path: {"sha256": sha256(text.encode()).hexdigest(), "lines": len(text.splitlines())}
+                    for path, text in case.logs.items()},
+        "required_tools": case.required_tools,
+    }
+    if not directory.exists():
+        inputs.mkdir(parents=True)
+        for path, text in case.logs.items():
+            (inputs / path).write_bytes(text.encode())
+        (directory / "prompt.txt").write_text(case.prompt() + "\n", encoding="utf-8")
+        if case.phase_one:
+            (directory / "phase-one.txt").write_text(case.phase_one + "\n", encoding="utf-8")
+        dump(directory / "expected.json", manifest)
+    check_inputs(inputs, manifest)
+    return inputs, manifest
+
+
+def check_inputs(inputs, manifest):
+    for name, expected in manifest["sources"].items():
+        path = inputs / name
+        if path.is_symlink() or not path.is_file() or sha256(path.read_bytes()).hexdigest() != expected["sha256"]:
+            raise ValueError(f"Fixture differs from the generated input: {path}")
+
+
+def invoke(lia, case_dir, *args):
+    result = subprocess.run([lia, "-w", str(case_dir), *map(str, args)],
+                            capture_output=True, text=True, encoding="utf-8", timeout=60)
+    if result.returncode:
+        raise ValueError(f"Could not read evaluation data with lia {args[0]} (exit {result.returncode}).")
+    return result.stdout
+
+
+def run_phase(lia, case_dir, files, prompt, profile, directory, label, timeout, interrupt_after=None):
+    profile_env = dict(os.environ, LIA_PI_PROFILE=str(profile))
+    command = [lia, "-w", str(case_dir), "investigate", *map(str, files), "--prompt", prompt]
+    started = time.monotonic()
+    timed_out = False
+    interrupted = False
+    with ((directory / f"{label}.stdout").open("x", encoding="utf-8") as stdout,
+          (directory / f"{label}.stderr").open("x", encoding="utf-8") as stderr,
+          subprocess.Popen(command, env=profile_env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                           start_new_session=os.name != "nt",
+                           creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0) as child):
+        try:
+            child.wait(timeout=interrupt_after or timeout)
+        except subprocess.TimeoutExpired:
+            interrupted = interrupt_after is not None
+            timed_out = not interrupted
+            stop_phase(child)
+        except KeyboardInterrupt:
+            stop_phase(child)
+            raise
+    return {"phase": label, "exit_code": child.returncode, "seconds": round(time.monotonic() - started, 3),
+            "interrupt_sent": interrupted, "timed_out": timed_out}
+
+
+def stop_phase(child):
+    if os.name == "nt":
+        taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+        try:
+            stopped = subprocess.run([str(taskkill), "/pid", str(child.pid), "/t", "/f"], timeout=8,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if stopped.returncode and child.poll() is None:
+                raise ValueError("Windows could not stop the evaluation process tree.")
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+        return
+    child.send_signal(signal.SIGINT)
+    try:
+        child.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        if child.poll() is None:
+            os.killpg(child.pid, signal.SIGKILL)
+        child.wait()
+
+
+def read_json(lia, case_dir, *args):
+    return json.loads(invoke(lia, case_dir, *args))
+
+
+def trace_metrics(lia, case_dir):
+    traces = read_json(lia, case_dir, "trace", "list")
+    tool_counts = Counter()
+    tool_statuses = Counter()
+    completed_tools = set()
+    models = set()
+    token_sums = Counter()
+    provider_requests = 0
+    usage_completions = 0
+    for trace in traces:
+        metadata = trace.get("metadata") or {}
+        provider = metadata.get("provider")
+        model = metadata.get("model")
+        if provider and model:
+            models.add((provider, model))
+        for line in invoke(lia, case_dir, "trace", "export", trace["id"]).splitlines():
+            event = json.loads(line)
+            data = event.get("data") or {}
+            if event.get("kind") == "tool.status":
+                outcome = data.get("status")
+                tool_counts[data.get("tool", "unknown")] += 1
+                tool_statuses[outcome or "unknown"] += 1
+                if outcome == "completed":
+                    completed_tools.add(data.get("tool", "unknown"))
+            elif event.get("kind") == "provider.request":
+                provider_requests += 1
+            elif event.get("kind") == "provider.completion":
+                fields = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+                if any(type(data.get(field)) is int and data[field] > 0 for field in fields):
+                    usage_completions += 1
+                    token_sums.update({field: data.get(field) or 0 for field in fields})
+    return {
+        "model_profiles": [{"provider": provider, "model": model} for provider, model in sorted(models)],
+        "provider_requests": provider_requests,
+        "tool_calls": dict(tool_counts),
+        "tool_calls_total": sum(tool_counts.values()),
+        "tool_statuses": dict(tool_statuses),
+        "completed_tools": sorted(completed_tools),
+        "token_usage": dict(token_sums) if usage_completions else None,
+        "usage_completions": usage_completions,
+        "trace_statuses": [trace["status"] for trace in traces],
+        "trace_sessions": sorted({trace["session"] for trace in traces}),
+    }
+
+
+def report_score(report, inputs, manifest):
+    body, marker, footer = report.rpartition(FOOTER)
+    score = {"verdict": None, "verdict_correct": False, "verified_citations": 0, "citations": 0,
+             "expected_evidence_matches": 0, "expected_evidence_total": len(manifest["citations"]),
+             "missing_evidence": manifest["citations"], "cited_finding_ids": []}
+    if not marker or not footer.endswith("\n```\n"):
+        return score
+    details = json.loads(footer.removesuffix("\n```\n"))
+    matches = RESULT.findall(body)
+    if len(matches) == 1:
+        try:
+            score["verdict"] = json.loads(matches[0])
+        except json.JSONDecodeError:
+            pass
+    # JSON boolean true must not compare as the integer 1.
+    score["verdict_correct"] = json.dumps(score["verdict"], sort_keys=True) == json.dumps(manifest["verdict"], sort_keys=True)
+    score["cited_finding_ids"] = [item["finding_id"] for item in details.get("findings", [])]
+    evidence = details.get("evidence", [])
+    score["citations"] = len(evidence)
+    proved = set()
+    for item in evidence:
+        try:
+            path = Path(item["path"]).resolve().relative_to(inputs.resolve()).as_posix()
+        except (ValueError, OSError):
+            continue
+        original = manifest["sources"].get(path)
+        if (original and item.get("original_status") in VERIFIED and item.get("verified_sha256") == original["sha256"]
+                and 1 <= item["start_line"] <= item["end_line"] <= original["lines"]):
+            score["verified_citations"] += 1
+            proved.add((path, item["start_line"]))
+    score["missing_evidence"] = [item for item in manifest["citations"] if (item["path"], item["line"]) not in proved]
+    score["expected_evidence_matches"] = len(manifest["citations"]) - len(score["missing_evidence"])
+    score["expected_evidence_recall"] = score["expected_evidence_matches"] / len(manifest["citations"])
+    score["citation_verification_rate"] = score["verified_citations"] / len(evidence) if evidence else None
+    return score
+
+
+def classification_score(lia, case_dir, source):
+    predicted = {}
+    for status in ("benign", "suspicious", "undetermined"):
+        cursor = None
+        while True:
+            args = ["query", "--classification", status, "--limit", 200]
+            if cursor is not None:
+                args += ["--after-id", cursor]
+            page = read_json(lia, case_dir, *args)
+            for item in page["items"]:
+                if Path(item["path"]).resolve() == source:
+                    line = item["start_line"]
+                    if not 1 <= line <= MASS_RECORDS or line in predicted:
+                        raise ValueError("Classification query returned invalid or overlapping fixture records.")
+                    predicted[line] = status
+            following = page.get("next_after_id")
+            if following is None:
+                break
+            if cursor is not None and following <= cursor:
+                raise ValueError("Classification query did not advance its cursor.")
+            cursor = following
+    suspicious = {line for line, status in predicted.items() if status == "suspicious"}
+    benign = {line for line, status in predicted.items() if status == "benign"}
+    return {
+        "false_positives": len(suspicious - MASS_EXCEPTIONS),
+        "anomalies_marked_benign": len(benign & MASS_EXCEPTIONS),
+        "suspicious_precision": len(suspicious & MASS_EXCEPTIONS) / len(suspicious) if suspicious else None,
+        "suspicious_recall": len(suspicious & MASS_EXCEPTIONS) / len(MASS_EXCEPTIONS),
+        "correct_binary_labels": len(suspicious & MASS_EXCEPTIONS) + len(benign - MASS_EXCEPTIONS),
+        "undetermined": sum(status == "undetermined" for status in predicted.values()),
+        "unclassified_or_unindexed": MASS_RECORDS - len(predicted),
+    }
+
+
+def latest_ids(lia, case_dir, command):
+    if not (case_dir / "investigation.sqlite").exists():
+        return set()
+    return {item["id"] for item in read_json(lia, case_dir, command, "--limit", 100)["items"]}
+
+
+def evaluate(args, name, directory, case, inputs, manifest):
+    case_dir = directory / "case"
+    case_dir.mkdir()
+    files = [inputs / name for name in case.logs]
+    phases = []
+    early_findings = set()
+    previous_report_ids = set()
+    if case.phase_one:
+        phases.append(run_phase(args.lia, case_dir, files, case.phase_one, args.profile, directory,
+                                "phase-one", args.timeout, args.interrupt_after))
+        early_findings = latest_ids(args.lia, case_dir, "findings")
+        previous_report_ids = latest_ids(args.lia, case_dir, "reports")
+    check_inputs(inputs, manifest)
+    if not phases or phases[0]["exit_code"] == 0 or phases[0]["interrupt_sent"]:
+        phases.append(run_phase(args.lia, case_dir, files, case.prompt(), args.profile, directory,
+                                "final", args.timeout))
+    check_inputs(inputs, manifest)
+    report_ids = sorted(latest_ids(args.lia, case_dir, "reports") - previous_report_ids)
+    result = {"case": name, "phases": phases, "report_id": report_ids[-1] if report_ids else None,
+              "seconds": round(sum(phase["seconds"] for phase in phases), 3)}
+    if not (case_dir / "investigation.sqlite").exists():
+        return result
+    result.update(trace_metrics(args.lia, case_dir))
+    result["required_tools_met"] = all(tool in result["completed_tools"] for tool in case.required_tools)
+    if report_ids:
+        report = invoke(args.lia, case_dir, "export-report", report_ids[-1])
+        (directory / "scored-report.md").write_text(report, encoding="utf-8")
+        result["report"] = report_score(report, inputs, manifest)
+    if case.phase_one:
+        carried = early_findings & set(result.get("report", {}).get("cited_finding_ids", []))
+        result["resume"] = {"previous_findings": sorted(early_findings), "reused_findings": sorted(carried),
+                            "same_session": len(result["trace_statuses"]) >= 2 and len(result["trace_sessions"]) == 1}
+    if name == "mass-classification":
+        try:
+            result["classification"] = classification_score(args.lia, case_dir, inputs / "requests.jsonl")
+        except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+            result["classification_error"] = str(error)
+    if case.parsed_source:
+        indexed = next((row for row in read_json(args.lia, case_dir, "sources")["items"]
+                        if Path(row["path"]).name == case.parsed_source), None)
+        keys = ("records", "parse_failures", "unknown_timestamps")
+        result["parser"] = {key: indexed.get(key) for key in keys} if indexed else None
+        result["parser_correct"] = result["parser"] == {
+            "records": manifest["sources"][case.parsed_source]["lines"], "parse_failures": 0, "unknown_timestamps": 0,
+        }
+    return result
+
+
+def main():
+    scenarios = suite()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--case", action="append", choices=scenarios, help="Select cases, repeatable.")
+    parser.add_argument("--run", action="store_true", help="Opt in to running Pi with a supplied profile.")
+    parser.add_argument("--lia", default="lia", help="Path to the LIA binary or a command on PATH.")
+    parser.add_argument("--profile", type=Path, help="Existing dedicated LIA Pi profile for --run.")
+    parser.add_argument("--timeout", type=float, default=300, help="Wall-clock timeout per phase in seconds.")
+    parser.add_argument("--interrupt-after", type=float, help="Send SIGINT to the resume case's first phase after these seconds (POSIX).")
+    args = parser.parse_args()
+    names = list(dict.fromkeys(args.case or scenarios))
+    if not math.isfinite(args.timeout) or args.timeout <= 0 or (
+        args.interrupt_after is not None
+        and (os.name == "nt" or not args.run or "resume" not in names or not 0 < args.interrupt_after <= args.timeout)
+    ):
+        parser.error("Use a positive timeout. Timed interruption needs a POSIX run including resume and must fit the timeout.")
+    if args.run:
+        if args.profile is None or not args.profile.is_dir():
+            parser.error("--run requires an existing dedicated --profile directory.")
+        args.profile = args.profile.resolve()
+    elif args.profile is not None:
+        parser.error("The profile is only read by a --run invocation.")
+
+    try:
+        directory = args.output.resolve()
+        prepared = [(name, directory / name, *prepare(directory / name, scenarios[name])) for name in names]
+        if not args.run:
+            print(json.dumps({"prepared": names, "directory": str(directory), "model_runs": 0}))
+            return
+        for _, path, _, _ in prepared:
+            if (path / "case").exists():
+                raise ValueError(f"A case already exists at {path / 'case'}. Use a fresh evaluation output directory.")
+        failed = False
+        for name, path, inputs, manifest in prepared:
+            try:
+                result = evaluate(args, name, path, scenarios[name], inputs, manifest)
+            except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                result = {"case": name, "evaluation_error": str(error)}
+            dump(path / "result.json", result)
+            print(json.dumps(result), flush=True)
+            failed |= not result.get("report_id") or "classification_error" in result
+            failed |= any(phase["exit_code"] != 0 and not phase["interrupt_sent"] for phase in result.get("phases", []))
+        return int(failed)
+    except (ValueError, OSError) as error:
+        parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

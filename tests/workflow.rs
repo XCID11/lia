@@ -17,6 +17,110 @@ fn invoke(case: &Path, args: &[&str]) -> Result<Value> {
 }
 
 #[test]
+fn status_filters_handle_fragmented_membership_and_live_bucket_replay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let case = dir.path().join("case");
+    let log = dir.path().join("events.jsonl");
+    let records = (1..=100)
+        .map(|id| {
+            let action = if id % 2 == 0 {
+                "routine"
+            } else {
+                "investigate"
+            };
+            format!("{{\"action\":\"{action}\"}}\n")
+        })
+        .collect::<String>();
+    fs::write(&log, records)?;
+    invoke(&case, &["import", log.to_str().context("log path")?])?;
+    let routine = r#"{"op":"field","field":"action","value":"routine"}"#;
+    let decided = invoke(
+        &case,
+        &[
+            "classify",
+            "set",
+            "benign",
+            "--evidence",
+            "2",
+            "--reason",
+            "Known routine fixture",
+            "--where",
+            routine,
+        ],
+    )?;
+    assert_eq!(decided["records"], 50);
+
+    // Fifty disjoint runs exercise the staging path on ordinary read-only CLI connections.
+    let remaining = invoke(
+        &case,
+        &["query", "--classification", "unreviewed", "--limit", "100"],
+    )?;
+    let ids = remaining["items"]
+        .as_array()
+        .context("matches")?
+        .iter()
+        .map(|item| item["id"].as_i64().context("record ID"))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(ids, (1..=100).step_by(2).collect::<Vec<_>>());
+    let groups = invoke(
+        &case,
+        &[
+            "group",
+            "--field",
+            "action",
+            "--classification",
+            "unreviewed,undetermined",
+        ],
+    )?;
+    assert_eq!(groups["items"][0]["count"], 50);
+    assert_eq!(groups["items"].as_array().context("buckets")?.len(), 1);
+    let mut bucket = groups["bucket_scope"].clone();
+    bucket["key_sha256"] = groups["items"][0]["key_sha256"].clone();
+
+    let exception = invoke(
+        &case,
+        &[
+            "classify",
+            "set",
+            "suspicious",
+            "--id",
+            "1",
+            "--evidence",
+            "1",
+            "--reason",
+            "Inspect one exception",
+            "--classification",
+            "unreviewed",
+        ],
+    )?;
+    let narrowed = invoke(
+        &case,
+        &["query", "--within", &bucket.to_string(), "--limit", "100"],
+    )?;
+    assert_eq!(
+        narrowed["items"]
+            .as_array()
+            .context("remaining bucket")?
+            .len(),
+        49
+    );
+    assert_eq!(narrowed["items"][0]["id"], 3);
+    invoke(&case, &["classify", "undo", &exception["id"].to_string()])?;
+    let recovered = invoke(&case, &["query", "--within", &bucket.to_string()])?;
+    assert_eq!(recovered["items"][0]["id"], 1);
+
+    let source = invoke(&case, &["sources", "--source", "1"])?;
+    assert_eq!(source["indexed_records"], 100);
+    assert_eq!(source["all_records_selected"], true);
+    invoke(&case, &["source", "archive", "1"])?;
+    let historical = invoke(&case, &["query", "--id", "2", "--classification", "benign"])?;
+    assert_eq!(historical["items"][0]["id"], 2);
+    let current = invoke(&case, &["query", "--classification", "benign"])?;
+    assert_eq!(current["items"], serde_json::json!([]));
+    Ok(())
+}
+
+#[test]
 fn cli_regroups_a_typed_tuple_by_utc_hour_and_filters_its_members() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let case = dir.path().join("case");

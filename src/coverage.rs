@@ -6,14 +6,15 @@ use std::collections::BTreeSet;
 use crate::{
     inventory,
     query::{
-        CONTENT_UNAVAILABLE, CURRENT_SOURCE, Membership, RECORDS_FROM, Search,
-        has_unparsed_members, matching_members, source_scope,
+        CONTENT_UNAVAILABLE, CURRENT_SOURCE, ClassifiedIds, ClassifiedRanges, Membership,
+        RECORDS_FROM, RecordStatus, Search, has_unparsed_members, matching_members, source_scope,
     },
     state::State,
 };
 
 // Limits aggregate work and memory when many classifications have disjoint selections.
 const MAX_RANGES: usize = 2_000_000;
+const INLINE_RANGES: usize = 32;
 
 pub fn summary(conn: &Connection, state: &State) -> Result<Value> {
     let mut result = indexed_summary(conn, state)?;
@@ -31,7 +32,38 @@ pub fn summary(conn: &Connection, state: &State) -> Result<Value> {
 }
 
 fn indexed_summary(conn: &Connection, state: &State) -> Result<Value> {
+    let (rules, legacy, mut boundaries) = match boundaries(conn, state, None) {
+        Ok(result) => result,
+        Err(error) => return Ok(error.downcast::<Unavailable>()?.response()),
+    };
+    let (records, spans) = current_spans(conn)?;
+    let [benign, suspicious, undetermined] = effective_counts(&mut boundaries, &spans);
+    let reviewed = benign + suspicious + undetermined;
+    Ok(json!({
+        "available": true,
+        "scope": "current_sources",
+        "active_classifications": rules,
+        "legacy_classifications": legacy,
+        "membership_frozen": legacy == 0,
+        "records": records,
+        "reviewed": reviewed,
+        "benign": benign,
+        "suspicious": suspicious,
+        "undetermined": undetermined,
+        "unreviewed": records - reviewed,
+    }))
+}
+
+fn boundaries(
+    conn: &Connection,
+    state: &State,
+    requested: Option<&Search>,
+) -> Result<(usize, usize, Vec<Boundary>)> {
     let active = state.classifications()?;
+    let unavailable = |reason| Unavailable {
+        rules: active.len(),
+        reason,
+    };
     let mut boundaries = Vec::new();
     let mut legacy_classifications = 0;
     for (priority, rule) in active.iter().enumerate() {
@@ -51,15 +83,27 @@ fn indexed_summary(conn: &Connection, state: &State) -> Result<Value> {
                 }
                 let selector = Search::from_audit_scope(scope)
                     .with_context(|| format!("Read legacy classification {}", rule.id))?;
-                if selector.source.is_some() || selector.id.is_some() {
+                let requested_source = requested.and_then(|scope| scope.source);
+                let requested_id = requested.and_then(|scope| scope.id);
+                let historical = requested_source.is_some() || requested_id.is_some();
+                if historical || selector.source.is_some() || selector.id.is_some() {
                     let contributes: bool = conn.query_row(
                         &format!(
                             "SELECT EXISTS (SELECT 1 FROM {RECORDS_FROM}
-                                 WHERE {CURRENT_SOURCE} AND records.batch_id <= ?1
+                                 WHERE (?4 OR ({CURRENT_SOURCE})) AND records.batch_id <= ?1
                                    AND (?2 IS NULL OR source_id=?2)
-                                   AND (?3 IS NULL OR records.id=?3))"
+                                   AND (?3 IS NULL OR records.id=?3)
+                                   AND (?5 IS NULL OR source_id=?5)
+                                   AND (?6 IS NULL OR records.id=?6))"
                         ),
-                        params![rule.max_batch_id, selector.source, selector.id],
+                        params![
+                            rule.max_batch_id,
+                            selector.source,
+                            selector.id,
+                            historical,
+                            requested_source,
+                            requested_id
+                        ],
                         |row| row.get(0),
                     )?;
                     if !contributes {
@@ -67,40 +111,46 @@ fn indexed_summary(conn: &Connection, state: &State) -> Result<Value> {
                     }
                 }
                 if selector.uses_versioned_group_keys() || selector.has_submicrosecond_bounds()? {
-                    return Ok(unavailable(
-                        active.len(),
+                    return Err(unavailable(
                         "A legacy classification uses earlier group keys or fractional timestamp bounds. Replace it with a frozen classification.",
-                    ));
+                    ).into());
+                }
+                if selector.classification.is_some() {
+                    return Err(unavailable(
+                        "A legacy classification depends on an earlier classification state. Replace it with a frozen classification.",
+                    ).into());
+                }
+                if requested.is_some() && selector.source.is_none() && selector.id.is_none() {
+                    return Err(unavailable(
+                        "A legacy classification did not save the source membership for its original decision. Replace it with a frozen classification to filter by state.",
+                    ).into());
                 }
                 if has_unparsed_members(conn, &selector, rule.max_batch_id)? {
-                    return Ok(unavailable(
-                        active.len(),
+                    return Err(unavailable(
                         "A legacy classification cannot be replayed completely because some candidate records lack confirmed parsed fields.",
-                    ));
+                    ).into());
                 }
                 match matching_members(conn, &selector, rule.max_batch_id) {
                     Ok((count, members)) if count == rule.count => members,
                     Ok(_) => {
-                        return Ok(unavailable(
-                            active.len(),
+                        return Err(unavailable(
                             "A legacy classification no longer matches its saved count. Replace it with a frozen classification.",
-                        ));
+                        ).into());
                     }
                     Err(error) if error.to_string().contains(CONTENT_UNAVAILABLE) => {
-                        return Ok(unavailable(
-                            active.len(),
+                        return Err(unavailable(
                             "A legacy classification requires an original log that is missing or changed.",
-                        ));
+                        ).into());
                     }
                     Err(error) => return Err(error),
                 }
             }
         };
         if boundaries.len() / 2 + members.len() > MAX_RANGES {
-            return Ok(unavailable(
-                active.len(),
+            return Err(unavailable(
                 "Too many disjoint classification ranges to evaluate aggregate coverage.",
-            ));
+            )
+            .into());
         }
         for (start, end) in members {
             // Exclusive u64 ends also represent a potential last i64 record ID.
@@ -108,32 +158,111 @@ fn indexed_summary(conn: &Connection, state: &State) -> Result<Value> {
             boundaries.push((end as u64 + 1, false, priority, status));
         }
     }
-
-    let (records, spans) = current_spans(conn)?;
-    let [benign, suspicious, undetermined] = effective_counts(&mut boundaries, &spans);
-    let reviewed = benign + suspicious + undetermined;
-    Ok(json!({
-        "available": true,
-        "scope": "current_sources",
-        "active_classifications": active.len(),
-        "legacy_classifications": legacy_classifications,
-        "membership_frozen": legacy_classifications == 0,
-        "records": records,
-        "reviewed": reviewed,
-        "benign": benign,
-        "suspicious": suspicious,
-        "undetermined": undetermined,
-        "unreviewed": records - reviewed,
-    }))
+    Ok((active.len(), legacy_classifications, boundaries))
 }
 
-fn unavailable(classifications: usize, reason: &str) -> Value {
-    json!({
-        "available": false,
-        "scope": "current_sources",
-        "active_classifications": classifications,
-        "reason": reason,
-    })
+#[derive(Debug)]
+struct Unavailable {
+    rules: usize,
+    reason: &'static str,
+}
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+impl Unavailable {
+    fn response(self) -> Value {
+        json!({"available":false,"scope":"current_sources",
+               "active_classifications":self.rules,"reason":self.reason})
+    }
+}
+
+pub(crate) fn prepare_filter<'a>(
+    conn: &'a Connection,
+    state: &State,
+    search: &mut Search,
+) -> Result<FilterTables<'a>> {
+    let Some(statuses) = &search.classification else {
+        return Ok(FilterTables(None));
+    };
+    ensure!(
+        statuses.len() <= RecordStatus::ALL.len(),
+        "Choose up to four classification statuses"
+    );
+    let negate = statuses.contains(&RecordStatus::Unreviewed);
+    let mut ranges = Membership::new();
+    if !statuses.is_empty()
+        && !RecordStatus::ALL
+            .iter()
+            .all(|status| statuses.contains(status))
+    {
+        let (_, _, mut boundaries) = boundaries(conn, state, Some(search))?;
+        for_each_effective(&mut boundaries, |start, stop, status| {
+            if statuses.contains(&RecordStatus::ALL[status]) != negate {
+                let (first, last) = (start as i64, (stop - 1) as i64);
+                if let Some((_, previous)) = ranges.last_mut()
+                    && previous.checked_add(1) == Some(first)
+                {
+                    *previous = last;
+                } else {
+                    ranges.push((first, last));
+                }
+            }
+        });
+    }
+    let (ranges, tables) = if ranges.len() <= INLINE_RANGES {
+        (ClassifiedRanges::Inline(ranges), FilterTables(None))
+    } else {
+        let tables = FilterTables::stage(conn, &ranges)?;
+        (ClassifiedRanges::Staged, tables)
+    };
+    search.classified_ids = Some(ClassifiedIds { negate, ranges });
+    Ok(tables)
+}
+
+/// Temporary numeric IDs for fragmented decisions, shared by all SQL queries for one selection.
+pub(crate) struct FilterTables<'a>(Option<&'a Connection>);
+
+impl<'a> FilterTables<'a> {
+    fn stage(conn: &'a Connection, ranges: &Membership) -> Result<Self> {
+        let tables = Self(Some(conn));
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS temp.main.lia_classification_ids;
+             DROP TABLE IF EXISTS temp.main.lia_classification_ranges;
+             CREATE TEMP TABLE lia_classification_ranges (first_id BIGINT, last_id BIGINT)",
+        )?;
+        {
+            let mut writer =
+                conn.appender_to_catalog_and_db("lia_classification_ranges", "temp", "main")?;
+            for &(first, last) in ranges {
+                writer.append_row(params![first, last])?;
+            }
+            writer.flush()?;
+        }
+        conn.execute_batch(
+            "CREATE TEMP TABLE lia_classification_ids AS
+            SELECT r.id FROM records r ASOF JOIN temp.main.lia_classification_ranges c
+              ON r.id >= c.first_id WHERE r.id <= c.last_id;
+            DROP TABLE temp.main.lia_classification_ranges",
+        )?;
+        Ok(tables)
+    }
+}
+
+impl Drop for FilterTables<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0 {
+            let _ = conn.execute_batch(
+                "DROP TABLE IF EXISTS temp.main.lia_classification_ids;
+                DROP TABLE IF EXISTS temp.main.lia_classification_ranges",
+            );
+        }
+    }
 }
 
 // Ingest assigns contiguous IDs within a source's import batch. Verified appends
@@ -164,27 +293,33 @@ fn current_spans(conn: &Connection) -> Result<(u64, Membership)> {
 type Boundary = (u64, bool, usize, usize);
 
 fn effective_counts(boundaries: &mut [Boundary], current: &[(i64, i64)]) -> [u64; 3] {
-    boundaries.sort_unstable();
     let mut counts = [0; 3];
+    let mut source_spans = current.iter().peekable();
+    for_each_effective(boundaries, |previous, position, status| {
+        while let Some(&&(start, end)) = source_spans.peek() {
+            let (start, end) = (start as u64, end as u64 + 1);
+            if start >= position {
+                break;
+            }
+            counts[status] += end.min(position).saturating_sub(start.max(previous));
+            if end > position {
+                break;
+            }
+            source_spans.next();
+        }
+    });
+    counts
+}
+
+fn for_each_effective(boundaries: &mut [Boundary], mut visit: impl FnMut(u64, u64, usize)) {
+    boundaries.sort_unstable();
     let mut applicable = BTreeSet::new();
     let mut previous = 0;
-    let mut source_spans = current.iter().peekable();
     for &(position, starting, priority, status) in boundaries.iter() {
         if let Some(&(_, status)) = applicable.last()
             && previous < position
         {
-            while let Some(&&(start, end)) = source_spans.peek() {
-                let (start, end) = (start as u64, end as u64 + 1);
-                if start >= position {
-                    break;
-                }
-                let overlap = end.min(position).saturating_sub(start.max(previous));
-                counts[status] += overlap;
-                if end > position {
-                    break;
-                }
-                source_spans.next();
-            }
+            visit(previous, position, status);
         }
         if starting {
             applicable.insert((priority, status));
@@ -193,7 +328,6 @@ fn effective_counts(boundaries: &mut [Boundary], current: &[(i64, i64)]) -> [u64
         }
         previous = position;
     }
-    counts
 }
 
 #[cfg(test)]

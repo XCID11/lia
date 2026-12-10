@@ -42,7 +42,7 @@ class Provider(BaseHTTPRequestHandler):
         self.end_headers()
         delta, finish = {"role": "assistant", "content": ANSWER}, "stop"
         if self.server.investigating:
-            if any(message.get("tool_call_id") == REPORT_CALL for message in payload["messages"]):
+            if self.server.skip_report or any(message.get("tool_call_id") == REPORT_CALL for message in payload["messages"]):
                 delta = {"role": "assistant", "content": INVESTIGATION_ANSWER}
             else:
                 delta = {"role": "assistant", "tool_calls": [{
@@ -181,6 +181,12 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert citation["verified_sha256"] == original_sha, citation
     assert Path(citation["path"]).samefile(source), citation
 
+    server.skip_report = True
+    unfinished = invoke([*args, "investigate", str(source), "--prompt", INVESTIGATION_PROMPT], env, check=False)
+    assert unfinished.returncode == 2 and "without saving a new report" in unfinished.stderr, unfinished
+    assert not (case / ".lia-web.json").exists()
+    assert (case / "reports" / REPORT_PATH).read_text(encoding="utf-8") == report
+
 
 def verify_append(args, source, raw, evidence, env):
     suffix = b"2026-10-01T07:00:00Z fixture appended line\n"
@@ -237,6 +243,7 @@ def main():
             server.request_received = Event()
             server.reply_allowed = Event()
             server.investigating = False
+            server.skip_report = False
             provider = {"providers": {"fixture": {
                 "api": "openai-completions", "apiKey": "$LIA_PI_KEY_FIXTURE",
                 "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "models": [{"id": MODEL}],
@@ -256,8 +263,11 @@ def main():
                 worker.join()
 
         assert len(list((case / "pi-sessions").glob("*.jsonl"))) == 1
-        rows = json.loads(invoke([*args, "query", "--text", "fixture original line"], env).stdout)
+        rows = json.loads(invoke([*args, "query", "--classification", "unreviewed", "--text", "fixture original line"], env).stdout)
         assert [item["id"] for item in rows["items"]] == [1], rows
+        details = json.loads(invoke([*args, "sources", "--source", "1"], env).stdout)
+        assert details["indexed_revision"]["sha256"] == evidence["sha256"], details
+        assert details["all_records_selected"] and len(details["import_scopes"]) == 1, details
         assert source.read_bytes() == raw
         if os.name == "nt" or sys.platform.startswith("linux"):
             verify_append(args, source, raw, evidence, env)
