@@ -3,7 +3,7 @@ use std::{fs::File, io::Read, path::PathBuf, sync::Arc};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    extract::{Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State, rejection::JsonRejection},
     http::{
         HeaderMap, HeaderValue, StatusCode,
         header::{self, CONTENT_TYPE},
@@ -65,6 +65,20 @@ struct WebState {
     log_slot: Arc<Semaphore>,
     evidence_slot: Arc<Semaphore>,
     cancel: Option<CancelScan>,
+    core: Option<Arc<crate::core::Api>>,
+    access: Access,
+}
+
+#[derive(Clone)]
+pub struct Access {
+    port: u16,
+    token: String,
+}
+
+impl Access {
+    pub fn new(port: u16, token: String) -> Self {
+        Self { port, token }
+    }
 }
 
 pub async fn serve(
@@ -72,17 +86,30 @@ pub async fn serve(
     listener: TcpListener,
     logs: LogReader,
     cancel: Option<CancelScan>,
+    core: Option<Arc<crate::core::Api>>,
+    access: Access,
 ) -> Result<()> {
     ensure!(
         listener.local_addr()?.ip().is_loopback(),
         "Dashboard requires a loopback listener"
     );
-    axum::serve(listener, router(workspace, logs, cancel))
-        .await
-        .context("Serve dashboard")
+    axum::serve(
+        listener,
+        router(WebState {
+            workspace,
+            logs,
+            log_slot: Arc::new(Semaphore::new(1)),
+            evidence_slot: Arc::new(Semaphore::new(1)),
+            cancel,
+            core,
+            access,
+        }),
+    )
+    .await
+    .context("Serve dashboard")
 }
 
-fn router(workspace: PathBuf, logs: LogReader, cancel: Option<CancelScan>) -> Router {
+fn router(state: WebState) -> Router {
     Router::new()
         .route(
             "/",
@@ -106,33 +133,70 @@ fn router(workspace: PathBuf, logs: LogReader, cancel: Option<CancelScan>) -> Ro
             get(|| async { asset("text/javascript; charset=utf-8", GRAPH_SCRIPT) }),
         )
         .route("/api/state", get(investigation_state))
+        .route(
+            "/api/dashboard/ready",
+            get(|| async { StatusCode::NO_CONTENT }),
+        )
         .route("/api/findings", get(findings))
         .route("/api/case/{resource}", get(case_page))
         .route("/api/logs/{resource}", get(log_data))
         .route("/api/scan/cancel", post(cancel_scan))
-        .layer(middleware::from_fn(local_only))
-        .with_state(WebState {
-            workspace,
-            logs,
-            log_slot: Arc::new(Semaphore::new(1)),
-            evidence_slot: Arc::new(Semaphore::new(1)),
-            cancel,
-        })
+        .route("/api/core/info", get(core_info))
+        .route("/api/core/tool", post(core_call))
+        .route("/api/core/trace", post(core_trace))
+        .route("/api/core/operations/{id}", get(core_lookup))
+        .route("/api/core/operations/{id}/cancel", post(core_cancel))
+        .route("/api/operation/{id}/cancel", post(dashboard_cancel))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(state.clone(), local_only))
+        .with_state(state)
 }
 
 fn asset(content_type: &'static str, content: &'static str) -> impl IntoResponse {
     ([(CONTENT_TYPE, content_type)], content)
 }
 
-async fn local_only(request: Request, next: Next) -> Response {
+async fn local_only(State(state): State<WebState>, request: Request, next: Next) -> Response {
     let local_host = request
         .headers()
         .get(header::HOST)
         .and_then(|header| header.to_str().ok())
         .and_then(|header| header.parse::<Authority>().ok())
-        .is_some_and(|authority| matches!(authority.host(), "127.0.0.1" | "[::1]" | "localhost"));
+        .is_some_and(|authority| {
+            matches!(authority.host(), "127.0.0.1" | "localhost")
+                && authority.port_u16().unwrap_or(80) == state.access.port
+        });
     if !local_host {
         return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let path = request.uri().path();
+    let headers = request.headers();
+    if headers.contains_key(header::ORIGIN) && !same_origin(headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let authorized = if path.starts_with("/api/core/") {
+        state.core.as_ref().is_some_and(|core| {
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer "))
+                .is_some_and(|token| core.authenticates(token))
+        })
+    } else if path.starts_with("/api/") {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Lia "))
+            .is_some_and(|token| crate::core::matches_secret(&state.access.token, token))
+    } else {
+        true
+    };
+    if !authorized {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "Open the dashboard link printed by LIA.",
+        );
     }
 
     let mut response = next.run(request).await;
@@ -155,6 +219,85 @@ async fn local_only(request: Request, next: Next) -> Response {
     response
 }
 
+fn same_origin(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .zip(headers.get(header::ORIGIN))
+        .is_some_and(|(host, origin)| origin.as_bytes() == format!("http://{host}").as_bytes())
+}
+
+async fn core_info(State(state): State<WebState>) -> Response {
+    match state.core {
+        Some(core) => Json(core.info()).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn core_call(
+    State(state): State<WebState>,
+    request: std::result::Result<Json<crate::core::ToolRequest>, JsonRejection>,
+) -> Response {
+    let (Some(core), Ok(Json(request))) = (state.core, request) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Expected a bounded JSON tool request.",
+        );
+    };
+    match core.call(request).await {
+        Ok(value) => Json(value).into_response(),
+        Err(err) => data_response(Ok(Err(err))),
+    }
+}
+
+async fn core_trace(
+    State(state): State<WebState>,
+    request: std::result::Result<Json<crate::core::TraceRequest>, JsonRejection>,
+) -> Response {
+    let (Some(core), Ok(Json(request))) = (state.core, request) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "Expected bounded Pi trace metadata.",
+        );
+    };
+    data_response(spawn_blocking(move || core.trace(request)).await)
+}
+
+async fn core_lookup(State(state): State<WebState>, Path(id): Path<String>) -> Response {
+    let Some(core) = state.core else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    data_response(spawn_blocking(move || core.lookup(&id)).await)
+}
+
+async fn core_cancel(State(state): State<WebState>, Path(id): Path<String>) -> Response {
+    if state.core.is_some_and(|core| core.cancel(&id)) {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    error(
+        StatusCode::CONFLICT,
+        "The operation has already stopped or is unknown.",
+    )
+}
+
+async fn dashboard_cancel(
+    state: State<WebState>,
+    id: Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !same_origin(&headers)
+        || headers
+            .get("x-lia-action")
+            .is_none_or(|value| value != "cancel-operation")
+    {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Operation cancellation requires a same-origin request.",
+        );
+    }
+    core_cancel(state, id).await
+}
+
 async fn investigation_state(State(state): State<WebState>) -> Response {
     let result = spawn_blocking(move || {
         let database = state.workspace.join("investigation.sqlite");
@@ -169,6 +312,9 @@ async fn investigation_state(State(state): State<WebState>) -> Response {
         if let Some(status) = runtime_status(&state.workspace) {
             snapshot["runtime_status"] = json!(status);
             snapshot["can_cancel_scan"] = json!(status == "scanning" && state.cancel.is_some());
+        }
+        if let Some(core) = state.core {
+            snapshot["core_operation"] = core.progress();
         }
         Ok(snapshot)
     })
@@ -282,12 +428,7 @@ fn runtime_status(workspace: &std::path::Path) -> Option<&'static str> {
 async fn cancel_scan(State(state): State<WebState>, headers: HeaderMap) -> Response {
     // The host has already been checked by local_only. The action header also
     // forces a cross-origin browser request to preflight, which has no CORS grant.
-    let origin_ok = headers
-        .get(header::HOST)
-        .and_then(|host| host.to_str().ok())
-        .zip(headers.get(header::ORIGIN))
-        .is_some_and(|(host, origin)| origin.as_bytes() == format!("http://{host}").as_bytes());
-    if !origin_ok
+    if !same_origin(&headers)
         || headers
             .get("x-lia-action")
             .is_none_or(|value| value != "cancel-scan")
@@ -417,4 +558,112 @@ fn data_response(result: std::result::Result<Result<Value>, tokio::task::JoinErr
 
 fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dashboard_and_extension_credentials_have_separate_scope() -> Result<()> {
+        let case = tempfile::tempdir()?;
+        crate::state::State::open(&case.path().join("investigation.sqlite"))?;
+        let core = Arc::new(crate::core::Api::new(
+            "case-fixture".to_owned(),
+            case.path().join(crate::trace::FILE_NAME),
+            json!([{"name":"overview"}]),
+            |request, _| Ok(json!({"status":"completed", "operation_id":request.operation_id})),
+            |_| Ok(None),
+            || {},
+        )?);
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let base = format!("http://{address}");
+        let token = crate::core::secret()?;
+        let access = Access::new(address.port(), token.clone());
+        let root = case.path().to_owned();
+        let service_core = core.clone();
+        let service = tokio::spawn(async move {
+            serve(
+                root,
+                listener,
+                Arc::new(|_, _| Ok(json!({}))),
+                None,
+                Some(service_core),
+                access,
+            )
+            .await
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let state = format!("{base}/api/state");
+        let info = format!("{base}/api/core/info");
+        assert_eq!(
+            client.get(&state).send().await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(&state)
+                .bearer_auth(core.token())
+                .send()
+                .await?
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let credential = format!("Lia {token}");
+        let entry = client.get(&base).send().await?;
+        assert_eq!(entry.status(), StatusCode::OK);
+        assert!(!entry.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(
+            client
+                .get(&state)
+                .header(header::AUTHORIZATION, &credential)
+                .send()
+                .await?
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(&info)
+                .header(header::AUTHORIZATION, &credential)
+                .send()
+                .await?
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = client
+            .get(&info)
+            .bearer_auth(core.token())
+            .send()
+            .await?
+            .json::<Value>()
+            .await?;
+        assert_eq!(response["case_id"], "case-fixture");
+        assert_eq!(
+            client
+                .get(&info)
+                .bearer_auth(core.token())
+                .header(header::ORIGIN, "http://example.invalid")
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(&state)
+                .header(header::AUTHORIZATION, credential)
+                .header(header::HOST, "example.invalid")
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        service.abort();
+        Ok(())
+    }
 }

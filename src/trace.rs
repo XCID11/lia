@@ -133,6 +133,7 @@ impl TraceRun {
         self.append(kind, round, call_id, data, None, None)
     }
 
+    #[cfg(test)]
     pub fn record_with_body(
         &self,
         kind: &str,
@@ -232,6 +233,7 @@ pub fn list(path: &Path) -> Result<Value> {
 
 /// Recover the original scan scope for a legacy checkpoint that retained only
 /// the redacted prompt. Resume events may carry the already altered scope.
+#[cfg(test)]
 pub(crate) fn original_inventory_objective_sha256(
     path: &Path,
     run_id: i64,

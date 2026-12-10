@@ -10,3 +10,5 @@ description: Group recurring events, review variation within groups, and classif
 3. Classify a matched set together only when the same reasoning applies throughout that set. A benign example alone is insufficient evidence about a group.
 4. Use benign, suspicious, or undetermined for records evaluated within the recorded scope. Leave records outside that scope unreviewed. Give the reason and cite record IDs.
 5. Check the affected count and the import boundary. Review newly imported records separately. Revise earlier judgments when new evidence changes the interpretation.
+
+When applying a group decision, carry over its exact selector and scope from the returned group. Record partial coverage, including excluded or unavailable records. Preserve the actual batch and record boundaries of the decision.

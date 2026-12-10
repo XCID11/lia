@@ -185,6 +185,7 @@ impl SkillCatalog {
         })
     }
 
+    #[cfg(test)]
     pub fn system(&self) -> Result<MarkdownDocument> {
         let (content, origin) = if let Some(root) = &self.config_dir {
             let file = root.join(SYSTEM_PATH);

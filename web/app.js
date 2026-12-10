@@ -27,6 +27,17 @@ const metadataTools = new Set([
   "import", "index_source", "inspect_source", "source_no_finding",
   "materialize", "unmaterialize", "source_visibility",
 ]);
+let accessHeaders = {};
+
+function readDashboardAccess() {
+  const fragment = /^#access=([0-9a-f]{64})$/.exec(location.hash);
+  if (fragment) {
+    sessionStorage.setItem("lia-dashboard-access", fragment[1]);
+    history.replaceState(null, "", location.pathname + location.search);
+  }
+  const token = sessionStorage.getItem("lia-dashboard-access");
+  accessHeaders = token ? { Authorization: "Lia " + token } : {};
+}
 
 let snapshot = {};
 let lastStateBody;
@@ -50,6 +61,7 @@ let coverageTime;
 let coverageError;
 let coverageLoading = false;
 let cancellationRequested = false;
+let renderedOperation;
 let inventoryFilter = "";
 let todoStatus = "";
 let recordFilter = { q: "", source: null, group: null, timeline: false, day: "" };
@@ -152,21 +164,24 @@ function connect(status, message) {
 }
 
 async function cancelScan() {
+  const operation = snapshot.core_operation?.operation_id;
   cancellationRequested = true;
   cancelButton.disabled = true;
   cancelError.hidden = true;
   try {
-    const response = await fetch("/api/scan/cancel", {
+    const response = await fetch(operation != null
+      ? "/api/operation/" + encodeURIComponent(operation) + "/cancel" : "/api/scan/cancel", {
       method: "POST",
       mode: "same-origin",
+      credentials: "omit",
       referrerPolicy: "same-origin",
-      headers: { "X-LIA-Action": "cancel-scan" },
+      headers: { ...accessHeaders, "X-LIA-Action": operation != null ? "cancel-operation" : "cancel-scan" },
     });
     if (!response.ok) {
       const detail = await response.json().catch(() => null);
-      throw new Error(detail?.error ?? "Could not cancel the scan.");
+      throw new Error(detail?.error ?? "Could not request cancellation.");
     }
-    connect("busy", "Cancelling scan");
+    connect("busy", operation != null ? "Cancelling operation" : "Cancelling scan");
   } catch (error) {
     cancellationRequested = false;
     cancelError.textContent = error.message;
@@ -180,7 +195,7 @@ async function fetchJson(path, parameters = {}) {
   for (const [key, value] of Object.entries(parameters)) {
     if (value != null && value !== "") url.searchParams.set(key, String(value));
   }
-  const response = await fetch(url);
+  const response = await fetch(url, { headers: accessHeaders, credentials: "omit" });
   if (!response.ok) {
     const failure = await response.json().catch(() => null);
     throw Object.assign(new Error(failure?.error || "Request failed (" + response.status + ")."), {
@@ -215,10 +230,15 @@ async function refreshState() {
         document.querySelector("#workspace-name").textContent = next.workspace || "Workspace";
       }
       stateError = null;
-      if (next.runtime_status !== "scanning") cancellationRequested = false;
-      cancelButton.hidden = !next.can_cancel_scan;
-      cancelButton.disabled = cancellationRequested;
-      const status = {
+      const operation = next.core_operation;
+      if (operation?.operation_id !== renderedOperation || (!operation && next.runtime_status !== "scanning")) {
+        cancellationRequested = false;
+      }
+      renderedOperation = operation?.operation_id;
+      cancelButton.hidden = !next.can_cancel_scan && !operation;
+      cancelButton.disabled = cancellationRequested || Boolean(operation?.cancellation_requested);
+      cancelButton.textContent = operation ? "Cancel operation" : "Cancel scan";
+      const status = operation ? ["busy", cancelButton.disabled ? "Cancelling operation" : label(operation.tool)] : {
         scanning: ["busy", cancellationRequested ? "Cancelling scan" : "Scanning"],
         ready: ["ready", "Workspace online"],
         failed: ["offline", "Scan failed"],
@@ -913,6 +933,7 @@ async function showEvidence(id, offset = 0, previousOffsets = [], snapshotToken 
 }
 
 function navigate() {
+  readDashboardAccess();
   const route = location.hash.slice(1);
   if (route === "main") return;
   findingId = /^findings\/([1-9]\d*)$/.exec(route)?.[1] ?? null;

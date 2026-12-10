@@ -571,6 +571,7 @@ fn check_page(limit: usize, offset: usize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn records(
     conn: &Connection,
     search: &Search,

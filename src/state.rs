@@ -1,22 +1,25 @@
 use std::fmt;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use chrono::Utc;
 use rusqlite::types::Type;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const MAX_EVIDENCE: usize = 100;
 const MAX_SNAPSHOT_ITEMS: i64 = 100;
 const MAX_SNAPSHOT_REPORTS: i64 = 10;
 const MAX_CASE_ITEMS: usize = 10;
 const FINDING_PREVIEW_BYTES: usize = 1024;
 pub(crate) const MAX_REPORT_BYTES: usize = 262_144;
+const MAX_RECEIPT_BYTES: usize = 65_536;
 
 const SCHEMA: &str = "
 CREATE TABLE classifications (
@@ -112,6 +115,23 @@ CREATE TABLE finding_reviews (
 CREATE INDEX finding_reviews_history ON finding_reviews(finding_id, id);
 ";
 
+const ADD_CASE_OPERATIONS: &str = "
+CREATE TABLE case_operations (
+    operation_id TEXT PRIMARY KEY NOT NULL,
+    tool TEXT NOT NULL,
+    arguments_sha256 TEXT NOT NULL,
+    activity_id INTEGER NOT NULL REFERENCES activity(id),
+    status TEXT NOT NULL CHECK (status IN ('in_progress','completed','failed','uncertain')),
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    result TEXT,
+    error TEXT,
+    CHECK ((status = 'completed') = (result IS NOT NULL)),
+    CHECK ((status IN ('failed','uncertain')) = (error IS NOT NULL)),
+    CHECK ((status = 'in_progress') = (finished_at IS NULL))
+);
+";
+
 const EFFECTIVE_REVIEW_STATUS: &str = "coalesce((
     SELECT CASE action WHEN 'confirm' THEN 'reviewed' WHEN 'dismiss' THEN 'dismissed'
                        WHEN 'reopen' THEN 'unreviewed' END
@@ -158,6 +178,57 @@ pub struct Activity<'a> {
 pub struct State {
     db: Connection,
 }
+
+#[derive(Clone, Copy)]
+pub enum OperationKind {
+    Sqlite,
+    External,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationStatus {
+    InProgress,
+    Completed,
+    Failed,
+    Uncertain,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OperationReceipt {
+    pub operation_id: String,
+    pub tool: String,
+    pub status: OperationStatus,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub replayed: bool,
+}
+
+#[derive(Debug)]
+pub struct OperationConflict;
+
+impl fmt::Display for OperationConflict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Operation ID is already associated with a different request")
+    }
+}
+
+impl std::error::Error for OperationConflict {}
+
+#[derive(Debug)]
+pub struct OperationUncertain(pub anyhow::Error);
+
+impl fmt::Display for OperationUncertain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "The action may have changed the case: {:#}", self.0)
+    }
+}
+
+impl std::error::Error for OperationUncertain {}
 
 #[derive(Debug)]
 pub enum StateItemNotFound {
@@ -221,10 +292,163 @@ impl State {
         }
         if version < 3 {
             transaction.execute_batch(ADD_FINDING_REVIEWS)?;
+        }
+        if version < 4 {
+            transaction.execute_batch(ADD_CASE_OPERATIONS)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         transaction.commit()?;
         Ok(Self { db })
+    }
+
+    pub fn operation(&self, id: &str) -> Result<Option<OperationReceipt>> {
+        validate_operation_id(id)?;
+        if schema_version(&self.db)? < 4 {
+            return Ok(None);
+        }
+        Ok(operation_row(&self.db, id)?.map(|(receipt, _)| receipt))
+    }
+
+    pub fn run_operation(
+        &self,
+        id: &str,
+        tool: &str,
+        arguments: &Value,
+        kind: OperationKind,
+        run: impl FnOnce() -> Result<Value>,
+    ) -> Result<OperationReceipt> {
+        validate_operation_id(id)?;
+        required(tool, "Tool name", 128)?;
+        ensure!(
+            arguments.is_object(),
+            "Operation arguments must be an object"
+        );
+        let argument_bytes = serde_json::to_vec(arguments)?;
+        let digest = format!("{:x}", Sha256::digest(&argument_bytes));
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        if let Some((mut receipt, stored_digest)) = operation_row(&tx, id)? {
+            ensure!(
+                receipt.tool == tool && stored_digest == digest,
+                OperationConflict
+            );
+            receipt.replayed = true;
+            tx.commit()?;
+            return Ok(receipt);
+        }
+        let started_at = Utc::now().to_rfc3339();
+        let start = Instant::now();
+        let audit_arguments = if argument_bytes.len() > 16_000 {
+            json!({"operation_id":id,"input":{"omitted":true,"bytes":argument_bytes.len()}})
+        } else {
+            json!({"operation_id":id,"input":arguments})
+        };
+        let arguments_truncated = audit_arguments["input"]["omitted"] == true;
+        self.record_activity(Activity {
+            tool,
+            arguments: &audit_arguments,
+            started_at: &started_at,
+            duration_ms: 0,
+            result_count: None,
+            references: &[],
+            truncated: arguments_truncated,
+            error: None,
+        })?;
+        let activity_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO case_operations(operation_id,tool,arguments_sha256,activity_id,status,started_at)
+             VALUES (?1,?2,?3,?4,'in_progress',?5)",
+            params![id, tool, digest, activity_id, started_at],
+        )?;
+
+        let (tx, result) = match kind {
+            OperationKind::Sqlite => {
+                tx.execute_batch("SAVEPOINT lia_operation_body")?;
+                let result = run();
+                if result.is_err() {
+                    tx.execute_batch("ROLLBACK TO lia_operation_body")?;
+                }
+                tx.execute_batch("RELEASE lia_operation_body")?;
+                (tx, result)
+            }
+            OperationKind::External => {
+                // An interrupted cross-store/file operation cannot be safely repeated
+                // until its effect has been checked against the destination.
+                tx.commit()?;
+                let result = run();
+                let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)
+                    .map_err(|error| OperationUncertain(error.into()))?;
+                (tx, result)
+            }
+        };
+
+        let finished = (|| -> Result<OperationReceipt> {
+            let outcome = receipt_outcome(result)?;
+            let finished_at = Utc::now().to_rfc3339();
+            tx.execute(
+                "UPDATE case_operations SET status=?2,finished_at=?3,result=?4,error=?5
+                 WHERE operation_id=?1",
+                params![
+                    id,
+                    outcome.status,
+                    finished_at,
+                    outcome.result,
+                    outcome.error
+                ],
+            )?;
+            let (receipt, _) =
+                operation_row(&tx, id)?.context("Operation receipt was not saved")?;
+            let mut evidence = arguments["evidence"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_i64)
+                .filter(|&record| record > 0)
+                .take(MAX_EVIDENCE + 1)
+                .collect::<Vec<_>>();
+            if let Some(record) = receipt
+                .result
+                .as_ref()
+                .and_then(|value| value["record_id"].as_i64())
+            {
+                evidence.push(record);
+            }
+            let duration_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
+            let count = receipt
+                .result
+                .as_ref()
+                .and_then(|value| {
+                    value["records"]
+                        .as_i64()
+                        .or_else(|| value["count"].as_i64())
+                        .or_else(|| value["id"].as_i64().map(|_| 1))
+                })
+                .filter(|count| *count >= 0);
+            let truncated =
+                arguments_truncated || evidence.len() > MAX_EVIDENCE || outcome.truncated;
+            let references = serde_json::to_string(&evidence[..evidence.len().min(MAX_EVIDENCE)])?;
+            tx.execute(
+                "UPDATE activity SET duration_ms=?2,result_count=?3,record_refs=?4,truncated=?5,error=?6
+                WHERE id=?1",
+                params![activity_id,duration_ms,count,references,truncated,outcome.error],
+            )?;
+            tx.commit()?;
+            Ok(receipt)
+        })();
+        match kind {
+            OperationKind::Sqlite => finished,
+            OperationKind::External => finished.map_err(|error| OperationUncertain(error).into()),
+        }
+    }
+
+    fn with_write_transaction<T>(&self, run: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        if !self.db.is_autocommit() {
+            // The caller owns a mutation savepoint and will roll it back on error.
+            return run(&self.db);
+        }
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let result = run(&tx)?;
+        tx.commit()?;
+        Ok(result)
     }
 
     pub fn open_read_only(path: &Path) -> Result<Self> {
@@ -263,20 +487,16 @@ impl State {
         );
         let evidence = classification_input(status, reason, evidence, actor)?;
         let ranges = encode_members(members, count)?;
-        let tx = self.db.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO classification_memberships(ranges) VALUES (?1)",
-            [ranges],
-        )?;
-        let membership_id = tx.last_insert_rowid();
-        tx.execute(
-            "INSERT INTO classifications(scope,max_batch_id,record_count,status,reason,evidence,actor,membership_id)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![scope, max_batch_id, count, status, reason, evidence, actor, membership_id],
-        )?;
-        let id = tx.last_insert_rowid();
-        tx.commit()?;
-        Ok(id)
+        self.with_write_transaction(|db| {
+            db.execute("INSERT INTO classification_memberships(ranges) VALUES (?1)", [ranges])?;
+            let membership_id = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO classifications(scope,max_batch_id,record_count,status,reason,evidence,actor,membership_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![scope, max_batch_id, count, status, reason, evidence, actor, membership_id],
+            )?;
+            Ok(db.last_insert_rowid())
+        })
     }
 
     pub fn revise_classification(
@@ -288,17 +508,16 @@ impl State {
         actor: &str,
     ) -> Result<i64> {
         let evidence = classification_input(status, reason, evidence, actor)?;
-        let transaction = self.db.unchecked_transaction()?;
-        revoke(&transaction, id, actor)?;
-        transaction.execute(
-            "INSERT INTO classifications(scope,max_batch_id,record_count,status,reason,evidence,actor,replaces_id,membership_id)
-             SELECT scope, max_batch_id, record_count, ?2, ?3, ?4, ?5, id, membership_id
-             FROM classifications WHERE id=?1",
-            params![id, status, reason, evidence, actor],
-        )?;
-        let revision_id = transaction.last_insert_rowid();
-        transaction.commit()?;
-        Ok(revision_id)
+        self.with_write_transaction(|db| {
+            revoke(db, id, actor)?;
+            db.execute(
+                "INSERT INTO classifications(scope,max_batch_id,record_count,status,reason,evidence,actor,replaces_id,membership_id)
+                 SELECT scope, max_batch_id, record_count, ?2, ?3, ?4, ?5, id, membership_id
+                 FROM classifications WHERE id=?1",
+                params![id, status, reason, evidence, actor],
+            )?;
+            Ok(db.last_insert_rowid())
+        })
     }
 
     pub fn undo_classification(&self, id: i64, actor: &str) -> Result<()> {
@@ -469,32 +688,32 @@ impl State {
             "reopen" => "unreviewed",
             _ => bail!("Finding review action must be confirm, dismiss, or reopen"),
         };
-        let db = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let previous: String = db
-            .query_row(
+        self.with_write_transaction(|db| {
+            let previous: String = db
+                .query_row(
+                    &format!(
+                        "SELECT {EFFECTIVE_REVIEW_STATUS} FROM nodes WHERE id=?1 AND category='finding'"
+                    ),
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .with_context(|| format!("Finding {id} does not exist"))?;
+            ensure!(
+                action != "reopen" || previous != "unreviewed",
+                "Finding {id} is already open for review"
+            );
+            let mut review = db.query_row(
                 &format!(
-                    "SELECT {EFFECTIVE_REVIEW_STATUS} FROM nodes WHERE id=?1 AND category='finding'"
+                    "INSERT INTO finding_reviews(finding_id,action,actor,reason) VALUES (?1,?2,?3,?4)
+                     RETURNING {REVIEW_COLUMNS}"
                 ),
-                [id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .with_context(|| format!("Finding {id} does not exist"))?;
-        ensure!(
-            action != "reopen" || previous != "unreviewed",
-            "Finding {id} is already open for review"
-        );
-        let mut review = db.query_row(
-            &format!(
-                "INSERT INTO finding_reviews(finding_id,action,actor,reason) VALUES (?1,?2,?3,?4)
-                 RETURNING {REVIEW_COLUMNS}"
-            ),
-            params![id, action, actor, reason],
-            review_row,
-        )?;
-        db.commit()?;
-        review["review_status"] = json!(status);
-        Ok(review)
+                params![id, action, actor, reason],
+                review_row,
+            )?;
+            review["review_status"] = json!(status);
+            Ok(review)
+        })
     }
 
     pub fn finding_reviews(&self, id: i64, limit: usize, offset: usize) -> Result<Value> {
@@ -774,34 +993,34 @@ impl State {
             );
         }
         ensure!(id > 0, "To-do ID must be positive");
-        let db = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let (previous_status, previous_reason): (String, Option<String>) = db
-            .query_row(
-                "SELECT status,completion_reason FROM todos WHERE id=?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .ok_or(StateItemNotFound::Todo(id))?;
-        db.execute(
-            "UPDATE todos SET status=?2, completion_reason=?3, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
-            params![id, status, completion_reason],
-        )?;
-        // Task reasons are already bounded by the state field limit. Preserve the full text
-        // of both decisions even when JSON escaping makes it larger than generic tool arguments.
-        db.execute(
-            "INSERT INTO activity(tool,arguments,started_at,duration_ms,result_count,record_refs,truncated)
-             VALUES (?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'),0,1,'[]',0)",
-            params![TODO_CHANGE_TOOL, json!({
-                "id": id,
-                "previous_status": previous_status,
-                "previous_reason": previous_reason,
-                "status": status,
-                "reason": completion_reason,
-            }).to_string()],
-        )?;
-        db.commit()?;
-        Ok(())
+        self.with_write_transaction(|db| {
+            let (previous_status, previous_reason): (String, Option<String>) = db
+                .query_row(
+                    "SELECT status,completion_reason FROM todos WHERE id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .ok_or(StateItemNotFound::Todo(id))?;
+            db.execute(
+                "UPDATE todos SET status=?2, completion_reason=?3, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+                params![id, status, completion_reason],
+            )?;
+            // Task reasons are already bounded by the state field limit. Preserve the full text
+            // of both decisions even when JSON escaping makes it larger than generic tool arguments.
+            db.execute(
+                "INSERT INTO activity(tool,arguments,started_at,duration_ms,result_count,record_refs,truncated)
+                 VALUES (?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'),0,1,'[]',0)",
+                params![TODO_CHANGE_TOOL, json!({
+                    "id": id,
+                    "previous_status": previous_status,
+                    "previous_reason": previous_reason,
+                    "status": status,
+                    "reason": completion_reason,
+                }).to_string()],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn record_activity(&self, activity: Activity<'_>) -> Result<()> {
@@ -837,50 +1056,22 @@ impl State {
         Ok(())
     }
 
-    pub fn record_report(&self, title: &str, markdown: &str) -> Result<i64> {
-        insert_report(&self.db, title, markdown)
+    pub fn activity_page(&self, limit: usize, before: Option<i64>) -> Result<Value> {
+        validate_before_page(limit, before)?;
+        let rows = collect(
+            &self.db,
+            &format!(
+                "SELECT {ACTIVITY_COLUMNS} FROM activity
+                      WHERE (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT ?2"
+            ),
+            params![before, i64::try_from(limit + 1)?],
+            activity_row,
+        )?;
+        Ok(before_page(rows, limit))
     }
 
-    pub fn record_scan_report(&self, turn_id: i64, title: &str, markdown: &str) -> Result<i64> {
-        ensure!(turn_id > 0, "Scan turn ID must be positive");
-        let db = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let (status, pending, report_id): (String, bool, Option<i64>) = db
-            .query_row(
-                "SELECT t.status,
-                        coalesce(json_type(c.checkpoint,'$.scan_report_pending')='true',0),
-                        json_extract(c.checkpoint,'$.scan_report_id')
-                 FROM agent_turns AS t JOIN agent_checkpoints AS c ON c.turn_id=t.id WHERE t.id=?1",
-                [turn_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?
-            .with_context(|| format!("Scan turn {turn_id} does not exist"))?;
-        if status == "complete"
-            && !pending
-            && let Some(report_id) = report_id
-        {
-            db.commit()?;
-            return Ok(report_id);
-        }
-        ensure!(
-            status == "running" && pending && report_id.is_none(),
-            "Scan turn {turn_id} is not awaiting a report"
-        );
-
-        let report_id = insert_report(&db, title, markdown)?;
-        db.execute(
-            "UPDATE agent_checkpoints SET checkpoint=json_set(
-                json_remove(checkpoint,'$.scan_report_pending'),'$.scan_report_id',?2
-             ) WHERE turn_id=?1",
-            params![turn_id, report_id],
-        )?;
-        db.execute(
-            "UPDATE agent_turns SET status='complete', error=NULL,
-                updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
-            [turn_id],
-        )?;
-        db.commit()?;
-        Ok(report_id)
+    pub fn record_report(&self, title: &str, markdown: &str) -> Result<i64> {
+        insert_report(&self.db, title, markdown)
     }
 
     pub fn report_markdown(&self, id: i64) -> Result<String> {
@@ -1017,6 +1208,104 @@ impl State {
         }
         Ok(snapshot)
     }
+}
+
+pub fn validate_operation_id(id: &str) -> Result<()> {
+    ensure!(
+        (1..=160).contains(&id.len())
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte)),
+        "Operation ID must be 1–160 ASCII letters, digits, or _.:- characters"
+    );
+    Ok(())
+}
+
+struct SavedOutcome {
+    status: &'static str,
+    result: Option<String>,
+    error: Option<String>,
+    truncated: bool,
+}
+
+fn receipt_outcome(result: Result<Value>) -> Result<SavedOutcome> {
+    Ok(match result {
+        Ok(value) => {
+            let mut encoded = serde_json::to_string(&value)?;
+            let truncated = encoded.len() > MAX_RECEIPT_BYTES;
+            if truncated {
+                encoded = json!({"omitted":true, "bytes":encoded.len()}).to_string();
+            }
+            SavedOutcome {
+                status: "completed",
+                result: Some(encoded),
+                error: None,
+                truncated,
+            }
+        }
+        Err(error) => {
+            let status = if error.is::<OperationUncertain>() {
+                "uncertain"
+            } else {
+                "failed"
+            };
+            let text = format!("{error:#}");
+            let error = truncate(&text, 8192).to_owned();
+            SavedOutcome {
+                status,
+                result: None,
+                truncated: error.len() < text.len(),
+                error: Some(error),
+            }
+        }
+    })
+}
+
+fn operation_row(db: &Connection, id: &str) -> Result<Option<(OperationReceipt, String)>> {
+    let row = db
+        .query_row(
+            "SELECT tool,status,started_at,finished_at,result,error,arguments_sha256
+         FROM case_operations WHERE operation_id=?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .optional()?;
+    row.map(
+        |(tool, status, started_at, finished_at, result, error, digest)| {
+            let status = match status.as_str() {
+                "in_progress" => OperationStatus::InProgress,
+                "completed" => OperationStatus::Completed,
+                "failed" => OperationStatus::Failed,
+                "uncertain" => OperationStatus::Uncertain,
+                _ => bail!("Invalid saved operation status"),
+            };
+            let result = result.as_deref().map(serde_json::from_str).transpose()?;
+            Ok((
+                OperationReceipt {
+                    operation_id: id.to_owned(),
+                    tool,
+                    status,
+                    started_at,
+                    finished_at,
+                    result,
+                    error,
+                    replayed: false,
+                },
+                digest,
+            ))
+        },
+    )
+    .transpose()
 }
 
 fn validate_todo_status(status: &str) -> Result<()> {
@@ -1643,55 +1932,135 @@ mod tests {
     }
 
     #[test]
-    fn scan_report_and_turn_finalize_atomically_and_idempotently() -> Result<()> {
-        let state = in_memory()?;
-        state.db.execute_batch(
-            "CREATE TABLE agent_turns (id INTEGER PRIMARY KEY, status TEXT, error TEXT, updated_at TEXT);
-             CREATE TABLE agent_checkpoints (turn_id INTEGER PRIMARY KEY REFERENCES agent_turns(id), checkpoint TEXT);
-             INSERT INTO agent_turns(id,status) VALUES (1,'running'),(2,'running'),(3,'failed');
-             INSERT INTO agent_checkpoints VALUES
-                (1,'{\"scan_report_pending\":true,\"scan_answer_trace_id\":8}'),(2,'{}'),
-                (3,'{\"scan_report_pending\":true}');
-             CREATE TRIGGER reject_turn BEFORE UPDATE ON agent_turns
-             BEGIN SELECT RAISE(ABORT,'finish failed'); END;"
+    fn receipt_and_sqlite_mutation_commit_once_and_roll_back_together() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("investigation.sqlite");
+        let state = State::open(&path)?;
+        let args = json!({"z": "fixture", "a": 3});
+        let task = state.record_todo("Check synthetic record", "Corroborate evidence", None)?;
+        let saved = state.run_operation(
+            "task.complete",
+            "todo_set",
+            &args,
+            OperationKind::Sqlite,
+            || {
+                state.set_todo_status(task, "completed", Some("Proof was verified"))?;
+                Ok(json!({"id":task}))
+            },
         )?;
-        assert!(
-            state
-                .record_scan_report(1, "Triage", "Completed model answer")
-                .is_err()
-        );
-        assert_eq!(state.snapshot()?["counts"]["reports"], 0);
-        let pending: i64 = state.db.query_row(
-            "SELECT json_extract(checkpoint,'$.scan_report_pending') FROM agent_checkpoints WHERE turn_id=1",
-            [],
-            |row| row.get(0),
+        assert_eq!(saved.status, OperationStatus::Completed);
+        assert_eq!(saved.result, Some(json!({"id":task})));
+        drop(state);
+
+        let state = State::open(&path)?;
+        let replayed = state.run_operation(
+            "task.complete",
+            "todo_set",
+            &json!({"a":3,"z":"fixture"}),
+            OperationKind::Sqlite,
+            || panic!("durable operation was run again"),
         )?;
-        assert_eq!(pending, 1);
-        state.db.execute_batch("DROP TRIGGER reject_turn")?;
-        assert!(
-            state
-                .record_scan_report(2, "Invalid", "No pending answer")
-                .is_err()
-        );
-        assert!(
-            state
-                .record_scan_report(3, "Invalid", "Invalid phase")
-                .is_err()
-        );
-        let id = state.record_scan_report(1, "Triage", "Completed model answer")?;
+        assert!(replayed.replayed);
+        assert_eq!(replayed.result, saved.result);
         assert_eq!(
-            state.record_scan_report(1, "Duplicate", "Another body")?,
-            id
+            state.todo_history(task, 10, None)?["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
         );
-        assert_eq!(state.report_markdown(id)?, "Completed model answer");
-        assert_eq!(state.snapshot()?["counts"]["reports"], 1);
-        let (status, pending, trace_id): (String, Option<i64>, i64) = state.db.query_row(
-            "SELECT status,json_extract(checkpoint,'$.scan_report_pending'),json_extract(checkpoint,'$.scan_answer_trace_id')
-             FROM agent_turns JOIN agent_checkpoints ON turn_id=id WHERE id=1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        assert!(
+            state
+                .run_operation(
+                    "task.complete",
+                    "todo_set",
+                    &json!({"a":4}),
+                    OperationKind::Sqlite,
+                    || panic!("conflicting operation ran")
+                )
+                .unwrap_err()
+                .is::<OperationConflict>()
+        );
+
+        let failure =
+            state.run_operation("task.bad", "todo_set", &args, OperationKind::Sqlite, || {
+                state.set_todo_status(task, "pending", None)?;
+                bail!("injected error after SQLite mutation")
+            })?;
+        assert_eq!(failure.status, OperationStatus::Failed);
+        assert_eq!(
+            state.todo_page(Some(task), None, 1, None)?["items"][0]["status"],
+            "completed"
+        );
+        assert_eq!(
+            state.todo_history(task, 10, None)?["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let activity = state.activity_page(2, None)?;
+        assert_eq!(
+            activity["items"][0]["arguments"]["operation_id"],
+            "task.bad"
+        );
+        assert_eq!(
+            activity["items"][0]["error"],
+            "injected error after SQLite mutation"
+        );
+        let older = state.activity_page(2, activity["next_before"].as_i64())?;
+        assert_eq!(older["items"].as_array().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn external_effect_with_failed_acknowledgment_is_left_uncertain_and_cannot_replay() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let db = directory.path().join("investigation.sqlite");
+        let side_effect = directory.path().join("fixture-report.md");
+        let state = State::open(&db)?;
+        state.db.execute_batch(
+            "CREATE TRIGGER reject_receipt BEFORE UPDATE ON case_operations
+            BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END;",
         )?;
-        assert_eq!((status.as_str(), pending, trace_id), ("complete", None, 8));
+        let args = json!({"path":"fixture-report.md"});
+        let error = state
+            .run_operation(
+                "report.export",
+                "save_report",
+                &args,
+                OperationKind::External,
+                || {
+                    let reader = State::open_read_only(&db)?;
+                    assert_eq!(
+                        reader.operation("report.export")?.unwrap().status,
+                        OperationStatus::InProgress
+                    );
+                    assert_eq!(
+                        reader.activity_page(1, None)?["items"][0]["arguments"]["input"]["path"],
+                        "fixture-report.md"
+                    );
+                    std::fs::write(&side_effect, "# Report fixture")?;
+                    Ok(json!({"path":"fixture-report.md"}))
+                },
+            )
+            .unwrap_err();
+        assert!(error.is::<OperationUncertain>());
+        state.db.execute_batch("DROP TRIGGER reject_receipt")?;
+        drop(state);
+
+        let state = State::open(&db)?;
+        let record = state.run_operation(
+            "report.export",
+            "save_report",
+            &args,
+            OperationKind::External,
+            || panic!("uncertain operation was rerun"),
+        )?;
+        assert_eq!(record.status, OperationStatus::InProgress);
+        assert!(record.replayed);
+        assert_eq!(std::fs::read_to_string(&side_effect)?, "# Report fixture");
         Ok(())
     }
 

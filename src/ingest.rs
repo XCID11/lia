@@ -9,12 +9,12 @@ use duckdb::{Connection, OptionalExt, params};
 use flate2::read::MultiGzDecoder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Seek};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,9 @@ const INPUT_BUFFER: usize = 128 * 1024;
 const SAMPLE_RECORDS: usize = 5;
 const INSPECTION_RECORDS: usize = 256;
 const SAMPLE_BYTES: usize = 1_024;
+const PREVIEW_INPUT_BYTES: usize = 64 * 1024;
+const PREVIEW_COMPRESSED_BUDGET: u64 = 512 * 1024;
+const PREVIEW_CHECKED_RECORDS: usize = 20;
 pub(crate) const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +85,7 @@ pub struct ParserDefinition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ParserRule {
+    Native,
     Regex {
         pattern: String,
     },
@@ -504,6 +508,247 @@ fn inspect_source(
     Ok(result)
 }
 
+/// A raw sample is an observed byte range, never a citation or a complete review.
+pub(crate) fn sample_source(
+    path: &Path,
+    options: &ImportOptions,
+    offset: u64,
+    limit: usize,
+    cancelled: &AtomicBool,
+) -> Result<Value> {
+    ensure!(
+        (1..=4096).contains(&limit),
+        "Sample size must be 1–4096 bytes"
+    );
+    let sample = source_sample(path, offset, limit, cancelled)?;
+    let format = infer_format(path, sample.gzip_name, options, None, &sample.prefix);
+    let utf8_valid = std::str::from_utf8(&sample.bytes).is_ok();
+    let binary = sample.bytes.contains(&0);
+    Ok(json!({
+        "scope_basis":"byte_sample", "path":path, "byte_size":sample.file_size, "format":format,
+        "offset":offset, "sampled_bytes":sample.bytes.len(), "offset_space":sample.offset_space(),
+        "next_offset": (sample.more && !sample.compressed).then_some(offset + sample.bytes.len() as u64),
+        "sample_has_more":sample.more, "complete":offset == 0 && !sample.more,
+        "compressed_input_limit_reached":sample.input_limit_reached,
+        "encoding": if binary {"binary"} else if utf8_valid {"utf-8"} else {"utf-8-lossy"},
+        "text": (!binary).then(|| String::from_utf8_lossy(&sample.bytes)),
+    }))
+}
+
+pub(crate) fn preview_import(
+    path: &Path,
+    options: &ImportOptions,
+    cancelled: &AtomicBool,
+) -> Result<Value> {
+    let parser = Parser::new(options)?;
+    let sample = source_sample(path, 0, PREVIEW_INPUT_BYTES, cancelled)?;
+    let format = infer_format(
+        path,
+        sample.gzip_name,
+        options,
+        parser.record_start.as_ref(),
+        &sample.bytes,
+    );
+    ensure!(
+        parser.record_start.is_none() || format == LogFormat::Text,
+        "record_start is only supported for text input"
+    );
+    let extent = i64::try_from(sample.bytes.len())?;
+    let start_bom =
+        i64::from(sample.bytes.starts_with(b"\xef\xbb\xbf") && format != LogFormat::Text) * 3;
+    let offset_space = sample.offset_space();
+    let reader = io::Cursor::new(sample.bytes);
+    let mut frames = Frames::new(
+        SourceStream::Preview(reader),
+        format,
+        options.max_record_bytes,
+        parser.record_start.clone(),
+        0,
+        1,
+    );
+    frames.consume(start_bom as usize, 0);
+    let mut frame = Frame::default();
+    let headers = read_headers(&mut frames, &mut frame, cancelled);
+    let header_at_cutoff =
+        sample.more && frames.offset == extent && (frame.last != Some(b'\n') || frame.malformed);
+    let mut records = 0;
+    let mut matching = 0;
+    let mut failures = 0;
+    let mut unknown = 0;
+    let mut oversized = 0;
+    let mut samples = Vec::new();
+    let mut ended = false;
+    let mut partial_frame = header_at_cutoff;
+    if !header_at_cutoff {
+        let headers = headers?;
+        while records < PREVIEW_CHECKED_RECORDS {
+            match frames.next(&mut frame, cancelled) {
+                Ok(false) => {
+                    ended = true;
+                    break;
+                }
+                Ok(true) => {}
+                Err(error)
+                    if sample.more
+                        && frames.offset == extent
+                        && error.to_string() == "Unterminated JSON array" =>
+                {
+                    partial_frame = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+            if sample.more
+                && frame.byte_offset + frame.byte_length == extent
+                && (frame.last != Some(b'\n')
+                    || frame.malformed
+                    || format == LogFormat::Json
+                    || parser.record_start.is_some())
+            {
+                partial_frame = true;
+                break;
+            }
+            let message = decode_message(&frame.bytes, frame.truncated);
+            let parsed = parser.parse(
+                &message,
+                format,
+                headers.as_deref(),
+                frame.truncated || frame.malformed,
+            );
+            let failed = parsed.failed || matches!(message, Cow::Owned(_));
+            let matches = parser.matches(&message, parsed.normalized_timestamp);
+            records += 1;
+            matching += usize::from(matches);
+            failures += usize::from(failed);
+            unknown += usize::from(parsed.normalized_timestamp.is_none());
+            oversized += usize::from(frame.truncated);
+            if samples.len() < SAMPLE_RECORDS {
+                let excerpt = message
+                    .char_indices()
+                    .nth(256)
+                    .map_or(message.as_ref(), |(end, _)| &message[..end]);
+                let fields_over_limit = serde_json::to_vec(&parsed.fields)?.len() > 512;
+                samples.push(json!({
+                    "byte_offset":frame.byte_offset, "byte_length":frame.byte_length, "start_line":frame.start_line,
+                    "end_line":frame.end_line, "text":excerpt, "text_truncated":frame.truncated || excerpt.len() < message.len(),
+                    "fields":(!fields_over_limit).then_some(parsed.fields), "fields_truncated":fields_over_limit,
+                    "timestamp":parsed.normalized_timestamp, "matches":matches, "parse_failed":failed,
+                }));
+            }
+        }
+    }
+    Ok(json!({
+        "scope_basis":"parser_sample", "path":path, "byte_size":sample.file_size, "format":format,
+        "offset_space":offset_space, "sampled_bytes":extent, "sampled_records":records,
+        "sampled_matching_records":matching, "sampled_filtered_records":records-matching,
+        "sampled_parse_failures":failures, "sampled_unknown_timestamps":unknown, "sampled_oversized_records":oversized,
+        "complete":ended && !sample.more, "sample_has_more_bytes":sample.more,
+        "sample_partial_frame_omitted":partial_frame, "sample_record_limit_reached":records == PREVIEW_CHECKED_RECORDS,
+        "compressed_input_limit_reached":sample.input_limit_reached, "samples":samples,
+    }))
+}
+
+struct SourceSample {
+    file_size: u64,
+    gzip_name: bool,
+    compressed: bool,
+    more: bool,
+    input_limit_reached: bool,
+    prefix: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+impl SourceSample {
+    fn offset_space(&self) -> &'static str {
+        if self.compressed {
+            "decompressed"
+        } else {
+            "original"
+        }
+    }
+}
+
+fn source_sample(
+    path: &Path,
+    offset: u64,
+    limit: usize,
+    cancelled: &AtomicBool,
+) -> Result<SourceSample> {
+    check_cancelled(cancelled)?;
+    let mut file =
+        open_evidence_source(path).map_err(|status| anyhow::anyhow!("Original is {status}"))?;
+    let before = file.metadata()?;
+    ensure!(before.is_file(), "Source is no longer a regular file");
+    let identity = file_identity(&file)?;
+    let mut magic = [0; 2];
+    let magic_len = file.read(&mut magic)?;
+    file.rewind()?;
+    let gzip_name = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"));
+    let compressed = gzip_name || (magic_len == 2 && magic == [0x1f, 0x8b]);
+    let mut bytes = Vec::new();
+    let mut prefix = Vec::new();
+    let mut input_limit_reached = false;
+    if compressed {
+        ensure!(
+            offset == 0,
+            "Compressed samples start at offset zero; use indexed evidence for other positions"
+        );
+        let mut raw = (&mut file).take(PREVIEW_COMPRESSED_BUDGET);
+        let result = MultiGzDecoder::new(&mut raw)
+            .take((limit + 1) as u64)
+            .read_to_end(&mut bytes);
+        input_limit_reached = raw.limit() == 0 && before.len() > PREVIEW_COMPRESSED_BUDGET;
+        if let Err(error) = result
+            && (!input_limit_reached || error.kind() != io::ErrorKind::UnexpectedEof)
+        {
+            return Err(error).context("Read gzip sample");
+        }
+    } else {
+        ensure!(
+            offset <= before.len(),
+            "Sample offset is beyond the file size"
+        );
+        if offset > 0 {
+            (&mut file).take(4096).read_to_end(&mut prefix)?;
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        (&mut file)
+            .take((limit + 1) as u64)
+            .read_to_end(&mut bytes)?;
+    }
+    let after = file.metadata()?;
+    let current =
+        open_evidence_source(path).map_err(|status| anyhow::anyhow!("Original is {status}"))?;
+    let current_metadata = current.metadata()?;
+    ensure!(
+        before.len() == after.len()
+            && before.modified().ok() == after.modified().ok()
+            && before.len() == current_metadata.len()
+            && before.modified().ok() == current_metadata.modified().ok()
+            && identity == file_identity(&file)?
+            && identity == file_identity(&current)?,
+        "Source changed while taking a sample"
+    );
+    check_cancelled(cancelled)?;
+    let more = bytes.len() > limit || input_limit_reached;
+    bytes.truncate(limit);
+    if offset == 0 {
+        prefix.extend(bytes.iter().take(4096));
+    }
+    Ok(SourceSample {
+        file_size: before.len(),
+        gzip_name,
+        compressed,
+        more,
+        input_limit_reached,
+        prefix,
+        bytes,
+    })
+}
+
 #[cfg(test)]
 pub fn import(
     conn: &mut Connection,
@@ -519,8 +764,40 @@ pub fn import_with_cancel(
     options: &ImportOptions,
     cancelled: &AtomicBool,
 ) -> Result<ImportSummary> {
+    import_selected(conn, paths, options, cancelled, None)
+}
+
+pub(crate) fn import_inventory_entry(
+    conn: &mut Connection,
+    id: i64,
+    path: &Path,
+    options: &ImportOptions,
+    cancelled: &AtomicBool,
+) -> Result<ImportSummary> {
+    import_selected(
+        conn,
+        &[path.to_path_buf()],
+        options,
+        cancelled,
+        Some((id, path)),
+    )
+}
+
+fn import_selected(
+    conn: &mut Connection,
+    paths: &[PathBuf],
+    options: &ImportOptions,
+    cancelled: &AtomicBool,
+    inventory_override: Option<(i64, &Path)>,
+) -> Result<ImportSummary> {
     let parser = Parser::new(options)?;
     let paths = discover(paths, options, cancelled)?;
+    if let Some((_, expected)) = inventory_override {
+        ensure!(
+            paths.len() == 1 && paths[0] == expected,
+            "Registered input changed before indexing"
+        );
+    }
     let option_key = serde_json::to_string(options)?;
     let tx = conn.transaction()?;
     let update_inventory = inventory_present(&tx)?;
@@ -836,6 +1113,17 @@ pub fn import_with_cancel(
             ],
         )?;
         summary.batch_id = Some(batch_id);
+    }
+    if let Some((id, expected)) = inventory_override {
+        let count = tx.execute(
+            "UPDATE inventory_files SET options=?, options_overridden=TRUE WHERE id=? AND path=?",
+            params![
+                option_key,
+                id,
+                expected.to_str().context("Source path is not UTF-8")?
+            ],
+        )?;
+        ensure!(count == 1, "Inventory source changed while indexing");
     }
     tx.commit()?;
     Ok(summary)
@@ -1376,7 +1664,20 @@ pub fn read_evidence_many(
         (1..=MAX_EVIDENCE_IDS).contains(&record_ids.len()),
         "Evidence reads accept 1–16 record IDs"
     );
-    read_selected_evidence(conn, record_ids, None, cancelled)
+    read_selected_evidence(conn, record_ids, None, false, cancelled)
+}
+
+/// Authenticate sources once per batch without retaining full record bodies.
+pub(crate) fn read_citation_metadata(
+    conn: &Connection,
+    record_ids: &[i64],
+    cancelled: &AtomicBool,
+) -> Result<Vec<Evidence>> {
+    ensure!(
+        (1..=100).contains(&record_ids.len()),
+        "Citations accept 1–100 record IDs"
+    );
+    read_selected_evidence(conn, record_ids, None, true, cancelled)
 }
 
 pub fn read_evidence_with_neighbors(
@@ -1392,7 +1693,8 @@ pub fn read_evidence_with_neighbors(
     let ids = std::iter::once(record_id)
         .chain(neighbor_ids.iter().copied())
         .collect::<Vec<_>>();
-    let mut records = read_selected_evidence(conn, &ids, Some(record_id), cancelled)?.into_iter();
+    let mut records =
+        read_selected_evidence(conn, &ids, Some(record_id), false, cancelled)?.into_iter();
     let evidence = records.next().context("Evidence result is missing")?;
     Ok((evidence, records.collect()))
 }
@@ -1401,6 +1703,7 @@ fn read_selected_evidence(
     conn: &Connection,
     record_ids: &[i64],
     primary: Option<i64>,
+    citation_only: bool,
     cancelled: &AtomicBool,
 ) -> Result<Vec<Evidence>> {
     ensure!(
@@ -1408,7 +1711,7 @@ fn read_selected_evidence(
         "Evidence verification cancelled"
     );
 
-    let mut results = load_evidence_records(conn, record_ids, primary)?;
+    let mut results = load_evidence_records(conn, record_ids, primary, citation_only)?;
     let mut sources = BTreeMap::<i64, Vec<&mut EvidenceRead>>::new();
     for result in results.values_mut() {
         sources
@@ -1454,13 +1757,15 @@ fn load_evidence_records(
     conn: &Connection,
     record_ids: &[i64],
     primary: Option<i64>,
+    citation_only: bool,
 ) -> Result<BTreeMap<i64, EvidenceRead>> {
     let parameters = vec!["?"; record_ids.len()].join(", ");
     let cached_preview_chars = NEIGHBOR_PREVIEW_CHARS + 1;
     let mut statement = conn.prepare(&format!(
         "SELECT r.id, r.source_id, s.path, s.sha256, s.compressed, r.byte_offset,
                 r.byte_length, r.start_line, r.end_line,
-                CASE WHEN r.id <> ? THEN LEFT(r.raw_message, {cached_preview_chars}) ELSE r.raw_message END,
+                CASE WHEN ? THEN LEFT(r.raw_message, 1)
+                     WHEN r.id <> ? THEN LEFT(r.raw_message, {cached_preview_chars}) ELSE r.raw_message END,
                 r.truncated,
                 s.byte_size, s.options, coalesce(rev.sha256, s.sha256),
                 coalesce(rev.byte_size, s.byte_size), r.batch_id, s.file_identity
@@ -1469,7 +1774,11 @@ fn load_evidence_records(
          WHERE r.id IN ({parameters})",
     ))?;
     let mut rows = statement.query(duckdb::params_from_iter(
-        std::iter::once(primary).chain(record_ids.iter().copied().map(Some)),
+        std::iter::once(duckdb::types::Value::Boolean(citation_only)).chain(
+            std::iter::once(primary)
+                .chain(record_ids.iter().copied().map(Some))
+                .map(|id| id.map_or(duckdb::types::Value::Null, duckdb::types::Value::BigInt)),
+        ),
     ))?;
     let byte_budget = MAX_EVIDENCE_BYTES
         + primary.map_or(0, |_| 3 * NEIGHBOR_CAPTURE_BYTES * (record_ids.len() - 1));
@@ -1508,11 +1817,16 @@ fn load_evidence_records(
         } else {
             EvidenceSpan::from_record(&evidence, &row.get::<_, String>(12)?).ok()
         };
-        if primary.is_some_and(|id| id != evidence.record_id)
+        let capture_limit = if citation_only {
+            1
+        } else {
+            NEIGHBOR_CAPTURE_BYTES
+        };
+        if (citation_only || primary.is_some_and(|id| id != evidence.record_id))
             && let Some(span) = &mut span
-            && span.captured_bytes > NEIGHBOR_CAPTURE_BYTES
+            && span.captured_bytes > capture_limit
         {
-            span.captured_bytes = NEIGHBOR_CAPTURE_BYTES;
+            span.captured_bytes = capture_limit;
             span.truncated = true;
         }
         let bytes = span.map_or(evidence.raw_message.len(), |span| 3 * span.captured_bytes);
@@ -1983,6 +2297,7 @@ fn finish_fingerprint(
 enum SourceStream {
     Plain(BufReader<HashReader>),
     Gzip(BufReader<MultiGzDecoder<HashReader>>),
+    Preview(io::Cursor<Vec<u8>>),
 }
 
 impl SourceStream {
@@ -1990,6 +2305,7 @@ impl SourceStream {
         match self {
             Self::Plain(reader) => reader.into_inner().finish(),
             Self::Gzip(reader) => reader.into_inner().into_inner().finish(),
+            Self::Preview(_) => bail!("A bounded sample has no verified fingerprint"),
         }
     }
 
@@ -1997,6 +2313,7 @@ impl SourceStream {
         match self {
             Self::Plain(reader) => reader.fill_buf(),
             Self::Gzip(reader) => reader.fill_buf(),
+            Self::Preview(reader) => reader.fill_buf(),
         }
     }
 
@@ -2004,6 +2321,7 @@ impl SourceStream {
         match self {
             Self::Plain(reader) => reader.consume(amount),
             Self::Gzip(reader) => reader.consume(amount),
+            Self::Preview(reader) => reader.consume(amount),
         }
     }
 }
@@ -2488,7 +2806,7 @@ impl Parser {
             Some(ParserRule::KeyValue) => Some(CompiledRule::KeyValue(Regex::new(
                 r#"(?:^|\s)([A-Za-z_][A-Za-z0-9_.-]*)=(?:"([^"]*)"|'([^']*)'|([^\s]+))"#,
             )?)),
-            None => None,
+            Some(ParserRule::Native) | None => None,
         };
         Ok(Self {
             options: options.clone(),

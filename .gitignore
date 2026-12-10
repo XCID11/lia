@@ -25,3 +25,7 @@ rustc-ice-*.txt
 
 # Local investigation workspaces
 /.lia/
+
+# Generated bundled Pi runtime for source builds
+/pi/node/
+/pi/node_modules/

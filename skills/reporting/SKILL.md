@@ -13,4 +13,4 @@ Use these sections when they add information:
 - **Coverage**. Give imported, filtered, searched, and classified scopes separately. Identify parser limitations, unknown times, and unavailable sources.
 - **Open questions**. Record unresolved hypotheses and next investigative tasks.
 
-Use references that an investigator can resolve through the workspace. Include sensitive record excerpts only when needed to understand a finding.
+Use references that an investigator can resolve through the workspace. Include sensitive record excerpts only when needed to understand a finding. Use the case report tool to save the Markdown and supply the cited Finding and evidence IDs as typed fields. Confirm the saved report and tell the investigator its destination.

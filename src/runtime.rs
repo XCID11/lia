@@ -9,6 +9,7 @@ use duckdb::{AccessMode, Config, Connection, OptionalExt};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -283,7 +284,7 @@ fn render_evidence_page(
 
 pub struct Workspace {
     pub root: PathBuf,
-    lock: Option<File>,
+    _lock: File,
 }
 
 impl Workspace {
@@ -293,6 +294,20 @@ impl Workspace {
                 .with_context(|| format!("Create workspace {}", path.display()))?;
         }
         let root = Self::existing_root(path)?;
+        for artifact in [
+            ".lia.lock",
+            "logs.duckdb",
+            "logs.duckdb.wal",
+            "investigation.sqlite",
+            "investigation.sqlite-wal",
+            "investigation.sqlite-shm",
+            crate::trace::FILE_NAME,
+            "traces.sqlite-wal",
+            "traces.sqlite-shm",
+            ".lia-case-id",
+        ] {
+            ensure_case_file(&root.join(artifact))?;
+        }
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -300,20 +315,10 @@ impl Workspace {
             .write(true)
             .open(root.join(".lia.lock"))?;
         match fs2::FileExt::try_lock_exclusive(&lock) {
-            Ok(()) => Ok(Some(Self {
-                root,
-                lock: Some(lock),
-            })),
+            Ok(()) => Ok(Some(Self { root, _lock: lock })),
             Err(error) if error.kind() == fs2::lock_contended_error().kind() => Ok(None),
             Err(error) => Err(error).context("Lock workspace"),
         }
-    }
-
-    pub fn state_reader(path: &Path) -> Result<Self> {
-        Ok(Self {
-            root: Self::existing_root(path)?,
-            lock: None,
-        })
     }
 
     fn existing_root(path: &Path) -> Result<PathBuf> {
@@ -325,10 +330,6 @@ impl Workspace {
     }
 
     pub fn connect(&self, read_only: bool, memory: &str, threads: i64) -> Result<Connection> {
-        ensure!(
-            read_only || self.lock.is_some(),
-            "Log writes require the workspace lock"
-        );
         ensure!((1..=64).contains(&threads), "threads must be 1–64");
         let access = if read_only {
             AccessMode::ReadOnly
@@ -348,10 +349,6 @@ impl Workspace {
         };
         let mut connection = open(access)?;
         if read_only && ingest::needs_migration(&connection)? {
-            ensure!(
-                self.lock.is_some(),
-                "Close the dashboard before migrating the log store"
-            );
             drop(connection);
             ingest::init(&open(AccessMode::ReadWrite)?)?;
             connection = open(AccessMode::ReadOnly)?;
@@ -366,6 +363,60 @@ impl Workspace {
     pub fn state_path(&self) -> PathBuf {
         self.root.join("investigation.sqlite")
     }
+
+    pub fn case_id(&self) -> Result<String> {
+        let path = self.root.join(".lia-case-id");
+        match File::open(&path) {
+            Ok(file) => {
+                let mut id = String::new();
+                file.take(65).read_to_string(&mut id)?;
+                ensure!(
+                    id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                    "Invalid case identifier in {}",
+                    path.display()
+                );
+                Ok(id)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let id = crate::core::secret()?;
+                let mut options = OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                let mut file = options.open(&path)?;
+                if let Err(error) = file.write_all(id.as_bytes()).and_then(|()| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(error).context("Save case identifier");
+                }
+                Ok(id)
+            }
+            Err(error) => Err(error).context("Read case identifier"),
+        }
+    }
+}
+
+fn ensure_case_file(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_file(),
+                "Expected a regular case file at {}",
+                path.display()
+            );
+            #[cfg(unix)]
+            ensure!(
+                std::os::unix::fs::MetadataExt::nlink(&metadata) == 1,
+                "Case files cannot use hard links: {}",
+                path.display()
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Check case file {}", path.display()));
+        }
+    }
+    Ok(())
 }
 
 pub fn audited(

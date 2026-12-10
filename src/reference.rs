@@ -1197,6 +1197,12 @@ fn field_hasher() -> Sha256 {
     digest
 }
 
+pub(crate) fn field_key(value: &Value) -> serde_json::Result<String> {
+    let mut digest = field_hasher();
+    serde_json::to_writer(&mut digest, value)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 fn encode_field<const PREVIEW: bool>(value: Option<&Value>) -> serde_json::Result<String> {
     let Some(value) = value else {
         // An empty result means a verified record does not contain this key.
@@ -1206,9 +1212,7 @@ fn encode_field<const PREVIEW: bool>(value: Option<&Value>) -> serde_json::Resul
     if PREVIEW {
         return field_preview(value);
     }
-    let mut digest = field_hasher();
-    serde_json::to_writer(&mut digest, value)?;
-    Ok(format!("{:x}", digest.finalize()))
+    field_key(value)
 }
 
 fn encode_cached_field<const PREVIEW: bool>(json: &str, field: &str) -> serde_json::Result<String> {

@@ -10,6 +10,8 @@ repository = "https://github.com/sumeshi/lia"
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+cap-fs-ext = "3.4.5"
+cap-std = "3.4.5"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 csv = "1"
@@ -17,6 +19,7 @@ ctrlc = "3"
 duckdb = { version = "=1.10506.1", default-features = false, features = ["json", "vscalar", "vscalar-arrow"] }
 flate2 = "1"
 fs2 = "0.4"
+getrandom = "0.3"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -24,7 +27,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml = "0.9"
 sha2 = "0.10"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "process", "signal", "time", "sync"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

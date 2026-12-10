@@ -1,9 +1,11 @@
-mod agent;
-mod conversation;
+mod case_files;
+mod core;
+mod core_tools;
 mod coverage;
 mod ingest;
 mod inventory;
 mod materialize;
+mod pi_runtime;
 mod query;
 mod reference;
 mod runtime;
@@ -12,11 +14,9 @@ mod state;
 mod trace;
 mod web;
 
-use agent::{Agent, AgentConfig, Limits};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use conversation::{chat_loop, model_turn, terminal_text};
 use ingest::{ImportOptions, LogFormat};
 use query::{GroupMode, GroupScope, Search};
 use runtime::{Workspace, audited};
@@ -192,25 +192,28 @@ enum Command {
         #[command(subcommand)]
         command: TraceCommand,
     },
-    /// Inventory logs and save a triage report, optionally assisted by a model.
+    /// Register logs without a model; optionally build a selected index and serve the dashboard.
     Scan {
         #[command(flatten)]
         input: Input,
-        #[command(flatten)]
-        model: Model,
+        /// Index the selected inputs using the active import filters.
         #[arg(long)]
-        objective: Option<String>,
+        index: bool,
         #[arg(long)]
         web: bool,
         #[arg(long, default_value_t = 3000)]
         port: u16,
     },
-    /// Investigate interactively, with commands available offline.
+    /// Open an investigation with the bundled Pi terminal interface.
     Chat {
         /// Files or directories to inventory before opening the session.
         paths: Vec<PathBuf>,
-        #[command(flatten)]
-        model: Model,
+        /// Existing directory for Markdown reports. Defaults to reports within the case.
+        #[arg(long)]
+        report_dir: Option<PathBuf>,
+        /// Local dashboard port. Zero selects an available port.
+        #[arg(long, default_value_t = 0)]
+        port: u16,
     },
     /// Serve the workspace dashboard on localhost.
     View {
@@ -514,57 +517,6 @@ enum Todo {
     },
 }
 
-#[derive(Args)]
-struct Model {
-    /// OpenAI-compatible API base URL or chat completions URL.
-    #[arg(long, env = "LIA_MODEL_ENDPOINT", requires = "model")]
-    endpoint: Option<String>,
-    /// Model ID exposed by the serving runtime.
-    #[arg(long, env = "LIA_MODEL_ID", requires = "endpoint")]
-    model: Option<String>,
-    /// Name of the environment variable containing an optional API key.
-    #[arg(long, env = "LIA_MODEL_KEY_ENV")]
-    key_env: Option<String>,
-    /// Consent to sending selected local log excerpts to the configured HTTPS server.
-    #[arg(long)]
-    allow_external: bool,
-    #[arg(long)]
-    temperature: Option<f64>,
-    #[arg(long, default_value = "default")]
-    session: String,
-    #[arg(long, default_value_t = 12)]
-    max_tool_calls: usize,
-    #[arg(long, default_value_t = 8)]
-    max_rounds: usize,
-    /// Upper bound on serialized API request bytes, including session context.
-    #[arg(long, default_value_t = 131_072)]
-    max_context_bytes: usize,
-    #[arg(long, default_value_t = 16_384)]
-    max_output_tokens: usize,
-}
-
-impl Model {
-    fn connect(&self) -> Result<Option<Agent>> {
-        let Some((endpoint, model)) = self.endpoint.as_ref().zip(self.model.as_ref()) else {
-            return Ok(None);
-        };
-        Ok(Some(Agent::new(AgentConfig {
-            endpoint: endpoint.clone(),
-            model: model.clone(),
-            api_key_env: self.key_env.clone(),
-            allow_external: self.allow_external,
-            temperature: self.temperature,
-            limits: Limits {
-                max_tool_calls: self.max_tool_calls,
-                max_rounds: self.max_rounds,
-                max_request_bytes: self.max_context_bytes,
-                max_output_tokens: self.max_output_tokens,
-                ..Limits::default()
-            },
-        })?))
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let Cli {
@@ -605,14 +557,15 @@ async fn main() -> Result<()> {
             )?)?);
         }
         Command::State => {
-            return output(&open_workspace_state(&workspace, true)?.snapshot()?);
+            let (_owner, state) = open_workspace_state(&workspace, true)?;
+            return output(&state.snapshot()?);
         }
         Command::Findings {
             source: None,
             page,
             before,
         } => {
-            let state = open_workspace_state(&workspace, true)?;
+            let (_owner, state) = open_workspace_state(&workspace, true)?;
             return output(&state.findings(None, page.limit, page.offset, *before)?);
         }
         Command::ReviewFinding {
@@ -621,17 +574,17 @@ async fn main() -> Result<()> {
             reason,
             actor,
         } => {
-            let state = open_workspace_state(&workspace, false)?;
+            let (_owner, state) = open_workspace_state(&workspace, false)?;
             return output(&state.review_finding(*finding_id, action.as_str(), actor, reason)?);
         }
         Command::FindingReviews { finding_id, page } => {
-            let state = open_workspace_state(&workspace, true)?;
+            let (_owner, state) = open_workspace_state(&workspace, true)?;
             return output(&state.finding_reviews(*finding_id, page.limit, page.offset)?);
         }
         Command::Classify {
             command: Classify::List,
         } => {
-            let state = open_workspace_state(&workspace, true)?;
+            let (_owner, state) = open_workspace_state(&workspace, true)?;
             return output(&serde_json::to_value(state.classifications()?)?);
         }
         Command::Classify {
@@ -641,7 +594,7 @@ async fn main() -> Result<()> {
                     actor,
                 },
         } => {
-            let state = open_workspace_state(&workspace, false)?;
+            let (_owner, state) = open_workspace_state(&workspace, false)?;
             let result = audited(
                 &state,
                 "undo_classification",
@@ -658,7 +611,7 @@ async fn main() -> Result<()> {
                 command,
                 Todo::List { .. } | Todo::Show { .. } | Todo::History { .. }
             );
-            let state = open_workspace_state(&workspace, read_only)?;
+            let (_owner, state) = open_workspace_state(&workspace, read_only)?;
             let result = match command {
                 Todo::Add {
                     title,
@@ -680,17 +633,17 @@ async fn main() -> Result<()> {
             return output(&result);
         }
         Command::Report { title, file } => {
-            let state = open_workspace_state(&workspace, false)?;
+            let (_owner, state) = open_workspace_state(&workspace, false)?;
             return output(
                 &json!({"id": state.record_report(title, &read_text(file, MAX_REPORT_BYTES)?)?}),
             );
         }
         Command::Reports(page) => {
-            let state = open_workspace_state(&workspace, true)?;
+            let (_owner, state) = open_workspace_state(&workspace, true)?;
             return output(&state.report_page(page.limit, page.before)?);
         }
         Command::ExportReport { id } => {
-            let state = open_workspace_state(&workspace, true)?;
+            let (_owner, state) = open_workspace_state(&workspace, true)?;
             io::stdout().write_all(state.report_markdown(*id)?.as_bytes())?;
             return Ok(());
         }
@@ -709,14 +662,11 @@ async fn main() -> Result<()> {
         command,
         Command::Import(_) | Command::Scan { .. } | Command::Chat { .. }
     );
-    let (workspace, read_only_logs) = match Workspace::acquire(&workspace, create)? {
-        Some(workspace) => (workspace, false),
-        None if command_uses_read_only_logs(&command) => {
-            (Workspace::state_reader(&workspace)?, true)
-        }
-        None => anyhow::bail!("workspace is busy; use lia view to access a running dashboard"),
-    };
-    let mut conn = workspace.connect(read_only_logs, &memory, threads)?;
+    let workspace = Arc::new(
+        Workspace::acquire(&workspace, create)?
+            .context("The case is already open. Use lia view to inspect the active Core.")?,
+    );
+    let mut conn = workspace.connect(false, &memory, threads)?;
     let state_path = workspace.state_path();
     let state = State::open(&state_path)?;
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -774,7 +724,7 @@ async fn main() -> Result<()> {
             session,
             objective,
         } => {
-            let digest = objective.as_deref().map(agent::objective_sha256);
+            let digest = objective.as_deref().map(inventory::objective_sha256);
             let scope =
                 session
                     .as_deref()
@@ -932,124 +882,51 @@ async fn main() -> Result<()> {
         Command::Coverage => coverage::summary(&conn, &state)?,
         Command::Scan {
             input,
-            model,
-            objective,
+            index,
             web,
             port,
         } => {
-            let catalog = SkillCatalog::new(skill_dir.as_deref())?;
-            let agent = model.connect()?;
-            let pending = if agent.is_some() && objective.is_none() {
-                agent::pending_prompt(&state_path, &model.session)?
-            } else {
-                None
-            };
-            let question = objective.as_deref().or(pending.as_ref().map(|pending| pending.prompt.as_str())).unwrap_or(
-                "Triage the inventoried log sources. Inspect small sources in full and index only selected sources when needed. Record findings as they are supported and identify unexamined scope."
-            );
-            let resume_sha256 = pending
-                .as_ref()
-                .map(|pending| pending.objective_sha256.as_str());
-            let objective_sha256 =
-                resume_sha256.map_or_else(|| agent::objective_sha256(question), str::to_owned);
-            let scope = agent.as_ref().map(|_| inventory::ReviewScope {
-                session: &model.session,
-                objective_sha256: &objective_sha256,
-            });
             let dashboard = if web {
-                let cancelled = cancelled.clone();
+                let flag = cancelled.clone();
                 let interrupt = conn.interrupt_handle();
                 let cancel: web::CancelScan = Arc::new(move || {
-                    cancelled.store(true, Ordering::Relaxed);
+                    flag.store(true, Ordering::Relaxed);
                     reference::interrupt();
                     interrupt.interrupt();
                 });
-                let review = scope
-                    .as_ref()
-                    .map(|scope| (scope.session.to_owned(), scope.objective_sha256.to_owned()));
                 Some(
-                    Dashboard::start(&workspace, port, conn.try_clone()?, Some(cancel), review)
-                        .await?,
+                    Dashboard::start(
+                        workspace.clone(),
+                        port,
+                        conn.try_clone()?,
+                        Some(cancel),
+                        None,
+                    )
+                    .await?,
                 )
             } else {
                 None
             };
-            let triage = async {
-                let options = input.options(Some(workspace.root.clone()))?;
-                let discovery = audited(&state, "inventory", &json!({"paths": input.paths, "options": options}), || {
-                    inventory::refresh(&conn, &input.paths, &options, &cancelled)
-                });
-                let (discovered, inventory_error) = match discovery {
-                    Ok(result) => (Some(result), None),
-                    Err(error) if cancelled.load(Ordering::Relaxed) => {
-                        (None, Some(terminal_text(&format!("{error:#}"))))
-                    }
-                    Err(error) => return Err(error),
-                };
-                let mut status = if cancelled.load(Ordering::Relaxed) { "cancelled" } else { "completed" };
-                let mut answer = None;
-                let mut model_error = None;
-                if status == "completed" && let Some(agent) = &agent {
-                    match model_turn(agent, &state_path, &model.session, &catalog, question, resume_sha256, &conn, &state, &cancelled, true).await {
-                        Ok(response) => answer = response,
-                        Err(error) => {
-                            status = if cancelled.load(Ordering::Relaxed) { "cancelled" } else { "partial" };
-                            model_error = Some(terminal_text(&format!("{error:#}")));
-                        }
-                    }
-                } else if status == "completed" && let Some(objective) = objective.as_deref() {
-                    state.record_todo("Investigation objective", objective, None)?;
-                }
-                let inventory = inventory::live_stats(&conn, scope.as_ref())?;
-                let overview = query::overview(&conn)?;
-                let progress = state.shortlist(None)?;
-                let mut report = triage_report(&inventory, &overview, &progress);
-                if let Some(answer) = &answer {
-                    report.push_str("\n## Model-assisted investigation\n\n");
-                    report.push_str(&answer.answer);
-                }
-                if let Some(error) = &inventory_error {
-                    eprintln!("Inventory stopped: {error}");
-                    report.push_str("\n## Partial result\n\nFile discovery was interrupted. Counts and findings reflect the last committed workspace state.\n");
-                } else if let Some(error) = &model_error {
-                    eprintln!("Model step paused: {error}");
-                    report.push_str("\n## Partial result\n\nThe model step ended before a final answer. The workspace contains saved findings and diagnostic traces.\n");
-                } else if status == "cancelled" {
-                    report.push_str("\n## Partial result\n\nThe scan stopped after updating the file inventory. The workspace contains its committed state.\n");
-                }
-                let report_truncated = fit_generated_report(
-                    &mut report,
-                    answer.as_ref().map(|answer| answer.source_trace_id),
-                );
-                let report_id = if let Some(answer) = answer {
-                    state.record_scan_report(answer.turn_id, "Log triage", &report)?
-                } else {
-                    state.record_report("Log triage", &report)?
-                };
-                Ok::<Value, anyhow::Error>(json!({
-                    "status": status, "discovered": discovered, "inventory": inventory,
-                    "overview": overview, "progress": progress, "report_id": report_id,
-                    "report_truncated": report_truncated,
-                    "inventory_error": inventory_error, "model_error": model_error
-                }))
-            }.await;
+            let working_case = workspace.clone();
+            let signal = cancelled.clone();
+            let (conn, triage) = tokio::task::spawn_blocking(move || {
+                let result = scan_logs(&mut conn, &state, &input, &working_case, index, &signal);
+                (conn, result)
+            })
+            .await?;
             if let Some(mut dashboard) = dashboard {
                 let status = match &triage {
                     Ok(result) => {
                         output(result)?;
-                        match result["status"].as_str() {
-                            Some("cancelled") => "cancelled",
-                            Some("partial") => "partial",
-                            _ => "ready",
+                        if result["status"] == "cancelled" {
+                            "cancelled"
+                        } else {
+                            "ready"
                         }
                     }
                     Err(error) => {
                         eprintln!("Scan stopped: {}", terminal_text(&format!("{error:#}")));
-                        if cancelled.load(Ordering::Relaxed) {
-                            "cancelled"
-                        } else {
-                            "failed"
-                        }
+                        "failed"
                     }
                 };
                 if !shutdown.load(Ordering::Relaxed) {
@@ -1061,9 +938,11 @@ async fn main() -> Result<()> {
             }
             triage?
         }
-        Command::Chat { paths, model } => {
-            let catalog = SkillCatalog::new(skill_dir.as_deref())?;
-            let agent = model.connect()?;
+        Command::Chat {
+            paths,
+            report_dir,
+            port,
+        } => {
             if !paths.is_empty() {
                 let options = ImportOptions {
                     excluded_directory: Some(workspace.root.clone()),
@@ -1072,55 +951,86 @@ async fn main() -> Result<()> {
                 let discovered = audited(&state, "inventory", &json!({"paths": paths}), || {
                     inventory::refresh(&conn, &paths, &options, &cancelled)
                 })?;
-                output(&discovered)?;
+                eprintln!("{}", terminal_text(&discovered.to_string()));
             }
-            return chat_loop(
-                &conn,
-                &state,
-                &state_path,
-                &catalog,
-                agent.as_ref(),
-                &model.session,
-                &cancelled,
+            let api = case_api(workspace.clone(), conn.try_clone()?, report_dir.as_deref())?;
+            let dashboard = Dashboard::start(
+                workspace.clone(),
+                port,
+                conn.try_clone()?,
+                None,
+                Some(api.clone()),
+            )
+            .await?;
+            let result = launch_pi(
+                &workspace,
+                &dashboard,
+                &api,
+                skill_dir.as_deref(),
                 &stopping,
+                &shutdown,
             )
             .await;
+            api.close().await;
+            drop(dashboard);
+            return result;
         }
         _ => unreachable!("workspace-independent commands were handled above"),
     };
     output(&result)
 }
 
-// SQLite-only commands should stay usable while a scan owns the DuckDB writer.
-fn open_workspace_state(workspace: &Path, read_only: bool) -> Result<State> {
-    let path = Workspace::state_reader(workspace)?.state_path();
-    if read_only && path.try_exists()? {
-        State::open_read_only(&path)
+fn open_workspace_state(workspace: &Path, read_only: bool) -> Result<(Workspace, State)> {
+    let owner = Workspace::acquire(workspace, false)?
+        .context("The case is already open. Use lia view to inspect the active Core.")?;
+    let path = owner.state_path();
+    let state = if read_only && path.try_exists()? {
+        State::open_read_only(&path)?
     } else {
-        State::open(&path)
-    }
+        State::open(&path)?
+    };
+    Ok((owner, state))
 }
 
-fn command_uses_read_only_logs(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Finding(_)
-            | Command::Findings {
-                source: Some(_),
-                ..
+fn scan_logs(
+    conn: &mut duckdb::Connection,
+    state: &State,
+    input: &Input,
+    workspace: &Workspace,
+    index: bool,
+    cancelled: &AtomicBool,
+) -> Result<Value> {
+    let options = input.options(Some(workspace.root.clone()))?;
+    let discovery = audited(
+        state,
+        "inventory",
+        &json!({"paths": input.paths, "options": options}),
+        || inventory::refresh(conn, &input.paths, &options, cancelled),
+    );
+    let (discovered, imported, error) = match discovery {
+        Ok(discovered) if index && !cancelled.load(Ordering::Relaxed) => {
+            match import_logs(conn, state, input, workspace, cancelled) {
+                Ok(imported) => (Some(discovered), Some(imported), None),
+                Err(error) if cancelled.load(Ordering::Relaxed) => {
+                    (Some(discovered), None, Some(error))
+                }
+                Err(error) => return Err(error),
             }
-            | Command::Entity(_)
-            | Command::Relate { .. }
-            | Command::Classify {
-                command: Classify::Set { .. } | Classify::Revise { .. }
-            }
-            | Command::Coverage
-            | Command::Inventory { .. }
-            | Command::Sources(_)
-            | Command::Read { .. }
-            | Command::Query { .. }
-            | Command::Group { .. }
-    )
+        }
+        Ok(discovered) => (Some(discovered), None, None),
+        Err(error) if cancelled.load(Ordering::Relaxed) => (None, None, Some(error)),
+        Err(error) => return Err(error),
+    };
+    let status = if cancelled.load(Ordering::Relaxed) {
+        "cancelled"
+    } else {
+        "completed"
+    };
+    Ok(json!({
+        "status": status, "discovered": discovered, "imported": imported,
+        "inventory": inventory::live_stats(conn, None)?, "overview": query::overview(conn)?,
+        "progress": state.shortlist(None)?, "scan_error": error.map(|error| error.to_string()),
+    }))
 }
 
 fn import_logs(
@@ -1217,80 +1127,172 @@ fn record_node(
     Ok(json!({"id": id}))
 }
 
-fn triage_report(inventory: &Value, overview: &Value, progress: &Value) -> String {
-    let mut report = format!(
-        "# Log triage\n\nThe inventory records {} present files. {} are indexed and {} need indexing,
-including {} with a stale index. It records {} missing files, {} unavailable files and {} archive exclusions.
-{} files have a current no-finding review. {} files have reviews for earlier content awaiting recheck.
-The current index holds {} records across {} sources.\n",
-        inventory["present"],
-        inventory["indexed"],
-        inventory["unindexed"],
-        inventory["stale"],
-        inventory["missing"],
-        inventory["unavailable"],
-        inventory["archived_excluded"],
-        inventory["reviewed_no_finding"],
-        inventory["stale_reviews"],
-        overview["records"],
-        overview["sources"],
-    );
-    let findings = progress["findings"]["items"].as_array();
-    if let Some(findings) = findings.filter(|findings| !findings.is_empty()) {
-        report.push_str("\n## Saved findings\n\n");
-        for finding in findings {
-            report.push_str(&format!(
-                "- {} ({})\n",
-                finding["title"].as_str().unwrap_or("Untitled"),
-                finding["review_status"].as_str().unwrap_or("unknown")
-            ));
-        }
-    }
-    report
+fn case_api(
+    workspace: Arc<Workspace>,
+    conn: duckdb::Connection,
+    report_dir: Option<&Path>,
+) -> Result<Arc<core::Api>> {
+    let tools = core_tools::tools();
+    let catalog = serde_json::to_value(&tools)?;
+    let state_path = workspace.state_path();
+    let receipt_path = state_path.clone();
+    let state = State::open(&state_path)?;
+    let files = case_files::CaseFiles::new(&workspace.root, report_dir)?;
+    let case_id = workspace.case_id()?;
+    let interrupt = conn.interrupt_handle();
+    let worker = Mutex::new((conn, state, runtime::EvidencePager::default(), files));
+    Ok(Arc::new(core::Api::new(
+        case_id.clone(),
+        workspace.root.join(trace::FILE_NAME),
+        catalog,
+        move |request, cancelled| {
+            let _owner = &workspace;
+            let mut worker = worker
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Core database lock poisoned"))?;
+            let (conn, state, evidence, files) = &mut *worker;
+            let objective = inventory::objective_sha256(&format!("pi session {}", request.session));
+            let scope = inventory::ReviewScope {
+                session: &request.session,
+                objective_sha256: &objective,
+            };
+            let mut context = core_tools::Context {
+                conn,
+                state,
+                scope: &scope,
+                cancelled,
+                evidence,
+                files,
+                case_id: &case_id,
+            };
+            let mut audit = request.arguments.clone();
+            audit["_lia_session"] = json!(request.session);
+            let execute = || {
+                ensure!(
+                    !cancelled.load(Ordering::Relaxed),
+                    "Operation cancelled before execution"
+                );
+                let value = context.execute(&request.tool, &request.arguments)?;
+                ensure!(
+                    serde_json::to_vec(&value)?.len() <= 256 * 1024,
+                    "Tool result exceeds the response budget. Narrow the scope or retrieve a shorter page."
+                );
+                Ok(value)
+            };
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == request.tool)
+                .context("Unknown case tool")?;
+            if tool.mutating {
+                let kind = if core_tools::sqlite_mutation(&request.tool) {
+                    state::OperationKind::Sqlite
+                } else {
+                    state::OperationKind::External
+                };
+                let receipt = state.run_operation(
+                    &request.operation_id,
+                    &request.tool,
+                    &audit,
+                    kind,
+                    execute,
+                )?;
+                Ok(serde_json::to_value(receipt)?)
+            } else {
+                let result = audited(state, &request.tool, &audit, execute)?;
+                Ok(
+                    json!({"status":"completed", "operation_id":request.operation_id, "result":result}),
+                )
+            }
+        },
+        move |id| {
+            State::open_read_only(&receipt_path)?
+                .operation(id)?
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(Into::into)
+        },
+        move || {
+            interrupt.interrupt();
+            reference::interrupt();
+        },
+    )?))
 }
 
-fn fit_generated_report(report: &mut String, run_id: Option<i64>) -> bool {
-    if report.len() <= MAX_REPORT_BYTES {
-        return false;
+async fn launch_pi(
+    workspace: &Workspace,
+    dashboard: &Dashboard,
+    api: &core::Api,
+    skill_dir: Option<&Path>,
+    stopping: &tokio::sync::Notify,
+    shutdown: &AtomicBool,
+) -> Result<()> {
+    let launch = pi_runtime::Launch::new(
+        &workspace.root,
+        &dashboard.address.base(),
+        api.token(),
+        skill_dir,
+    )?;
+    let signaled = stopping.notified();
+    tokio::pin!(signaled);
+    signaled.as_mut().enable();
+    if shutdown.load(Ordering::Relaxed) {
+        return Ok(());
     }
-    let mut suffix = String::from(
-        "\n\n## Report shortened\n\nThe model answer exceeded the saved report size limit.",
-    );
-    if let Some(run_id) = run_id {
-        suffix.push_str(&format!(
-            " See the model completion in trace run {run_id} (`lia trace export {run_id}`)."
-        ));
-    } else {
-        suffix.push_str(" See the workspace model traces for diagnostics.");
+    eprintln!("Pi profile {}", launch.profile_dir().display());
+    let mut child = launch
+        .command()
+        .kill_on_drop(true)
+        .spawn()
+        .context("Start bundled Pi")?;
+    tokio::select! {
+        status = child.wait() => {
+            let status = status.context("Wait for bundled Pi")?;
+            ensure!(status.success() || shutdown.load(Ordering::Relaxed), "Bundled Pi exited with {status}");
+        }
+        _ = &mut signaled => {
+            dashboard.interrupt.interrupt();
+            if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+                child.kill().await.context("Stop bundled Pi")?;
+            }
+        }
     }
-    suffix.push('\n');
-    let mut end = MAX_REPORT_BYTES - suffix.len();
-    while !report.is_char_boundary(end) {
-        end -= 1;
-    }
-    report.truncate(end);
-    report.push_str(&suffix);
-    true
+    Ok(())
 }
 
 struct Dashboard {
     active: PathBuf,
+    address: DashboardAddress,
     task: tokio::task::JoinHandle<Result<()>>,
     status: PathBuf,
     cancelled: Arc<AtomicBool>,
     interrupt: Arc<duckdb::InterruptHandle>,
     logs: Arc<RwLock<Option<web::LogReader>>>,
     pager: Arc<Mutex<runtime::EvidencePager>>,
-    review: Option<(String, String)>,
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct DashboardAddress {
+    port: u16,
+    token: String,
+}
+
+impl DashboardAddress {
+    fn base(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn entry(&self) -> String {
+        format!("{}/#access={}", self.base(), self.token)
+    }
 }
 
 impl Dashboard {
     async fn start(
-        workspace: &Workspace,
+        workspace: Arc<Workspace>,
         port: u16,
         conn: duckdb::Connection,
         cancel: Option<web::CancelScan>,
-        review: Option<(String, String)>,
+        core: Option<Arc<core::Api>>,
     ) -> Result<Self> {
         let initial_status = if cancel.is_some() {
             "scanning"
@@ -1301,18 +1303,23 @@ impl Dashboard {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .await
             .with_context(|| format!("bind dashboard to 127.0.0.1:{port}"))?;
-        let addr = listener.local_addr()?;
+        let address = DashboardAddress {
+            port: listener.local_addr()?.port(),
+            token: core::secret()?,
+        };
+        let access = web::Access::new(address.port, address.token.clone());
         let active = workspace.root.join(".lia-web.json");
         match fs::remove_file(&active) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let mut descriptor = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&active)?;
-        write!(descriptor, "{}", json!({"port": addr.port()}))?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut descriptor = options.open(&active)?;
+        serde_json::to_writer(&mut descriptor, &address)?;
         let root = workspace.root.clone();
         let state_path = workspace.state_path();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -1324,10 +1331,12 @@ impl Dashboard {
             pager.clone(),
             state_path,
             cancelled.clone(),
-            review.clone(),
+            None,
         ))));
         let log_reader = logs.clone();
+        let owner = workspace.clone();
         let reader: web::LogReader = Arc::new(move |resource, input| {
+            let _owner = &owner;
             let reader = log_reader
                 .read()
                 .map_err(|_| anyhow::anyhow!("dashboard reader lock poisoned"))?;
@@ -1335,17 +1344,20 @@ impl Dashboard {
                 .as_ref()
                 .context("dashboard log reader is unavailable")?(resource, input)
         });
-        let task = tokio::spawn(async move { web::serve(root, listener, reader, cancel).await });
-        eprintln!("Dashboard: http://{addr}");
+        let task =
+            tokio::spawn(
+                async move { web::serve(root, listener, reader, cancel, core, access).await },
+            );
+        eprintln!("Dashboard {}", address.entry());
         let dashboard = Self {
             active,
+            address,
             task,
             status: workspace.root.join(".lia-web-status"),
             cancelled,
             interrupt,
             logs,
             pager,
-            review,
         };
         dashboard.set_status(initial_status)?;
         Ok(dashboard)
@@ -1365,7 +1377,7 @@ impl Dashboard {
             .logs
             .write()
             .map_err(|_| anyhow::anyhow!("dashboard reader lock poisoned"))?;
-        // DuckDB permits independent read-only processes once every writer is closed.
+        // Keep the browser and evidence snapshot while closing the completed scan's writer.
         drop(logs.take());
         drop(writer);
         let conn = workspace.connect(true, memory, threads)?;
@@ -1378,7 +1390,7 @@ impl Dashboard {
             self.pager.clone(),
             workspace.state_path(),
             self.cancelled.clone(),
-            self.review.clone(),
+            None,
         ));
         Ok(())
     }
@@ -1426,7 +1438,7 @@ async fn view(path: &Path, port: u16, memory: &str, threads: i64) -> Result<()> 
     if let Some(workspace) = Workspace::acquire(path, false)? {
         let connection = workspace.connect(true, memory, threads)?;
         State::open_read_only(&workspace.state_path())?;
-        let dashboard = Dashboard::start(&workspace, port, connection, None, None).await?;
+        let dashboard = Dashboard::start(Arc::new(workspace), port, connection, None, None).await?;
         let stopping = tokio::sync::Notify::new();
         let cancelled = AtomicBool::new(false);
         tokio::select! {
@@ -1435,23 +1447,35 @@ async fn view(path: &Path, port: u16, memory: &str, threads: i64) -> Result<()> 
         }
     } else {
         let active = read_text(&path.join(".lia-web.json"), 256)
-            .context("workspace is busy and has no running dashboard; start the scan with --web")?;
-        #[derive(Deserialize)]
-        struct Descriptor {
-            port: u16,
-        }
-        let descriptor: Descriptor = serde_json::from_str(&active)?;
-        let url = format!("http://127.0.0.1:{}", descriptor.port);
-        reqwest::Client::builder()
+            .context("The case is busy and has no active dashboard. Start the scan with --web.")?;
+        let descriptor: DashboardAddress = serde_json::from_str(&active)?;
+        ensure!(
+            descriptor.port != 0
+                && descriptor.token.len() == 64
+                && descriptor
+                    .token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit()),
+            "Invalid case dashboard descriptor"
+        );
+        let response = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))
             .build()?
-            .get(format!("{url}/api/state"))
+            .get(format!("{}/api/dashboard/ready", descriptor.base()))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Lia {}", descriptor.token),
+            )
             .send()
-            .await?
-            .error_for_status()?;
-        println!("{url}");
+            .await
+            .map_err(|_| anyhow::anyhow!("The active case dashboard could not be reached"))?;
+        ensure!(
+            response.status() == reqwest::StatusCode::NO_CONTENT,
+            "The active case dashboard refused the saved link"
+        );
+        println!("{}", descriptor.entry());
         Ok(())
     }
 }
@@ -1471,4 +1495,10 @@ fn output(value: &Value) -> Result<()> {
     serde_json::to_writer_pretty(&mut out, value)?;
     writeln!(out)?;
     Ok(())
+}
+
+fn terminal_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .collect()
 }

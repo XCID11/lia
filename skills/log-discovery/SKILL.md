@@ -10,3 +10,5 @@ description: Inventory unfamiliar log sources, assess their coverage, and identi
 3. Treat the user-reported event and time as leads to corroborate. Start with a bounded window around a lead and include surrounding events. Without a lead, summarize recurring patterns and unusual distributions to decide where to look.
 4. Expand the window or consult other supplied sources when a lead sits at a boundary or lacks context.
 5. Record sources that could not be inspected, gaps in coverage, and the starting scope.
+
+Use the inventory's source IDs to inspect tiny files or to sample selected positions in large files before indexing. Sample both sides of a suspected format change if possible. Use the returned byte position and scope to label the samples. A sample with no match leaves the rest of the file unexamined.

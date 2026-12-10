@@ -17,6 +17,10 @@ use std::{
 
 const SMALL_SOURCE_BYTES: usize = 2 * 1024;
 
+pub(crate) fn objective_sha256(prompt: &str) -> String {
+    format!("{:x}", Sha256::digest(prompt.as_bytes()))
+}
+
 pub struct ReviewScope<'a> {
     pub session: &'a str,
     pub objective_sha256: &'a str,
@@ -35,7 +39,8 @@ pub fn init(conn: &Connection) -> Result<()> {
             inspected_sha256 VARCHAR,
             inspected_complete BOOLEAN NOT NULL DEFAULT FALSE,
             file_identity VARCHAR,
-            relocated_to BIGINT
+            relocated_to BIGINT,
+            options_overridden BOOLEAN NOT NULL DEFAULT FALSE
          );
          CREATE TABLE IF NOT EXISTS inventory_scoped_reviews (
             inventory_id BIGINT NOT NULL,
@@ -44,6 +49,9 @@ pub fn init(conn: &Connection) -> Result<()> {
             objective_sha256 VARCHAR NOT NULL,
             review_note VARCHAR,
             PRIMARY KEY(inventory_id, sha256, session, objective_sha256)
+         );
+         CREATE TABLE IF NOT EXISTS inventory_roots (
+             path VARCHAR PRIMARY KEY, directory BOOLEAN NOT NULL
          );",
     )?;
     if !has_inventory_column(conn, "file_identity")? {
@@ -55,6 +63,12 @@ pub fn init(conn: &Connection) -> Result<()> {
     if !has_inventory_column(conn, "relocated_to")? {
         conn.execute(
             "ALTER TABLE inventory_files ADD COLUMN IF NOT EXISTS relocated_to BIGINT",
+            [],
+        )?;
+    }
+    if !has_inventory_column(conn, "options_overridden")? {
+        conn.execute(
+            "ALTER TABLE inventory_files ADD COLUMN IF NOT EXISTS options_overridden BOOLEAN DEFAULT FALSE",
             [],
         )?;
     }
@@ -168,6 +182,13 @@ pub fn refresh(
     let observed: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
     let options_json = serde_json::to_string(options)?;
     let tx = conn.unchecked_transaction()?;
+    for root in &roots {
+        tx.execute(
+            "INSERT INTO inventory_roots(path, directory) VALUES (?, ?)
+             ON CONFLICT(path) DO UPDATE SET directory = inventory_roots.directory OR EXCLUDED.directory",
+            params![root.to_str().context("Input path is not UTF-8")?, root.is_dir()],
+        )?;
+    }
     tx.execute_batch(
         "CREATE TEMP TABLE inventory_observed (
              path VARCHAR, byte_size BIGINT, modified_ns BIGINT, file_identity VARCHAR
@@ -227,7 +248,8 @@ pub fn refresh(
                                  AND (i.file_identity IS NULL OR o.file_identity IS NULL
                                       OR i.file_identity = o.file_identity),
             byte_size = o.byte_size, modified_ns = o.modified_ns, file_identity = o.file_identity,
-            options = ?, present = TRUE, relocated_to = NULL
+            options = CASE WHEN i.options_overridden THEN i.options ELSE ? END,
+            present = TRUE, relocated_to = NULL
          FROM inventory_observed o WHERE i.path = o.path",
         [&options_json],
     )?;
@@ -851,7 +873,7 @@ fn inventory_rows(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<
     )))
 }
 
-fn file_entry(conn: &Connection, id: i64) -> Result<(PathBuf, String)> {
+pub(crate) fn file_entry(conn: &Connection, id: i64) -> Result<(PathBuf, String)> {
     ensure!(id > 0, "inventory ID must be positive");
     let relocation = if has_inventory_column(conn, "relocated_to")? {
         "relocated_to"
@@ -878,17 +900,35 @@ fn file_entry(conn: &Connection, id: i64) -> Result<(PathBuf, String)> {
 }
 
 pub fn index(conn: &Connection, id: i64, cancelled: &AtomicBool) -> Result<Value> {
-    let (path, options) = file_entry(conn, id)?;
-    let mut options: ImportOptions = serde_json::from_str(&options)?;
+    index_with_options(conn, id, None, cancelled)
+}
+
+pub(crate) fn index_with_options(
+    conn: &Connection,
+    id: i64,
+    requested: Option<ImportOptions>,
+    cancelled: &AtomicBool,
+) -> Result<Value> {
+    let (path, stored) = file_entry(conn, id)?;
+    let change_scope = requested.is_some();
+    let mut options = if let Some(requested) = requested {
+        requested
+    } else {
+        serde_json::from_str(&stored)?
+    };
     // This command selects the registered path explicitly, even if the file
     // was renamed after discovery. Only record options apply to indexing.
     options.filename_contains = None;
-    let result = ingest::import_with_cancel(
-        &mut conn.try_clone()?,
-        std::slice::from_ref(&path),
-        &options,
-        cancelled,
-    )?;
+    let result = if change_scope {
+        ingest::import_inventory_entry(&mut conn.try_clone()?, id, &path, &options, cancelled)?
+    } else {
+        ingest::import_with_cancel(
+            &mut conn.try_clone()?,
+            std::slice::from_ref(&path),
+            &options,
+            cancelled,
+        )?
+    };
     let archived = result.archived_sources.first().copied();
     let (source_id, indexed_options, active) = conn.query_row(
         "SELECT id, options, active
@@ -914,7 +954,33 @@ pub fn index(conn: &Connection, id: i64, cancelled: &AtomicBool) -> Result<Value
     result["inventory_id"] = json!(id);
     result["source_id"] = json!(source_id);
     result["active"] = json!(active);
+    result["options"] = serde_json::to_value(options)?;
     Ok(result)
+}
+
+/// Paths are already resolved by the file sink. Input directories additionally protect
+/// external report destinations while case-local writes still use exact originals.
+pub(crate) fn protected_path(
+    conn: &Connection,
+    absolute: &Path,
+    include_roots: bool,
+) -> Result<bool> {
+    let path = absolute.to_str().context("Destination path is not UTF-8")?;
+    let original: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM inventory_files WHERE path=?1 UNION ALL
+                       SELECT 1 FROM sources WHERE path=?1)",
+        [path],
+        |row| row.get(0),
+    )?;
+    if original || !include_roots || !exists(conn, "inventory_roots")? {
+        return Ok(original);
+    }
+    let separator = MAIN_SEPARATOR.to_string();
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM inventory_roots WHERE path=?1 OR
+            (directory AND starts_with(?1, CASE WHEN ends_with(path,?2) THEN path ELSE path || ?2 END)))",
+        params![path, separator], |row| row.get(0),
+    )?)
 }
 
 /// Record exactly the revision the index transaction verified. Existing inventory
@@ -1308,7 +1374,7 @@ mod tests {
         refresh(&conn, &directory, &options, &cancelled)?;
         let scope = ReviewScope {
             session: "relocation",
-            objective_sha256: &crate::agent::objective_sha256("Review fixture events"),
+            objective_sha256: &objective_sha256("Review fixture events"),
         };
         let inspection = inspect_scoped(&conn, 1, &scope)?;
         let sha256 = inspection["sha256"].as_str().unwrap();
@@ -1529,7 +1595,7 @@ mod tests {
         )?;
         let scope = ReviewScope {
             session: "review",
-            objective_sha256: &crate::agent::objective_sha256("Review log events"),
+            objective_sha256: &objective_sha256("Review log events"),
         };
         for id in 1..=2 {
             let observed = inspect_scoped(&conn, id, &scope)?;
@@ -1573,11 +1639,11 @@ mod tests {
         )?;
         let first = ReviewScope {
             session: "case one",
-            objective_sha256: &crate::agent::objective_sha256("Review sign-ins"),
+            objective_sha256: &objective_sha256("Review sign-ins"),
         };
         let second = ReviewScope {
             session: first.session,
-            objective_sha256: &crate::agent::objective_sha256("Review file changes"),
+            objective_sha256: &objective_sha256("Review file changes"),
         };
         let other_session = ReviewScope {
             session: "case two",
@@ -1785,7 +1851,7 @@ mod tests {
         refresh(&conn, input, &options, &cancelled)?;
         let scope = ReviewScope {
             session: "case",
-            objective_sha256: &crate::agent::objective_sha256("Review events"),
+            objective_sha256: &objective_sha256("Review events"),
         };
         let old = inspect_scoped(&conn, 1, &scope)?;
         let sha256 = old["sha256"].as_str().unwrap();
@@ -1813,7 +1879,7 @@ mod tests {
         )?;
         let scope = ReviewScope {
             session: "case one",
-            objective_sha256: &crate::agent::objective_sha256("Review files"),
+            objective_sha256: &objective_sha256("Review files"),
         };
         assert_eq!(stats(&conn)?["fully_read"], 1);
         assert_eq!(scoped_stats(&conn, &scope)?["fully_read"], 0);
