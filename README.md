@@ -6,7 +6,7 @@ LIA is a local workspace for defensive log investigations. The bundled Pi termin
 
 Extract the distribution ZIP and run `./lia`. It bundles Pi 1.9.0, Node.js, the LIA Extension, standard Skills and the dashboard. The target machine needs no separate Pi, Node.js or npm installation. The ZIP builder supports Linux and macOS on x64 and arm64. The Linux x64 package was exercised with the bundled runtime and an empty `PATH`.
 
-For Windows x64, download the ZIP from the **Artifacts** section of a successful **Windows x64 ZIP** run in GitHub Actions. Extract it and run `.\lia.exe` from the extracted folder. The workflow builds the x64 MSVC executable and tests the extracted package with a loopback mock API before uploading the ZIP.
+For Windows x64, download the ZIP from the **Artifacts** section of a successful **Windows x64 ZIP** run in GitHub Actions. Extract it and open the `lia-…-windows-x64` folder. Run `.\lia.exe --help` in PowerShell. The workflow builds the x64 MSVC executable and tests the extracted package with a loopback mock API before uploading the ZIP.
 
 ```sh
 ./lia -w ./case chat ./logs
@@ -43,7 +43,11 @@ Use `--where JSON` on the CLI or `where` in a Pi selector for `and`, `or`, `not`
 
 ```sh
 lia -w ./case query --where '{"op":"and","terms":[{"op":"field","field":"action","value":"login_failed"},{"op":"field","field":"username","value":"alice"}]}'
+lia -w ./case group --fields username,src_ip --where '{"op":"field","field":"action","value":"login_failed"}'
+lia -w ./case group --interval hour
 ```
+
+Group by two to four fields together or by UTC minute, hour, or day. A group result's `bucket_scope` describes the original search and grouping. Add a row's `key_sha256` to that object and pass it as `--within JSON` to `query`, `group`, or `classify set`. You can add `--where` for exceptions or use `group` with another grouping mode to see a distribution within the same bucket.
 
 `read` verifies the original SHA-256 in addition to displaying an evidence excerpt. Pass multiple record IDs or `--context N` to verify the selected and nearby records together. When a file has returned to a previously verified indexed version containing the cited record, `read` reports `verified_indexed`. `verified_prefix` identifies evidence from an exact indexed part of the same plain original, with its checked byte length. If newer bytes have changed, one sequential pass can still verify an earlier indexed prefix for records selected from that extent. Dashboard evidence pages use one verified in-memory capture and show its verification time. The capture expires after five minutes or when it is replaced by another verification. GZIP evidence offsets refer to the decompressed stream. Materialize a selected interval with `materialize SOURCE_ID --day YYYY-MM-DD` (UTC) or explicit `--from` and `--to` bounds. An exact historical revision or a verified prefix of a growing plain original can supply the window when it covers every record that needs caching. Use `--max-bytes` and `--max-total-bytes` to bound cached text. `unmaterialize` accepts the same time window and verifies the original before freeing cached data. DuckDB can reuse freed space.
 
@@ -97,7 +101,7 @@ lia -w ./case investigate ./logs --prompt "Investigate unusual authentication ev
 
 ### Investigate from Pi
 
-Ask Pi to list inputs, sample specific files and try parser settings before indexing. The evidence IDs in search and group results lead to verified original text and nearby records. To select a group again, use the returned `key_sha256` and `group_scope` together. The count tool reports the number of indexed matches with coverage information. Ask Pi to save supported findings and next steps, and to group and classify the relevant records with a reason. Updating a finding preserves its original citations and past decisions. The case tools distinguish unindexed inputs, excluded and unparsed records, omitted timestamps and unavailable originals.
+Ask Pi to list inputs, sample specific files and try parser settings before indexing. The evidence IDs in search and group results lead to verified original text and nearby records. Pi can pass a returned `bucket_scope` with the group's `key_sha256` to `within`, then apply a further `where` filter or group again using `fields` or `interval`. The count tool reports the number of indexed matches with coverage information. Ask Pi to save supported findings and next steps, and to group and classify the relevant records with a reason. Updating a finding preserves its original citations and past decisions. The case tools distinguish unindexed inputs, excluded and unparsed records, omitted timestamps and unavailable originals.
 
 For repeated searches of a short interval, ask Pi to use `lia_materialize` on an indexed source and a UTC day or RFC3339 range. `lia_unmaterialize` frees the cached text for that window once the original passes verification. Both report record counts and byte totals.
 

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use duckdb::{
     Connection, params_from_iter,
     types::{TimeUnit, Value as Param},
@@ -16,6 +16,7 @@ use crate::reference;
 const MAX_PAGE: usize = 200;
 const MAX_OFFSET: usize = 1_000_000;
 const MAX_MEMBERSHIP_RANGES: usize = 1_000_000;
+const MAX_GROUP_SCOPES: usize = 8;
 const EARLY_TEXT_CANDIDATES: usize = 4096;
 const FIELD_PREVIEW_BYTES: usize = 8192;
 const KNOWN_UNPARSED: &str = "(records.malformed OR records.parse_failed IS TRUE)";
@@ -88,6 +89,8 @@ pub struct Search {
     pub from: Option<String>,
     pub to: Option<String>,
     pub group: Option<GroupScope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) group_filters: Vec<GroupScope>,
     #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
     pub predicate: Option<Predicate>,
 }
@@ -202,6 +205,25 @@ pub struct GroupScope {
     pub key_sha256: String,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BucketSelection {
+    key_sha256: String,
+    scope: Search,
+    grouping: GroupMode,
+}
+
+impl BucketSelection {
+    pub(crate) fn selector(self, predicate: Option<Predicate>) -> Result<Search> {
+        let mut scope = self.scope.within_bucket(GroupScope {
+            mode: self.grouping,
+            key_sha256: self.key_sha256,
+        })?;
+        scope.add_predicate(predicate);
+        Ok(scope)
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum GroupMode {
@@ -211,9 +233,65 @@ pub enum GroupMode {
     Field {
         field: String,
     },
+    Fields {
+        fields: Vec<String>,
+    },
+    Time {
+        interval: TimeInterval,
+    },
     Pattern {
         pattern: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeInterval {
+    Minute,
+    Hour,
+    Day,
+}
+
+impl std::str::FromStr for TimeInterval {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "minute" => Ok(Self::Minute),
+            "hour" => Ok(Self::Hour),
+            "day" => Ok(Self::Day),
+            _ => anyhow::bail!("Choose minute, hour or day"),
+        }
+    }
+}
+
+impl TimeInterval {
+    fn unit(self) -> &'static str {
+        match self {
+            Self::Minute => "minute",
+            Self::Hour => "hour",
+            Self::Day => "day",
+        }
+    }
+
+    fn width(self) -> TimeDelta {
+        match self {
+            Self::Minute => TimeDelta::minutes(1),
+            Self::Hour => TimeDelta::hours(1),
+            Self::Day => TimeDelta::days(1),
+        }
+    }
+
+    fn label(self) -> String {
+        timestamp_label(
+            &format!("date_trunc('{}', normalized_timestamp)", self.unit()),
+            "0",
+        )
+    }
+
+    fn digest(self, key: &str) -> String {
+        format!("sha256('lia:utc-bucket:v1:{}:' || ({key}))", self.unit())
+    }
 }
 
 fn field_result(
@@ -226,23 +304,53 @@ fn field_result(
         !field.is_empty() && field.len() <= 256,
         "field must be 1–256 bytes"
     );
-    params.extend([Param::Text(field.to_owned()), Param::Text(field.to_owned())]);
+    Ok(field_expression(field, params, "field", function, required))
+}
+
+fn tuple_result(
+    fields: &[String],
+    params: &mut Vec<Param>,
+    function: &str,
+    required: bool,
+) -> Result<String> {
+    reference::validate_group_fields(fields)?;
+    Ok(field_expression(
+        &serde_json::to_string(fields)?,
+        params,
+        "tuple",
+        function,
+        required,
+    ))
+}
+
+fn field_expression(
+    selection: &str,
+    params: &mut Vec<Param>,
+    operation: &str,
+    function: &str,
+    required: bool,
+) -> String {
+    params.extend([
+        Param::Text(selection.to_owned()),
+        Param::Text(selection.to_owned()),
+    ]);
     let parser_args = "sources.format, sources.options, coalesce(sources.headers, ''), ?";
-    let referenced = format!("lia_reference_field_{function}({REFERENCE_ARGS}, {parser_args})");
+    let referenced =
+        format!("lia_reference_{operation}_{function}({REFERENCE_ARGS}, {parser_args})");
     let referenced = if required {
         format!("coalesce({referenced}{})", unavailable_error(true))
     } else {
         referenced
     };
     // The no-match sentinel becomes NULL after checking for unavailable text.
-    Ok(format!(
+    format!(
         "CASE WHEN NOT {KNOWN_UNPARSED} AND NOT records.truncated THEN
             nullif(CASE WHEN records.parsed_fields IS NOT NULL OR records.raw_message IS NOT NULL
-                THEN lia_cached_field_{function}(coalesce(records.parsed_fields, records.raw_message),
+                THEN lia_cached_{operation}_{function}(coalesce(records.parsed_fields, records.raw_message),
                         records.parsed_fields IS NOT NULL, {parser_args})
                 ELSE {referenced}
             END, '') END"
-    ))
+    )
 }
 
 fn bind_pattern(pattern: &str, params: &mut Vec<Param>) -> Result<()> {
@@ -259,6 +367,14 @@ fn bind_pattern(pattern: &str, params: &mut Vec<Param>) -> Result<()> {
 }
 
 impl GroupMode {
+    fn uses_payload(&self) -> bool {
+        !matches!(self, Self::Time { .. })
+    }
+
+    fn uses_fields(&self) -> bool {
+        matches!(self, Self::Field { .. } | Self::Fields { .. })
+    }
+
     fn digest(&self, params: &mut Vec<Param>, required: bool) -> Result<String> {
         let digest = match self {
             Self::Normalized => {
@@ -285,6 +401,8 @@ impl GroupMode {
                 )
             }
             Self::Field { field } => field_result(field, params, "sha256", required)?,
+            Self::Fields { fields } => tuple_result(fields, params, "sha256", required)?,
+            Self::Time { interval } => return Ok(interval.digest(&interval.label())),
             Self::Pattern { pattern } => {
                 bind_pattern(pattern, params)?;
                 let reference_digest = format!("lia_reference_pattern_sha256({REFERENCE_ARGS}, ?)");
@@ -304,20 +422,25 @@ impl GroupMode {
         Ok(format!("CASE WHEN NOT records.truncated THEN {digest} END"))
     }
 
-    fn needs_original(&self) -> String {
+    fn needs_original(&self) -> Option<String> {
+        if !self.uses_payload() {
+            return None;
+        }
         let extra = match self {
             Self::Normalized => {
                 "AND records.normalized_sha256 IS NULL AND records.normalized_message IS NULL"
             }
-            Self::Field { .. } => "AND records.parsed_fields IS NULL",
+            Self::Field { .. } | Self::Fields { .. } => "AND records.parsed_fields IS NULL",
             _ => "",
         };
-        let parsed = if matches!(self, Self::Field { .. }) {
+        let parsed = if self.uses_fields() {
             format!("AND NOT {KNOWN_UNPARSED}")
         } else {
             String::new()
         };
-        format!("(records.raw_message IS NULL AND NOT records.truncated {extra} {parsed})")
+        Some(format!(
+            "(records.raw_message IS NULL AND NOT records.truncated {extra} {parsed})"
+        ))
     }
 
     fn preview_expression(&self, params: &mut Vec<Param>) -> Result<String> {
@@ -329,6 +452,8 @@ impl GroupMode {
             ),
             Self::Exact => preview(513),
             Self::Field { field } => field_result(field, params, "preview", false)?,
+            Self::Fields { fields } => tuple_result(fields, params, "preview", false)?,
+            Self::Time { interval } => interval.label(),
             Self::Pattern { pattern } => {
                 bind_pattern(pattern, params)?;
                 format!(
@@ -343,32 +468,68 @@ impl GroupMode {
 }
 
 impl Search {
+    pub(crate) fn within_bucket(mut self, group: GroupScope) -> Result<Self> {
+        ensure!(
+            self.can_add_bucket(),
+            "At most {MAX_GROUP_SCOPES} group predicates may be combined"
+        );
+        if self.group.is_none() {
+            self.group = Some(group);
+        } else {
+            self.group_filters.push(group);
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn can_add_bucket(&self) -> bool {
+        self.group_scope_count() < MAX_GROUP_SCOPES
+    }
+
+    fn group_scope_count(&self) -> usize {
+        usize::from(self.group.is_some()) + self.group_filters.len()
+    }
+
+    fn group_scopes(&self) -> impl Iterator<Item = &GroupScope> {
+        self.group.iter().chain(&self.group_filters)
+    }
+
+    pub(crate) fn add_predicate(&mut self, extra: Option<Predicate>) {
+        if let Some(extra) = extra {
+            self.predicate = Some(match self.predicate.take() {
+                Some(prior) => Predicate::And {
+                    terms: vec![prior, extra],
+                },
+                None => extra,
+            });
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_none()
             && self.source.is_none()
             && self.id.is_none()
             && self.from.is_none()
             && self.to.is_none()
-            && self.group.is_none()
+            && self.group_scope_count() == 0
             && self.predicate.is_none()
     }
 
     fn uses_content(&self) -> bool {
-        self.text.is_some() || self.group.is_some() || self.predicate.is_some()
+        self.text.is_some()
+            || self.group_scopes().any(|group| group.mode.uses_payload())
+            || self.predicate.is_some()
     }
 
     fn uses_fields(&self) -> bool {
-        self.group
-            .as_ref()
-            .is_some_and(|scope| matches!(scope.mode, GroupMode::Field { .. }))
+        self.group_scopes().any(|scope| scope.mode.uses_fields())
             || self.predicate.as_ref().is_some_and(Predicate::uses_fields)
     }
 
     pub(crate) fn uses_versioned_group_keys(&self) -> bool {
-        self.group.as_ref().is_some_and(|scope| {
+        self.group_scopes().any(|scope| {
             matches!(
                 scope.mode,
-                GroupMode::Field { .. } | GroupMode::Pattern { .. }
+                GroupMode::Field { .. } | GroupMode::Fields { .. } | GroupMode::Pattern { .. }
             )
         })
     }
@@ -455,7 +616,11 @@ impl Search {
             );
             content.push(text_match(text, params, require_original));
         }
-        if let Some(group) = &self.group {
+        ensure!(
+            self.group_scope_count() <= MAX_GROUP_SCOPES,
+            "At most {MAX_GROUP_SCOPES} group predicates may be combined"
+        );
+        for group in self.group_scopes() {
             ensure!(
                 group.key_sha256.len() == 64
                     && group
@@ -540,12 +705,10 @@ impl Search {
                 .map(|predicate| predicate.needs_original().to_owned()),
         );
         required.extend(
-            self.group
-                .as_ref()
+            self.group_scopes()
                 .map(|scope| &scope.mode)
-                .into_iter()
                 .chain(group_mode)
-                .map(GroupMode::needs_original),
+                .filter_map(GroupMode::needs_original),
         );
         if required.is_empty() {
             return Ok(0);
@@ -572,7 +735,10 @@ impl Search {
     }
 
     fn unknown_timestamps(&self, conn: &Connection, timeline: bool) -> Result<i64> {
-        if !timeline && self.from.is_none() && self.to.is_none() {
+        let time_groups = self
+            .group_scopes()
+            .any(|group| matches!(group.mode, GroupMode::Time { .. }));
+        if !timeline && !time_groups && self.from.is_none() && self.to.is_none() {
             return Ok(0);
         }
         let mut params = Vec::new();
@@ -1045,7 +1211,16 @@ pub fn groups(
 ) -> Result<Value> {
     check_page(limit, offset)?;
     let mut params = Vec::new();
-    let key = mode.digest(&mut params, false)?;
+    let (key, output_key, order) = match mode {
+        GroupMode::Time { interval } => {
+            (interval.label(), interval.digest("group_key"), "group_key")
+        }
+        _ => (
+            mode.digest(&mut params, false)?,
+            "group_key".into(),
+            "tally DESC, sample",
+        ),
+    };
     let filter = search.predicate(&mut params, false, false)?;
     let first_label = timestamp_label("first_seen[1]", "first_seen[2]");
     let last_label = timestamp_label("last_seen[1]", "last_seen[2]");
@@ -1065,9 +1240,9 @@ pub fn groups(
                                    AND normalized_submicro_ns IS NULL) AS microsecond_only
            FROM members WHERE group_key IS NOT NULL GROUP BY group_key
          )
-         SELECT group_key, tally, sample, {first_label}, {last_label}, source_count,
+         SELECT {output_key}, tally, sample, {first_label}, {last_label}, source_count,
                 undated, microsecond_only
-         FROM grouped ORDER BY tally DESC, sample LIMIT {} OFFSET {offset}",
+         FROM grouped ORDER BY {order} LIMIT {} OFFSET {offset}",
         limit + 1
     ))?;
     let mut rows = statement
@@ -1103,10 +1278,25 @@ pub fn groups(
         if matches!(mode, GroupMode::Field { .. }) {
             row["key_type"] = json!(preview.field_type);
         }
+        if matches!(mode, GroupMode::Fields { .. }) {
+            row["key_fields"] = json!(preview.fields);
+        }
+        if let GroupMode::Time { interval } = mode {
+            row["bucket_start"] = row["key"].clone();
+            let end = row["key"]
+                .as_str()
+                .and_then(|start| start.parse::<DateTime<Utc>>().ok())
+                .and_then(|start| start.checked_add_signed(interval.width()));
+            row["bucket_end"] = json!(end);
+        }
     }
 
-    let truncated = search.truncated_candidates(conn, false)?;
-    let unparsed = if search.uses_fields() || matches!(mode, GroupMode::Field { .. }) {
+    let truncated = if search.uses_content() || mode.uses_payload() {
+        search.truncated_candidates(conn, false)?
+    } else {
+        0
+    };
+    let unparsed = if search.uses_fields() || mode.uses_fields() {
         search.unparsed_candidates(conn, false, None)?
     } else {
         0
@@ -1120,7 +1310,8 @@ pub fn groups(
             truncated,
             unparsed,
             unavailable: search.unavailable_candidates(conn, false, Some(mode))?,
-            unknown_timestamps: search.unknown_timestamps(conn, false)?,
+            unknown_timestamps: search
+                .unknown_timestamps(conn, matches!(mode, GroupMode::Time { .. }))?,
             imprecise_timestamps: search.imprecise_timestamp_candidates(conn, from, to)?,
         },
     )?;
@@ -1129,7 +1320,8 @@ pub fn groups(
     // Replaying a key also requires the source, text, and dates used to form it.
     // A nested group additionally requires the existing group predicate.
     result["scope"] = serde_json::to_value(search)?;
-    result["membership_replayable"] = json!(search.group.is_none());
+    result["bucket_scope"] = json!({"scope":result["scope"],"grouping":mode});
+    result["membership_replayable"] = json!(search.can_add_bucket());
     Ok(result)
 }
 
@@ -1138,6 +1330,7 @@ struct GroupPreview {
     label: Option<String>,
     truncated: bool,
     field_type: Option<String>,
+    fields: Option<Vec<reference::TupleFieldPreview>>,
 }
 
 fn group_previews(
@@ -1152,8 +1345,7 @@ fn group_previews(
     let display = mode.preview_expression(&mut params)?;
     let placeholders: Vec<_> = ids.iter().map(|_| "?").collect();
     params.extend(ids.iter().copied().map(Param::BigInt));
-    let field = matches!(mode, GroupMode::Field { .. });
-    let label = if field {
+    let label = if mode.uses_fields() {
         "preview_value"
     } else {
         "LEFT(preview_value, 513)"
@@ -1176,24 +1368,39 @@ fn group_previews(
     let mut previews = HashMap::new();
     for row in data {
         let (id, label, byte_length) = row?;
-        let preview = if field {
-            if let Some(label) = label {
+        let preview = match (mode, label) {
+            (GroupMode::Field { .. }, Some(label)) => {
                 let field: reference::FieldPreview = serde_json::from_str(&label)?;
                 GroupPreview {
                     label: Some(field.label),
                     truncated: field.truncated,
                     field_type: Some(field.field_type),
+                    ..Default::default()
                 }
-            } else {
-                GroupPreview::default()
             }
-        } else {
-            let (label, clipped) = bounded(label, 512);
-            let prefix_only = matches!(mode, GroupMode::Normalized) && byte_length > 520;
-            GroupPreview {
-                label,
-                truncated: clipped || prefix_only,
-                field_type: None,
+            (GroupMode::Fields { .. }, Some(label)) => {
+                let fields: Vec<reference::TupleFieldPreview> = serde_json::from_str(&label)?;
+                let label = fields
+                    .iter()
+                    .map(|field| format!("{}={}", field.field, field.value.label))
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                let (display, clipped) = bounded(Some(label), 512);
+                GroupPreview {
+                    label: display,
+                    truncated: clipped || fields.iter().any(|field| field.value.truncated),
+                    fields: Some(fields),
+                    ..Default::default()
+                }
+            }
+            (mode, label) => {
+                let (label, clipped) = bounded(label, 512);
+                let prefix_only = matches!(mode, GroupMode::Normalized) && byte_length > 520;
+                GroupPreview {
+                    label,
+                    truncated: clipped || prefix_only,
+                    ..Default::default()
+                }
             }
         };
         previews.insert(id, preview);
@@ -1627,6 +1834,43 @@ mod tests {
             duckdb::params![message, serde_json::to_string(&parsed)?],
         )?;
         assert_eq!(count_records(&conn, &search)?["records"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn field_tuples_keep_typed_keys_and_cached_reference_parity() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("tuple.jsonl");
+        let floating = "{\"x\":2.948412878275928e-227,\"y\":null}";
+        fs::write(
+            &source,
+            format!(
+                "{floating}\n{floating}\n{{\"x\":\"2.948412878275928e-227\",\"y\":null}}\n{{\"x\":2.948412878275928e-227}}\n"
+            ),
+        )?;
+        let conn = import(&source, Default::default())?;
+        let mode = GroupMode::Fields {
+            fields: vec!["x".into(), "y".into()],
+        };
+        let scope = Search::default();
+        let before = groups(&conn, &scope, &mode, 10, 0)?;
+        assert_eq!(before["items"].as_array().unwrap().len(), 2);
+        assert_eq!(before["items"][0]["count"], 2);
+        assert_eq!(before["items"][0]["key_fields"][0]["field_type"], "DOUBLE");
+        assert_eq!(before["items"][0]["key_fields"][1]["field_type"], "NULL");
+        assert_eq!(before["items"][1]["key_fields"][0]["field_type"], "VARCHAR");
+        let parsed: Value = serde_json::from_str(floating)?;
+        conn.execute(
+            "UPDATE records SET raw_message=?, parsed_fields=? WHERE id=1",
+            duckdb::params![floating, serde_json::to_string(&parsed)?],
+        )?;
+        let after = groups(&conn, &scope, &mode, 10, 0)?;
+        assert_eq!(before, after);
+        let select = scope.within_bucket(GroupScope {
+            mode,
+            key_sha256: before["items"][0]["key_sha256"].as_str().unwrap().into(),
+        })?;
+        assert_eq!(count_records(&conn, &select)?["records"], 2);
         Ok(())
     }
 
@@ -2092,7 +2336,55 @@ mod tests {
         assert_eq!(selection.members, vec![(1, 2)]);
         let grouped = groups(&conn, &nested, &GroupMode::Exact, 10, 0)?;
         assert_eq!(grouped["scope"], serde_json::to_value(&nested)?);
-        assert_eq!(grouped["membership_replayable"], false);
+        assert_eq!(grouped["membership_replayable"], true);
+        let mut capsule = grouped["bucket_scope"].clone();
+        capsule["key_sha256"] = grouped["items"][0]["key_sha256"].clone();
+        let selected = serde_json::from_value::<BucketSelection>(capsule)?.selector(None)?;
+        assert_eq!(count_records(&conn, &selected)?["records"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn utc_buckets_stay_chronological_and_replay_without_original_text() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("clock.log");
+        fs::write(
+            &source,
+            concat!(
+                "2026-10-01T02:00:00.000000001Z third chronological event\n",
+                "2026-10-01T02:59:59.999999999+01:00 first chronological event\n",
+                "2026-10-01T02:00:00Z second chronological event\n",
+                "event without a timestamp\n",
+            ),
+        )?;
+        let conn = import(&source, Default::default())?;
+        fs::remove_file(&source)?;
+        let mode = GroupMode::Time {
+            interval: TimeInterval::Hour,
+        };
+        let scope = Search::default();
+        let grouped = groups(&conn, &scope, &mode, 10, 0)?;
+        assert_eq!(
+            grouped["items"][0]["bucket_start"],
+            "2026-10-01T01:00:00.000000Z"
+        );
+        assert_eq!(grouped["items"][0]["count"], 1);
+        assert_eq!(
+            grouped["items"][1]["bucket_start"],
+            "2026-10-01T02:00:00.000000Z"
+        );
+        assert_eq!(grouped["items"][1]["bucket_end"], "2026-10-01T03:00:00Z");
+        assert_eq!(grouped["items"][1]["count"], 2);
+        assert_eq!(grouped["omitted"]["unknown_timestamps"], 1);
+        assert_eq!(grouped["omitted"]["unavailable_records"], 0);
+        assert_eq!(grouped["complete"], false);
+        let mut capsule = grouped["bucket_scope"].clone();
+        capsule["key_sha256"] = grouped["items"][1]["key_sha256"].clone();
+        let selection = serde_json::from_value::<BucketSelection>(capsule)?.selector(None)?;
+        let selected = count_records(&conn, &selection)?;
+        assert_eq!(selected["records"], 2);
+        assert_eq!(selected["omitted"]["unknown_timestamps"], 1);
+        assert_eq!(selected["omitted"]["unavailable_records"], 0);
         Ok(())
     }
 

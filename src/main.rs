@@ -19,7 +19,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ingest::{ImportOptions, LogFormat};
-use query::{GroupMode, GroupScope, Search};
+use query::{BucketSelection, GroupMode, GroupScope, Search, TimeInterval};
 use runtime::{Workspace, audited};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -113,7 +113,7 @@ enum Command {
         #[arg(long)]
         after_id: Option<i64>,
     },
-    /// Aggregate matching records by message, field, or regex match.
+    /// Aggregate matching records by message, fields, regex match, or UTC time.
     Group {
         #[command(flatten)]
         search: SearchArgs,
@@ -368,15 +368,33 @@ struct SearchArgs {
     /// SHA-256 group key from the group command.
     #[arg(long)]
     group: Option<String>,
-    #[arg(long, conflicts_with_all = ["field", "pattern"])]
+    /// A group result's bucket_scope with its row's key_sha256 added, as JSON.
+    #[arg(
+        long,
+        value_name = "JSON",
+        value_parser = parse_bucket_selection,
+        conflicts_with_all = ["text", "source", "id", "from", "to", "group"]
+    )]
+    within: Option<Box<BucketSelection>>,
+    #[arg(long, conflicts_with_all = ["field", "fields", "pattern", "interval"])]
     exact: bool,
-    #[arg(long, conflicts_with = "pattern")]
+    #[arg(long, conflicts_with_all = ["fields", "pattern", "interval"])]
     field: Option<String>,
-    #[arg(long)]
+    /// Group by a tuple of two to four comma-separated field names.
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["pattern", "interval"])]
+    fields: Vec<String>,
+    #[arg(long, conflicts_with = "interval")]
     pattern: Option<String>,
+    /// Group by UTC minute, hour, or day.
+    #[arg(long, value_name = "minute|hour|day")]
+    interval: Option<TimeInterval>,
 }
 
 fn parse_search_predicate(text: &str) -> Result<Box<query::Predicate>, serde_json::Error> {
+    serde_json::from_str(text).map(Box::new)
+}
+
+fn parse_bucket_selection(text: &str) -> Result<Box<BucketSelection>, serde_json::Error> {
     serde_json::from_str(text).map(Box::new)
 }
 
@@ -386,10 +404,16 @@ impl SearchArgs {
             GroupMode::Field {
                 field: field.clone(),
             }
+        } else if !self.fields.is_empty() {
+            GroupMode::Fields {
+                fields: self.fields.clone(),
+            }
         } else if let Some(pattern) = &self.pattern {
             GroupMode::Pattern {
                 pattern: pattern.clone(),
             }
+        } else if let Some(interval) = self.interval {
+            GroupMode::Time { interval }
         } else if self.exact {
             GroupMode::Exact
         } else {
@@ -397,27 +421,33 @@ impl SearchArgs {
         }
     }
 
-    fn filter(&self) -> Search {
-        Search {
-            text: self.text.clone(),
+    fn filter(self, legacy_mode: GroupMode) -> Result<Search> {
+        let predicate = self.predicate.map(|value| *value);
+        if let Some(within) = self.within {
+            return within.selector(predicate);
+        }
+        Ok(Search {
+            text: self.text,
             source: self.source,
             id: self.id,
-            from: self.from.clone(),
-            to: self.to.clone(),
-            group: self.group.as_ref().map(|digest| GroupScope {
-                mode: self.mode(),
-                key_sha256: digest.clone(),
+            from: self.from,
+            to: self.to,
+            group: self.group.map(|digest| GroupScope {
+                mode: legacy_mode,
+                key_sha256: digest,
             }),
-            predicate: self.predicate.as_deref().cloned(),
-        }
+            predicate,
+            ..Search::default()
+        })
     }
 
-    fn selector(&self) -> Result<Search> {
+    fn selector(self) -> Result<Search> {
+        let mode = self.mode();
         ensure!(
-            self.group.is_some() || matches!(self.mode(), GroupMode::Normalized),
-            "--exact, --field and --pattern select the grouping mode; provide --group to filter records"
+            self.group.is_some() || matches!(mode, GroupMode::Normalized),
+            "grouping flags require --group when selecting individual records"
         );
-        Ok(self.filter())
+        self.filter(mode)
     }
 }
 
@@ -490,7 +520,7 @@ enum Classify {
         #[command(flatten)]
         decision: Decision,
         #[command(flatten)]
-        search: SearchArgs,
+        search: Box<SearchArgs>,
         /// Intentionally classify every record in the current import snapshot.
         #[arg(long)]
         all: bool,
@@ -919,10 +949,7 @@ async fn main() -> Result<()> {
         }
         Command::Group { search, page } => {
             let mode = search.mode();
-            let mut search = search.filter();
-            if let Some(scope) = &mut search.group {
-                scope.mode = GroupMode::Normalized;
-            }
+            let search = search.filter(GroupMode::Normalized)?;
             audited(
                 &state,
                 "group",

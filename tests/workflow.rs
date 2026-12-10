@@ -17,6 +17,58 @@ fn invoke(case: &Path, args: &[&str]) -> Result<Value> {
 }
 
 #[test]
+fn cli_regroups_a_typed_tuple_by_utc_hour_and_filters_its_members() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let case = dir.path().join("case");
+    let source = dir.path().join("events.jsonl");
+    fs::write(
+        &source,
+        concat!(
+            "{\"timestamp\":\"2026-10-01T10:15:00+02:00\",\"user\":\"alex\",\"host\":\"east\",\"action\":\"failed\"}\n",
+            "{\"timestamp\":\"2026-10-01T08:30:00Z\",\"user\":\"alex\",\"host\":\"east\",\"action\":\"expected\"}\n",
+            "{\"timestamp\":\"2026-10-01T09:00:00Z\",\"user\":\"alex\",\"host\":\"east\",\"action\":\"failed\"}\n",
+            "{\"timestamp\":\"2026-10-01T08:45:00Z\",\"user\":\"alex\",\"host\":\"west\",\"action\":\"failed\"}\n",
+        ),
+    )?;
+    invoke(&case, &["import", source.to_str().context("source path")?])?;
+    let tuples = invoke(&case, &["group", "--fields", "user,host"])?;
+    assert_eq!(tuples["items"][0]["count"], 3);
+    let mut tuple = tuples["bucket_scope"].clone();
+    tuple["key_sha256"] = tuples["items"][0]["key_sha256"].clone();
+
+    let hours = invoke(
+        &case,
+        &[
+            "group",
+            "--within",
+            &tuple.to_string(),
+            "--interval",
+            "hour",
+        ],
+    )?;
+    assert_eq!(hours["items"][0]["count"], 2);
+    let mut hour = hours["bucket_scope"].clone();
+    hour["key_sha256"] = hours["items"][0]["key_sha256"].clone();
+
+    let exceptions = invoke(
+        &case,
+        &[
+            "query",
+            "--within",
+            &hour.to_string(),
+            "--where",
+            r#"{"op":"not","term":{"op":"field","field":"action","value":"expected"}}"#,
+        ],
+    )?;
+    assert_eq!(
+        exceptions["items"].as_array().context("query items")?.len(),
+        1
+    );
+    assert_eq!(exceptions["items"][0]["id"], 1);
+    Ok(())
+}
+
+#[test]
 fn offline_workspace_preserves_evidence_across_decisions_and_source_changes() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let case = dir.path().join("case");

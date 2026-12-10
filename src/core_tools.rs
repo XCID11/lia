@@ -2,7 +2,7 @@ use crate::{
     case_files::CaseFiles,
     ingest::{self, ImportOptions, LogFormat, ParserDefinition, ParserRule},
     inventory, materialize,
-    query::{self, GroupMode, GroupScope, Predicate, Search},
+    query::{self, BucketSelection, GroupMode, GroupScope, Predicate, Search, TimeInterval},
     report::{Citations, FOOTER_PREFIX, FOOTER_SUFFIX, FOOTER_VERSION},
     runtime::{
         EvidencePageError, EvidencePager, evidence_page, finding_scope, utc_day_window,
@@ -306,13 +306,25 @@ pub(crate) fn tools() -> Vec<Tool> {
             "term":{"type":"object","description":"Child predicate for op not."}
         }
     });
+    let within = json!({
+        "type":"object","additionalProperties":false,"required":["key_sha256","scope","grouping"],
+        "description":"Select a previous bucket. Copy the response's bucket_scope and add the bucket's key_sha256. Add a where filter to narrow the parent scope.",
+        "properties":{
+            "key_sha256":{"type":"string"},
+            "scope":{"type":"object","description":"Copy scope from bucket_scope."},
+            "grouping":{"type":"object","description":"Copy grouping from bucket_scope."},
+        }
+    });
     let group_filters = json!({
         "text":{"type":"string","description":"Case-insensitive literal text filter."},
         "where":compound,
+        "within":within,
         "source":{"type":"integer","minimum":1,"description":"Indexed source ID."},
         "from":{"type":"string","description":"Inclusive RFC3339 lower bound."},
         "to":{"type":"string","description":"Exclusive RFC3339 upper bound."},
         "field":{"type":"string","description":"Group by one top-level JSON field, preserving its type."},
+        "fields":{"type":"array","minItems":2,"maxItems":4,"items":{"type":"string"},"description":"Group by an ordered tuple of fields. A row belongs to a tuple when all its fields are present; JSON null is a value."},
+        "interval":{"type":"string","enum":["minute","hour","day"],"description":"Aggregate records into chronological UTC time buckets."},
         "pattern":{"type":"string","description":"Group by the first non-empty match of a Rust regular expression."},
         "exact":{"type":"boolean","description":"Set true to group by exact message text."}
     });
@@ -340,7 +352,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         }
     });
     let mut query_properties = json!({
-        "text":{"type":"string"}, "where":compound, "source":{"type":"integer","minimum":1}, "id":{"type":"integer","minimum":1},
+        "text":{"type":"string"}, "where":compound, "within":within, "source":{"type":"integer","minimum":1}, "id":{"type":"integer","minimum":1},
         "from":{"type":"string"}, "to":{"type":"string"},
         "group":{"type":"string","description":"Bucket key_sha256. A digest without group_scope uses normalized grouping."},
         "group_scope":{"type":"object","additionalProperties":false,"properties":group_filters,
@@ -411,7 +423,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         ("count", "Count records matching a selector without loading excerpts. Inspect completeness and omissions before treating a result as exact for the original inputs.", json!({
             "selector":selector
         }), json!([])),
-        ("group", "Group imported records. Use one of field, pattern or exact to change the default normalized grouping. Filter by source, literal text or RFC3339 bounds.", group_properties, json!([])),
+        ("group", "Group imported records by message, fields, regex match or UTC interval. Use within to regroup a previous bucket.", group_properties, json!([])),
         ("read", "Verify and read evidence. For one record, continue long capture with snapshot and next_offset, or request adjacent records with context.", json!({
             "id":{"type":"integer"},"ids":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"integer"}},
             "offset":{"type":"integer","minimum":0,"description":"Character offset for a single record; starts at zero."},
@@ -877,6 +889,7 @@ struct QueryArgs {
     text: Option<String>,
     #[serde(rename = "where")]
     predicate: Option<Predicate>,
+    within: Option<BucketSelection>,
     source: Option<i64>,
     id: Option<i64>,
     from: Option<String>,
@@ -899,6 +912,20 @@ impl QueryArgs {
     }
 
     fn selector(self) -> Result<Search> {
+        if let Some(within) = self.within {
+            ensure!(
+                self.text.is_none()
+                    && self.source.is_none()
+                    && self.id.is_none()
+                    && self.from.is_none()
+                    && self.to.is_none()
+                    && self.group.is_none()
+                    && self.group_scope.is_none()
+                    && self.field_match.is_none(),
+                "Use within to inherit source, time and group conditions, then add a where filter if needed"
+            );
+            return within.selector(self.predicate);
+        }
         ensure!(
             self.group.is_none() || self.field_match.is_none(),
             "Use group or field_match, not both"
@@ -931,7 +958,9 @@ impl QueryArgs {
                 GroupMode::Normalized,
             )
         };
-        search.group = self.group.map(|key_sha256| GroupScope { mode, key_sha256 });
+        if let Some(key_sha256) = self.group {
+            search = search.within_bucket(GroupScope { mode, key_sha256 })?;
+        }
         if let Some(FieldMatch { field, value }) = self.field_match {
             ensure!(
                 serde_json::to_vec(&value)?.len() <= 4096,
@@ -942,14 +971,7 @@ impl QueryArgs {
                 key_sha256: crate::reference::field_key(&value)?,
             });
         }
-        if let Some(extra) = self.predicate {
-            search.predicate = Some(match search.predicate.take() {
-                Some(prior) => Predicate::And {
-                    terms: vec![prior, extra],
-                },
-                None => extra,
-            });
-        }
+        search.add_predicate(self.predicate);
         Ok(search)
     }
 }
@@ -960,10 +982,13 @@ struct GroupArgs {
     text: Option<String>,
     #[serde(rename = "where")]
     predicate: Option<Predicate>,
+    within: Option<BucketSelection>,
     source: Option<i64>,
     from: Option<String>,
     to: Option<String>,
     field: Option<String>,
+    fields: Option<Vec<String>>,
+    interval: Option<TimeInterval>,
     pattern: Option<String>,
     exact: Option<bool>,
     offset: Option<usize>,
@@ -971,13 +996,34 @@ struct GroupArgs {
 
 impl GroupArgs {
     fn selector(self) -> Result<(Search, GroupMode)> {
-        let mode = match (self.field, self.pattern, self.exact.unwrap_or_default()) {
-            (Some(field), None, false) => GroupMode::Field { field },
-            (None, Some(pattern), false) => GroupMode::Pattern { pattern },
-            (None, None, true) => GroupMode::Exact,
-            (None, None, false) => GroupMode::Normalized,
-            _ => bail!("Use one of field, pattern or exact"),
+        let mode = match (
+            self.field,
+            self.fields,
+            self.pattern,
+            self.interval,
+            self.exact.unwrap_or_default(),
+        ) {
+            (Some(field), None, None, None, false) => GroupMode::Field { field },
+            (None, Some(fields), None, None, false) => {
+                crate::reference::validate_group_fields(&fields)?;
+                GroupMode::Fields { fields }
+            }
+            (None, None, Some(pattern), None, false) => GroupMode::Pattern { pattern },
+            (None, None, None, Some(interval), false) => GroupMode::Time { interval },
+            (None, None, None, None, true) => GroupMode::Exact,
+            (None, None, None, None, false) => GroupMode::Normalized,
+            _ => bail!("Use one of field, fields, pattern, interval or exact"),
         };
+        if let Some(within) = self.within {
+            ensure!(
+                self.text.is_none()
+                    && self.source.is_none()
+                    && self.from.is_none()
+                    && self.to.is_none(),
+                "Use within to inherit source, time and group conditions, then add a where filter if needed"
+            );
+            return Ok((within.selector(self.predicate)?, mode));
+        }
         Ok((
             Search {
                 text: self.text,
@@ -1190,6 +1236,11 @@ fn execute(
             if let Some(items) = result["items"].as_array_mut() {
                 for item in items {
                     shorten(item, "key", "key_truncated", 128);
+                    if let Some(fields) = item["key_fields"].as_array_mut() {
+                        for field in fields {
+                            shorten(field, "label", "truncated", 128);
+                        }
+                    }
                 }
             }
             // All buckets share one replay scope, independent of the group page.
@@ -2038,6 +2089,79 @@ mod tests {
         let valid: ImportConfig =
             serde_json::from_value(json!({"parser":{"type":"regex","pattern":"(?P<user>\\w+)"}}))?;
         assert!(ImportOptions::try_from(valid).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn regrouping_capsules_preserve_ancestor_keys_and_filters() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("case");
+        fs::create_dir(&root)?;
+        let source = fixture.path().join("events.jsonl");
+        fs::write(
+            &source,
+            concat!(
+                "{\"action\":\"login_failed\",\"username\":\"alex\",\"src_ip\":\"192.0.2.1\",\"environment\":\"test\"}\n",
+                "{\"action\":\"login_failed\",\"username\":\"alex\",\"src_ip\":\"192.0.2.1\",\"environment\":\"test\"}\n",
+                "{\"action\":\"login_failed\",\"username\":\"alex\",\"src_ip\":\"192.0.2.2\",\"environment\":\"test\"}\n",
+                "{\"action\":\"login_ok\",\"username\":\"alex\",\"src_ip\":\"192.0.2.1\",\"environment\":\"test\"}\n",
+                "{\"action\":\"login_failed\",\"username\":\"alex\",\"src_ip\":\"192.0.2.1\",\"environment\":\"other\"}\n"
+            ),
+        )?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        crate::reference::register(&conn)?;
+        let cancelled = AtomicBool::new(false);
+        let input = std::slice::from_ref(&source);
+        inventory::refresh(&conn, input, &ImportOptions::default(), &cancelled)?;
+        ingest::import_with_cancel(&mut conn, input, &ImportOptions::default(), &cancelled)?;
+        let state = State::open(&root.join("investigation.sqlite"))?;
+        let files = CaseFiles::new(&root, None)?;
+        let mut evidence = EvidencePager::default();
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &scope,
+            cancelled: &cancelled,
+            evidence: &mut evidence,
+            files: &files,
+            case_id: "fixture-id",
+        };
+        let by_action = context.execute(
+            "group",
+            &json!({"field":"action","where":{"op":"field","field":"environment","value":"test"}}),
+        )?;
+        let mut action_bucket = by_action["bucket_scope"].clone();
+        action_bucket["key_sha256"] = by_action["items"][0]["key_sha256"].clone();
+        assert_eq!(by_action["items"][0]["key"], "login_failed");
+        let grouped = context.execute(
+            "group",
+            &json!({"within":action_bucket,"fields":["username","src_ip"]}),
+        )?;
+        assert_eq!(grouped["items"][0]["count"], 2);
+        assert_eq!(grouped["items"][1]["count"], 1);
+        assert_eq!(grouped["items"][0]["key_fields"][1]["label"], "192.0.2.1");
+        assert_eq!(grouped["membership_replayable"], true);
+        let mut selected = grouped["bucket_scope"].clone();
+        selected["key_sha256"] = grouped["items"][0]["key_sha256"].clone();
+        let count = context.execute("count", &json!({"selector":{"within":selected}}))?;
+        assert_eq!(count["records"], 2);
+        let selected_records = context.execute("query", &json!({"within":selected}))?;
+        assert_eq!(selected_records["items"].as_array().unwrap().len(), 2);
+        assert_eq!(selected_records["items"][0]["id"], 1);
+        assert_eq!(selected_records["items"][1]["id"], 2);
+        let through_legacy_shape = context.execute(
+            "query",
+            &json!({
+                "group":grouped["items"][0]["key_sha256"],"group_scope":grouped["group_scope"]
+            }),
+        )?;
+        assert_eq!(through_legacy_shape, selected_records);
         Ok(())
     }
 

@@ -44,6 +44,7 @@ static READ_GENERATION: AtomicU64 = AtomicU64::new(0);
 static DUCKDB_LOWERCASE: OnceLock<Result<HashMap<char, char>, String>> = OnceLock::new();
 const PATTERN_DIGEST_DOMAIN: &[u8] = b"lia:pattern-rust:v1:";
 const FIELD_DIGEST_DOMAIN: &[u8] = b"lia:field-json:v2:";
+const TUPLE_DIGEST_DOMAIN: &[u8] = b"lia:field-tuple-json:v1:";
 const FIELD_PREVIEW_CHARS: usize = 512;
 
 type ScalarResult = Result<Arc<dyn Array>, Box<dyn std::error::Error>>;
@@ -92,6 +93,16 @@ pub(crate) fn register(conn: &Connection) -> Result<()> {
     )?;
     conn.register_scalar_function::<CachedField<false>>("lia_cached_field_sha256")?;
     conn.register_scalar_function::<CachedField<true>>("lia_cached_field_preview")?;
+    conn.register_scalar_function_with_state::<ReferenceField<false, true>>(
+        "lia_reference_tuple_sha256",
+        &cache,
+    )?;
+    conn.register_scalar_function_with_state::<ReferenceField<true, true>>(
+        "lia_reference_tuple_preview",
+        &cache,
+    )?;
+    conn.register_scalar_function::<CachedField<false, true>>("lia_cached_tuple_sha256")?;
+    conn.register_scalar_function::<CachedField<true, true>>("lia_cached_tuple_preview")?;
     conn.register_scalar_function::<ParsedFields>("lia_reference_fields")?;
     conn.register_scalar_function::<Normalized>("lia_reference_normalize")?;
     Ok(())
@@ -1535,14 +1546,14 @@ pub(crate) struct FieldPreview {
 }
 
 impl FieldPreview {
-    fn encode(label: &str, field_type: &str) -> serde_json::Result<String> {
+    fn new(label: &str, field_type: &str) -> Self {
         let clipped_at = label.char_indices().nth(FIELD_PREVIEW_CHARS);
         let end = clipped_at.map_or(label.len(), |(end, _)| end);
-        serde_json::to_string(&Self {
+        Self {
             label: label[..end].to_owned(),
             truncated: clipped_at.is_some(),
             field_type: field_type.to_owned(),
-        })
+        }
     }
 }
 
@@ -1564,14 +1575,14 @@ impl Write for JsonPrefix {
     }
 }
 
-fn field_preview(value: &Value) -> serde_json::Result<String> {
+fn field_preview(value: &Value) -> serde_json::Result<FieldPreview> {
     let kind = match value {
         Value::Null => "NULL",
         Value::Bool(_) => "BOOLEAN",
         Value::Number(number) if number.is_u64() => "UBIGINT",
         Value::Number(number) if number.is_i64() => "BIGINT",
         Value::Number(_) => "DOUBLE",
-        Value::String(text) => return FieldPreview::encode(text, "VARCHAR"),
+        Value::String(text) => return Ok(FieldPreview::new(text, "VARCHAR")),
         Value::Array(_) => "ARRAY",
         Value::Object(_) => "OBJECT",
     };
@@ -1581,7 +1592,7 @@ fn field_preview(value: &Value) -> serde_json::Result<String> {
     {
         return Err(error);
     }
-    FieldPreview::encode(&String::from_utf8_lossy(&prefix.0), kind)
+    Ok(FieldPreview::new(&String::from_utf8_lossy(&prefix.0), kind))
 }
 
 fn field_hasher() -> Sha256 {
@@ -1603,7 +1614,7 @@ fn encode_field<const PREVIEW: bool>(value: Option<&Value>) -> serde_json::Resul
         return Ok(String::new());
     };
     if PREVIEW {
-        return field_preview(value);
+        return serde_json::to_string(&field_preview(value)?);
     }
     field_key(value)
 }
@@ -1623,22 +1634,130 @@ fn encode_cached_field<const PREVIEW: bool>(json: &str, field: &str) -> serde_js
         digest.update(value.as_bytes());
         return Ok(format!("{:x}", digest.finalize()));
     }
+    serde_json::to_string(&cached_field_preview(value)?)
+}
+
+fn cached_field_preview(value: &str) -> serde_json::Result<FieldPreview> {
     let kind = match value.as_bytes()[0] {
         b'n' => "NULL",
         b't' | b'f' => "BOOLEAN",
-        b'"' => return FieldPreview::encode(&serde_json::from_str::<String>(value)?, "VARCHAR"),
+        b'"' => {
+            return Ok(FieldPreview::new(
+                &serde_json::from_str::<String>(value)?,
+                "VARCHAR",
+            ));
+        }
         b'[' => "ARRAY",
         b'{' => "OBJECT",
         _ if value.contains(['.', 'e', 'E']) => "DOUBLE",
         b'-' => "BIGINT",
         _ => "UBIGINT",
     };
-    FieldPreview::encode(value, kind)
+    Ok(FieldPreview::new(value, kind))
 }
 
-struct ReferenceField<const PREVIEW: bool>;
+pub(crate) fn validate_group_fields(fields: &[String]) -> Result<()> {
+    ensure!((2..=4).contains(&fields.len()), "Group by 2–4 fields");
+    for (index, field) in fields.iter().enumerate() {
+        ensure!(
+            (1..=256).contains(&field.len()),
+            "Field name must be 1–256 bytes"
+        );
+        ensure!(
+            !fields[..index].contains(field),
+            "Group fields must be distinct"
+        );
+    }
+    Ok(())
+}
 
-impl<const PREVIEW: bool> VArrowScalar for ReferenceField<PREVIEW> {
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TupleFieldPreview {
+    pub(crate) field: String,
+    #[serde(flatten)]
+    pub(crate) value: FieldPreview,
+}
+
+enum TupleValue<'a> {
+    Parsed(&'a Value),
+    Canonical(&'a str),
+}
+
+fn encode_tuple<'a, const PREVIEW: bool>(
+    fields: &[String],
+    get: impl Fn(&str) -> Option<TupleValue<'a>>,
+) -> serde_json::Result<String> {
+    if PREVIEW {
+        let mut preview = Vec::with_capacity(fields.len());
+        for field in fields {
+            let Some(value) = get(field) else {
+                return Ok(String::new());
+            };
+            let value = match value {
+                TupleValue::Parsed(value) => field_preview(value)?,
+                TupleValue::Canonical(value) => cached_field_preview(value)?,
+            };
+            preview.push(TupleFieldPreview {
+                field: field.clone(),
+                value,
+            });
+        }
+        return serde_json::to_string(&preview);
+    }
+    let mut digest = Sha256::new();
+    digest.update(TUPLE_DIGEST_DOMAIN);
+    digest.update(b"[");
+    for (index, field) in fields.iter().enumerate() {
+        let Some(value) = get(field) else {
+            return Ok(String::new());
+        };
+        if index > 0 {
+            digest.update(b",");
+        }
+        digest.update(b"[");
+        serde_json::to_writer(&mut digest, field)?;
+        digest.update(b",");
+        match value {
+            TupleValue::Parsed(value) => serde_json::to_writer(&mut digest, value)?,
+            TupleValue::Canonical(value) => digest.update(value.as_bytes()),
+        }
+        digest.update(b"]");
+    }
+    digest.update(b"]");
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+struct FieldArguments<'a> {
+    names: &'a StringArray,
+    tuple: Option<(&'a str, Vec<String>)>,
+}
+
+impl<'a> FieldArguments<'a> {
+    fn new(input: &'a RecordBatch, index: usize) -> Result<Self> {
+        Ok(Self {
+            names: column(input, index)?,
+            tuple: None,
+        })
+    }
+
+    fn tuple_at(&mut self, row: usize) -> Result<&[String]> {
+        let source = self.names.value(row);
+        if self
+            .tuple
+            .as_ref()
+            .is_none_or(|(prior, _)| *prior != source)
+        {
+            let fields: Vec<String> = serde_json::from_str(source)?;
+            validate_group_fields(&fields)?;
+            self.tuple = Some((source, fields));
+        }
+        Ok(&self.tuple.as_ref().expect("group tuple loaded").1)
+    }
+}
+
+struct ReferenceField<const PREVIEW: bool, const TUPLE: bool = false>;
+
+impl<const PREVIEW: bool, const TUPLE: bool> VArrowScalar for ReferenceField<PREVIEW, TUPLE> {
     type State = ReaderCache;
 
     fn signatures() -> Vec<ArrowFunctionSignature> {
@@ -1651,23 +1770,35 @@ impl<const PREVIEW: bool> VArrowScalar for ReferenceField<PREVIEW> {
 
     fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
         let mut parsers = ParserArguments::new(&input, 9)?;
-        let field = column::<StringArray>(&input, 12)?;
+        let mut selection = FieldArguments::new(&input, 12)?;
         text_records(state, &input, |reader, range, row, generation| {
             let parser = parsers.at(row).map_err(io::Error::other)?;
+            let name = selection.names.value(row);
+            let tuple = if TUPLE {
+                Some(selection.tuple_at(row).map_err(io::Error::other)?)
+            } else {
+                None
+            };
             reader
                 .with_bytes(range.offset, range.captured, generation, |bytes| {
                     let message = decode_message(bytes, range.truncated);
                     let fields = parser.fields_value(&message, range.truncated);
-                    encode_field::<PREVIEW>(fields.get(field.value(row)))
+                    if let Some(tuple) = tuple {
+                        encode_tuple::<PREVIEW>(tuple, |field| {
+                            fields.get(field).map(TupleValue::Parsed)
+                        })
+                    } else {
+                        encode_field::<PREVIEW>(fields.get(name))
+                    }
                 })?
                 .map_err(io::Error::other)
         })
     }
 }
 
-struct CachedField<const PREVIEW: bool>;
+struct CachedField<const PREVIEW: bool, const TUPLE: bool = false>;
 
-impl<const PREVIEW: bool> VArrowScalar for CachedField<PREVIEW> {
+impl<const PREVIEW: bool, const TUPLE: bool> VArrowScalar for CachedField<PREVIEW, TUPLE> {
     type State = ();
 
     fn signatures() -> Vec<ArrowFunctionSignature> {
@@ -1680,13 +1811,31 @@ impl<const PREVIEW: bool> VArrowScalar for CachedField<PREVIEW> {
         let payload = column::<StringArray>(&input, 0)?;
         let parsed = column::<BooleanArray>(&input, 1)?;
         let mut parsers = ParserArguments::new(&input, 2)?;
-        let field = column::<StringArray>(&input, 5)?;
+        let mut selection = FieldArguments::new(&input, 5)?;
         strings(input.num_rows(), |row| {
             if input.columns().iter().any(|column| column.is_null(row)) {
                 return Ok(None);
             }
-            let name = field.value(row);
+            let name = selection.names.value(row);
             let bytes = payload.value(row);
+            if TUPLE {
+                let tuple = selection.tuple_at(row)?;
+                if parsed.value(row) {
+                    if !bytes.trim_start().starts_with('{') {
+                        return Ok(Some(String::new()));
+                    }
+                    let fields: HashMap<String, &RawValue> = serde_json::from_str(bytes)?;
+                    return Ok(Some(encode_tuple::<PREVIEW>(tuple, |field| {
+                        fields
+                            .get(field)
+                            .map(|value| TupleValue::Canonical(value.get()))
+                    })?));
+                }
+                let fields = parsers.at(row)?.fields_value(bytes, false);
+                return Ok(Some(encode_tuple::<PREVIEW>(tuple, |field| {
+                    fields.get(field).map(TupleValue::Parsed)
+                })?));
+            }
             if parsed.value(row) {
                 return Ok(Some(encode_cached_field::<PREVIEW>(bytes, name)?));
             }
