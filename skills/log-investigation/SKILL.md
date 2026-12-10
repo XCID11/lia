@@ -12,3 +12,5 @@ description: Follow a lead through nearby events and related sources, build a ti
 5. Save findings, supporting and conflicting records, and the next concrete tasks. Record search bounds and gaps to make the work repeatable.
 
 On resume or after a conversation branch changes, read the current case state and open tasks. Check an interrupted operation's reported ID before submitting a new mutation. Page through results with the same filters and use original evidence when validating a claim.
+
+Use `lia_export_records` for a bounded JSONL page in the case work directory. Keep the record and source IDs, indexed SHA-256, original positions, and capture status alongside any formatted columns. Continue with `next_after_id`, the same selector and order, and a new output filename.

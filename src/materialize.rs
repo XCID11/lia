@@ -20,13 +20,15 @@ struct Source {
     cached_records: i64,
     materialized: bool,
     byte_size: i64,
+    compressed: bool,
+    file_identity: Option<String>,
 }
 
 fn source(conn: &Connection, source_id: i64) -> Result<Source> {
     conn.query_row(
         "SELECT path, options, sha256, records,
                 CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
-                materialized, byte_size
+                materialized, byte_size, compressed, file_identity
          FROM sources WHERE id = ?",
         [source_id],
         |row| {
@@ -38,6 +40,8 @@ fn source(conn: &Connection, source_id: i64) -> Result<Source> {
                 cached_records: row.get(4)?,
                 materialized: row.get(5)?,
                 byte_size: row.get(6)?,
+                compressed: row.get(7)?,
+                file_identity: row.get(8)?,
             })
         },
     )
@@ -117,6 +121,34 @@ pub fn materialize(
         total_before,
     };
     budget.check(indexed_bytes, "Indexed bytes for the selected window")?;
+    let latest_missing_batch =
+        latest_missing_batch.context("Missing records have no import batch")?;
+    let path = Path::new(&source.path);
+    let indexed_size = u64::try_from(source.byte_size).context("Invalid indexed source size")?;
+    let prefix = if !source.compressed
+        && source.file_identity.is_some()
+        && fs::metadata(path).is_ok_and(|metadata| metadata.len() > indexed_size)
+    {
+        // Use the first indexed revision containing every missing range.
+        // Newer bytes outside the window are unnecessary for this proof.
+        tx.query_row(
+            "SELECT byte_size, sha256 FROM source_revisions WHERE source_id = ? AND batch_id >= ?
+             ORDER BY batch_id LIMIT 1",
+            params![source_id, latest_missing_batch],
+            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let known_prefix = prefix.as_ref().zip(source.file_identity.as_deref()).map(
+        |((byte_size, sha256), file_identity)| ingest::IndexedPayloadPrefix {
+            indexed_size,
+            byte_size: *byte_size,
+            sha256,
+            file_identity,
+        },
+    );
     let mut staged_bytes = 0u64;
 
     // Stage just the missing ranges. The source reader hashes the same input stream
@@ -143,8 +175,9 @@ pub fn materialize(
         let mut appender =
             tx.appender_to_catalog_and_db("lia_materialize_stage", "temp", "main")?;
         let fingerprint = ingest::visit_payloads(
-            Path::new(&source.path),
+            path,
             &source.options,
+            known_prefix,
             cancelled,
             |offset, length, raw| {
                 if let Some((expected_offset, expected_length)) = next {
@@ -176,7 +209,7 @@ pub fn materialize(
     let revision_batch = ingest::indexed_revision_batch(&tx, source_id, &fingerprint)?
         .context("Original source hash does not match an indexed revision")?;
     ensure!(
-        latest_missing_batch.is_some_and(|batch| batch <= revision_batch),
+        latest_missing_batch <= revision_batch,
         "Original revision does not contain every selected record"
     );
     check_cancelled(cancelled)?;
@@ -537,6 +570,57 @@ mod tests {
         assert_eq!(cached[1].raw_message, second.trim_end());
         assert!(cached[0].materialized && cached[1].materialized);
         assert!(!cached[2].payload_available);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn window_cache_uses_the_verified_indexed_prefix_of_a_growing_original() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.log");
+        let paths = std::slice::from_ref(&path);
+        let first = "2025-03-01T23:59:59Z first event\n";
+        let second = "2025-03-02T00:00:00Z second event\n";
+        let changed = "2025-03-02T00:00:00Z edited event\n";
+        let unindexed = "2025-03-03T00:00:00Z unindexed event\n";
+        let mut db = Connection::open_in_memory()?;
+        ingest::init(&db)?;
+        let options = ImportOptions::default();
+        let cancelled = AtomicBool::new(false);
+        fs::write(&path, first)?;
+        if crate::reference::file_identity(&fs::File::open(&path)?)?.is_none() {
+            return Ok(());
+        }
+        ingest::import(&mut db, paths, &options)?;
+        fs::write(&path, format!("{first}{second}"))?;
+        ingest::import(&mut db, paths, &options)?;
+        fs::write(&path, format!("{first}{changed}{unindexed}"))?;
+
+        let start = "2025-03-01T00:00:00Z".parse()?;
+        let midnight = "2025-03-02T00:00:00Z".parse()?;
+        let stop = "2025-03-03T00:00:00Z".parse()?;
+        let selected = materialize(&mut db, 1, start, midnight, 1024, 1024, &cancelled)?;
+        assert_eq!(selected["cached_now"], 1);
+        assert_eq!(selected["source_cached_records"], 1);
+        assert_eq!(selected["verified_revision"]["batch_id"], 1);
+        assert_eq!(selected["verified_revision"]["byte_size"], first.len());
+        let bytes = workspace_cached_payload_bytes(&db)?;
+        let error = materialize(&mut db, 1, midnight, stop, 1024, 1024, &cancelled).unwrap_err();
+        assert!(format!("{error:#}").contains("does not match the indexed prefix"));
+        assert_eq!(workspace_cached_payload_bytes(&db)?, bytes);
+        assert!(unmaterialize(&mut db, 1, start, midnight, &cancelled).is_err());
+
+        // A different native file can supply a fully verified revision but
+        // cannot authenticate the same prefix by coincidence.
+        let replacement = dir.path().join("replacement.log");
+        fs::write(&replacement, format!("{first}{second}{unindexed}"))?;
+        fs::rename(&replacement, &path)?;
+        assert!(materialize(&mut db, 1, midnight, stop, 1024, 1024, &cancelled).is_err());
+        let records = ingest::read_evidence_many(&db, &[1, 2], &cancelled)?;
+        assert_eq!(records[0].raw_message, first.trim_end());
+        assert!(records[0].materialized);
+        assert!(!records[1].payload_available);
+        assert_eq!(workspace_cached_payload_bytes(&db)?, bytes);
         Ok(())
     }
 

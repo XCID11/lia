@@ -23,10 +23,6 @@ const drawerContent = document.querySelector("#evidence-content");
 const number = new Intl.NumberFormat();
 const pageSize = 40;
 const metadataViews = new Set(["overview", "inventory", "sources"]);
-const metadataTools = new Set([
-  "import", "index_source", "inspect_source", "source_no_finding",
-  "materialize", "unmaterialize", "source_visibility",
-]);
 let accessHeaders = {};
 
 function readDashboardAccess() {
@@ -56,6 +52,7 @@ let overviewError;
 let renderedMetadataRevision;
 let renderedFindingsCount;
 let renderedFindingReviews;
+let renderedCaseRevision;
 let coverage;
 let coverageTime;
 let coverageError;
@@ -210,11 +207,14 @@ function readLogs(resource, params) {
 }
 
 function metadataRevision() {
-  const operation = list(snapshot.activity).find((entry) =>
-    !entry.error && (metadataTools.has(entry.tool) || (entry.tool === "inventory"
-      && (Array.isArray(entry.arguments?.paths) || entry.arguments?.omitted)))
-  );
-  return (snapshot.runtime_status ?? "") + "/" + (operation?.id ?? "");
+  return (snapshot.runtime_status ?? "") + "/" + (snapshot.metadata_revision ?? "");
+}
+
+function caseListRevision(view) {
+  const counts = snapshot.counts ?? {};
+  if (view === "reports") return counts.reports ?? 0;
+  if (view === "classifications") return `${counts.classifications ?? 0}/${counts.active_classifications ?? 0}`;
+  return null;
 }
 
 async function refreshState() {
@@ -637,30 +637,14 @@ async function caseView(view, id) {
   const tasks = view === "todos";
   const data = await fetchJson("/api/case/" + view, { ...params, status: tasks ? todoStatus : null });
   const entries = list(data.items);
-  const title = { todos: "Investigation tasks", reports: "Saved reports", activity: "Operations" }[view];
-  const renderItems = { todos, reports, activity }[view];
+  const title = { todos: "Investigation tasks", reports: "Saved reports", activity: "Operations",
+    classifications: "Classification decisions" }[view];
+  const renderItems = { todos, reports, activity, classifications }[view];
   return panel(title, [
     tasks ? todoFilters() : null,
     renderItems(entries),
     pager(entries.length, data, data.next_before),
   ], null, true);
-}
-
-function stateData() {
-  const entries = list(snapshot[activeView]);
-  if (activeView === "graph") {
-    const target = element("div");
-    content.replaceChildren(target);
-    cleanupGraph = renderGraph(target, snapshot, { showEvidence });
-  } else {
-    const name = views[activeView][0];
-    const total = snapshot.counts?.[activeView];
-    content.replaceChildren(panel(
-      total > entries.length ? name + " · Latest " + count(entries.length) + " of " + count(total) : name,
-      classifications(entries), null, true,
-    ));
-  }
-  if (stateError) content.prepend(element("p", "empty error state-message", stateError));
 }
 
 function overviewMetrics() {
@@ -778,10 +762,23 @@ async function render(background = false) {
       renderedMetadataRevision = revision;
       return;
     }
-    if (["todos", "reports", "activity"].includes(activeView)) {
+    if (activeView === "graph") {
+      content.replaceChildren(empty("Loading relationships…"));
+      const graph = await fetchJson("/api/case/graph");
+      if (token !== generation) return;
+      const target = element("div");
+      content.replaceChildren(target);
+      cleanupGraph = renderGraph(target, graph, { showEvidence });
+      return;
+    }
+    if (["todos", "reports", "activity", "classifications"].includes(activeView)) {
       if (!background) content.replaceChildren(empty("Loading…"));
+      const revision = caseListRevision(activeView);
       const section = await caseView(activeView, caseItemId);
-      if (token === generation) content.replaceChildren(section);
+      if (token === generation) {
+        content.replaceChildren(section);
+        renderedCaseRevision = revision;
+      }
       return;
     }
     if (["inventory", "sources", "groups", "timeline", "findings"].includes(activeView)) {
@@ -857,9 +854,6 @@ async function render(background = false) {
       } finally {
         for (const control of filterButtons) control.disabled = false;
       }
-    } else {
-      await refreshState();
-      if (token === generation) stateData();
     }
   } catch (error) {
     if (token === generation && !background) {
@@ -961,6 +955,7 @@ function navigate() {
   renderedMetadataRevision = undefined;
   renderedFindingsCount = undefined;
   renderedFindingReviews = undefined;
+  renderedCaseRevision = undefined;
   const [title, subtitle] = views[activeView];
   document.querySelector("#title").textContent = title;
   document.querySelector("#breadcrumb").textContent = title;
@@ -994,11 +989,11 @@ window.setInterval(async () => {
     void render(true);
     return;
   }
-  if (!changed) return;
-  if (activeView === "overview") updateOverview();
-  if (activeView === "classifications" && !readingDetails) {
-    stateData();
-  } else if (["todos", "reports", "activity"].includes(activeView) && caseItemId == null && pageOffset === 0 && !readingDetails) {
+  if (changed && activeView === "overview") updateOverview();
+  const revision = caseListRevision(activeView);
+  const listChanged = revision == null ? changed : revision !== renderedCaseRevision;
+  if (["todos", "reports", "activity", "classifications"].includes(activeView)
+    && caseItemId == null && pageOffset === 0 && !readingDetails && listChanged && !stateError) {
     void render(true);
   }
 }, 4000);

@@ -13,7 +13,14 @@ use chrono::{DateTime, Utc};
 use duckdb::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::Path, sync::atomic::AtomicBool};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+const EXPORT_MAX_RECORDS: usize = 100;
+const EXPORT_MAX_BYTES: usize = 512 * 1024;
 
 #[derive(Serialize)]
 pub(crate) struct Tool {
@@ -75,6 +82,9 @@ impl Context<'_> {
             "save_report" => {
                 return self.save_report(serde_json::from_value(args.clone())?, &protected);
             }
+            "export_records" => {
+                return self.export_records(serde_json::from_value(args.clone())?, &protected);
+            }
             _ => {}
         }
         let mut result = execute(
@@ -90,6 +100,94 @@ impl Context<'_> {
             result["case_id"] = json!(self.case_id);
         }
         Ok(result)
+    }
+
+    fn export_records(
+        &self,
+        args: ExportArgs,
+        protected: &impl Fn(&Path, bool) -> Result<bool>,
+    ) -> Result<Value> {
+        ensure!(
+            Path::new(&args.path)
+                .extension()
+                .is_some_and(|ext| ext == "jsonl"),
+            "Record export name must end in .jsonl"
+        );
+        let limit = args.limit.unwrap_or(40);
+        ensure!(
+            (1..=EXPORT_MAX_RECORDS).contains(&limit),
+            "Export limit must be 1–100 records"
+        );
+        let search = args
+            .selector
+            .map(QueryArgs::unpaged_selector)
+            .transpose()?
+            .unwrap_or_default();
+        let timeline = args.timeline.unwrap_or_default();
+        let mut page = with_inventory_coverage(
+            self.conn,
+            &search,
+            query::records_page(self.conn, &search, limit, 0, timeline, args.after_id)?,
+        )?;
+        let items = page
+            .get_mut("items")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .context("Export query did not return record items")?;
+        let ids = items
+            .iter()
+            .map(|item| {
+                item["id"]
+                    .as_i64()
+                    .context("Export record is missing its ID")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut positions = export_positions(self.conn, &ids)?;
+        let mut text = String::new();
+        let mut capture = ExportCapture::default();
+        for (id, mut item) in ids.iter().copied().zip(items) {
+            let (metadata, cached) = positions
+                .remove(&id)
+                .context("Indexed record location disappeared before export")?;
+            let status = match (item["raw_available"].as_bool().unwrap_or(false), cached) {
+                (true, true) => "cached_excerpt",
+                (true, false) => "original_excerpt",
+                (false, _) => "unavailable",
+            };
+            item["case_id"] = json!(self.case_id);
+            item["evidence"] = metadata;
+            item["capture_status"] = json!(status);
+            let line = serde_json::to_string(&item)?;
+            if text.len() + line.len() + 1 > EXPORT_MAX_BYTES {
+                break;
+            }
+            text.push_str(&line);
+            text.push('\n');
+            capture.record(id, &item, status);
+        }
+        let bytes_limited = capture.records < ids.len();
+        ensure!(
+            capture.records > 0 || !bytes_limited,
+            "The first selected record exceeds the export byte limit"
+        );
+        let truncated = bytes_limited || page["truncated"] == true;
+        let next = if truncated { capture.last_id } else { None };
+        ensure!(
+            !self.cancelled.load(Ordering::Relaxed),
+            "Record export cancelled before writing"
+        );
+        let stored = self.files.write_work(&args.path, &text, None, protected)?;
+        Ok(json!({
+            "file":stored, "scope_basis":"indexed_record_excerpts","scope":search,
+            "timeline":timeline,"records":capture.records,"first_record_id":capture.first_id,"last_record_id":capture.last_id,
+            "earliest_timestamp":capture.first_timestamp,"latest_timestamp":capture.last_timestamp,
+            "capture":{
+                "original_excerpts":capture.original, "cached_excerpts":capture.cached,
+                "unavailable_excerpts":capture.unavailable, "clipped_excerpts":capture.clipped,
+            },
+            "byte_limit":EXPORT_MAX_BYTES,"byte_limit_reached":bytes_limited,"truncated":truncated,"next_after_id":next,
+            "complete":page["complete"],"omitted":page["omitted"],"source_scope":page["source_scope"],"inventory_scope":page["inventory_scope"],
+        }))
     }
 
     fn save_report(
@@ -337,6 +435,12 @@ pub(crate) fn tools() -> Vec<Tool> {
         ("work_write", "Create a UTF-8 file inside the case work directory, or replace it with the exact expected SHA-256.", json!({
             "path":{"type":"string"}, "content":{"type":"string"}, "expected_sha256":{"type":"string"}
         }), json!(["path","content"])),
+        ("export_records", "Write one bounded page of indexed excerpts as a new case work JSONL file with evidence IDs, hashes, and original coordinates. Use next_after_id with the same filters and order for the next file.", json!({
+            "path":{"type":"string","description":"Relative .jsonl path for a new work file."},
+            "selector":selector,
+            "after_id":{"type":"integer","minimum":1},"timeline":{"type":"boolean"},
+            "limit":{"type":"integer","minimum":1,"maximum":EXPORT_MAX_RECORDS}
+        }), json!(["path"])),
         ("save_report", "Save authored Markdown plus traceable case, scope, Finding and evidence metadata. An existing report file is never overwritten.", json!({
             "title":{"type":"string"}, "path":{"type":"string","description":"Relative .md path within the configured report directory."},
             "markdown":{"type":"string"}, "scope":selector,
@@ -345,7 +449,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!(["title","path","markdown"])),
     ].into_iter().map(|(name, description, properties, required)| Tool {
         name: name.into(), description: description.into(),
-        mutating: matches!(name, "inspect_source" | "index_source" | "source_no_finding" | "work_write" | "save_report") || sqlite_mutation(name),
+        mutating: matches!(name, "inspect_source" | "index_source" | "source_no_finding" | "work_write" | "save_report" | "export_records") || sqlite_mutation(name),
         parameters: json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}),
     }).collect()
 }
@@ -623,6 +727,56 @@ struct WorkWriteArgs {
     path: String,
     content: String,
     expected_sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportArgs {
+    path: String,
+    selector: Option<QueryArgs>,
+    limit: Option<usize>,
+    after_id: Option<i64>,
+    timeline: Option<bool>,
+}
+
+#[derive(Default)]
+struct ExportCapture {
+    records: usize,
+    first_id: Option<i64>,
+    last_id: Option<i64>,
+    first_timestamp: Option<DateTime<Utc>>,
+    last_timestamp: Option<DateTime<Utc>>,
+    original: usize,
+    cached: usize,
+    unavailable: usize,
+    clipped: usize,
+}
+
+impl ExportCapture {
+    fn record(&mut self, id: i64, item: &Value, status: &str) {
+        self.records += 1;
+        self.first_id.get_or_insert(id);
+        self.last_id = Some(id);
+        if let Some(timestamp) = item["timestamp"]
+            .as_str()
+            .and_then(|value| value.parse::<DateTime<Utc>>().ok())
+        {
+            self.first_timestamp = Some(
+                self.first_timestamp
+                    .map_or(timestamp, |old| old.min(timestamp)),
+            );
+            self.last_timestamp = Some(
+                self.last_timestamp
+                    .map_or(timestamp, |old| old.max(timestamp)),
+            );
+        }
+        match status {
+            "original_excerpt" => self.original += 1,
+            "cached_excerpt" => self.cached += 1,
+            _ => self.unavailable += 1,
+        }
+        self.clipped += usize::from(item["raw_truncated"] == true);
+    }
 }
 
 #[derive(Deserialize)]
@@ -1194,6 +1348,30 @@ fn pi_actor(context: &inventory::ReviewScope<'_>) -> String {
     }
 }
 
+fn export_positions(conn: &Connection, ids: &[i64]) -> Result<BTreeMap<i64, (Value, bool)>> {
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let parameters = vec!["?"; ids.len()].join(", ");
+    let mut query = conn.prepare(&format!(
+        "SELECT r.id, r.byte_offset, r.byte_length, s.compressed, r.truncated, r.raw_message IS NOT NULL,
+                coalesce(revision.sha256, s.sha256), coalesce(revision.byte_size, s.byte_size)
+         FROM records r JOIN sources s ON s.id=r.source_id
+         LEFT JOIN source_revisions revision ON revision.source_id=r.source_id AND revision.batch_id=r.batch_id
+         WHERE r.id IN ({parameters})"
+    ))?;
+    Ok(query.query_map(duckdb::params_from_iter(ids.iter().copied()), |row| {
+        let id = row.get::<_, i64>(0)?;
+        let position = json!({
+            "byte_offset":row.get::<_, i64>(1)?, "byte_length":row.get::<_, i64>(2)?,
+            "offset_space":if row.get::<_, bool>(3)? {"decompressed"} else {"original"},
+            "original_record_truncated":row.get::<_, bool>(4)?, "indexed_sha256":row.get::<_, String>(6)?,
+            "indexed_byte_size":row.get::<_, i64>(7)?,
+        });
+        Ok((id, (position, row.get::<_, bool>(5)?)))
+    })?.collect::<duckdb::Result<_>>()?)
+}
+
 fn validate_evidence(conn: &Connection, evidence: &[i64]) -> Result<()> {
     ensure!(
         evidence.len() <= 20,
@@ -1233,6 +1411,7 @@ fn shorten(value: &mut Value, field: &str, flag: &str, max_chars: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::{
         fs,
         io::{Seek, SeekFrom, Write},
@@ -1439,6 +1618,91 @@ mod tests {
         assert_eq!(preview["sampled_records"], 1);
         assert_eq!(preview["sample_partial_frame_omitted"], true);
         assert_eq!(preview["complete"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn exported_records_are_bounded_cited_and_resume_without_duplicate_rows() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let case = fixture.path().join("case");
+        fs::create_dir(&case)?;
+        let original = fixture.path().join("source.log");
+        let record = format!("2026-10-01T00:00:00Z {}\n", "界".repeat(2200));
+        let text = record.repeat(100);
+        let sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
+        fs::write(&original, &text)?;
+        let cancelled = AtomicBool::new(false);
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        crate::reference::register(&conn)?;
+        let input = std::slice::from_ref(&original);
+        inventory::refresh(&conn, input, &ImportOptions::default(), &cancelled)?;
+        ingest::import_with_cancel(&mut conn, input, &ImportOptions::default(), &cancelled)?;
+        let state = State::open(&case.join("investigation.sqlite"))?;
+        let files = CaseFiles::new(&case, None)?;
+        let mut pager = EvidencePager::default();
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &scope,
+            cancelled: &cancelled,
+            evidence: &mut pager,
+            files: &files,
+            case_id: "fixture-id",
+        };
+        let first_args =
+            json!({"path":"first.jsonl","limit":100,"timeline":true,"selector":{"source":1}});
+        let first = context.execute("export_records", &first_args)?;
+        let first_text = fs::read_to_string(case.join("work/first.jsonl"))?;
+        assert!(first_text.len() <= EXPORT_MAX_BYTES);
+        assert_eq!(first["byte_limit_reached"], true);
+        assert_eq!(first["file"]["bytes"], first_text.len());
+        let excerpt: Value = serde_json::from_str(first_text.lines().next().unwrap())?;
+        assert_eq!(excerpt["id"], 1);
+        assert_eq!(excerpt["case_id"], "fixture-id");
+        assert_eq!(excerpt["evidence"]["byte_offset"], 0);
+        assert_eq!(excerpt["evidence"]["byte_length"], record.len());
+        assert_eq!(excerpt["evidence"]["indexed_sha256"], sha256);
+        assert_eq!(excerpt["evidence"]["original_record_truncated"], false);
+        assert_eq!(excerpt["capture_status"], "original_excerpt");
+        assert_eq!(excerpt["raw_truncated"], true);
+        assert!(first.get("items").is_none());
+        assert!(context.execute("export_records", &first_args).is_err());
+        assert_eq!(
+            fs::read_to_string(case.join("work/first.jsonl"))?,
+            first_text
+        );
+
+        let after = first["next_after_id"]
+            .as_i64()
+            .context("Missing byte-bound continuation")?;
+        let second = context.execute("export_records", &json!({"path":"second.jsonl","limit":100,"timeline":true,"selector":{"source":1},"after_id":after}))?;
+        assert_eq!(second["first_record_id"], after + 1);
+        assert_eq!(second["last_record_id"], 100);
+        assert_eq!(second["next_after_id"], Value::Null);
+        assert_eq!(
+            first["records"].as_i64().unwrap() + second["records"].as_i64().unwrap(),
+            100
+        );
+        assert_eq!(fs::read_to_string(&original)?, text);
+
+        fs::remove_file(&original)?;
+        let unavailable = context.execute(
+            "export_records",
+            &json!({"path":"missing.jsonl","limit":1,"selector":{"source":1}}),
+        )?;
+        assert_eq!(unavailable["capture"]["unavailable_excerpts"], 1);
+        assert_eq!(unavailable["complete"], false);
+        let excerpt: Value =
+            serde_json::from_str(&fs::read_to_string(case.join("work/missing.jsonl"))?)?;
+        assert_eq!(excerpt["evidence"]["indexed_sha256"], sha256);
+        assert_eq!(excerpt["capture_status"], "unavailable");
+        assert_eq!(excerpt["raw"], Value::Null);
         Ok(())
     }
 

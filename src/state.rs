@@ -146,6 +146,17 @@ const TODO_COLUMNS: &str =
     "id,title,description,status,finding_id,completion_reason,created_at,updated_at";
 const ACTIVITY_COLUMNS: &str =
     "id,tool,arguments,started_at,duration_ms,result_count,record_refs,truncated,error";
+const ACTIVITY_OPERATIONS_JOIN: &str = "LEFT JOIN (
+    SELECT operation_id,activity_id,status,finished_at FROM case_operations
+) o ON o.operation_id=json_extract(activity.arguments,'$.operation_id') AND o.activity_id=activity.id";
+const SOURCE_METADATA_ACTIVITY: &str = "error IS NULL AND (
+    tool IN ('import','index_source','inspect_source','source_no_finding','materialize','unmaterialize','source_visibility')
+    OR CASE WHEN tool='inventory' AND json_valid(arguments) THEN (
+        json_type(arguments,'$.paths')='array'
+        OR json_type(arguments,'$.input.paths')='array'
+        OR json_type(arguments,'$.omitted')='true'
+    ) ELSE false END
+)";
 const REPORT_METADATA_COLUMNS: &str = "id,title,created_at";
 const TODO_CHANGE_TOOL: &str = "todo_set";
 
@@ -299,6 +310,10 @@ impl State {
             transaction.execute_batch(ADD_CASE_OPERATIONS)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
+        transaction.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS activity_source_metadata ON activity(id)
+             WHERE {SOURCE_METADATA_ACTIVITY}"
+        ))?;
         transaction.commit()?;
         Ok(Self { db })
     }
@@ -536,6 +551,16 @@ impl State {
         )?;
         db.commit()?;
         Ok(active)
+    }
+
+    pub fn classification_page(&self, limit: usize, before: Option<i64>) -> Result<Value> {
+        validate_before_page(limit, before)?;
+        let rows = classification_rows(&self.db, before, i64::try_from(limit + 1)?)?;
+        let values = rows
+            .into_iter()
+            .map(serde_json::to_value)
+            .collect::<serde_json::Result<_>>()?;
+        Ok(before_page(values, limit))
     }
 
     pub fn classification_members(&self, id: i64) -> Result<Option<Vec<(i64, i64)>>> {
@@ -1273,7 +1298,7 @@ impl State {
 
     pub fn activity_page(&self, limit: usize, before: Option<i64>) -> Result<Value> {
         validate_before_page(limit, before)?;
-        let rows = activity_rows(&self.db, before, i64::try_from(limit + 1)?)?;
+        let rows = activity_rows(&self.db, before, i64::try_from(limit + 1)?, false)?;
         Ok(before_page(rows, limit))
     }
 
@@ -1310,100 +1335,106 @@ impl State {
     }
 
     pub fn snapshot(&self) -> Result<Value> {
-        self.snapshot_with_reports(true)
+        let db = self.db.unchecked_transaction()?;
+        let mut snapshot = graph_data(&db)?;
+        snapshot["counts"] = case_counts(&db)?;
+        snapshot["classifications"] = json!(classification_rows(&db, None, MAX_SNAPSHOT_ITEMS)?);
+        snapshot["todos"] = json!(todo_rows(
+            &db,
+            None,
+            None,
+            usize::try_from(MAX_SNAPSHOT_ITEMS)?
+        )?);
+        snapshot["activity"] = json!(activity_rows(&db, None, MAX_SNAPSHOT_ITEMS, false)?);
+        snapshot["reports"] = json!(report_rows(
+            &db,
+            true,
+            None,
+            usize::try_from(MAX_SNAPSHOT_REPORTS)?
+        )?);
+        db.commit()?;
+        Ok(snapshot)
     }
 
     pub fn dashboard_snapshot(&self) -> Result<Value> {
-        self.snapshot_with_reports(false)
-    }
-
-    fn snapshot_with_reports(&self, include_markdown: bool) -> Result<Value> {
         let db = self.db.unchecked_transaction()?;
-        let membership = membership_flag(&db)?;
-        let classifications = collect(
+        let counts = case_counts(&db)?;
+        let activity = activity_rows(&db, None, MAX_DASHBOARD_ACTIVITY, true)?;
+        let metadata_revision = latest_metadata_activity(&db)?;
+        let open_todos = collect(
             &db,
-            &format!(
-                "SELECT {CLASSIFICATION_COLUMNS}, {membership} FROM classifications
-                 ORDER BY id DESC LIMIT ?1"
-            ),
-            [MAX_SNAPSHOT_ITEMS],
-            classification_row,
-        )?;
-        let findings = nodes(&db, "finding")?;
-        let entities = nodes(&db, "entity")?;
-        let relations = collect(
-            &db,
-            "SELECT id,from_id,to_id,kind,basis,note,evidence,created_at FROM relations ORDER BY id DESC LIMIT ?1",
-            [MAX_SNAPSHOT_ITEMS],
-            relation_row,
-        )?;
-        let todos = todo_rows(&db, None, None, usize::try_from(MAX_SNAPSHOT_ITEMS)?)?;
-        let open_todos = if include_markdown {
-            None
-        } else {
-            Some(todo_rows(&db, Some("open"), None, 5)?)
-        };
-        let activity_limit = if include_markdown {
-            MAX_SNAPSHOT_ITEMS
-        } else {
-            MAX_DASHBOARD_ACTIVITY
-        };
-        let activity = activity_rows(&db, None, activity_limit)?;
-        let reports = report_rows(
-            &db,
-            include_markdown,
-            None,
-            usize::try_from(MAX_SNAPSHOT_REPORTS)?,
-        )?;
-        let review_count = if schema_version(&db)? >= 3 {
-            "(SELECT count(*) FROM finding_reviews)"
-        } else {
-            "0"
-        };
-        let counts = db.query_row(
-            &format!(
-                "SELECT
-             (SELECT count(*) FROM classifications),
-             (SELECT count(*) FROM classifications WHERE revoked_at IS NULL),
-             (SELECT count(*) FROM nodes WHERE category='finding'),
-             (SELECT count(*) FROM nodes WHERE category='entity'),
-             (SELECT count(*) FROM relations),
-             (SELECT count(*) FROM todos),
-             (SELECT count(*) FROM activity),
-             (SELECT count(*) FROM reports),
-             {review_count}"
-            ),
+            "SELECT id,title,status,finding_id,updated_at FROM todos
+             WHERE status IN ('pending','in_progress') ORDER BY id DESC LIMIT 5",
             [],
             |row| {
                 Ok(json!({
-                    "classifications": row.get::<_, i64>(0)?,
-                    "active_classifications": row.get::<_, i64>(1)?,
-                    "findings": row.get::<_, i64>(2)?,
-                    "entities": row.get::<_, i64>(3)?,
-                    "relations": row.get::<_, i64>(4)?,
-                    "todos": row.get::<_, i64>(5)?,
-                    "activity": row.get::<_, i64>(6)?,
-                    "reports": row.get::<_, i64>(7)?,
-                    "finding_reviews": row.get::<_, i64>(8)?,
+                    "id":row.get::<_, i64>(0)?, "title":row.get::<_, String>(1)?,
+                    "status":row.get::<_, String>(2)?, "finding_id":row.get::<_, Option<i64>>(3)?,
+                    "updated_at":row.get::<_, String>(4)?,
                 }))
             },
         )?;
         db.commit()?;
-        let mut snapshot = json!({
-            "counts": counts,
-            "classifications": classifications,
-            "findings": findings,
-            "entities": entities,
-            "relations": relations,
-            "todos": todos,
-            "activity": activity,
-            "reports": reports,
-        });
-        if let Some(open_todos) = open_todos {
-            snapshot["open_todos"] = json!(open_todos);
-        }
-        Ok(snapshot)
+        Ok(
+            json!({"counts":counts,"open_todos":open_todos,"activity":activity,"metadata_revision":metadata_revision}),
+        )
     }
+
+    pub fn dashboard_graph(&self) -> Result<Value> {
+        let db = self.db.unchecked_transaction()?;
+        let graph = graph_data(&db)?;
+        db.commit()?;
+        Ok(graph)
+    }
+}
+
+fn case_counts(db: &Connection) -> Result<Value> {
+    let review_count = if schema_version(db)? >= 3 {
+        "(SELECT count(*) FROM finding_reviews)"
+    } else {
+        "0"
+    };
+    Ok(db.query_row(
+        &format!(
+            "SELECT
+         (SELECT count(*) FROM classifications),
+         (SELECT count(*) FROM classifications WHERE revoked_at IS NULL),
+         (SELECT count(*) FROM nodes WHERE category='finding'),
+         (SELECT count(*) FROM nodes WHERE category='entity'),
+         (SELECT count(*) FROM relations),
+         (SELECT count(*) FROM todos),
+         (SELECT count(*) FROM activity),
+         (SELECT count(*) FROM reports),
+         {review_count}"
+        ),
+        [],
+        |row| {
+            Ok(json!({
+                "classifications": row.get::<_, i64>(0)?,
+                "active_classifications": row.get::<_, i64>(1)?,
+                "findings": row.get::<_, i64>(2)?,
+                "entities": row.get::<_, i64>(3)?,
+                "relations": row.get::<_, i64>(4)?,
+                "todos": row.get::<_, i64>(5)?,
+                "activity": row.get::<_, i64>(6)?,
+                "reports": row.get::<_, i64>(7)?,
+                "finding_reviews": row.get::<_, i64>(8)?,
+            }))
+        },
+    )?)
+}
+
+fn graph_data(db: &Connection) -> Result<Value> {
+    let findings = nodes(db, "finding")?;
+    let entities = nodes(db, "entity")?;
+    let relations = collect(
+        db,
+        "SELECT id,from_id,to_id,kind,basis,note,evidence,created_at FROM relations
+         ORDER BY id DESC LIMIT ?1",
+        [MAX_SNAPSHOT_ITEMS],
+        relation_row,
+    )?;
+    Ok(json!({"findings":findings,"entities":entities,"relations":relations}))
 }
 
 pub fn validate_operation_id(id: &str) -> Result<()> {
@@ -1610,15 +1641,25 @@ fn activity_row(row: &Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
-fn activity_rows(db: &Connection, before: Option<i64>, limit: i64) -> Result<Vec<Value>> {
+fn activity_rows(
+    db: &Connection,
+    before: Option<i64>,
+    limit: i64,
+    compact: bool,
+) -> Result<Vec<Value>> {
     let (operation_columns, operation_join) = if schema_version(db)? >= 4 {
         (
             "o.operation_id,o.status,o.finished_at",
-            "LEFT JOIN (SELECT operation_id,activity_id,status,finished_at FROM case_operations) o
-              ON o.operation_id=json_extract(activity.arguments,'$.operation_id') AND o.activity_id=activity.id",
+            ACTIVITY_OPERATIONS_JOIN,
         )
     } else {
         ("NULL,NULL,NULL", "")
+    };
+    let columns = if compact {
+        "id,tool,'null',started_at,duration_ms,result_count,'[]',truncated,
+         CASE WHEN length(error)>384 THEN substr(error,1,384)||'…' ELSE error END"
+    } else {
+        ACTIVITY_COLUMNS
     };
     let cursor = if before.is_some() {
         "activity.id < ?1"
@@ -1628,7 +1669,7 @@ fn activity_rows(db: &Connection, before: Option<i64>, limit: i64) -> Result<Vec
     collect(
         db,
         &format!(
-            "SELECT {ACTIVITY_COLUMNS},{operation_columns}
+            "SELECT {columns},{operation_columns}
                   FROM activity {operation_join} WHERE {cursor}
                   ORDER BY activity.id DESC LIMIT ?2"
         ),
@@ -1639,9 +1680,35 @@ fn activity_rows(db: &Connection, before: Option<i64>, limit: i64) -> Result<Vec
                 item["operation"] = json!({"id":id,"status":row.get::<_, String>(10)?,
                     "finished_at":row.get::<_, Option<String>>(11)?});
             }
+            if compact {
+                let object = item.as_object_mut().expect("activity is a JSON object");
+                object.remove("arguments");
+                object.remove("references");
+            }
             Ok(item)
         },
     )
+}
+
+fn latest_metadata_activity(db: &Connection) -> Result<Option<i64>> {
+    let (join, completed) = if schema_version(db)? >= 4 {
+        (
+            ACTIVITY_OPERATIONS_JOIN,
+            "AND (o.status IS NULL OR o.status='completed')",
+        )
+    } else {
+        ("", "")
+    };
+    Ok(db
+        .query_row(
+            &format!(
+                "SELECT activity.id FROM activity {join}
+                  WHERE {SOURCE_METADATA_ACTIVITY} {completed} ORDER BY activity.id DESC LIMIT 1"
+            ),
+            [],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 fn report_rows(
@@ -1832,6 +1899,28 @@ fn classification_row(row: &Row<'_>) -> rusqlite::Result<Classification> {
         replaces_id: row.get(11)?,
         membership_frozen: row.get(12)?,
     })
+}
+
+fn classification_rows(
+    db: &Connection,
+    before: Option<i64>,
+    limit: i64,
+) -> Result<Vec<Classification>> {
+    let membership = membership_flag(db)?;
+    let cursor = if before.is_some() {
+        "id < ?1"
+    } else {
+        "?1 IS NULL"
+    };
+    collect(
+        db,
+        &format!(
+            "SELECT {CLASSIFICATION_COLUMNS}, {membership} FROM classifications
+             WHERE {cursor} ORDER BY id DESC LIMIT ?2"
+        ),
+        params![before, limit],
+        classification_row,
+    )
 }
 
 fn nodes(db: &Connection, category: &str) -> Result<Vec<Value>> {
@@ -2220,7 +2309,7 @@ mod tests {
     }
 
     #[test]
-    fn report_listing_and_dashboard_omit_markdown_and_preserve_old_report_lookup() -> Result<()> {
+    fn report_listing_omits_markdown_and_preserves_old_report_lookup() -> Result<()> {
         let state = in_memory()?;
         let old = state.record_report("Original", "Original body")?;
         for i in 0..MAX_SNAPSHOT_REPORTS {
@@ -2230,7 +2319,7 @@ mod tests {
         assert_eq!(snapshot["reports"][0]["markdown"], "Progress body");
         let browser = state.dashboard_snapshot()?;
         assert_eq!(browser["counts"]["reports"], MAX_SNAPSHOT_REPORTS + 1);
-        assert!(browser["reports"][0].get("markdown").is_none());
+        assert!(browser.get("reports").is_none());
         let first_page = state.report_page(usize::try_from(MAX_SNAPSHOT_REPORTS)?, None)?;
         assert!(first_page["items"][0].get("markdown").is_none());
         assert_eq!(
@@ -2244,6 +2333,114 @@ mod tests {
                 .report_by_id(i64::MAX)
                 .unwrap_err()
                 .is::<StateItemNotFound>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dashboard_poll_keeps_large_case_details_out_of_the_summary() -> Result<()> {
+        let state = in_memory()?;
+        let body = "synthetic investigation body\n".repeat(280);
+        let finding = state.record_finding("fact", "Finding", &body, &[1])?;
+        let entity = state.record_entity("account", "Entity", &body, &[1])?;
+        state.record_relation(finding, entity, "related_to", "observed", &body, &[1])?;
+        state.record_todo("Review evidence", &body, Some(finding))?;
+        state.record_report("Old report", &body)?;
+        let save_decision = || {
+            state.record_classification(
+                &json!({"id":1}),
+                1,
+                1,
+                "undetermined",
+                &body,
+                &[1],
+                "fixture",
+                &[(1, 1)],
+            )
+        };
+        let older = save_decision()?;
+        save_decision()?;
+        let page = state.classification_page(1, None)?;
+        assert_eq!(page["items"][0]["reason"], body);
+        assert_eq!(page["items"][0]["membership_frozen"], true);
+        save_decision()?;
+        assert_eq!(
+            state.classification_page(1, page["next_before"].as_i64())?["items"][0]["id"],
+            older
+        );
+
+        let log = |tool, arguments: &Value, error| {
+            state.record_activity(Activity {
+                tool,
+                arguments,
+                started_at: "2026-10-10T00:00:00Z",
+                duration_ms: 5,
+                result_count: None,
+                references: &[1],
+                truncated: false,
+                error,
+            })
+        };
+        log("inventory", &json!({"paths":["synthetic-input"]}), None)?;
+        let discovery_id = state.db.last_insert_rowid();
+        for _ in 0..MAX_DASHBOARD_ACTIVITY {
+            log("query", &json!({"text":body}), None)?;
+        }
+        log(
+            "inventory",
+            &json!({"_lia_session":"fixture", "offset":0}),
+            None,
+        )?;
+        log("import", &json!({"paths":["fixture-missing"]}), Some(&body))?;
+        let browser = state.dashboard_snapshot()?;
+        assert_eq!(browser["metadata_revision"], discovery_id);
+        assert!(browser["open_todos"][0].get("description").is_none());
+        assert!(browser["activity"][0].get("arguments").is_none());
+        assert!(browser["activity"][0].get("references").is_none());
+        assert!(
+            browser["activity"][0]["error"]
+                .as_str()
+                .unwrap()
+                .ends_with('…')
+        );
+        for key in [
+            "classifications",
+            "findings",
+            "entities",
+            "relations",
+            "reports",
+            "todos",
+        ] {
+            assert!(browser.get(key).is_none(), "unexpected {key}");
+        }
+        let snapshot = state.snapshot()?;
+        assert_eq!(snapshot["activity"][0]["error"], body);
+        assert_eq!(snapshot["todos"][0]["description"], body);
+        assert_eq!(snapshot["reports"][0]["markdown"], body);
+        assert_eq!(state.activity_page(1, None)?["items"][0]["error"], body);
+        let graph = state.dashboard_graph()?;
+        assert_eq!(graph["findings"], snapshot["findings"]);
+        assert_eq!(graph["entities"], snapshot["entities"]);
+        assert_eq!(graph["relations"], snapshot["relations"]);
+        assert!(serde_json::to_vec(&browser)?.len() < serde_json::to_vec(&snapshot)?.len() / 20);
+        state.run_operation(
+            "sources.a",
+            "index_source",
+            &json!({"id":7}),
+            OperationKind::External,
+            || {
+                assert_eq!(
+                    state.dashboard_snapshot()?["metadata_revision"],
+                    discovery_id
+                );
+                Ok(json!({"id":7}))
+            },
+        )?;
+        assert!(
+            state.dashboard_snapshot()?["metadata_revision"]
+                .as_i64()
+                .unwrap()
+                > discovery_id
         );
         Ok(())
     }

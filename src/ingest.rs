@@ -461,7 +461,7 @@ fn inspect_source(
 ) -> Result<SourceInspection> {
     let cancelled = AtomicBool::new(false);
     let (mut frames, compressed, byte_size) = open_frames(
-        File::open(path)?,
+        HashReader::new(File::open(path)?)?,
         path,
         options,
         parser.record_start.clone(),
@@ -1602,7 +1602,7 @@ fn matches_source_format(
     prior: &IndexedSource,
 ) -> Result<bool> {
     let (frames, compressed, _) = open_frames(
-        file.try_clone()?,
+        HashReader::new(file.try_clone()?)?,
         path,
         &parser.options,
         parser.record_start.clone(),
@@ -1704,8 +1704,17 @@ struct ParsedSource {
 
 impl ParsedSource {
     fn open(file: File, path: &Path, parser: &Parser, cancelled: &AtomicBool) -> Result<Self> {
+        Self::open_hashed(HashReader::new(file)?, path, parser, cancelled)
+    }
+
+    fn open_hashed(
+        hash: HashReader,
+        path: &Path,
+        parser: &Parser,
+        cancelled: &AtomicBool,
+    ) -> Result<Self> {
         let (mut frames, compressed, _) =
-            open_frames(file, path, &parser.options, parser.record_start.clone())?;
+            open_frames(hash, path, &parser.options, parser.record_start.clone())?;
         let headers = read_headers(&mut frames, &mut Frame::default(), cancelled)
             .context("Reading delimited header")?;
         Ok(Self {
@@ -1746,15 +1755,23 @@ impl ParsedSource {
     }
 }
 
+pub(crate) struct IndexedPayloadPrefix<'a> {
+    pub(crate) indexed_size: u64,
+    pub(crate) byte_size: u64,
+    pub(crate) sha256: &'a str,
+    pub(crate) file_identity: &'a str,
+}
+
 pub(crate) fn visit_payloads(
     path: &Path,
     options_json: &str,
+    known_prefix: Option<IndexedPayloadPrefix<'_>>,
     cancelled: &AtomicBool,
     visit: impl FnMut(i64, i64, &str) -> Result<()>,
 ) -> Result<SourceFingerprint> {
     let options = serde_json::from_str(options_json).context("Reading stored import options")?;
     let parser = Parser::new(&options)?;
-    stream_payloads(path, &parser, cancelled, visit)
+    stream_payloads(path, &parser, known_prefix, cancelled, visit)
 }
 
 pub(crate) fn indexed_revision_batch(
@@ -1776,7 +1793,7 @@ fn visit_verified_payloads(
     cancelled: &AtomicBool,
     visit: impl FnMut(i64, i64, &str) -> Result<()>,
 ) -> Result<()> {
-    let fingerprint = stream_payloads(path, parser, cancelled, visit)?;
+    let fingerprint = stream_payloads(path, parser, None, cancelled, visit)?;
     ensure!(
         fingerprint.sha256 == expected_sha256,
         "Original source hash has changed"
@@ -1787,6 +1804,7 @@ fn visit_verified_payloads(
 fn stream_payloads(
     path: &Path,
     parser: &Parser,
+    known_prefix: Option<IndexedPayloadPrefix<'_>>,
     cancelled: &AtomicBool,
     mut visit: impl FnMut(i64, i64, &str) -> Result<()>,
 ) -> Result<SourceFingerprint> {
@@ -1794,11 +1812,33 @@ fn stream_payloads(
         path.canonicalize()? == path && path.is_file(),
         "Original source has changed"
     );
-    let mut source = ParsedSource::open(File::open(path)?, path, parser, cancelled)?;
+    let mut hash = HashReader::new(File::open(path)?)?;
+    let known_prefix = known_prefix.filter(|prefix| {
+        prefix.byte_size > 0
+            && prefix.byte_size <= prefix.indexed_size
+            && hash.metadata.len() > prefix.indexed_size
+            && same_native_file(Some(prefix.file_identity), hash.file_identity.as_deref())
+    });
+    if let Some(prefix) = &known_prefix {
+        hash.indexed_extent = Some(prefix.byte_size);
+    }
+    let mut source = ParsedSource::open_hashed(hash, path, parser, cancelled)?;
     source.visit(parser, cancelled, |frame, message, _| {
         visit(frame.byte_offset, frame.byte_length, message)
     })?;
     let fingerprint = source.frames.reader.finish()?;
+    if let Some(prefix) = known_prefix {
+        ensure!(
+            fingerprint.sha256 == prefix.sha256,
+            "Original source hash does not match the indexed prefix"
+        );
+        let current = open_evidence_source(path)
+            .map_err(|status| anyhow::anyhow!("Original source became {status}"))?;
+        ensure!(
+            file_identity(&current)? == fingerprint.file_identity,
+            "Source changed while reading"
+        );
+    }
     check_cancelled(cancelled)?;
     Ok(fingerprint)
 }
@@ -2473,6 +2513,7 @@ struct HashReader {
     bytes_read: u64,
     metadata: fs::Metadata,
     file_identity: Option<String>,
+    indexed_extent: Option<u64>,
 }
 
 pub(crate) struct SourceFingerprint {
@@ -2493,11 +2534,12 @@ impl HashReader {
             bytes_read: 0,
             metadata,
             file_identity,
+            indexed_extent: None,
         })
     }
 
     fn finish(self) -> Result<SourceFingerprint> {
-        let extent = self.metadata.len();
+        let extent = self.indexed_extent.unwrap_or(self.metadata.len());
         self.finish_extent(extent)
     }
 
@@ -2518,7 +2560,10 @@ impl HashReader {
 
 impl Read for HashReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let read = self.file.read(buffer)?;
+        let limit = self.indexed_extent.map_or(buffer.len(), |extent| {
+            (extent - self.bytes_read).min(buffer.len() as u64) as usize
+        });
+        let read = self.file.read(&mut buffer[..limit])?;
         self.hasher.update(&buffer[..read]);
         self.bytes_read += read as u64;
         Ok(read)
@@ -2624,19 +2669,23 @@ impl SourceStream {
 }
 
 fn open_frames(
-    file: File,
+    mut hash: HashReader,
     path: &Path,
     options: &ImportOptions,
     record_start: Option<regex::bytes::Regex>,
 ) -> Result<(Frames, bool, u64)> {
-    let mut hash = HashReader::new(file)?;
+    let byte_size = hash.indexed_extent.unwrap_or(hash.metadata.len());
     let mut magic = [0, 0];
-    let read = hash.file.read(&mut magic)?;
+    let magic_bytes = byte_size.min(magic.len() as u64) as usize;
+    let read = hash.file.read(&mut magic[..magic_bytes])?;
     hash.file.rewind()?;
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
     let gzip_extension = extension.eq_ignore_ascii_case("gz");
     let compressed = gzip_extension || (read == 2 && magic == [0x1f, 0x8b]);
-    let byte_size = hash.metadata.len();
+    ensure!(
+        !compressed || hash.indexed_extent.is_none(),
+        "Original source compression changed"
+    );
     let mut reader = if compressed {
         SourceStream::Gzip(BufReader::with_capacity(
             INPUT_BUFFER,
