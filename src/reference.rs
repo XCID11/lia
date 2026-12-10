@@ -17,8 +17,8 @@ use duckdb::{
     Config, Connection,
     arrow::{
         array::{
-            Array, BooleanArray, BooleanBuilder, Int64Array, RecordBatch, StringArray,
-            StringBuilder,
+            Array, BooleanArray, BooleanBuilder, Int64Array, Int64Builder, RecordBatch,
+            StringArray, StringBuilder,
         },
         datatypes::DataType,
     },
@@ -58,6 +58,7 @@ pub(crate) fn register(conn: &Connection) -> Result<()> {
     conn.register_scalar_function_with_state::<RawRecord>("lia_reference_raw", &cache)?;
     conn.register_scalar_function_with_state::<Preview>("lia_reference_preview", &cache)?;
     conn.register_scalar_function_with_state::<Contains>("lia_reference_contains", &cache)?;
+    conn.register_scalar_function_with_state::<LiteralMask>("lia_reference_literal_mask", &cache)?;
     let predicate = Arc::new(PredicateState {
         readers: cache.clone(),
         compiled: Mutex::new(None),
@@ -956,6 +957,73 @@ impl VArrowScalar for Contains {
             &input,
             |reader, range, row, generation| {
                 needles[terms.value(row)].matches(reader, range, generation)
+            },
+            |value| {
+                result.append_option(value);
+                Ok(())
+            },
+        )?;
+        Ok(Arc::new(result.finish()))
+    }
+}
+
+pub(crate) const MAX_LITERAL_PATTERNS: usize = 12;
+pub(crate) const MAX_LITERAL_PATTERN_BYTES: usize = 256;
+
+pub(crate) fn validate_literal_patterns(patterns: &[String]) -> Result<()> {
+    ensure!(
+        (1..=MAX_LITERAL_PATTERNS).contains(&patterns.len())
+            && patterns
+                .iter()
+                .all(|pattern| (1..=MAX_LITERAL_PATTERN_BYTES).contains(&pattern.len())),
+        "Use 1–{MAX_LITERAL_PATTERNS} literal patterns, each 1–{MAX_LITERAL_PATTERN_BYTES} bytes."
+    );
+    Ok(())
+}
+
+struct LiteralMask;
+
+impl VArrowScalar for LiteralMask {
+    type State = ReaderCache;
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        range_signature(Some(DataType::Utf8), DataType::Int64)
+    }
+
+    fn volatile() -> bool {
+        true
+    }
+
+    fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
+        let specs = column::<StringArray>(&input, 9)?;
+        let mut needle_sets = HashMap::new();
+        for spec in specs.iter().flatten() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = needle_sets.entry(spec) {
+                let patterns: Vec<String> = serde_json::from_str(spec)?;
+                validate_literal_patterns(&patterns)?;
+                let needles = patterns
+                    .iter()
+                    .map(|literal| LiteralNeedle::new(literal))
+                    .collect::<Result<Vec<_>>>()?;
+                entry.insert(needles);
+            }
+        }
+        let mut result = Int64Builder::new();
+        visit_records(
+            state,
+            &input,
+            |reader, range, row, generation| {
+                reader.with_bytes(range.offset, range.captured, generation, |bytes| {
+                    let message = decode_message(bytes, range.truncated);
+                    let mut folded = None;
+                    let mut mask = 0;
+                    for (index, needle) in needle_sets[specs.value(row)].iter().enumerate() {
+                        if needle.matches_text(&message, &mut folded) {
+                            mask |= 1_i64 << index;
+                        }
+                    }
+                    mask
+                })
             },
             |value| {
                 result.append_option(value);

@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, ops::Range, sync::LazyLock};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    sync::LazyLock,
+};
 
 use anyhow::{Result, bail, ensure};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
@@ -7,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const FOOTER_PREFIX: &str = "\n\n## LIA case and evidence references\n\n```json\n";
 pub(crate) const FOOTER_SUFFIX: &str = "\n```\n";
-pub(crate) const FOOTER_VERSION: u8 = 3;
+pub(crate) const FOOTER_VERSION: u8 = 4;
 
 static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([EFQ])([+-]?[0-9]+)\]").unwrap());
 
@@ -25,6 +30,22 @@ enum Kind {
     Evidence,
     Finding,
     Query,
+}
+
+impl Kind {
+    fn prefix(self) -> char {
+        match self {
+            Self::Evidence => 'E',
+            Self::Finding => 'F',
+            Self::Query => 'Q',
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct CitationLine {
+    pub(crate) line: usize,
+    pub(crate) text: String,
 }
 
 struct Marker {
@@ -175,12 +196,77 @@ impl Citations {
         }
         Ok(())
     }
+
+    pub(crate) fn review_lines(&self, markdown: &str) -> BTreeMap<String, Vec<CitationLine>> {
+        let mut lines = BTreeMap::<_, Vec<CitationLine>>::new();
+        let mut line = 1;
+        let mut previous = 0;
+        for marker in &self.markers {
+            line += markdown.as_bytes()[previous..marker.start]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count();
+            previous = marker.start;
+            let entry = lines
+                .entry(format!("{}{}", marker.kind.prefix(), marker.id))
+                .or_default();
+            if entry.len() >= 2 || entry.last().is_some_and(|quote| quote.line == line) {
+                continue;
+            }
+            let line_start = markdown[..marker.start]
+                .rfind('\n')
+                .map_or(0, |position| position + 1);
+            let line_end = markdown[marker.start..]
+                .find('\n')
+                .map_or(markdown.len(), |length| marker.start + length);
+            let mut start = line_start.max(marker.start.saturating_sub(192));
+            let mut end = line_end.min(marker.start.saturating_add(80));
+            while !markdown.is_char_boundary(start) {
+                start += 1;
+            }
+            while !markdown.is_char_boundary(end) {
+                end -= 1;
+            }
+            entry.push(CitationLine {
+                line,
+                text: markdown[start..end].trim().to_owned(),
+            });
+        }
+        lines
+    }
 }
 
 #[derive(Deserialize)]
 struct Footer {
     version: u8,
     citations: CitationIds,
+}
+
+pub(crate) fn evidence_metadata(markdown: &str) -> Option<serde_json::Value> {
+    let (_, ending) = markdown.rsplit_once(FOOTER_PREFIX)?;
+    let details =
+        serde_json::from_str::<serde_json::Value>(ending.strip_suffix(FOOTER_SUFFIX)?).ok()?;
+    if matches!(details["version"].as_u64(), Some(2..=4)) && details["evidence"].is_array() {
+        Some(details)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn published_markdown(markdown: &str) -> Cow<'_, str> {
+    let Some(details) = evidence_metadata(markdown) else {
+        return Cow::Borrowed(markdown);
+    };
+    if details["version"] != FOOTER_VERSION || !details["evidence_file"].is_string() {
+        return Cow::Borrowed(markdown);
+    }
+    let (body, _) = markdown
+        .rsplit_once(FOOTER_PREFIX)
+        .expect("parsed evidence footer");
+    let references = serde_json::json!({
+        "version":FOOTER_VERSION,"citations":details["citations"],"evidence_file":details["evidence_file"],
+    });
+    Cow::Owned(format!("{body}{FOOTER_PREFIX}{references}{FOOTER_SUFFIX}"))
 }
 
 #[derive(Serialize)]
@@ -202,7 +288,7 @@ pub(crate) fn view_links(markdown: &str) -> Vec<ReportLink> {
     let Ok(footer) = serde_json::from_str::<Footer>(metadata) else {
         return Vec::new();
     };
-    if !matches!(footer.version, 2 | FOOTER_VERSION) {
+    if !matches!(footer.version, 2..=FOOTER_VERSION) {
         return Vec::new();
     }
     let Ok(citations) = Citations::parse_body(body, footer.version >= 3) else {

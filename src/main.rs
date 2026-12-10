@@ -10,6 +10,7 @@ mod projection;
 mod query;
 mod reference;
 mod report;
+mod report_review;
 mod runtime;
 mod skills;
 mod state;
@@ -22,7 +23,9 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, NaiveDate, Utc};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ingest::{ImportOptions, LogFormat};
-use query::{BucketSelection, GroupMode, GroupScope, RecordStatus, Search, TimeInterval};
+use query::{
+    BucketSelection, GroupMode, GroupScope, RecordOrder, RecordStatus, Search, TimeInterval,
+};
 use runtime::{Workspace, audited};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -113,11 +116,14 @@ enum Command {
         page: Page,
         #[arg(long)]
         timeline: bool,
+        /// Order by one indexed source's recorded local clock. Requires --source or its inherited bucket.
+        #[arg(long, conflicts_with = "timeline")]
+        local_timeline: bool,
         /// Continue with the returned record ID in the same sort order and filter scope.
         #[arg(long)]
         after_id: Option<i64>,
     },
-    /// Aggregate matching records by message, fields, regex match, or UTC time.
+    /// Aggregate matching records by message, fields, regex match, or time.
     Group {
         #[command(flatten)]
         search: SearchArgs,
@@ -129,6 +135,9 @@ enum Command {
         /// Show the saved import scopes for this indexed source ID.
         #[arg(long)]
         source: Option<i64>,
+        /// Summarize one indexed source's local and UTC clocks in source byte order.
+        #[arg(long, requires = "source")]
+        timeline: bool,
         #[command(flatten)]
         page: Page,
     },
@@ -204,7 +213,12 @@ enum Command {
     /// List saved report IDs and titles, newest first.
     Reports(CursorPage),
     /// Write a saved Markdown report to stdout.
-    ExportReport { id: i64 },
+    ExportReport {
+        id: i64,
+        /// Export the report's evidence receipt as JSON.
+        #[arg(long)]
+        evidence: bool,
+    },
     /// List model runs and export diagnostic traces.
     Trace {
         #[command(subcommand)]
@@ -372,6 +386,12 @@ struct SearchArgs {
     from: Option<String>,
     #[arg(long)]
     to: Option<String>,
+    /// Inclusive offsetless local bound (YYYY-MM-DDTHH:MM:SS[.fraction]). Requires --source.
+    #[arg(long, conflicts_with_all = ["from", "to"])]
+    local_from: Option<String>,
+    /// Exclusive offsetless local bound. Requires --source.
+    #[arg(long, conflicts_with_all = ["from", "to"])]
+    local_to: Option<String>,
     /// Structured Boolean predicate as JSON.
     #[arg(long = "where", value_name = "JSON", value_parser = parse_search_predicate)]
     predicate: Option<Box<query::Predicate>>,
@@ -386,7 +406,7 @@ struct SearchArgs {
         long,
         value_name = "JSON",
         value_parser = parse_bucket_selection,
-        conflicts_with_all = ["text", "source", "id", "from", "to", "group"]
+        conflicts_with_all = ["text", "source", "id", "from", "to", "local_from", "local_to", "group"]
     )]
     within: Option<Box<BucketSelection>>,
     #[arg(long, conflicts_with_all = ["field", "fields", "pattern", "interval"])]
@@ -401,6 +421,9 @@ struct SearchArgs {
     /// Group by UTC minute, hour, or day.
     #[arg(long, value_name = "minute|hour|day")]
     interval: Option<TimeInterval>,
+    /// Group one indexed source by its local clock, with no UTC bounds.
+    #[arg(long, value_name = "minute|hour|day", conflicts_with_all = ["exact", "field", "fields", "pattern", "interval", "from", "to"])]
+    local_interval: Option<TimeInterval>,
 }
 
 fn parse_search_predicate(text: &str) -> Result<Box<query::Predicate>, serde_json::Error> {
@@ -427,6 +450,8 @@ impl SearchArgs {
             }
         } else if let Some(interval) = self.interval {
             GroupMode::Time { interval }
+        } else if let Some(interval) = self.local_interval {
+            GroupMode::LocalTime { interval }
         } else if self.exact {
             GroupMode::Exact
         } else {
@@ -445,6 +470,8 @@ impl SearchArgs {
                 id: self.id,
                 from: self.from,
                 to: self.to,
+                local_from: self.local_from,
+                local_to: self.local_to,
                 group: self.group.map(|digest| GroupScope {
                     mode: legacy_mode,
                     key_sha256: digest,
@@ -606,9 +633,11 @@ async fn main() -> ExitCode {
         Err(error) => {
             eprintln!("Error: {error:?}");
             match error.downcast_ref::<InvestigationExit>() {
-                Some(InvestigationExit::Incomplete | InvestigationExit::OutputLimit) => {
-                    ExitCode::from(2)
-                }
+                Some(
+                    InvestigationExit::Incomplete
+                    | InvestigationExit::OutputLimit
+                    | InvestigationExit::NoVisibleResponse,
+                ) => ExitCode::from(2),
                 Some(InvestigationExit::Cancelled) => ExitCode::from(130),
                 None => ExitCode::FAILURE,
             }
@@ -620,6 +649,7 @@ async fn main() -> ExitCode {
 enum InvestigationExit {
     Incomplete,
     OutputLimit,
+    NoVisibleResponse,
     Cancelled,
 }
 
@@ -631,6 +661,9 @@ impl std::fmt::Display for InvestigationExit {
             }
             Self::OutputLimit => {
                 "The model reached its output token limit. Committed investigation state is available in the case."
+            }
+            Self::NoVisibleResponse => {
+                "The model stopped without a visible response or tool call. Committed state is available in the case. Resume with lia chat and the same case workspace."
             }
             Self::Cancelled => {
                 "Investigation cancelled. Committed investigation state is available in the case."
@@ -770,9 +803,13 @@ async fn run() -> Result<()> {
             let (_owner, state) = open_workspace_state(&workspace, true)?;
             return output(&state.report_page(page.limit, page.before)?);
         }
-        Command::ExportReport { id } => {
+        Command::ExportReport { id, evidence } => {
             let (_owner, state) = open_workspace_state(&workspace, true)?;
-            io::stdout().write_all(state.report_markdown(*id)?.as_bytes())?;
+            let markdown = state.report_markdown(*id)?;
+            if *evidence {
+                return output(&report::evidence_metadata(&markdown).unwrap_or(Value::Null));
+            }
+            io::stdout().write_all(report::published_markdown(&markdown).as_bytes())?;
             return Ok(());
         }
         Command::View { path, port } => {
@@ -881,6 +918,9 @@ async fn run() -> Result<()> {
                 match exit {
                     PiExit::Cancelled => return Err(InvestigationExit::Cancelled.into()),
                     PiExit::OutputLimit => return Err(InvestigationExit::OutputLimit.into()),
+                    PiExit::NoVisibleResponse => {
+                        return Err(InvestigationExit::NoVisibleResponse.into());
+                    }
                     PiExit::Completed => {}
                 }
                 let saved = state.report_page(1, None)?["items"][0]["id"]
@@ -999,25 +1039,34 @@ async fn run() -> Result<()> {
             search,
             page,
             timeline,
+            local_timeline,
             after_id,
         } => {
             let mut search = search.selector()?;
+            let sort = if local_timeline {
+                RecordOrder::Local
+            } else if timeline {
+                RecordOrder::Utc
+            } else {
+                RecordOrder::Id
+            };
             audited(
                 &state,
                 "query",
-                &json!({"scope": search.audit_scope()?, "limit": page.limit, "offset": page.offset, "timeline": timeline, "after_id": after_id}),
+                &json!({"scope": search.audit_scope()?, "limit": page.limit, "offset": page.offset, "timeline": timeline, "local_timeline": local_timeline, "after_id": after_id}),
                 || {
                     let _filter = coverage::prepare_filter(&conn, &state, &mut search)?;
                     runtime::with_inventory_coverage(
                         &conn,
                         &search,
-                        query::records_page(
+                        query::records_page_projected(
                             &conn,
                             &search,
                             page.limit,
                             page.offset,
-                            timeline,
+                            sort,
                             after_id,
+                            None,
                         )?,
                     )
                 },
@@ -1040,7 +1089,12 @@ async fn run() -> Result<()> {
                 },
             )?
         }
-        Command::Sources { source, page } => match source {
+        Command::Sources {
+            source: Some(source),
+            timeline: true,
+            ..
+        } => query::source_clock_stats(&conn, source)?,
+        Command::Sources { source, page, .. } => match source {
             Some(source) => {
                 ingest::source_import_scope_details(&conn, source, page.limit.min(20), page.offset)?
             }
@@ -1561,6 +1615,10 @@ fn case_api(
             };
             let mut audit = request.arguments.clone();
             audit["_lia_session"] = json!(request.session);
+            let actor = match request.actor {
+                core::ToolActor::Model => state::ActivityActor::Model,
+                core::ToolActor::Runtime => state::ActivityActor::Runtime,
+            };
             let execute = || {
                 ensure!(
                     !cancelled.load(Ordering::Relaxed),
@@ -1583,16 +1641,17 @@ fn case_api(
                 } else {
                     state::OperationKind::External
                 };
-                let receipt = state.run_operation(
+                let receipt = state.run_operation_as(
                     &request.operation_id,
                     &request.tool,
                     &audit,
+                    actor,
                     kind,
                     execute,
                 )?;
                 Ok(serde_json::to_value(receipt)?)
             } else {
-                let result = audited(state, &request.tool, &audit, execute)?;
+                let result = runtime::audited_as(state, &request.tool, &audit, actor, execute)?;
                 Ok(
                     json!({"status":"completed", "operation_id":request.operation_id, "result":result}),
                 )
@@ -1668,7 +1727,8 @@ async fn launch_pi(
     if prompt.is_some() {
         match api.pi_outcome()? {
             Some(core::PiOutcome::Cancelled) => return Ok(PiExit::Cancelled),
-            Some(core::PiOutcome::Incomplete) => return Ok(PiExit::OutputLimit),
+            Some(core::PiOutcome::OutputLimit) => return Ok(PiExit::OutputLimit),
+            Some(core::PiOutcome::NoVisibleResponse) => return Ok(PiExit::NoVisibleResponse),
             Some(core::PiOutcome::Failed) if status.success() => {
                 anyhow::bail!("The model investigation failed. See the case trace for details.");
             }
@@ -1683,6 +1743,7 @@ async fn launch_pi(
 enum PiExit {
     Completed,
     OutputLimit,
+    NoVisibleResponse,
     Cancelled,
 }
 

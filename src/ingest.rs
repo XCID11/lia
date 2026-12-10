@@ -34,6 +34,7 @@ const SCHEMA_NODES_PER_RECORD: usize = 256;
 const SCHEMA_VALUES_PER_FIELD: usize = 3;
 const SCHEMA_VALUE_BYTES: usize = 96;
 const NATIVE_TIMESTAMP_FIELDS: [&str; 5] = ["timestamp", "time", "ts", "@timestamp", "TimeCreated"];
+const LOCAL_CLOCK_BACKFILL_ROWS: usize = 16_384;
 const MAX_IMPORT_SCOPE_PAGE: usize = 20;
 const MAX_IMPORT_SCOPE_OFFSET: usize = 1_000_000;
 const MAX_IMPORT_SCOPE_FILTER_BYTES: usize = 512;
@@ -443,6 +444,7 @@ pub fn init(conn: &Connection) -> Result<()> {
             id BIGINT NOT NULL, source_id BIGINT NOT NULL, byte_offset BIGINT NOT NULL,
             byte_length BIGINT NOT NULL, start_line BIGINT NOT NULL, end_line BIGINT NOT NULL,
             original_timestamp VARCHAR, normalized_timestamp TIMESTAMP, normalized_submicro_ns SMALLINT,
+            local_timestamp TIMESTAMP, local_submicro_ns SMALLINT,
             raw_message VARCHAR, parsed_fields VARCHAR,
             batch_id BIGINT NOT NULL, normalized_message VARCHAR,
             truncated BOOLEAN NOT NULL, malformed BOOLEAN NOT NULL DEFAULT FALSE,
@@ -485,8 +487,22 @@ pub fn init(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
-    if !timestamp_precision_migrated(conn)? {
+    if !log_index_migrated(conn, "timestamp_precision")? {
         migrate_timestamp_precision(conn)?;
+    }
+    for (column, data_type) in [
+        ("local_timestamp", "TIMESTAMP"),
+        ("local_submicro_ns", "SMALLINT"),
+    ] {
+        if !has_column(conn, "records", column)? {
+            conn.execute(
+                &format!("ALTER TABLE records ADD COLUMN IF NOT EXISTS {column} {data_type}"),
+                [],
+            )?;
+        }
+    }
+    if !log_index_migrated(conn, "local_clock")? {
+        migrate_local_clock(conn)?;
     }
     Ok(())
 }
@@ -522,14 +538,17 @@ pub fn needs_migration(conn: &Connection) -> Result<bool> {
         || !has_column(conn, "sources", "file_identity")?
         || !has_column(conn, "sources", "location_order")?
         || !has_column(conn, "records", "normalized_submicro_ns")?
-        || !timestamp_precision_migrated(conn)?)
+        || !has_column(conn, "records", "local_timestamp")?
+        || !has_column(conn, "records", "local_submicro_ns")?
+        || !log_index_migrated(conn, "timestamp_precision")?
+        || !log_index_migrated(conn, "local_clock")?)
 }
 
-fn timestamp_precision_migrated(conn: &Connection) -> Result<bool> {
+fn log_index_migrated(conn: &Connection, name: &str) -> Result<bool> {
     Ok(has_table(conn, "log_index_migrations")?
         && conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM log_index_migrations WHERE name = 'timestamp_precision')",
-            [],
+            "SELECT EXISTS (SELECT 1 FROM log_index_migrations WHERE name = ?)",
+            [name],
             |row| row.get(0),
         )?)
 }
@@ -591,6 +610,63 @@ fn migrate_timestamp_precision(conn: &Connection) -> Result<()> {
          INSERT INTO log_index_migrations VALUES ('timestamp_precision');",
     )?;
     tx.commit()?;
+    Ok(())
+}
+
+fn migrate_local_clock(conn: &Connection) -> Result<()> {
+    let reader = conn.try_clone()?;
+    let mut after_id = 0;
+    let mut statement = reader.prepare(&format!(
+        "WITH page AS MATERIALIZED (
+            SELECT id, source_id, original_timestamp FROM records
+            WHERE id > ? AND original_timestamp IS NOT NULL AND local_timestamp IS NULL
+            ORDER BY id LIMIT {LOCAL_CLOCK_BACKFILL_ROWS}
+         )
+         SELECT page.id, page.original_timestamp,
+                json_extract_string(try_cast(s.options AS JSON), '$.parser.timestamp_format')
+         FROM page LEFT JOIN sources s ON s.id = page.source_id ORDER BY page.id"
+    ))?;
+    loop {
+        // Commit one bounded page at a time. A retry only stages the local
+        // clocks that are still missing, and the marker is written last.
+        let previous_id = after_id;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE lia_local_clock_stage (
+            id BIGINT NOT NULL, clock TIMESTAMP NOT NULL, fraction SMALLINT NOT NULL
+        )",
+        )?;
+        {
+            let mut rows = statement.query([after_id])?;
+            let mut appender =
+                tx.appender_to_catalog_and_db("lia_local_clock_stage", "temp", "main")?;
+            while let Some(row) = rows.next()? {
+                after_id = row.get(0)?;
+                let text: String = row.get(1)?;
+                let format: Option<String> = row.get(2)?;
+                if let Some(local) = resolve_timestamp(&text, format.as_deref(), None).local {
+                    let (clock, remainder) = local_clock_storage(local);
+                    appender.append_row(params![after_id, clock, remainder])?;
+                }
+            }
+            appender.flush()?;
+        }
+        if after_id == previous_id {
+            tx.rollback()?;
+            break;
+        }
+        tx.execute(
+            "UPDATE records AS r SET local_timestamp = s.clock, local_submicro_ns = s.fraction
+             FROM lia_local_clock_stage s WHERE r.id = s.id AND r.id > ? AND r.id <= ?",
+            params![previous_id, after_id],
+        )?;
+        tx.execute_batch("DROP TABLE lia_local_clock_stage")?;
+        tx.commit()?;
+    }
+    conn.execute(
+        "INSERT INTO log_index_migrations VALUES ('local_clock')",
+        [],
+    )?;
     Ok(())
 }
 
@@ -830,6 +906,7 @@ fn parser_sample(
     let mut matching = 0;
     let mut failures = 0;
     let mut unknown = 0;
+    let mut local_times = 0;
     let mut oversized = 0;
     let mut samples = Vec::new();
     let mut ended = false;
@@ -890,6 +967,7 @@ fn parser_sample(
             matching += usize::from(matches);
             failures += usize::from(failed);
             unknown += usize::from(parsed.normalized_timestamp.is_none());
+            local_times += usize::from(parsed.local_timestamp.is_some());
             oversized += usize::from(frame.truncated);
             match parsed.timestamp_basis {
                 TimestampBasis::Source => clock_bases[0] += 1,
@@ -919,7 +997,8 @@ fn parser_sample(
                     "byte_offset":frame.byte_offset, "byte_length":frame.byte_length, "start_line":frame.start_line,
                     "end_line":frame.end_line, "text":excerpt, "text_truncated":frame.truncated || excerpt.len() < message.len(),
                     "fields":(!fields_over_limit).then_some(parsed.fields), "fields_truncated":fields_over_limit,
-                    "timestamp":parsed.normalized_timestamp, "original_timestamp":original_time.map(|(text, _)| text),
+                    "timestamp":parsed.normalized_timestamp, "local_timestamp":parsed.local_timestamp,
+                    "original_timestamp":original_time.map(|(text, _)| text),
                     "original_timestamp_truncated":original_time.is_some_and(|(_, truncated)| truncated),
                     "timestamp_basis":parsed.timestamp_basis, "matches":matches, "parse_failed":failed,
                 }));
@@ -950,6 +1029,7 @@ fn parser_sample(
         "offset_space":offset_space, "sampled_bytes":extent, "sampled_records":records,
         "sampled_matching_records":matching, "sampled_filtered_records":records-matching,
         "sampled_parse_failures":failures, "sampled_unknown_timestamps":unknown, "sampled_oversized_records":oversized,
+        "sampled_local_timestamps":local_times,
         "complete":ended && !sample.more, "sample_has_more_bytes":sample.more,
         "sample_partial_frame_omitted":partial_frame, "sample_record_limit_reached":records == PREVIEW_CHECKED_RECORDS,
         "compressed_input_limit_reached":sample.input_limit_reached,
@@ -1680,6 +1760,8 @@ fn import_selected(
                     "original_timestamp",
                     "normalized_timestamp",
                     "normalized_submicro_ns",
+                    "local_timestamp",
+                    "local_submicro_ns",
                     "batch_id",
                     "truncated",
                     "malformed",
@@ -1707,6 +1789,12 @@ fn import_selected(
                         DatabaseValue::Timestamp(TimeUnit::Microsecond, value.timestamp_micros())
                     });
                     let remainder = parsed.normalized_timestamp.map(submicro_ns);
+                    let (local_timestamp, local_remainder) = parsed
+                        .local_timestamp
+                        .map(local_clock_storage)
+                        .map_or((None, None), |(local, remainder)| {
+                            (Some(local), Some(remainder))
+                        });
                     let normalized_sha256 = (options.group_index && !frame.truncated)
                         .then(|| format!("{:x}", Sha256::digest(parser.normalize(message))));
                     appender.append_row(params![
@@ -1719,6 +1807,8 @@ fn import_selected(
                         parsed.original_timestamp,
                         timestamp,
                         remainder,
+                        local_timestamp,
+                        local_remainder,
                         batch_id,
                         frame.truncated,
                         frame.malformed,
@@ -2582,6 +2672,7 @@ pub fn read_evidence_with_cancel(
 }
 
 const MAX_EVIDENCE_IDS: usize = 16;
+pub(crate) const MAX_CITATION_REVIEW_RECORD_BYTES: i64 = 128 * 1024;
 // Invalid UTF-8 can expand to three bytes per captured byte when displayed.
 const MAX_EVIDENCE_BYTES: usize = 3 * MAX_RECORD_BYTES;
 pub(crate) const MAX_NEIGHBORS_PER_SIDE: usize = 20;
@@ -2630,6 +2721,13 @@ struct EvidenceRead {
     span: Option<EvidenceSpan>,
 }
 
+#[derive(Clone, Copy)]
+enum EvidenceMode {
+    Full,
+    CitationMetadata,
+    CitationReview,
+}
+
 pub fn read_evidence_many(
     conn: &Connection,
     record_ids: &[i64],
@@ -2639,7 +2737,7 @@ pub fn read_evidence_many(
         (1..=MAX_EVIDENCE_IDS).contains(&record_ids.len()),
         "Evidence reads accept 1–16 record IDs"
     );
-    read_selected_evidence(conn, record_ids, None, false, cancelled)
+    read_selected_evidence(conn, record_ids, None, EvidenceMode::Full, cancelled)
 }
 
 /// Authenticate sources once per batch without retaining full record bodies.
@@ -2652,7 +2750,31 @@ pub(crate) fn read_citation_metadata(
         (1..=100).contains(&record_ids.len()),
         "Citations accept 1–100 record IDs"
     );
-    read_selected_evidence(conn, record_ids, None, true, cancelled)
+    read_selected_evidence(
+        conn,
+        record_ids,
+        None,
+        EvidenceMode::CitationMetadata,
+        cancelled,
+    )
+}
+
+pub(crate) fn read_citation_review(
+    conn: &Connection,
+    record_ids: &[i64],
+    cancelled: &AtomicBool,
+) -> Result<Vec<Evidence>> {
+    ensure!(
+        (1..=MAX_EVIDENCE_IDS).contains(&record_ids.len()),
+        "Citation review accepts 1–16 record IDs"
+    );
+    read_selected_evidence(
+        conn,
+        record_ids,
+        None,
+        EvidenceMode::CitationReview,
+        cancelled,
+    )
 }
 
 pub fn read_evidence_with_neighbors(
@@ -2669,7 +2791,8 @@ pub fn read_evidence_with_neighbors(
         .chain(neighbor_ids.iter().copied())
         .collect::<Vec<_>>();
     let mut records =
-        read_selected_evidence(conn, &ids, Some(record_id), false, cancelled)?.into_iter();
+        read_selected_evidence(conn, &ids, Some(record_id), EvidenceMode::Full, cancelled)?
+            .into_iter();
     let evidence = records.next().context("Evidence result is missing")?;
     Ok((evidence, records.collect()))
 }
@@ -2678,7 +2801,7 @@ fn read_selected_evidence(
     conn: &Connection,
     record_ids: &[i64],
     primary: Option<i64>,
-    citation_only: bool,
+    mode: EvidenceMode,
     cancelled: &AtomicBool,
 ) -> Result<Vec<Evidence>> {
     ensure!(
@@ -2686,7 +2809,7 @@ fn read_selected_evidence(
         "Evidence verification cancelled"
     );
 
-    let mut results = load_evidence_records(conn, record_ids, primary, citation_only)?;
+    let mut results = load_evidence_records(conn, record_ids, primary, mode)?;
     let mut sources = BTreeMap::<i64, Vec<&mut EvidenceRead>>::new();
     for result in results.values_mut() {
         sources
@@ -2732,14 +2855,15 @@ fn load_evidence_records(
     conn: &Connection,
     record_ids: &[i64],
     primary: Option<i64>,
-    citation_only: bool,
+    mode: EvidenceMode,
 ) -> Result<BTreeMap<i64, EvidenceRead>> {
     let parameters = vec!["?"; record_ids.len()].join(", ");
     let cached_preview_chars = NEIGHBOR_PREVIEW_CHARS + 1;
     let mut statement = conn.prepare(&format!(
         "SELECT r.id, r.source_id, s.path, s.sha256, s.compressed, r.byte_offset,
                 r.byte_length, r.start_line, r.end_line,
-                CASE WHEN ? THEN LEFT(r.raw_message, 1)
+                CASE WHEN ? OR (? AND r.byte_length > {MAX_CITATION_REVIEW_RECORD_BYTES})
+                       THEN LEFT(r.raw_message, 1)
                      WHEN r.id <> ? THEN LEFT(r.raw_message, {cached_preview_chars}) ELSE r.raw_message END,
                 r.truncated,
                 s.byte_size, s.options, coalesce(rev.sha256, s.sha256),
@@ -2749,7 +2873,12 @@ fn load_evidence_records(
          WHERE r.id IN ({parameters})",
     ))?;
     let mut rows = statement.query(duckdb::params_from_iter(
-        std::iter::once(duckdb::types::Value::Boolean(citation_only)).chain(
+        [
+            duckdb::types::Value::Boolean(matches!(mode, EvidenceMode::CitationMetadata)),
+            duckdb::types::Value::Boolean(matches!(mode, EvidenceMode::CitationReview)),
+        ]
+        .into_iter()
+        .chain(
             std::iter::once(primary)
                 .chain(record_ids.iter().copied().map(Some))
                 .map(|id| id.map_or(duckdb::types::Value::Null, duckdb::types::Value::BigInt)),
@@ -2763,6 +2892,7 @@ fn load_evidence_records(
         let compressed: bool = row.get(4)?;
         let raw_message: Option<String> = row.get(9)?;
         let current_sha256: String = row.get(3)?;
+        let byte_length: i64 = row.get(6)?;
         let evidence = Evidence {
             record_id: row.get(0)?,
             source_id: row.get(1)?,
@@ -2778,7 +2908,7 @@ fn load_evidence_records(
                 "original"
             },
             byte_offset: row.get(5)?,
-            byte_length: row.get(6)?,
+            byte_length,
             start_line: row.get(7)?,
             end_line: row.get(8)?,
             payload_available: raw_message.is_some(),
@@ -2792,12 +2922,15 @@ fn load_evidence_records(
         } else {
             EvidenceSpan::from_record(&evidence, &row.get::<_, String>(12)?).ok()
         };
-        let capture_limit = if citation_only {
+        let metadata_only = matches!(mode, EvidenceMode::CitationMetadata)
+            || (matches!(mode, EvidenceMode::CitationReview)
+                && byte_length > MAX_CITATION_REVIEW_RECORD_BYTES);
+        let capture_limit = if metadata_only {
             1
         } else {
             NEIGHBOR_CAPTURE_BYTES
         };
-        if (citation_only || primary.is_some_and(|id| id != evidence.record_id))
+        if (metadata_only || primary.is_some_and(|id| id != evidence.record_id))
             && let Some(span) = &mut span
             && span.captured_bytes > capture_limit
         {
@@ -3914,16 +4047,25 @@ struct Parsed {
     fields: Value,
     original_timestamp: Option<String>,
     normalized_timestamp: Option<DateTime<Utc>>,
+    local_timestamp: Option<NaiveDateTime>,
     timestamp_basis: TimestampBasis,
     failed: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum TimestampBasis {
     Source,
     ConfiguredOffset,
+    #[default]
     Unknown,
+}
+
+#[derive(Default)]
+struct ClockResolution {
+    local: Option<NaiveDateTime>,
+    normalized: Option<DateTime<Utc>>,
+    basis: TimestampBasis,
 }
 
 impl Parser {
@@ -4071,15 +4213,18 @@ impl Parser {
             .parser
             .as_ref()
             .and_then(|parser| parser.timestamp_format.as_deref());
-        let timestamp = original_timestamp.as_deref().and_then(|timestamp| {
-            normalize_timestamp(timestamp, timestamp_format, self.timestamp_offset)
-        });
+        let clock = original_timestamp
+            .as_deref()
+            .map_or_else(ClockResolution::default, |timestamp| {
+                resolve_timestamp(timestamp, timestamp_format, self.timestamp_offset)
+            });
         Parsed {
             failed: fields.is_none(),
             fields: fields.unwrap_or_else(|| Value::Object(Map::new())),
             original_timestamp,
-            normalized_timestamp: timestamp.map(|(value, _)| value),
-            timestamp_basis: timestamp.map_or(TimestampBasis::Unknown, |(_, basis)| basis),
+            normalized_timestamp: clock.normalized,
+            local_timestamp: clock.local,
+            timestamp_basis: clock.basis,
         }
     }
 
@@ -4152,6 +4297,15 @@ fn normalize_timestamp(
     format: Option<&str>,
     offset: Option<FixedOffset>,
 ) -> Option<(DateTime<Utc>, TimestampBasis)> {
+    let clock = resolve_timestamp(timestamp, format, offset);
+    Some((clock.normalized?, clock.basis))
+}
+
+fn resolve_timestamp(
+    timestamp: &str,
+    format: Option<&str>,
+    offset: Option<FixedOffset>,
+) -> ClockResolution {
     let components = format.and_then(|format| {
         let mut parsed = chrono_format::Parsed::new();
         chrono_format::parse(
@@ -4162,38 +4316,72 @@ fn normalize_timestamp(
         .ok()?;
         Some(parsed)
     });
-    let explicit = components
-        .as_ref()
-        .and_then(|parsed| parsed.to_datetime().ok())
-        .or_else(|| DateTime::parse_from_rfc3339(timestamp).ok());
-    if let Some(explicit) = explicit {
-        return Some((explicit.to_utc(), TimestampBasis::Source));
+    if let Some(components) = &components
+        && let Ok(explicit) = components.to_datetime()
+    {
+        // Seconds since the Unix epoch identify an absolute instant, but do
+        // not themselves record a local calendar date or wall-clock reading.
+        let wall_clock = components.timestamp().is_none()
+            || (components.to_naive_date().is_ok() && components.to_naive_time().is_ok());
+        return ClockResolution {
+            local: wall_clock.then(|| explicit.naive_local()),
+            normalized: Some(explicit.to_utc()),
+            basis: TimestampBasis::Source,
+        };
     }
-    let offset = offset?;
-    let naive = if format.is_some() {
-        let components = components?;
-        // A configured local offset is only for timestamps that lack an
-        // absolute time. It must not repair a malformed embedded offset.
-        if components.offset().is_some() || components.timestamp().is_some() {
-            return None;
-        }
+    if let Ok(explicit) = DateTime::parse_from_rfc3339(timestamp) {
+        return ClockResolution {
+            local: Some(explicit.naive_local()),
+            normalized: Some(explicit.to_utc()),
+            basis: TimestampBasis::Source,
+        };
+    }
+    let configured_local = if format.is_some() {
+        // Retain the valid wall clock of a bare timestamp. Invalid embedded
+        // offsets and absolute epochs must not acquire an assumed offset.
         components
-            .to_naive_datetime_with_offset(offset.local_minus_utc())
-            .ok()?
+            .filter(|parsed| parsed.offset().is_none() && parsed.timestamp().is_none())
+            .and_then(|parsed| parsed.to_naive_datetime_with_offset(0).ok())
     } else {
-        timestamp
-            .parse::<NaiveDateTime>()
-            .or_else(|_| NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S%.f"))
-            .ok()?
+        native_local_clock(timestamp)
     };
-    naive
-        .and_local_timezone(offset)
-        .single()
-        .map(|time| (time.to_utc(), TimestampBasis::ConfiguredOffset))
+    let normalized = configured_local.zip(offset).and_then(|(time, offset)| {
+        time.and_local_timezone(offset)
+            .single()
+            .map(|time| time.to_utc())
+    });
+    ClockResolution {
+        // A supported ISO wall-clock token is useful even when the custom
+        // layout expects an offset. That fallback does not authorize UTC.
+        local: configured_local.or_else(|| format.and_then(|_| native_local_clock(timestamp))),
+        normalized,
+        basis: if normalized.is_some() {
+            TimestampBasis::ConfiguredOffset
+        } else {
+            TimestampBasis::Unknown
+        },
+    }
+}
+
+fn native_local_clock(timestamp: &str) -> Option<NaiveDateTime> {
+    timestamp
+        .parse::<NaiveDateTime>()
+        .or_else(|_| NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S%.f"))
+        .ok()
 }
 
 fn submicro_ns(timestamp: DateTime<Utc>) -> i16 {
     (timestamp.timestamp_subsec_nanos() % 1_000) as i16
+}
+
+fn local_clock_storage(local: NaiveDateTime) -> (DatabaseValue, i16) {
+    // Use the same calendar encoding as DuckDB's TIMESTAMP. This does not
+    // interpret the wall-clock reading as an instant in UTC.
+    let value = local.and_utc();
+    (
+        DatabaseValue::Timestamp(TimeUnit::Microsecond, value.timestamp_micros()),
+        submicro_ns(value),
+    )
 }
 
 fn columns(message: &str, delimiter: u8, names: &[String]) -> Option<Value> {
@@ -4755,6 +4943,10 @@ mod tests {
             let samples = preview["samples"].as_array().unwrap();
             assert_eq!(samples[0]["original_timestamp"], local);
             assert_eq!(samples[0]["timestamp"], Value::Null);
+            assert_eq!(
+                samples[0]["local_timestamp"],
+                "2026-01-02T03:04:05.123456789"
+            );
             assert_eq!(samples[0]["timestamp_basis"], "unknown");
             assert_eq!(samples[0]["parse_failed"], false);
             for sample in &samples[1..] {
@@ -4777,7 +4969,90 @@ mod tests {
                 |row| row.get(0),
             )?;
             assert_eq!(precise, 2);
+            let mut statement = conn.prepare(
+                "SELECT strftime(local_timestamp, '%Y-%m-%d %H:%M:%S.%f'), local_submicro_ns
+                 FROM records ORDER BY id",
+            )?;
+            let local_times = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i16>(1)?))
+                })?
+                .collect::<duckdb::Result<Vec<_>>>()?;
+            assert_eq!(
+                local_times,
+                [
+                    ("2026-01-02 03:04:05.123456".to_owned(), 789),
+                    ("2026-01-02 03:04:05.123456".to_owned(), 789),
+                    ("2026-01-02 12:04:05.123456".to_owned(), 789),
+                ]
+            );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn migration_recovers_wall_clocks_offline_without_changing_indexed_instants() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("legacy.csv");
+        let bare = "2026/01/02 03:04:05.987654321";
+        let explicit = "2026-01-02T03:04:05.987654321-04:00";
+        fs::write(
+            &path,
+            format!("TimeCreated,event\n{bare},bare\n{explicit},explicit\nunknown,invalid\n"),
+        )?;
+        let options = serde_json::from_value(json!({"parser":{
+            "type":"native", "timestamp_field":"TimeCreated", "timestamp_format":"%Y/%m/%d %H:%M:%S%.f",
+            "timestamp_offset":"+09:00"
+        }}))?;
+        let mut conn = database()?;
+        import(&mut conn, std::slice::from_ref(&path), &options)?;
+        type IndexedInstant = (i64, String, Option<i64>, Option<i16>);
+        let original_instants = |conn: &Connection| -> Result<Vec<IndexedInstant>> {
+            let mut statement = conn.prepare(
+                "SELECT id, original_timestamp, epoch_us(normalized_timestamp), normalized_submicro_ns
+                 FROM records ORDER BY id"
+            )?;
+            Ok(statement
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect::<duckdb::Result<Vec<_>>>()?)
+        };
+        let before = original_instants(&conn)?;
+        conn.execute("ALTER TABLE records DROP COLUMN local_timestamp", [])?;
+        conn.execute("ALTER TABLE records DROP COLUMN local_submicro_ns", [])?;
+        conn.execute(
+            "DELETE FROM log_index_migrations WHERE name='local_clock'",
+            [],
+        )?;
+        fs::remove_file(path)?;
+        assert!(needs_migration(&conn)?);
+        init(&conn)?;
+        assert!(!needs_migration(&conn)?);
+        assert_eq!(original_instants(&conn)?, before);
+        let local_stamp: NaiveDateTime = "2026-01-02T03:04:05.987654321".parse()?;
+        let recovered: i64 = conn.query_row(
+            "SELECT count(*) FROM records WHERE epoch_us(local_timestamp)=? AND local_submicro_ns=321",
+            [local_stamp.and_utc().timestamp_micros()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(recovered, 2);
+        let invalid: bool = conn.query_row(
+            "SELECT local_timestamp IS NULL AND local_submicro_ns IS NULL FROM records WHERE id=3",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(invalid);
+        init(&conn)?;
+        assert_eq!(original_instants(&conn)?, before);
+        assert!(resolve_timestamp("0", Some("%s"), None).local.is_none());
+        let local_only = resolve_timestamp(
+            "2026-01-02T03:04:05.987654321",
+            Some("%+"),
+            Some(timestamp_offset("+09:00")?),
+        );
+        assert_eq!(local_only.local, Some(local_stamp));
+        assert!(local_only.normalized.is_none());
         Ok(())
     }
 

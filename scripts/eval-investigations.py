@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from hashlib import sha256
 import json
 import math
@@ -11,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import signal
+from statistics import median
 import subprocess
 import time
 
@@ -264,6 +266,40 @@ def read_json(lia, case_dir, *args):
     return json.loads(invoke(lia, case_dir, *args))
 
 
+def nonnegative_int(value):
+    return value if type(value) is int and value >= 0 else None
+
+
+def request_phase(data):
+    if "after_compaction_id" not in data:
+        return "unknown"
+    checkpoint = data["after_compaction_id"]
+    if checkpoint is None:
+        return "ordinary"
+    return "post_compaction" if isinstance(checkpoint, str) and checkpoint else "unknown"
+
+
+def phase_metrics(requests, completions):
+    durations = [elapsed for elapsed, _, _ in completions if elapsed is not None]
+    usage = [(uncached, cached) for _, uncached, cached in completions
+             if uncached is not None and cached is not None and uncached + cached > 0]
+    uncached_total = sum(uncached for uncached, _ in usage)
+    cached_total = sum(cached for _, cached in usage)
+    return {
+        "requests": requests,
+        "complete_pairs": len(completions),
+        "duration_samples": len(durations),
+        "duration_ms_total": sum(durations) if durations else None,
+        "duration_ms_median": median(durations) if durations else None,
+        "cache_usage_samples": len(usage),
+        "input_tokens": uncached_total if usage else None,
+        "cache_read_tokens": cached_total if usage else None,
+        "cache_read_fraction_weighted": cached_total / (uncached_total + cached_total) if usage else None,
+        "cache_read_fraction_median": median(cached / (uncached + cached) for uncached, cached in usage)
+        if usage else None,
+    }
+
+
 def trace_metrics(lia, case_dir):
     traces = read_json(lia, case_dir, "trace", "list")
     tool_counts = Counter()
@@ -273,12 +309,16 @@ def trace_metrics(lia, case_dir):
     token_sums = Counter()
     provider_requests = 0
     usage_completions = 0
+    phase_requests = Counter()
+    phase_completions = {phase: [] for phase in ("ordinary", "post_compaction", "unknown")}
     for trace in traces:
         metadata = trace.get("metadata") or {}
         provider = metadata.get("provider")
         model = metadata.get("model")
         if provider and model:
             models.add((provider, model))
+        requests = {}
+        completions = {}
         for line in invoke(lia, case_dir, "trace", "export", trace["id"]).splitlines():
             event = json.loads(line)
             data = event.get("data") or {}
@@ -290,14 +330,34 @@ def trace_metrics(lia, case_dir):
                     completed_tools.add(data.get("tool", "unknown"))
             elif event.get("kind") == "provider.request":
                 provider_requests += 1
+                phase = request_phase(data)
+                phase_requests[phase] += 1
+                ordinal = nonnegative_int(data.get("request")) or nonnegative_int(event.get("round"))
+                if ordinal:
+                    requests[ordinal] = None if ordinal in requests else phase
             elif event.get("kind") == "provider.completion":
                 fields = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
-                if any(type(data.get(field)) is int and data[field] > 0 for field in fields):
+                usage = {field: nonnegative_int(data.get(field)) for field in fields}
+                if any(usage.values()):
                     usage_completions += 1
-                    token_sums.update({field: data.get(field) or 0 for field in fields})
+                    token_sums.update({field: value or 0 for field, value in usage.items()})
+                ordinal = nonnegative_int(data.get("request")) or nonnegative_int(event.get("round"))
+                if ordinal:
+                    completions[ordinal] = None if ordinal in completions else (
+                        nonnegative_int(data.get("request_elapsed_ms")),
+                        usage["input_tokens"], usage["cache_read_tokens"],
+                    )
+        # Ordinals restart for every run. An incomplete or ambiguous pair
+        # cannot contribute timing or usage to a phase.
+        for ordinal, phase in requests.items():
+            completion = completions.get(ordinal)
+            if phase is not None and completion is not None:
+                phase_completions[phase].append(completion)
     return {
         "model_profiles": [{"provider": provider, "model": model} for provider, model in sorted(models)],
         "provider_requests": provider_requests,
+        "provider_phases": {phase: phase_metrics(phase_requests[phase], completions)
+                            for phase, completions in phase_completions.items()},
         "tool_calls": dict(tool_counts),
         "tool_calls_total": sum(tool_counts.values()),
         "tool_statuses": dict(tool_statuses),
@@ -309,15 +369,22 @@ def trace_metrics(lia, case_dir):
     }
 
 
-def report_score(report, inputs, manifest):
-    body, marker, footer = report.rpartition(FOOTER)
+@cache
+def has_report_evidence_export(lia):
+    help_text = invoke(lia, Path("."), "export-report", "--help")
+    return re.search(r"^[ \t]+--evidence(?:\s|$)", help_text, re.MULTILINE) is not None
+
+
+def report_score(report, inputs, manifest, details=None):
     score = {"verdict": None, "verdict_correct": False, "verified_citations": 0, "citations": 0,
              "expected_evidence_matches": 0, "expected_evidence_total": len(manifest["citations"]),
              "missing_evidence": manifest["citations"], "cited_finding_ids": []}
-    if not marker or not footer.endswith("\n```\n"):
-        return score
-    details = json.loads(footer.removesuffix("\n```\n"))
-    matches = RESULT.findall(body)
+    if details is None:
+        _, marker, footer = report.rpartition(FOOTER)
+        if marker and footer.endswith("\n```\n"):
+            details = json.loads(footer.removesuffix("\n```\n"))
+    details = details or {}
+    matches = RESULT.findall(report)
     if len(matches) == 1:
         try:
             score["verdict"] = json.loads(matches[0])
@@ -413,7 +480,10 @@ def evaluate(args, name, directory, case, inputs, manifest):
     if report_ids:
         report = invoke(args.lia, case_dir, "export-report", report_ids[-1])
         (directory / "scored-report.md").write_text(report, encoding="utf-8")
-        result["report"] = report_score(report, inputs, manifest)
+        details = None
+        if has_report_evidence_export(args.lia):
+            details = read_json(args.lia, case_dir, "export-report", report_ids[-1], "--evidence") or {}
+        result["report"] = report_score(report, inputs, manifest, details)
     if case.phase_one:
         carried = early_findings & set(result.get("report", {}).get("cited_finding_ids", []))
         result["resume"] = {"previous_findings": sorted(early_findings), "reused_findings": sorted(carried),

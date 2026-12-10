@@ -459,6 +459,7 @@ async fn findings(State(state): State<WebState>, Query(query): Query<FindingsQue
 struct CasePage {
     id: Option<i64>,
     status: Option<String>,
+    actor: Option<crate::state::ActivityFilter>,
     limit: Option<usize>,
     before: Option<i64>,
 }
@@ -473,6 +474,7 @@ async fn case_page(
         "todos"
             | "todo-history"
             | "reports"
+            | "report-evidence"
             | "activity"
             | "graph"
             | "classifications"
@@ -483,6 +485,7 @@ async fn case_page(
     let limit = query.limit.unwrap_or(40);
     if query.id.is_some_and(|id| id < 1)
         || query.before.is_some_and(|id| id < 1)
+        || (query.actor.is_some() && resource != "activity")
         || !(1..=100).contains(&limit)
         || query.status.as_deref().is_some_and(|status| {
             resource != "todos"
@@ -492,7 +495,10 @@ async fn case_page(
                     "open" | "pending" | "in_progress" | "completed" | "skipped"
                 )
         })
-        || (matches!(resource.as_str(), "todo-history" | "saved-queries") && query.id.is_none())
+        || (matches!(
+            resource.as_str(),
+            "todo-history" | "report-evidence" | "saved-queries"
+        ) && query.id.is_none())
         || (matches!(resource.as_str(), "activity" | "graph" | "classifications")
             && query.id.is_some())
         || (resource == "graph" && query.before.is_some())
@@ -509,17 +515,28 @@ async fn case_page(
             ("todo-history", Some(id)) => state.todo_history(id, limit, query.before),
             ("reports", Some(id)) => {
                 let mut report = state.report_by_id(id)?;
-                report["citations"] = json!(
-                    report["markdown"]
-                        .as_str()
-                        .map(crate::report::view_links)
-                        .unwrap_or_default()
-                );
+                let markdown = report["markdown"]
+                    .as_str()
+                    .context("Missing report Markdown")?;
+                let citations = crate::report::view_links(markdown);
+                let evidence_available = crate::report::evidence_metadata(markdown).is_some();
+                report["markdown"] = json!(crate::report::published_markdown(markdown));
+                report["citations"] = json!(citations);
+                report["evidence_available"] = json!(evidence_available);
                 Ok(report)
             }
             ("reports", None) => state.report_page(limit, query.before),
+            ("report-evidence", Some(id)) => {
+                let report = state.report_by_id(id)?;
+                let markdown = report["markdown"]
+                    .as_str()
+                    .context("Missing report Markdown")?;
+                Ok(crate::report::evidence_metadata(markdown).unwrap_or(Value::Null))
+            }
             ("saved-queries", Some(id)) => state.saved_query(id),
-            ("activity", None) => state.activity_page(limit, query.before),
+            ("activity", None) => {
+                state.activity_page_filtered(limit, query.before, query.actor.unwrap_or_default())
+            }
             ("graph", None) => state.dashboard_graph(),
             ("classifications", None) => state.classification_page(limit, query.before),
             _ => unreachable!("case page was validated"),
@@ -841,6 +858,20 @@ mod tests {
                 "records":4,"with_timestamp":3,"without_timestamp":1,"complete":false,
             }}),
         )?;
+        let body = format!("# Synthetic report\n\nSee [Q{query}].");
+        let receipt = json!({
+            "version":crate::report::FOOTER_VERSION,"citations":{"evidence":[],"findings":[],"queries":[query]},
+            "evidence_file":"synthetic.evidence.json","evidence":[],"scope":{"note":"ledger fixture"},
+        });
+        let report = store.record_report(
+            "Synthetic report",
+            &format!(
+                "{body}{}{receipt}{}",
+                crate::report::FOOTER_PREFIX,
+                crate::report::FOOTER_SUFFIX
+            ),
+        )?;
+        let manual = store.record_report("Manual report", "# Manual report\n")?;
         drop(store);
         let core = Arc::new(crate::core::Api::new(
             "case-fixture".to_owned(),
@@ -914,6 +945,44 @@ mod tests {
         assert_eq!(saved["result_count"], 4);
         assert_eq!(saved["complete"], false);
         assert_eq!(saved["payload"]["selector"]["source"], 1);
+        let report_evidence = format!("{base}/api/case/report-evidence?id={report}");
+        assert_eq!(
+            client.get(&report_evidence).send().await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let get_case = |resource: &str, id| {
+            client
+                .get(format!("{base}/api/case/{resource}?id={id}"))
+                .header(header::AUTHORIZATION, &credential)
+        };
+        let shown: Value = get_case("reports", report)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let published = shown["markdown"]
+            .as_str()
+            .context("Missing published Markdown")?;
+        assert!(published.starts_with(&body));
+        assert!(published.contains("synthetic.evidence.json"));
+        assert!(!published.contains("ledger fixture"));
+        assert_eq!(shown["citations"][0]["kind"], "query");
+        assert_eq!(shown["evidence_available"], true);
+        let evidence: Value = get_case("report-evidence", report)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(evidence, receipt);
+        let evidence: Value = get_case("report-evidence", manual)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert!(evidence.is_null());
         assert_eq!(
             client
                 .post(format!("{base}/api/dashboard/stop"))

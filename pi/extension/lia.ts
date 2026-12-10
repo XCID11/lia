@@ -4,12 +4,27 @@ import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { StopReason } from "@earendil-works/pi-ai";
-import { CustomEditor, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, type CompactionEntry, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { registerCaseCompaction } from "./compaction.ts";
 
 type ObjectValue = Record<string, unknown>;
 type TraceOutcome = "completed" | "incomplete" | "failed" | "cancelled";
+
+interface ResponseShape {
+  request?: number;
+  stop_reason: StopReason;
+  has_visible_text: boolean;
+  has_thinking: boolean;
+  structured_tool_calls: number;
+}
+
+interface ProviderRequest {
+  ordinal: number;
+  started: number;
+  httpResponses: number;
+  streamEvents: number;
+}
 
 interface CoreTool {
   name: string;
@@ -33,7 +48,6 @@ const MAX_SKILL_BYTES = Number(process.env.LIA_SKILL_MAX_BYTES ?? 256 * 1024);
 const MAX_SKILL_PAGE_BYTES = 16 * 1024;
 // The Core bounds the inner tool result at 256 KiB. Allow the receipt envelope as well.
 const MAX_CORE_REPLY_BYTES = 320 * 1024;
-const MAX_TRACE_EVENTS = 240;
 const MAX_TRACE_BODY_BYTES = 128 * 1024;
 const MAX_TRACE_RUN_BODY_BYTES = 2 * 1024 * 1024;
 const TRACE_BODY_LIMIT = Symbol("trace body limit");
@@ -254,8 +268,8 @@ class Core {
     return value;
   }
 
-  tool(tool: string, args: ObjectValue, session: string, id: string, signal?: AbortSignal) {
-    return this.request("/api/core/tool", signal, { tool, arguments: args, operation_id: id, session });
+  tool(tool: string, args: ObjectValue, session: string, id: string, signal?: AbortSignal, actor: "model" | "runtime" = "model") {
+    return this.request("/api/core/tool", signal, { tool, arguments: args, operation_id: id, session, actor });
   }
 
   operation(id: string, signal?: AbortSignal) {
@@ -283,9 +297,7 @@ class Core {
 class CaseTrace {
   #tail = Promise.resolve();
   #id: number | undefined;
-  #events = 0;
-  #omitted = 0;
-  #failed = false;
+  #deliveryErrors = 0;
   #bodyBytes = 0;
 
   constructor(private readonly core: Core, private readonly session: string, private readonly credentials: Credentials, metadata: ObjectValue) {
@@ -295,18 +307,13 @@ class CaseTrace {
   }
 
   record(event: string, data: ObjectValue, detail?: TraceBody) {
-    if (this.#events >= MAX_TRACE_EVENTS) {
-      this.#omitted += 1;
-      return;
-    }
-    this.#events += 1;
     let body: string | undefined;
-    if (detail && !this.#failed) {
+    if (detail) {
       const remaining = MAX_TRACE_RUN_BODY_BYTES - this.#bodyBytes;
       const limit = Math.min(MAX_TRACE_BODY_BYTES, remaining);
       try {
-        const complete = encodeTraceBody(detail.full, this.credentials, limit);
-        const saved = complete ?? encodeTraceBody(detail.preview(), this.credentials, limit);
+        const complete = limit > 0 ? encodeTraceBody(detail.full, this.credentials, limit) : undefined;
+        const saved = complete ?? (limit > 0 ? encodeTraceBody(detail.preview(), this.credentials, limit) : undefined);
         body = saved?.body;
         this.#bodyBytes += saved?.bytes ?? 0;
         data.body_format = body === undefined ? undefined : "application/json";
@@ -322,11 +329,11 @@ class CaseTrace {
       }
     }
     this.#tail = this.#tail.then(async () => {
-      if (this.#id === undefined || this.#failed) return;
+      if (this.#id === undefined) return;
       try {
         await this.core.trace(this.session, event, data, this.#id, body);
       } catch {
-        this.#failed = true;
+        this.#deliveryErrors += 1;
       }
     });
   }
@@ -336,8 +343,8 @@ class CaseTrace {
     if (this.#id === undefined) return;
     try {
       await this.core.trace(this.session, "finish", {
-        ...data, omitted_events: this.#omitted, captured_body_bytes: this.#bodyBytes,
-        earlier_delivery_failed: this.#failed,
+        ...data, captured_body_bytes: this.#bodyBytes, delivery_errors: this.#deliveryErrors,
+        earlier_delivery_failed: this.#deliveryErrors > 0,
       }, this.#id);
     } catch {
       // The Pi transcript still retains the tool and provider checkpoints.
@@ -367,6 +374,30 @@ function modelResult(value: ObjectValue, isError = false) {
     });
   }
   return { content: [{ type: "text" as const, text }], details: undefined, isError };
+}
+
+function compactArgumentError(toolName: string, text: string, credentials: Credentials): ObjectValue | undefined {
+  const reply: ObjectValue = { status: "failed", code: "invalid_arguments" };
+  if (text.startsWith(`Invalid arguments for tool "${toolName}": `)) return reply;
+  const prefix = `Validation failed for tool "${toolName}":\n`;
+  if (!text.startsWith(prefix)) return undefined;
+
+  // Pi's validator appends a serialized copy of the entire request. Read only
+  // bounded field diagnostics before its delimiter, with no argument values.
+  const body = text.indexOf("\n\nReceived arguments:\n", prefix.length);
+  if (body < 0) return reply;
+  const missing = new Set<string>();
+  const unknown = new Set<string>();
+  const diagnostics = text.slice(prefix.length, Math.min(body, prefix.length + 4096));
+  for (const line of diagnostics.split("\n")) {
+    const field = /^  - ([A-Za-z0-9_.-]{1,64}): (missing|unknown field)$/.exec(line);
+    if (!field || credentials.inValue(field[1])) continue;
+    const names = field[2] === "missing" ? missing : unknown;
+    if (names.size < 8) names.add(field[1]);
+  }
+  if (missing.size) reply.missing = [...missing];
+  if (unknown.size) reply.unknown = [...unknown];
+  return reply;
 }
 
 function asOperation(value: unknown): Operation | undefined {
@@ -566,7 +597,15 @@ export default async function lia(pi: ExtensionAPI) {
   let streamEvents = 0;
   let trace: CaseTrace | undefined;
   let traceOutcome: TraceOutcome = "completed";
-  let stopReason: StopReason | undefined;
+  let activeRequest: ProviderRequest | undefined;
+  let lastResponse: ResponseShape | undefined;
+  let pendingCompaction: { metadata: ObjectValue; recordedBy?: CaseTrace } | undefined;
+  const toolReceipts = new Map<string, ObjectValue>();
+
+  function noVisibleResponse() {
+    return lastResponse?.stop_reason === "stop"
+      && !lastResponse.has_visible_text && lastResponse.structured_tool_calls === 0;
+  }
 
   registerCaseCompaction(pi, {
     caseId,
@@ -574,7 +613,7 @@ export default async function lia(pi: ExtensionAPI) {
     unresolvedOperations: () => [...possible.values()],
     async readCase(session, signal) {
       if (!tools.some((tool) => tool.name === "case_state")) return undefined;
-      const reply = await core.tool("case_state", { limit: 4 }, session, randomUUID(), signal);
+      const reply = await core.tool("case_state", { limit: 4 }, session, randomUUID(), signal, "runtime");
       return reply.status === "completed" ? reply.result : undefined;
     },
   });
@@ -590,16 +629,45 @@ export default async function lia(pi: ExtensionAPI) {
     pi.appendEntry(`lia.${event}`, data);
   }
 
+  function compactionMetadata(entry: CompactionEntry) {
+    return {
+      compaction_id: credentials.text(entry.id), compacted_at: entry.timestamp,
+      first_kept_entry_id: credentials.text(entry.firstKeptEntryId),
+      tokens_before: entry.tokensBefore, summary_bytes: Buffer.byteLength(entry.summary),
+    };
+  }
+
+  function restorePendingCompaction(ctx: ExtensionContext) {
+    // A manual compaction can finish between runs or just before Pi closes.
+    const entry = ctx.sessionManager.getBranch().findLast((item) => item.type === "compaction"
+      || (item.type === "custom" && item.customType === "lia.provider.request"));
+    pendingCompaction = entry?.type === "compaction" ? { metadata: compactionMetadata(entry) } : undefined;
+  }
+
+  pi.on("session_compact", (event) => {
+    const metadata = {
+      ...compactionMetadata(event.compactionEntry), reason: event.reason,
+      from_extension: event.fromExtension, will_retry: event.willRetry,
+      previous_request: trace ? providerRequests || undefined : undefined,
+    };
+    pendingCompaction = { metadata, recordedBy: trace };
+    traceEvent("session.compacted", metadata);
+  });
+
   async function finishTrace(status: TraceOutcome) {
     const previous = trace;
     trace = undefined;
     const counts = { provider_requests: providerRequests, stream_events: streamEvents };
-    const outcome = { status, stop_reason: stopReason, ...counts };
+    const outcome = {
+      status, ...counts, ...lastResponse,
+      termination_reason: status === "incomplete" && noVisibleResponse() ? "no_visible_response" : undefined,
+    };
     const traceRunId = await previous?.finish(outcome);
     pi.appendEntry("lia.provider-settled", { ...outcome, trace_run_id: traceRunId });
   }
 
   pi.on("session_start", (_event, ctx) => {
+    restorePendingCompaction(ctx);
     possible.clear();
     for (const entry of ctx.sessionManager.getEntries()) {
       if (entry.type !== "custom" || entry.customType !== OPERATION_ENTRY) continue;
@@ -611,6 +679,7 @@ export default async function lia(pi: ExtensionAPI) {
     pi.setActiveTools([...names]);
     if (ctx.hasUI) ctx.ui.setStatus("lia", `LIA case ${caseId}`);
   });
+  pi.on("session_tree", (_event, ctx) => { restorePendingCompaction(ctx); });
   pi.on("session_before_switch", async (event, ctx) => {
     const sessions = process.env.PI_CODING_AGENT_SESSION_DIR;
     const target = event.targetSessionFile;
@@ -647,7 +716,9 @@ export default async function lia(pi: ExtensionAPI) {
     if (trace) await finishTrace("cancelled");
     const session = ctx.sessionManager.getSessionId();
     traceOutcome = "completed";
-    stopReason = undefined;
+    activeRequest = undefined;
+    lastResponse = undefined;
+    toolReceipts.clear();
     providerRequests = 0;
     streamEvents = 0;
     trace = new CaseTrace(core, session, credentials, {
@@ -658,11 +729,17 @@ export default async function lia(pi: ExtensionAPI) {
 
   pi.on("before_provider_headers", (event) => { credentials.headers(event.headers); });
   pi.on("before_provider_request", (event, ctx) => {
+    const started = performance.now();
+    const startedAt = new Date().toISOString();
     const payload = object(event.payload) ? event.payload : {};
     const system = ctx.getSystemPrompt();
-    providerRequests += 1;
+    const ordinal = ++providerRequests;
+    activeRequest = { ordinal, started, httpResponses: 0, streamEvents: 0 };
+    const compaction = pendingCompaction;
+    pendingCompaction = undefined;
+    if (compaction && compaction.recordedBy !== trace) trace?.record("session.compacted", compaction.metadata);
     traceEvent("provider.request", {
-      request: providerRequests,
+      request: ordinal, started_at: startedAt, after_compaction_id: compaction?.metadata.compaction_id ?? null,
       provider: credentials.text(ctx.model?.provider ?? ""),
       model: credentials.text(ctx.model?.id ?? ""),
       api: ctx.model?.api,
@@ -676,9 +753,16 @@ export default async function lia(pi: ExtensionAPI) {
     });
   });
   pi.on("after_provider_response", (event) => {
-    traceEvent("provider.response", { request: providerRequests, http_status: event.status });
+    traceEvent("provider.response", {
+      request: activeRequest?.ordinal, http_status: event.status, received_at: new Date().toISOString(),
+      http_attempt: activeRequest ? ++activeRequest.httpResponses : undefined,
+      request_elapsed_ms: activeRequest ? Math.round(performance.now() - activeRequest.started) : undefined,
+    });
   });
-  pi.on("provider_stream_event", () => { streamEvents += 1; });
+  pi.on("provider_stream_event", () => {
+    streamEvents += 1;
+    if (activeRequest) activeRequest.streamEvents += 1;
+  });
   pi.on("message_start", ({ message }) => {
     if (message.role !== "assistant") return;
     // Pi 1.9 emits shallow display copies before finalization. Replace the copy's
@@ -704,8 +788,28 @@ export default async function lia(pi: ExtensionAPI) {
     });
   }
   pi.on("message_end", ({ message }) => {
+    if (message.role === "toolResult") {
+      // Validation failures happen before Pi calls a tool or its result hook.
+      if (!message.isError || !message.toolName.startsWith("lia_") || message.content.length !== 1) return;
+      const part = message.content[0];
+      if (part.type !== "text") return;
+      const error = compactArgumentError(message.toolName, part.text, credentials);
+      if (error) {
+        return { message: { ...message, content: [{ type: "text", text: JSON.stringify(error) }] } };
+      }
+      return;
+    }
     if (message.role !== "assistant") return;
-    stopReason = message.stopReason;
+    const request = activeRequest;
+    activeRequest = undefined;
+    lastResponse = {
+      request: request?.ordinal,
+      stop_reason: message.stopReason,
+      has_visible_text: message.content.some((part) => part.type === "text"
+        && /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(part.text)),
+      has_thinking: message.content.some((part) => part.type === "thinking"),
+      structured_tool_calls: message.content.filter((part) => part.type === "toolCall").length,
+    };
     let changed = false;
     const content = message.content.filter((part) => {
       if (part.type !== "thinking" || !credentials.inValue(part)) return true;
@@ -741,9 +845,12 @@ export default async function lia(pi: ExtensionAPI) {
     const completion = { ...message, content, errorMessage };
     const wasRedacted = changed || errorMessage !== message.errorMessage;
     traceEvent("provider.completion", {
-      request: providerRequests, stop_reason: message.stopReason,
+      ...lastResponse, completed_at: new Date().toISOString(),
+      request_elapsed_ms: request ? Math.round(performance.now() - request.started) : undefined,
+      stream_events: request?.streamEvents, http_responses: request?.httpResponses,
       input_tokens: message.usage.input, output_tokens: message.usage.output,
       cache_read_tokens: message.usage.cacheRead, cache_write_tokens: message.usage.cacheWrite,
+      total_tokens: message.usage.totalTokens, reasoning_tokens: message.usage.reasoning,
       body_redacted: wasRedacted || undefined,
     }, {
       full: { completion },
@@ -755,13 +862,31 @@ export default async function lia(pi: ExtensionAPI) {
     if (!credentials.inValue(event.content)) return;
     return { content: event.content.map((part) => part.type === "text" ? { ...part, text: credentials.text(part.text) } : part) };
   });
+  pi.on("tool_execution_end", (event) => {
+    const receipt = toolReceipts.get(event.toolCallId);
+    toolReceipts.delete(event.toolCallId);
+    traceEvent("tool.status", {
+      tool: names.has(event.toolName) ? event.toolName.slice("lia_".length) : "unavailable",
+      status: event.durationMs === undefined ? "not_executed" : event.isError ? "failed" : "completed",
+      ...receipt,
+      request: lastResponse?.request, provider_call_sha256: sha256(event.toolCallId),
+      duration_ms: event.durationMs, model_result_error: event.isError,
+    });
+  });
   pi.on("agent_before_settle", (event) => {
     // Pi's lifecycle outcome reports a token-limited assistant response as completed.
+    const stopReason = lastResponse?.stop_reason;
     if (event.outcome === "aborted" || stopReason === "aborted") traceOutcome = "cancelled";
     else if (event.outcome === "error" || stopReason === "error") traceOutcome = "failed";
-    else traceOutcome = stopReason === "length" ? "incomplete" : "completed";
+    else traceOutcome = stopReason === "length" || noVisibleResponse() ? "incomplete" : "completed";
   });
-  pi.on("agent_settled", (event) => finishTrace(event.aborted ? "cancelled" : traceOutcome));
+  pi.on("agent_settled", async (event, ctx) => {
+    const outcome = event.aborted ? "cancelled" : traceOutcome;
+    if (ctx.hasUI && outcome === "incomplete" && noVisibleResponse()) {
+      ctx.ui.notify("The model returned no visible response. Your case is still open. Send another message to continue.", "warning");
+    }
+    await finishTrace(outcome);
+  });
 
   for (const tool of tools) {
     pi.registerTool({
@@ -791,7 +916,7 @@ export default async function lia(pi: ExtensionAPI) {
         }
         const status = typeof reply.status === "string" ? reply.status : (mutating ? "uncertain" : "failed");
         if (mutating) saveOperation({ ...operation, status });
-        traceEvent("tool.status", { tool: tool.name, operation_id: id, status, code: reply.code });
+        toolReceipts.set(toolCallId, { operation_id: id, status, code: reply.code });
         return modelResult({ ...reply, status, operation_id: id }, status !== "completed");
       },
     });

@@ -19,6 +19,16 @@ pub struct ToolRequest {
     pub tool: String,
     pub arguments: Value,
     pub session: String,
+    #[serde(default)]
+    pub(crate) actor: ToolActor,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolActor {
+    #[default]
+    Model,
+    Runtime,
 }
 
 #[derive(Deserialize)]
@@ -58,7 +68,8 @@ struct Traces {
 #[derive(Clone, Copy)]
 pub(crate) enum PiOutcome {
     Completed,
-    Incomplete,
+    OutputLimit,
+    NoVisibleResponse,
     Failed,
     Cancelled,
 }
@@ -175,6 +186,7 @@ impl Api {
         if !valid_id(&id)
             || !valid_id(&request.session)
             || !request.arguments.is_object()
+            || (request.actor == ToolActor::Runtime && request.tool != "case_state")
             || !self.tools.as_array().is_some_and(|tools| {
                 tools
                     .iter()
@@ -363,6 +375,7 @@ impl Api {
                         | "provider.response"
                         | "provider.completion"
                         | "skill.read"
+                        | "session.compacted"
                         | "tool.status"
                         | "finish"
                 ) =>
@@ -381,11 +394,12 @@ impl Api {
                     let status = request.data["status"]
                         .as_str()
                         .context("Invalid Pi terminal trace status")?;
-                    let outcome = match status {
-                        "completed" => PiOutcome::Completed,
-                        "incomplete" => PiOutcome::Incomplete,
-                        "failed" => PiOutcome::Failed,
-                        "cancelled" => PiOutcome::Cancelled,
+                    let outcome = match (status, request.data["termination_reason"].as_str()) {
+                        ("completed", _) => PiOutcome::Completed,
+                        ("incomplete", Some("no_visible_response")) => PiOutcome::NoVisibleResponse,
+                        ("incomplete", _) => PiOutcome::OutputLimit,
+                        ("failed", _) => PiOutcome::Failed,
+                        ("cancelled", _) => PiOutcome::Cancelled,
                         _ => anyhow::bail!("Invalid Pi terminal trace status"),
                     };
                     let mut saved_status = status.to_owned();
@@ -412,16 +426,19 @@ impl Api {
                         }
                         request.data["status"] = json!(saved_status);
                     }
+                    *latest_outcome = Some(outcome);
                     trace.run.finish_with_data(&saved_status, &request.data)?;
                     active.remove(&id);
-                    *latest_outcome = Some(outcome);
                 } else {
+                    let round = request.data["request"]
+                        .as_u64()
+                        .and_then(|ordinal| usize::try_from(ordinal).ok());
                     if let Some(bytes) = body {
                         if trace.body_bytes + bytes.len() <= MAX_TRACE_RUN_BODIES {
                             request.data["captured_body_bytes"] = json!(bytes.len());
                             trace.run.record_with_body(
                                 event,
-                                None,
+                                round,
                                 None,
                                 &request.data,
                                 &bytes,
@@ -432,7 +449,8 @@ impl Api {
                         }
                         request.data["body_omitted_reason"] = json!("run_byte_limit");
                     }
-                    trace.run.record(event, None, None, &request.data)?;
+                    let call_id = request.data["provider_call_sha256"].as_str();
+                    trace.run.record(event, round, call_id, &request.data)?;
                 }
                 Ok(json!({"run_id": id}))
             }
@@ -590,6 +608,7 @@ mod tests {
                     operation_id: format!("read-{offset}"),
                     tool: "read".into(),
                     arguments: json!({"offset":offset}),
+                    actor: ToolActor::Model,
                 })
                 .await?;
             assert_eq!(reply["status"], "failed");
@@ -598,16 +617,25 @@ mod tests {
             assert!(reply.get("result").is_none());
         }
         let reply = api
+            .clone()
             .call(ToolRequest {
                 session: "fixture-session".into(),
                 operation_id: "read-0".into(),
                 tool: "read".into(),
                 arguments: json!({"offset":0}),
+                actor: ToolActor::Model,
             })
             .await?;
         assert_eq!(reply["status"], "completed");
         assert_eq!(reply["result"]["record_id"], 1);
         assert!(reply.get("code").is_none());
+        let attempted = serde_json::from_value(json!({
+            "session":"fixture-session", "operation_id":"read-runtime", "tool":"read",
+            "arguments":{"offset":0}, "actor":"runtime",
+        }))?;
+        let reply = api.call(attempted).await?;
+        assert_eq!(reply["status"], "failed");
+        assert!(reply.get("result").is_none());
         Ok(())
     }
 

@@ -266,6 +266,11 @@ function statusPill(value) {
   return node("span", "pill " + tone, label(value));
 }
 
+function actorLabel(value) {
+  if (!["analyst", "model", "runtime", "legacy"].includes(value)) return null;
+  return node("span", "activity-actor", label(value));
+}
+
 function linkedResult(kind, value) {
   const label = kind === "findings" ? "Finding" : "Report";
   return Object.assign(node("a", "", label + " #" + value), { href: "#" + kind + "/" + value });
@@ -273,7 +278,7 @@ function linkedResult(kind, value) {
 
 export function renderActivity(items, options = {}) {
   const {compact = false, onDetails, onEvidence} = options;
-  if (!items.length) return node("p", "empty", "No activity has been recorded.");
+  if (!items.length) return node("p", "empty", "No activity for this view.");
   return node("ol", "item-list activity-list", items.map((entry) => {
     const details = describeActivity(entry, options);
     const links = recordLinks(details.references, onEvidence, 3);
@@ -293,7 +298,8 @@ export function renderActivity(items, options = {}) {
       ? node("div", "item-meta activity-results", details.resultLabel, total, finding || null, report || null, links) : null;
     return node("li", "activity-item",
       node("div", "item-meta activity-meta", activityTime(entry.started_at),
-        node("strong", "", details.title), details.elapsed == null ? null : numbers.format(details.elapsed) + " ms",
+        node("strong", "", details.title), actorLabel(entry.actor),
+        details.elapsed == null ? null : numbers.format(details.elapsed) + " ms",
         statusPill(details.status), entry.truncated ? node("span", "pill", "Truncated") : null, button || null),
       summary || null, countLine,
       details.reason ? node("div", "item-body activity-reason", "Reason · " + details.reason) : null,
@@ -306,7 +312,7 @@ export function renderActivityDetails(entry, options = {}) {
   const details = describeActivity(entry, options);
   const sections = [
     node("div", "item-meta", activityTime(entry.started_at),
-      details.elapsed == null ? null : numbers.format(details.elapsed) + " ms", statusPill(details.status),
+      actorLabel(entry.actor), details.elapsed == null ? null : numbers.format(details.elapsed) + " ms", statusPill(details.status),
       entry.truncated ? node("span", "pill", "Truncated") : null),
     entry.error ? node("p", "item-body activity-error", entry.error) : null,
     details.references.length ? node("div", "item-tag-row", recordLinks(details.references, options.onEvidence)) : null,

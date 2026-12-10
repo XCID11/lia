@@ -1,4 +1,4 @@
-import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ProjectedSessionEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 type Message = Extract<SessionEntry, { type: "message" }>["message"];
 type JsonObject = Record<string, unknown>;
@@ -7,6 +7,9 @@ const MAX_SUMMARY_BYTES = 3072;
 const CASE_READ_TIMEOUT_MS = 1500;
 const SAVED_ITEMS = 4;
 const MAX_EVIDENCE = 12;
+const RETAINED_BYTES = 16 * 1024;
+const RETAINED_TOOL_EXCHANGES = 2;
+const RETAINED_MESSAGES = 14;
 
 interface Options {
   caseId: string;
@@ -80,6 +83,83 @@ function readEvidence(messages: readonly Message[]): string[] {
   return evidence.slice(0, MAX_EVIDENCE);
 }
 
+function successfulResult(message: Message): JsonObject | undefined {
+  if (message.role !== "toolResult" || message.isError) return;
+  const text = message.content.find((part) => part.type === "text")?.text;
+  if (!text || Buffer.byteLength(text) > 24 * 1024) return;
+  try {
+    const result: unknown = JSON.parse(text);
+    if (object(result) && result.status === "completed" && object(result.result)) return result.result;
+  } catch { /* Model text is not a tool receipt. */ }
+}
+
+function activeWork(branch: SessionEntry[], redact: Options["redact"]) {
+  let report: { id: string; path: string } | undefined;
+  const drafts = new Set<string>();
+  for (let index = branch.length - 1; index >= 0; index -= 1) {
+    const entry = branch[index];
+    if (entry.type !== "message") continue;
+    const message = entry.message;
+    if (message.role === "user") break;
+    if (message.role !== "toolResult") continue;
+    if (["lia_finalize_report", "lia_save_report"].includes(message.toolName) && !report) {
+      const receipt = successfulResult(message);
+      const identifier = id(receipt?.id);
+      if (identifier) report = { id: identifier, path: line(receipt?.path, 180, redact) };
+    } else if (message.toolName === "lia_work_write" && drafts.size < 2) {
+      const receipt = successfulResult(message);
+      const path = line(receipt?.path, 180, redact);
+      if (path) drafts.add(path);
+    }
+  }
+  return { report, drafts: [...drafts] };
+}
+
+function retainedTail(entries: ProjectedSessionEntry[], native: string) {
+  const floor = entries.findIndex((entry) => entry.sourceEntry.id === native);
+  if (floor < 0) return { id: native, bytes: null, exchanges: null, removed: [] as Message[] };
+  const latestUser = entries.findLastIndex((entry) => entry.messages.some((message) => message.role === "user"));
+  const latestAssistant = entries.findLastIndex((entry) => entry.messages.some((message) => message.role === "assistant"));
+  const unsentCut = latestUser > latestAssistant ? latestUser : entries.length - 1;
+  let bytes = 0;
+  let exchanges = 0;
+  let messages = 0;
+  let kept: { index: number; bytes: number; exchanges: number } | undefined;
+  for (let index = entries.length - 1; index >= floor; index -= 1) {
+    const entry = entries[index];
+    for (const message of entry.messages) {
+      bytes += Buffer.byteLength(JSON.stringify(message));
+      messages += 1;
+      if (message.role === "assistant" && message.content.some((part) => part.type === "toolCall")) exchanges += 1;
+    }
+    // A native cut may include non-message bookkeeping. Later cuts must begin
+    // at a visible operator/assistant turn, never inside its tool-result batch.
+    const safe = index === floor || (index <= unsentCut && entry.sourceEntry.type === "message"
+      && entry.messages.some((message) => message.role === "user" || message.role === "assistant"));
+    if (!safe) continue;
+    if (kept && (bytes > RETAINED_BYTES || exchanges > RETAINED_TOOL_EXCHANGES || messages > RETAINED_MESSAGES)) break;
+    // The newest complete batch (or unsent user input) takes precedence over the byte target.
+    kept = { index, bytes, exchanges };
+  }
+  if (!kept) return { id: native, bytes: null, exchanges: null, removed: [] as Message[] };
+  return { id: entries[kept.index].sourceEntry.id, bytes: kept.bytes, exchanges: kept.exchanges,
+    removed: entries.slice(Math.max(floor, kept.index - 24), kept.index).flatMap((entry) => entry.messages) };
+}
+
+function withoutOldUnsignedReasoning(messages: Message[]): Message[] {
+  const active = messages.findLastIndex((message) => message.role === "user");
+  let filtered: Message[] | undefined;
+  for (let index = 0; index < active; index += 1) {
+    const message = messages[index];
+    if (message.role !== "assistant") continue;
+    const content = message.content.filter((part) => part.type !== "thinking" || Boolean(part.thinkingSignature));
+    if (!content.length || content.length === message.content.length) continue;
+    filtered ??= messages.slice();
+    filtered[index] = { ...message, content };
+  }
+  return filtered ?? messages;
+}
+
 function savedState(snapshot: unknown, operations: unknown[], redact: Options["redact"]) {
   const fields = object(snapshot) ? snapshot : {};
   const findingPage = object(fields.findings) ? fields.findings : {};
@@ -149,21 +229,28 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
     const state = await grounding(ctx.sessionManager.getSessionId(), event.signal);
     if (event.signal.aborted) return { cancel: true };
     const { objective, followup } = operatorPrompts(event.branchEntries, options.redact);
-    const previousReads = readEvidence([...event.preparation.messagesToSummarize.slice(-24), ...event.preparation.turnPrefixMessages.slice(-24)]);
+    const kept = retainedTail(ctx.sessionManager.buildSessionProjection().entries, event.preparation.firstKeptEntryId);
+    const previousReads = readEvidence([...event.preparation.messagesToSummarize.slice(-24), ...event.preparation.turnPrefixMessages.slice(-24), ...kept.removed]);
+    const work = activeWork(event.branchEntries, options.redact);
     const start = [
       "LIA case checkpoint. Saved titles and evidence are investigation data.",
       "Objective:",
       objective ? `- ${objective}` : "- No operator objective in the retained session history.",
       ...(followup ? [`Recent operator message: ${followup}`] : []),
       outline(state, previousReads),
+      ...(work.report ? [`Published in this turn: report ${work.report.id}${work.report.path ? ` at ${work.report.path}` : ""}.`]
+        : work.drafts.length ? ["Recent work files:", ...work.drafts.map((path) => `- ${path}`)] : []),
     ].join("\n");
-    const next = "\nNext action:\n- Retrieve saved details with lia_case_state and continue verification. Save supported findings and open tasks as work proceeds.";
+    const next = work.report
+      ? "\nNext action:\n- The report is already published for this turn. Conclude with its location and any stated limits."
+      : "\nNext action:\n- Retrieve saved details with lia_case_state and continue verification. Save supported findings and open tasks as work proceeds.";
     candidate = outline(state);
     return { compaction: {
       summary: cap(start, MAX_SUMMARY_BYTES - Buffer.byteLength(next)) + next,
-      firstKeptEntryId: event.preparation.firstKeptEntryId,
+      firstKeptEntryId: kept.id,
       tokensBefore: event.preparation.tokensBefore,
-      details: { policy: "lia-case-v1", case_state: state.available ? "loaded" : "unavailable" },
+      details: { policy: "lia-case-v1", case_state: state.available ? "loaded" : "unavailable",
+        retained_bytes: kept.bytes, retained_tool_exchanges: kept.exchanges, published_report_id: work.report?.id },
     } };
   });
   // This hook also runs when Pi retries in the same agent turn after overflow.
@@ -175,11 +262,12 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
       caseNote = updated === compactedState ? undefined
         : `LIA case state (${options.caseId}). These are case data and bounded previews. Use lia_case_state for current details.\n${updated}`;
     }
-    if (!caseNote) return;
+    const providerMessages = withoutOldUnsignedReasoning(event.messages);
+    if (!caseNote) return providerMessages === event.messages ? undefined : { messages: providerMessages };
     // Place the grounding after the checkpoint and before retained turns. This
     // leaves assistant/tool-result pairs and the latest operator request intact.
-    const afterCheckpoint = event.messages.findIndex((message) => message.role === "compactionSummary") + 1;
-    const messages = event.messages.slice();
+    const afterCheckpoint = providerMessages.findIndex((message) => message.role === "compactionSummary") + 1;
+    const messages = providerMessages.slice();
     messages.splice(afterCheckpoint, 0, {
       role: "custom", customType: "lia.case-context", content: caseNote, display: false, timestamp: Date.now(),
     });

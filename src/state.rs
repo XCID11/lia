@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -8,11 +9,11 @@ use rusqlite::types::Type;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const MAX_EVIDENCE: usize = 100;
 pub(crate) const MAX_QUERY_EVIDENCE: usize = 20;
 const MAX_SNAPSHOT_ITEMS: i64 = 100;
@@ -166,6 +167,22 @@ ALTER TABLE nodes ADD COLUMN query_ids TEXT NOT NULL DEFAULT '[]'
     CHECK (json_valid(query_ids) AND json_type(query_ids) = 'array');
 ";
 
+const ADD_ACTIVITY_ACTORS: &str = "
+ALTER TABLE activity ADD COLUMN actor TEXT NOT NULL DEFAULT 'legacy'
+    CHECK (actor IN ('analyst','model','runtime','legacy'));
+CREATE INDEX activity_by_actor ON activity(actor,id);
+";
+
+// Older automatic and model-requested case_state calls shared the same envelope.
+const LEGACY_ACTIVITY_ACTOR: &str = "CASE
+    WHEN activity.tool <> 'case_state' AND json_valid(activity.arguments) THEN CASE
+      WHEN (json_type(activity.arguments,'$._lia_session')='text'
+            AND length(trim(json_extract(activity.arguments,'$._lia_session'))) > 0)
+        OR (json_type(activity.arguments,'$.input._lia_session')='text'
+            AND length(trim(json_extract(activity.arguments,'$.input._lia_session'))) > 0)
+      THEN 'model' ELSE 'legacy' END
+    ELSE 'legacy' END";
+
 const EFFECTIVE_REVIEW_STATUS: &str = "coalesce((
     SELECT CASE action WHEN 'confirm' THEN 'reviewed' WHEN 'dismiss' THEN 'dismissed'
                        WHEN 'reopen' THEN 'unreviewed' END
@@ -218,6 +235,7 @@ pub struct Classification {
 
 pub struct Activity<'a> {
     pub tool: &'a str,
+    pub actor: ActivityActor,
     pub arguments: &'a Value,
     pub started_at: &'a str,
     pub duration_ms: i64,
@@ -229,6 +247,58 @@ pub struct Activity<'a> {
 
 pub struct State {
     db: Connection,
+    activity_actor: Cell<ActivityActor>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum ActivityActor {
+    #[default]
+    Analyst,
+    Model,
+    Runtime,
+}
+
+impl ActivityActor {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Analyst => "analyst",
+            Self::Model => "model",
+            Self::Runtime => "runtime",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ActivityFilter {
+    #[default]
+    Investigation,
+    Model,
+    Analyst,
+    Runtime,
+    Legacy,
+    All,
+}
+
+impl ActivityFilter {
+    fn predicate(self) -> &'static str {
+        match self {
+            Self::Investigation => "<> 'runtime'",
+            Self::Model => "= 'model'",
+            Self::Analyst => "= 'analyst'",
+            Self::Runtime => "= 'runtime'",
+            Self::Legacy => "= 'legacy'",
+            Self::All => "IS NOT NULL",
+        }
+    }
+}
+
+struct RestoreActivityActor<'a>(&'a Cell<ActivityActor>, ActivityActor);
+
+impl Drop for RestoreActivityActor<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -377,6 +447,15 @@ impl State {
         }
         if version < 7 {
             transaction.execute_batch(ADD_FINDING_QUERY_EVIDENCE)?;
+        }
+        if version < 8 {
+            transaction.execute_batch(ADD_ACTIVITY_ACTORS)?;
+            transaction.execute(
+                &format!(
+                    "UPDATE activity SET actor='model' WHERE ({LEGACY_ACTIVITY_ACTOR})='model'"
+                ),
+                [],
+            )?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         transaction.execute_batch(&format!(
@@ -384,7 +463,10 @@ impl State {
              WHERE {SOURCE_METADATA_ACTIVITY}"
         ))?;
         transaction.commit()?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            activity_actor: Cell::default(),
+        })
     }
 
     pub fn operation(&self, id: &str) -> Result<Option<OperationReceipt>> {
@@ -488,6 +570,20 @@ impl State {
         )
     }
 
+    pub fn run_operation_as(
+        &self,
+        id: &str,
+        tool: &str,
+        arguments: &Value,
+        actor: ActivityActor,
+        kind: OperationKind,
+        run: impl FnOnce() -> Result<Value>,
+    ) -> Result<OperationReceipt> {
+        let _restore =
+            RestoreActivityActor(&self.activity_actor, self.activity_actor.replace(actor));
+        self.run_operation(id, tool, arguments, kind, run)
+    }
+
     pub fn run_operation(
         &self,
         id: &str,
@@ -519,6 +615,7 @@ impl State {
         let audit_arguments = operation_audit_arguments(id, fields, argument_bytes.len())?;
         self.record_activity(Activity {
             tool,
+            actor: self.activity_actor.get(),
             arguments: &audit_arguments,
             started_at: &started_at,
             duration_ms: 0,
@@ -644,7 +741,10 @@ impl State {
             (1..=SCHEMA_VERSION).contains(&version),
             "Unsupported investigation schema version {version}"
         );
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            activity_actor: Cell::default(),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -857,11 +957,29 @@ impl State {
         };
         let evidence = evidence_json(citations.records, false)?;
         self.with_write_transaction(|db| {
-            let query_ids = merge_saved_query_evidence(db, &[], citations.queries)?;
+            let query_ids = serde_json::to_string(&merge_saved_query_evidence(db, &[], citations.queries)?)?;
+            if category == "finding" && session.is_some() {
+                let duplicate = db
+                    .query_row(
+                        "SELECT n.id FROM nodes n
+                         WHERE n.category='finding' AND n.kind=?1 AND lower(trim(n.title))=lower(trim(?2))
+                           AND (EXISTS (SELECT 1 FROM json_each(n.evidence) old
+                                        JOIN json_each(?3) new ON old.value=new.value)
+                             OR EXISTS (SELECT 1 FROM json_each(n.query_ids) old
+                                        JOIN json_each(?4) new ON old.value=new.value))
+                         ORDER BY n.id LIMIT 1",
+                        params![kind, title, evidence, query_ids],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?;
+                if let Some(id) = duplicate {
+                    bail!("Finding F{id} already has this title and shares cited evidence. Review it with lia_case_state and update it with lia_edit_node.");
+                }
+            }
             db.execute(
                 "INSERT INTO nodes(category,kind,title,body,evidence,provenance,review_status,model_session,query_ids)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![category, kind, title, body, evidence, provenance, review_status, session, serde_json::to_string(&query_ids)?],
+                params![category, kind, title, body, evidence, provenance, review_status, session, query_ids],
             )?;
             Ok(db.last_insert_rowid())
         })
@@ -938,7 +1056,7 @@ impl State {
                     )?;
                     review = "unreviewed".into();
                 }
-                record_edit_activity(db, &format!("{category}_edited"), &json!({
+                record_edit_activity(db, self.activity_actor.get(), &format!("{category}_edited"), &json!({
                     "id":id,"actor":actor,"before":{
                         "title":title_changed.then_some(old_title),
                         "body":body_changed.then_some(old_body),
@@ -1348,7 +1466,7 @@ impl State {
             if changed {
                 db.execute("UPDATE relations SET note=?2,evidence=?3 WHERE id=?1",
                     params![id,note,serde_json::to_string(&evidence)?])?;
-                record_edit_activity(db, "relation_edited", &json!({"id":id,"actor":actor,"before":{
+                record_edit_activity(db, self.activity_actor.get(), "relation_edited", &json!({"id":id,"actor":actor,"before":{
                     "note":note_changed.then_some(old_note), "evidence":evidence_changed.then_some(old_evidence),
                 }}), &evidence)?;
             }
@@ -1435,7 +1553,7 @@ impl State {
                     "UPDATE todos SET title=?2,description=?3,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
                     params![id,title,description],
                 )?;
-                record_edit_activity(db, "todo_edited", &json!({"id":id,"actor":actor,"before":{
+                record_edit_activity(db, self.activity_actor.get(), "todo_edited", &json!({"id":id,"actor":actor,"before":{
                     "title":title_changed.then_some(old_title),
                     "description":description_changed.then_some(old_description),
                 }}), &[])?;
@@ -1476,10 +1594,11 @@ impl State {
         )?;
         ensure!(exists, StateItemNotFound::Todo(id));
         let cursor = if before.is_some() { "AND id<?3" } else { "" };
+        let actor = activity_actor_column(schema_version(&db)?);
         let rows = collect(
             &db,
             &format!(
-                "SELECT {ACTIVITY_COLUMNS} FROM activity
+                "SELECT {ACTIVITY_COLUMNS},{actor} FROM activity
                       WHERE tool=?1 AND json_extract(arguments,'$.id')=?2 {cursor}
                       ORDER BY id DESC LIMIT ?4"
             ),
@@ -1526,15 +1645,15 @@ impl State {
             // Task reasons are already bounded by the state field limit. Preserve the full text
             // of both decisions even when JSON escaping makes it larger than generic tool arguments.
             db.execute(
-                "INSERT INTO activity(tool,arguments,started_at,duration_ms,result_count,record_refs,truncated)
-                 VALUES (?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'),0,1,'[]',0)",
+                "INSERT INTO activity(tool,arguments,started_at,duration_ms,result_count,record_refs,truncated,actor)
+                 VALUES (?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'),0,1,'[]',0,?3)",
                 params![TODO_CHANGE_TOOL, json!({
                     "id": id,
                     "previous_status": previous_status,
                     "previous_reason": previous_reason,
                     "status": status,
                     "reason": completion_reason,
-                }).to_string()],
+                }).to_string(), self.activity_actor.get().as_str()],
             )?;
             Ok(())
         })
@@ -1563,19 +1682,28 @@ impl State {
                 .zip(error)
                 .is_some_and(|(original, saved)| original.len() > saved.len());
         self.db.execute(
-            "INSERT INTO activity(tool,arguments,started_at,duration_ms,result_count,record_refs,truncated,error)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO activity(tool,arguments,started_at,duration_ms,result_count,record_refs,truncated,error,actor)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 activity.tool, arguments, activity.started_at, activity.duration_ms,
-                activity.result_count, references, truncated, error,
+                activity.result_count, references, truncated, error, activity.actor.as_str(),
             ],
         )?;
         Ok(())
     }
 
     pub fn activity_page(&self, limit: usize, before: Option<i64>) -> Result<Value> {
+        self.activity_page_filtered(limit, before, ActivityFilter::All)
+    }
+
+    pub(crate) fn activity_page_filtered(
+        &self,
+        limit: usize,
+        before: Option<i64>,
+        actor: ActivityFilter,
+    ) -> Result<Value> {
         validate_before_page(limit, before)?;
-        let rows = activity_rows(&self.db, before, i64::try_from(limit + 1)?, false)?;
+        let rows = activity_rows(&self.db, before, i64::try_from(limit + 1)?, false, actor)?;
         Ok(before_page(rows, limit))
     }
 
@@ -1622,7 +1750,13 @@ impl State {
             None,
             usize::try_from(MAX_SNAPSHOT_ITEMS)?
         )?);
-        snapshot["activity"] = json!(activity_rows(&db, None, MAX_SNAPSHOT_ITEMS, false)?);
+        snapshot["activity"] = json!(activity_rows(
+            &db,
+            None,
+            MAX_SNAPSHOT_ITEMS,
+            false,
+            ActivityFilter::All
+        )?);
         snapshot["reports"] = json!(report_rows(
             &db,
             true,
@@ -1636,7 +1770,13 @@ impl State {
     pub fn dashboard_snapshot(&self) -> Result<Value> {
         let db = self.db.unchecked_transaction()?;
         let counts = case_counts(&db)?;
-        let activity = activity_rows(&db, None, MAX_DASHBOARD_ACTIVITY, true)?;
+        let activity = activity_rows(
+            &db,
+            None,
+            MAX_DASHBOARD_ACTIVITY,
+            true,
+            ActivityFilter::Investigation,
+        )?;
         let metadata_revision = latest_metadata_activity(&db)?;
         let open_todos = collect(
             &db,
@@ -1976,7 +2116,16 @@ fn activity_row(row: &Row<'_>) -> rusqlite::Result<Value> {
         "references": read_json::<Vec<i64>>(row, 6)?,
         "truncated": row.get::<_, bool>(7)?,
         "error": row.get::<_, Option<String>>(8)?,
+        "actor": row.get::<_, String>(9)?,
     }))
+}
+
+fn activity_actor_column(version: i64) -> &'static str {
+    if version >= 8 {
+        "activity.actor"
+    } else {
+        LEGACY_ACTIVITY_ACTOR
+    }
 }
 
 fn activity_rows(
@@ -1984,8 +2133,12 @@ fn activity_rows(
     before: Option<i64>,
     limit: i64,
     compact: bool,
+    filter: ActivityFilter,
 ) -> Result<Vec<Value>> {
-    let has_operations = schema_version(db)? >= 4;
+    let version = schema_version(db)?;
+    let actor = activity_actor_column(version);
+    let actor_filter = filter.predicate();
+    let has_operations = version >= 4;
     let (operation_columns, operation_join) = if has_operations {
         (
             "o.operation_id,o.status,o.finished_at",
@@ -2013,18 +2166,18 @@ fn activity_rows(
     collect(
         db,
         &format!(
-            "SELECT {columns},{operation_columns},{result_id}
-                  FROM activity {operation_join} WHERE {cursor}
+            "SELECT {columns},{actor},{operation_columns},{result_id}
+                  FROM activity {operation_join} WHERE {cursor} AND ({actor}) {actor_filter}
                   ORDER BY activity.id DESC LIMIT ?2"
         ),
         params![before, limit],
         |row| {
             let mut item = activity_row(row)?;
-            if let Some(id) = row.get::<_, Option<String>>(9)? {
-                item["operation"] = json!({"id":id,"status":row.get::<_, String>(10)?,
-                    "finished_at":row.get::<_, Option<String>>(11)?});
+            if let Some(id) = row.get::<_, Option<String>>(10)? {
+                item["operation"] = json!({"id":id,"status":row.get::<_, String>(11)?,
+                    "finished_at":row.get::<_, Option<String>>(12)?});
             }
-            if let Some(id) = row.get::<_, Option<i64>>(12)?.filter(|id| *id > 0) {
+            if let Some(id) = row.get::<_, Option<i64>>(13)?.filter(|id| *id > 0) {
                 item["result"] = match item["tool"].as_str() {
                     Some("save_report" | "finalize_report") => json!({"report_id":id}),
                     Some("query" | "count" | "group") => json!({"query_id":id}),
@@ -2530,6 +2683,7 @@ fn merge_saved_query_evidence(db: &Connection, before: &[i64], extra: &[i64]) ->
 
 fn record_edit_activity(
     db: &Connection,
+    actor: ActivityActor,
     tool: &str,
     details: &Value,
     evidence: &[i64],
@@ -2537,9 +2691,9 @@ fn record_edit_activity(
     // Previous values are restricted by the investigation fields' own limits.
     // Keeping them intact allows a later investigator to reconstruct the edit.
     db.execute(
-        "INSERT INTO activity(tool,arguments,started_at,duration_ms,result_count,record_refs,truncated)
-         VALUES (?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'),0,1,?3,0)",
-        params![tool, serde_json::to_string(details)?, serde_json::to_string(evidence)?],
+        "INSERT INTO activity(tool,arguments,started_at,duration_ms,result_count,record_refs,truncated,actor)
+         VALUES (?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'),0,1,?3,0,?4)",
+        params![tool, serde_json::to_string(details)?, serde_json::to_string(evidence)?, actor.as_str()],
     )?;
     Ok(())
 }
@@ -2579,8 +2733,46 @@ mod tests {
         db.execute_batch(ADD_RECORD_PROVENANCE)?;
         db.execute_batch(ADD_SAVED_QUERIES)?;
         db.execute_batch(ADD_FINDING_QUERY_EVIDENCE)?;
+        db.execute_batch(ADD_ACTIVITY_ACTORS)?;
         db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        Ok(State { db })
+        Ok(State {
+            db,
+            activity_actor: Cell::default(),
+        })
+    }
+
+    #[test]
+    fn a_model_finding_with_the_same_title_kind_and_shared_evidence_points_to_the_existing_node()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let state = State::open(&directory.path().join("investigation.sqlite"))?;
+        let first = state.record_model_finding(
+            "fact",
+            "Account added",
+            "Observed the account change.",
+            NodeCitations::records(&[7]),
+            "session-1",
+        )?;
+        let repeated = state
+            .record_model_finding(
+                "fact",
+                "account added",
+                "The same change after more review.",
+                NodeCitations::records(&[7, 8]),
+                "session-2",
+            )
+            .unwrap_err();
+        assert!(repeated.to_string().contains(&format!("Finding F{first}")));
+        assert!(repeated.to_string().contains("lia_edit_node"));
+        let separate = state.record_model_finding(
+            "fact",
+            "Account added",
+            "A separate change.",
+            NodeCitations::records(&[9]),
+            "session-2",
+        )?;
+        assert_ne!(first, separate);
+        Ok(())
     }
 
     #[test]
@@ -2758,6 +2950,7 @@ mod tests {
         let log = |tool, arguments: &Value, error| {
             state.record_activity(Activity {
                 tool,
+                actor: ActivityActor::Analyst,
                 arguments,
                 started_at: "2026-10-10T00:00:00Z",
                 duration_ms: 5,
@@ -2915,6 +3108,7 @@ mod tests {
         for _ in 0..MAX_DASHBOARD_ACTIVITY {
             state.record_activity(Activity {
                 tool: "fixture-query",
+                actor: ActivityActor::Analyst,
                 arguments: &json!({"operation_id":"task.bad"}),
                 started_at: "2026-10-10T00:00:00Z",
                 duration_ms: 0,
@@ -2971,6 +3165,116 @@ mod tests {
         for entry in state.dashboard_snapshot()?["activity"].as_array().unwrap() {
             assert!(entry.get("result").is_none());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn activity_actor_filters_preserve_pages_and_nested_mutations() -> Result<()> {
+        let state = in_memory()?;
+        let task = state.record_todo("Check fixture", "", None)?;
+        state.run_operation_as(
+            "model.todo",
+            "todo",
+            &json!({"action":"set", "id":task}),
+            ActivityActor::Model,
+            OperationKind::Sqlite,
+            || {
+                state.set_todo_status(task, "completed", Some("Fixture verified"))?;
+                Ok(json!({"id":task}))
+            },
+        )?;
+        state.record_activity(Activity {
+            tool: "case_state",
+            actor: ActivityActor::Runtime,
+            arguments: &json!({"limit":3}),
+            started_at: "2026-10-10T00:00:00Z",
+            duration_ms: 1,
+            result_count: None,
+            references: &[],
+            truncated: false,
+            error: None,
+        })?;
+        state.set_todo_status(task, "pending", None)?;
+
+        let page = state.activity_page_filtered(1, None, ActivityFilter::Investigation)?;
+        assert_eq!(page["items"][0]["actor"], "analyst");
+        let older = state.activity_page_filtered(
+            5,
+            page["next_before"].as_i64(),
+            ActivityFilter::Investigation,
+        )?;
+        assert_eq!(older["items"].as_array().unwrap().len(), 2);
+        assert_eq!(older["items"][0]["tool"], "todo_set");
+        assert_eq!(older["items"][0]["actor"], "model");
+        assert_eq!(older["items"][1]["actor"], "model");
+        let runtime = state.activity_page_filtered(5, None, ActivityFilter::Runtime)?;
+        assert_eq!(runtime["items"].as_array().unwrap().len(), 1);
+        assert_eq!(runtime["items"][0]["tool"], "case_state");
+        assert_eq!(
+            state.activity_page(5, None)?["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(
+            state.todo_history(task, 5, None)?["items"][1]["actor"],
+            "model"
+        );
+        let recent = state.dashboard_snapshot()?["activity"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(recent.len(), 3);
+        assert!(recent.iter().all(|row| row["actor"] != "runtime"));
+        Ok(())
+    }
+
+    #[test]
+    fn activity_actor_upgrade_preserves_ambiguous_history_as_legacy() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("investigation.sqlite");
+        let db = Connection::open(&path)?;
+        for schema in [
+            SCHEMA,
+            ADD_MEMBERSHIPS_AND_PROVENANCE,
+            ADD_FINDING_REVIEWS,
+            ADD_CASE_OPERATIONS,
+            ADD_RECORD_PROVENANCE,
+            ADD_SAVED_QUERIES,
+            ADD_FINDING_QUERY_EVIDENCE,
+        ] {
+            db.execute_batch(schema)?;
+        }
+        for (tool, arguments) in [
+            ("query", json!({"_lia_session":"fixture-session"})),
+            ("case_state", json!({"_lia_session":"fixture-session"})),
+            (
+                "finding",
+                json!({"input":{"_lia_session":"fixture-session"}}),
+            ),
+            ("query", json!({})),
+        ] {
+            db.execute(
+                "INSERT INTO activity(tool,arguments,started_at,duration_ms,result_count,record_refs,truncated)
+                 VALUES (?1,?2,'2026-10-10T00:00:00Z',0,0,'[]',0)",
+                params![tool, arguments.to_string()],
+            )?;
+        }
+        db.pragma_update(None, "user_version", 7)?;
+        drop(db);
+
+        let before = State::open_read_only(&path)?.activity_page(5, None)?;
+        let state = State::open(&path)?;
+        let after = state.activity_page(5, None)?;
+        assert_eq!(before, after);
+        let actors = after["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["actor"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(actors, ["legacy", "model", "legacy", "model"]);
         Ok(())
     }
 
@@ -3557,11 +3861,23 @@ mod tests {
               (1,1,2,'related_to','inferred','Proven model','[]'),
               (2,2,3,'related_to','inferred','Legacy creator','[]');
             INSERT INTO todos(id,title,description) VALUES (1,'Model created',''),(2,'Only model edit observed','');")?;
-        let prior = State { db };
-        let completed = |key, tool, row_id, input| {
-            prior.run_operation(key, tool, &input, OperationKind::Sqlite, || {
-                Ok(json!({"id":row_id}))
-            })
+        let completed = |key: &str, tool: &str, row_id: i64, input: Value| -> Result<()> {
+            let arguments = serde_json::to_vec(&input)?;
+            let digest = format!("{:x}", Sha256::digest(&arguments));
+            let audit =
+                operation_audit_arguments(key, input.as_object().unwrap(), arguments.len())?;
+            let at = "2026-10-10T00:00:00Z";
+            db.execute(
+                "INSERT INTO activity(tool,arguments,started_at,duration_ms,result_count,record_refs,truncated)
+                 VALUES (?1,?2,?3,0,1,'[]',0)",
+                params![tool, audit.to_string(), at],
+            )?;
+            db.execute(
+                "INSERT INTO case_operations(operation_id,tool,arguments_sha256,activity_id,status,started_at,finished_at,result)
+                 VALUES (?1,?2,?3,?4,'completed',?5,?5,?6)",
+                params![key, tool, digest, db.last_insert_rowid(), at, json!({"id":row_id}).to_string()],
+            )?;
+            Ok(())
         };
         completed(
             "case.entity.2",
@@ -3611,7 +3927,7 @@ mod tests {
             2,
             json!({"action":"edit","_lia_session":"editor-chat"}),
         )?;
-        drop(prior);
+        drop(db);
         let read = State::open_read_only(&path)?;
         assert_eq!(
             read.graph_page("relations", Some(1), 1, None)?["items"][0]["provenance"],
@@ -3897,6 +4213,7 @@ mod tests {
         state.set_todo_status(todo, "completed", Some("Evidence reviewed"))?;
         state.record_activity(Activity {
             tool: "query",
+            actor: ActivityActor::Analyst,
             arguments: &json!({"text": "failed"}),
             started_at: "2026-01-01T00:00:00Z",
             duration_ms: 5,

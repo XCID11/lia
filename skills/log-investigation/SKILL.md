@@ -5,16 +5,24 @@ description: Follow a lead through nearby events and related sources, build a ti
 
 # Investigate a lead
 
-1. Form a testable hypothesis from a specific observation. Save the supported observation promptly with `lia_finding`, its record IDs, and the relevant uncertainty. Save the next concrete checks with `lia_todo` and link them to the Finding when useful.
-2. Search a bounded scope before and after a verified time or near the record in source order. Use `lia_count` for totals and `lia_group` for distributions. Select only needed fields with `fields` in `lia_query` or `lia_read`. Use an ordinary `lia_read` when you need raw evidence text.
-3. Pivot using identifiers such as user, host, session, or path. Check whether identifiers are shared, reassigned, or scoped to one source. Seek independent evidence and a plausible competing explanation.
+1. Form a testable hypothesis from a specific observation. Before broadening the search, save or update the first supported Finding with its evidence and uncertainty. Save the next concrete check with `lia_todo` and link the Finding when available.
+2. When answering requested facts for known records, batch `ids` and needed `fields` in a projected `lia_read`. Check `original_status` and field availability. Read raw evidence for ambiguous, disputed, or unavailable values when useful.
+3. Search a bounded window or neighboring records as needed. Combine related conditions with `and` and `or` when the results can distinguish them. Reuse returned evidence IDs, grouped pages, and verified fields. Pivot by independent identifiers and keep material unresolved leads as specific ToDos.
 4. Record source and provider changes, coverage boundaries, and the direction of any gap. Describe execution, outcome, and any inferred impact separately. Check statements against their citations before updating a Finding or closing its task.
 
 On resume, compaction, or a branch change, start from the supplied case-state summary. Use `lia_case_state` for missing Finding details and open tasks. Keep the active handoff to the objective, saved IDs, key evidence references, and next action. Check interrupted operation IDs with `lia_operation` before retrying a mutation.
 
+Before `lia_finding`, check recent Findings or search a distinctive title fragment with `lia_case_state` and `text`. Compare the observation and scope. Use `lia_edit_node` to correct the existing Finding or attach supporting `evidence` or `query_ids`. Link distinct supporting or conflicting Findings with `lia_relate`. Flag uncertain overlaps for analyst review and preserve history.
+
+Use `kind: "fact"` for a directly observed event. Use `hypothesis` for an unverified explanation and record what would distinguish it from alternatives such as approved administration. State observed execution, inferred intent, and evidence of success separately.
+
+Before asserting direct process ancestry, match the parent process ID to the child's recorded parent ID. Check host, PID namespace or boot, and process lifetime or PID reuse. Session IDs and time proximity can guide the search for intermediate processes. Establish each link and verify the event that records the outcome before stating causation.
+
 ## Check counts and negative conclusions
 
-Use exact selectors for material results. Include relevant sources, channels or providers, time bounds and basis, and typed field predicates. Use `lia_count` for totals and `lia_query` for supporting examples. Set `save: true` to retain a query, count, or group measurement. Reopen its `query_id` in `lia_case_state` and check the saved selector, measurement, and omissions. Attach the applicable IDs as `query_ids` in `lia_finding`. Include `evidence` when the claim relies on specific records.
+Use exact source, channel, time, and typed field selectors. Use `lia_count` for totals and `lia_group` for distributions. Set `save: true` for material counts, group measurements, or negative searches that support a Finding or report. Check existing receipts before rerunning a measurement. Review the selector, result, and omissions. Attach relevant `query_ids` to the Finding and include `evidence` for record-specific claims.
+
+Use timestamp bounds or interval grouping for time counts. Use `local_interval` for one source whose clock lacks a verified offset. A literal clock string in `text` counts matches anywhere in the record. Read `lia_sources` with `timeline: true` for time extrema and order reversals. The first indexed record can have a later timestamp than other records.
 
 - **Found** when a verified match supports the claim. Cite evidence and state its scope.
 - **Not found** when the exact search returned zero matches in a verified, observable scope. Cite the saved query and state the bounds of that result.
@@ -23,7 +31,7 @@ Use exact selectors for material results. Include relevant sources, channels or 
 
 ## Persist useful pivots
 
-- Reuse a matching entity or save one with `lia_entity` when an account, host, session, or similar identifier will guide later searches. Include its source or namespace and evidence where available. Keep identities with ambiguous or reused identifiers separate until the evidence connects them.
+- Save or reuse separate IP, host, account, and session entities. Include namespace, time range, and evidence. Record shared IP observations with their scope. Confirm a host or account link with independent identifiers such as a host ID, lease history, or matching session evidence. Account for NAT, address reuse, and missing workstation fields.
 - Link saved entity or Finding IDs with `lia_relate` when the relationship matters. Use `observed` for links directly supported by cited records. Explain the evidence and uncertainty for `inferred` links. Retrieve a known `id` with `lia_graph` and `category` set to `entities` or `relations`. Page only as needed with `next_before`.
 - Put material unfinished checks in `lia_todo`. Specify what to check, what would resolve it, and a `finding_id` when relevant. Recover the task with `lia_case_state` and its `todo_id`. Update the existing task as work progresses and give a reason when marking it `completed` or `skipped`.
 

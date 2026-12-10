@@ -21,6 +21,12 @@ struct Area {
     path: PathBuf,
 }
 
+pub(crate) enum WorkEdit<'a> {
+    Write(&'a str),
+    Append(&'a str),
+    Replace { old: &'a str, new: &'a str },
+}
+
 pub struct CaseFiles {
     case_root: PathBuf,
     work: Area,
@@ -194,13 +200,32 @@ impl CaseFiles {
         append: bool,
         protected: &impl Fn(&Path, bool) -> Result<bool>,
     ) -> Result<Value> {
+        let edit = if append {
+            WorkEdit::Append(content)
+        } else {
+            WorkEdit::Write(content)
+        };
+        self.edit_work(path, edit, expected_sha256, protected)
+    }
+
+    pub(crate) fn edit_work(
+        &self,
+        path: &str,
+        edit: WorkEdit<'_>,
+        expected_sha256: Option<&str>,
+        protected: &impl Fn(&Path, bool) -> Result<bool>,
+    ) -> Result<Value> {
+        let supplied_bytes = match edit {
+            WorkEdit::Write(content) | WorkEdit::Append(content) => content.len(),
+            WorkEdit::Replace { old, new } => old.len().max(new.len()),
+        };
         ensure!(
-            content.len() <= WORK_BYTES,
+            supplied_bytes <= WORK_BYTES,
             "Work file text exceeds the 512 KiB limit"
         );
         ensure!(
-            !append || expected_sha256.is_some(),
-            "Append requires the current work file SHA-256"
+            matches!(edit, WorkEdit::Write(_)) || expected_sha256.is_some(),
+            "Append and partial replacement require the current work file SHA-256"
         );
         let parts = relative_parts(path, false)?;
         self.work.require_current()?;
@@ -222,16 +247,34 @@ impl CaseFiles {
                 "Work file changed; read it again before editing"
             );
         }
-        let bytes = if append {
-            std::str::from_utf8(&previous).context("Work files must be UTF-8")?;
-            ensure!(
-                previous.len() + content.len() <= WORK_BYTES,
-                "Combined work file text exceeds the 512 KiB limit"
-            );
-            previous.extend_from_slice(content.as_bytes());
-            previous.as_slice()
-        } else {
-            content.as_bytes()
+        let bytes = match edit {
+            WorkEdit::Write(content) => content.as_bytes(),
+            WorkEdit::Append(content) => {
+                std::str::from_utf8(&previous).context("Work files must be UTF-8")?;
+                ensure!(
+                    previous.len() + content.len() <= WORK_BYTES,
+                    "Combined work file text exceeds the 512 KiB limit"
+                );
+                previous.extend_from_slice(content.as_bytes());
+                previous.as_slice()
+            }
+            WorkEdit::Replace { old, new } => {
+                ensure!(!old.is_empty(), "Replacement old text must be nonempty");
+                let text = std::str::from_utf8(&previous).context("Work files must be UTF-8")?;
+                let start = text
+                    .find(old)
+                    .context("Replacement old text was not found")?;
+                ensure!(
+                    text.rfind(old) == Some(start),
+                    "Replacement old text must match exactly once. Include more surrounding text."
+                );
+                ensure!(
+                    previous.len() - old.len() + new.len() <= WORK_BYTES,
+                    "Edited work file text exceeds the 512 KiB limit"
+                );
+                previous.splice(start..start + old.len(), new.bytes());
+                previous.as_slice()
+            }
         };
         persist(&directory, name, bytes, expected_sha256.is_some())?;
         Ok(json!({"path":path,"bytes":bytes.len(),"sha256":sha256(bytes)}))
@@ -259,6 +302,7 @@ impl CaseFiles {
         &self,
         path: &str,
         markdown: &str,
+        evidence: &str,
         protected: &impl Fn(&Path, bool) -> Result<bool>,
     ) -> Result<Value> {
         ensure!(
@@ -275,9 +319,42 @@ impl CaseFiles {
             "Report output overlaps a registered original"
         );
         let directory = walk(&self.reports.directory, parents, true)?;
-        persist(&directory, name, markdown.as_bytes(), false)?;
-        Ok(json!({"path":destination,"bytes":markdown.len(),"sha256":sha256(markdown.as_bytes())}))
+        let evidence_name = report_evidence_name(name)?;
+        let evidence_path = destination.with_file_name(&evidence_name);
+        ensure!(
+            !protected(&evidence_path, self.external_reports)?,
+            "Report evidence output overlaps a registered original"
+        );
+        // Publish the Markdown last so consumers see it only after its companion is durable.
+        for target in [*name, &evidence_name] {
+            match directory.symlink_metadata(target) {
+                Ok(_) => anyhow::bail!("Report destination already exists: {target}"),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        persist(&directory, &evidence_name, evidence.as_bytes(), false)?;
+        persist(&directory, name, markdown.as_bytes(), false).map_err(|error| {
+            OperationUncertain(
+                error.context("Evidence JSON was written before Markdown publication"),
+            )
+        })?;
+        Ok(json!({
+            "path":destination,"bytes":markdown.len(),"sha256":sha256(markdown.as_bytes()),
+            "evidence_path":evidence_path,"evidence_bytes":evidence.len(),
+        }))
     }
+}
+
+pub(crate) fn report_evidence_name(path: &str) -> Result<String> {
+    let parts = relative_parts(path, false)?;
+    let stem = parts
+        .last()
+        .and_then(|name| name.strip_suffix(".md"))
+        .context("Report name must end in .md")?;
+    let name = format!("{stem}.evidence.json");
+    ensure!(valid_part(&name), "Report evidence filename is too long");
+    Ok(name)
 }
 
 impl Area {
@@ -424,6 +501,40 @@ mod tests {
     }
 
     #[test]
+    fn partial_work_edit_requires_a_current_digest_and_a_unique_literal_match() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let files = CaseFiles::new(directory.path(), None)?;
+        let draft = "事実 [E12]\n繰り返し 繰り返し\naaa\n";
+        let path = "draft.md";
+        let current = files.write_work(path, draft, None, false, &unrestricted)?;
+        let digest = current["sha256"].as_str();
+        let edit = |old, new, expected| {
+            files.edit_work(
+                path,
+                WorkEdit::Replace { old, new },
+                expected,
+                &unrestricted,
+            )
+        };
+        for old in ["", "Absent", "繰り返し", "aa"] {
+            assert!(edit(old, "changed", digest).is_err());
+        }
+        assert!(edit("[E12]", "[E42]", None).is_err());
+        assert_eq!(files.read_report_draft(path, &unrestricted)?, draft);
+
+        let replaced = edit("[E12]", "[E42]", digest)?;
+        assert!(edit("[E42]", "[E23]", digest).is_err());
+        let edited = draft.replace("[E12]", "[E42]");
+        assert_eq!(replaced["sha256"], sha256(edited.as_bytes()));
+        edit("aaa\n", "", replaced["sha256"].as_str())?;
+        assert_eq!(
+            files.read_report_draft(path, &unrestricted)?,
+            edited.trim_end_matches("aaa\n")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn work_edits_use_current_hash_and_read_pages_keep_utf8() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let files = CaseFiles::new(directory.path(), None)?;
@@ -551,24 +662,45 @@ mod tests {
         let external = CaseFiles::new(&case, Some(&originals))?;
         assert!(
             external
-                .write_report("source.md", "injected", &guard)
+                .write_report("source.md", "injected", "{}", &guard)
                 .is_err()
         );
-        assert!(external.write_report("new.md", "injected", &guard).is_err());
+        assert!(
+            external
+                .write_report("new.md", "injected", "{}", &guard)
+                .is_err()
+        );
         assert!(!originals.join("new.md").exists());
         fs::hard_link(&source, case.join("reports/alias.md"))?;
-        assert!(files.write_report("alias.md", "injected", &guard).is_err());
+        assert!(
+            files
+                .write_report("alias.md", "injected", "{}", &guard)
+                .is_err()
+        );
+        assert!(!case.join("reports/alias.evidence.json").exists());
         assert_eq!(fs::read(&source)?, original_bytes);
-        let report = files.write_report("daily/timeline.md", "# Synthetic report\n", &guard)?;
+        let report =
+            files.write_report("daily/timeline.md", "# Synthetic report\n", "{}", &guard)?;
         assert_eq!(
             fs::read_to_string(report["path"].as_str().unwrap())?,
             "# Synthetic report\n"
         );
+        assert_eq!(
+            fs::read_to_string(report["evidence_path"].as_str().unwrap())?,
+            "{}"
+        );
         assert!(
             files
-                .write_report("daily/timeline.md", "replacement", &guard)
+                .write_report("daily/timeline.md", "replacement", "[]", &guard)
                 .is_err()
         );
+        fs::hard_link(&source, case.join("reports/block.evidence.json"))?;
+        assert!(
+            files
+                .write_report("block.md", "injected", "{}", &guard)
+                .is_err()
+        );
+        assert!(!case.join("reports/block.md").exists());
         Ok(())
     }
 }

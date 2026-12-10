@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Timelike, Utc};
 use duckdb::{
-    Connection, params_from_iter,
+    Connection, OptionalExt, params_from_iter,
     types::{TimeUnit, Value as Param},
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -90,6 +90,10 @@ pub struct Search {
     pub id: Option<i64>,
     pub from: Option<String>,
     pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local_to: Option<String>,
     pub group: Option<GroupScope>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) group_filters: Vec<GroupScope>,
@@ -359,6 +363,7 @@ impl Predicate {
 }
 
 type DateBounds = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+type LocalBounds = (Option<NaiveDateTime>, Option<NaiveDateTime>);
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -406,6 +411,9 @@ pub enum GroupMode {
     Time {
         interval: TimeInterval,
     },
+    LocalTime {
+        interval: TimeInterval,
+    },
     Pattern {
         pattern: String,
     },
@@ -449,15 +457,25 @@ impl TimeInterval {
         }
     }
 
-    fn label(self) -> String {
-        timestamp_label(
-            &format!("date_trunc('{}', normalized_timestamp)", self.unit()),
+    fn label(self, local: bool) -> String {
+        let column = if local {
+            "local_timestamp"
+        } else {
+            "normalized_timestamp"
+        };
+        clock_label(
+            &format!("date_trunc('{}', {column})", self.unit()),
             "0",
+            local,
         )
     }
 
-    fn digest(self, key: &str) -> String {
-        format!("sha256('lia:utc-bucket:v1:{}:' || ({key}))", self.unit())
+    fn digest(self, key: &str, local: bool) -> String {
+        let basis = if local { "local" } else { "utc" };
+        format!(
+            "sha256('lia:{basis}-bucket:v1:{}:' || ({key}))",
+            self.unit()
+        )
     }
 }
 
@@ -551,7 +569,15 @@ fn bind_pattern(pattern: &str, params: &mut Vec<Param>) -> Result<()> {
 
 impl GroupMode {
     fn uses_payload(&self) -> bool {
-        !matches!(self, Self::Time { .. })
+        self.time_bucket().is_none()
+    }
+
+    fn time_bucket(&self) -> Option<(TimeInterval, bool)> {
+        match self {
+            Self::Time { interval } => Some((*interval, false)),
+            Self::LocalTime { interval } => Some((*interval, true)),
+            _ => None,
+        }
     }
 
     fn uses_fields(&self) -> bool {
@@ -589,7 +615,8 @@ impl GroupMode {
             Self::Field { field } => field_result(field, params, "sha256", required)?,
             Self::Fields { fields } => tuple_result(fields, params, "sha256", required)?,
             Self::FieldPaths { paths } => field_paths_result(paths, params, "sha256", required)?,
-            Self::Time { interval } => return Ok(interval.digest(&interval.label())),
+            Self::Time { interval } => return Ok(interval.digest(&interval.label(false), false)),
+            Self::LocalTime { interval } => return Ok(interval.digest(&interval.label(true), true)),
             Self::Pattern { pattern } => {
                 bind_pattern(pattern, params)?;
                 let reference_digest = format!("lia_reference_pattern_sha256({REFERENCE_ARGS}, ?)");
@@ -643,7 +670,8 @@ impl GroupMode {
             Self::Field { field } => field_result(field, params, "preview", false)?,
             Self::Fields { fields } => tuple_result(fields, params, "preview", false)?,
             Self::FieldPaths { paths } => field_paths_result(paths, params, "preview", false)?,
-            Self::Time { interval } => interval.label(),
+            Self::Time { interval } => interval.label(false),
+            Self::LocalTime { interval } => interval.label(true),
             Self::Pattern { pattern } => {
                 bind_pattern(pattern, params)?;
                 format!(
@@ -785,6 +813,8 @@ impl Search {
             && self.id.is_none()
             && self.from.is_none()
             && self.to.is_none()
+            && self.local_from.is_none()
+            && self.local_to.is_none()
             && self.group_scope_count() == 0
             && self.predicate.is_none()
             && self.classification.as_ref().is_none_or(|statuses| {
@@ -813,16 +843,22 @@ impl Search {
                     | GroupMode::Fields { .. }
                     | GroupMode::FieldPaths { .. }
                     | GroupMode::Pattern { .. }
+                    | GroupMode::LocalTime { .. }
             )
         })
     }
 
     pub(crate) fn has_submicrosecond_bounds(&self) -> Result<bool> {
         let (from, to) = self.date_bounds()?;
+        let (local_from, local_to) = self.local_bounds(false, false)?;
         Ok(from
             .into_iter()
             .chain(to)
-            .any(|value| submicro_ns(value) != 0))
+            .any(|value| submicro_ns(value) != 0)
+            || local_from
+                .into_iter()
+                .chain(local_to)
+                .any(|value| value.nanosecond() % 1000 != 0))
     }
 
     fn date_bounds(&self) -> Result<DateBounds> {
@@ -843,6 +879,48 @@ impl Search {
             from.map(|value| value.to_utc()),
             to.map(|value| value.to_utc()),
         ))
+    }
+
+    fn uses_local_chronology(&self, explicitly_local: bool) -> bool {
+        explicitly_local
+            || self.local_from.is_some()
+            || self.local_to.is_some()
+            || self
+                .group_scopes()
+                .any(|group| matches!(group.mode, GroupMode::LocalTime { .. }))
+    }
+
+    fn local_bounds(&self, explicitly_local: bool, utc_timeline: bool) -> Result<LocalBounds> {
+        if !self.uses_local_chronology(explicitly_local) {
+            return Ok((None, None));
+        }
+        ensure!(
+            self.source.is_some(),
+            "Source-local time requires one explicit indexed source ID"
+        );
+        ensure!(
+            !utc_timeline
+                && self.from.is_none()
+                && self.to.is_none()
+                && !self
+                    .group_scopes()
+                    .any(|group| matches!(group.mode, GroupMode::Time { .. })),
+            "Use source-local time or UTC time in one selector. Remove UTC bounds, grouping or sorting to use source-local time."
+        );
+        let from = self
+            .local_from
+            .as_deref()
+            .map(parse_local_bound)
+            .transpose()?;
+        let to = self
+            .local_to
+            .as_deref()
+            .map(parse_local_bound)
+            .transpose()?;
+        if let (Some(from), Some(to)) = (from, to) {
+            ensure!(from < to, "local_from must precede local_to");
+        }
+        Ok((from, to))
     }
 
     fn source_predicate(&self, params: &mut Vec<Param>) -> Result<String> {
@@ -871,15 +949,47 @@ impl Search {
     }
 
     fn metadata_predicate(&self, params: &mut Vec<Param>, timeline: bool) -> Result<String> {
+        self.metadata_for_order(
+            params,
+            if timeline {
+                RecordOrder::Utc
+            } else {
+                RecordOrder::Id
+            },
+        )
+    }
+
+    fn metadata_for_order(&self, params: &mut Vec<Param>, order: RecordOrder) -> Result<String> {
         let mut parts = vec![self.source_predicate(params)?];
-        if timeline {
-            parts.push("normalized_timestamp IS NOT NULL".into());
+        if let Some((column, _)) = order.clock_columns() {
+            parts.push(format!("{column} IS NOT NULL"));
         }
+        let (local_from, local_to) =
+            self.local_bounds(order == RecordOrder::Local, order == RecordOrder::Utc)?;
         let (from, to) = self.date_bounds()?;
         for (value, predicate) in [(from, AT_OR_AFTER_TIMESTAMP), (to, BEFORE_TIMESTAMP)] {
             if let Some(value) = value {
                 parts.push(predicate.into());
                 params.extend(timestamp_bound(value));
+            }
+        }
+        for (value, exclusive) in [(local_from, false), (local_to, true)] {
+            if let Some(value) = value {
+                let [timestamp, remainder] = local_bound(value);
+                let comparison = if exclusive { "<" } else { ">=" };
+                if value.nanosecond() % 1000 == 0 {
+                    parts.push(format!("local_timestamp {comparison} ?"));
+                    params.push(timestamp);
+                } else {
+                    let strict = if exclusive { "<" } else { ">" };
+                    // DuckDB rewrites two struct comparisons into a BETWEEN it
+                    // cannot evaluate for timestamp/fraction pairs.
+                    parts.push(format!(
+                        "(local_timestamp {strict} ? OR
+                        (local_timestamp = ? AND local_submicro_ns {comparison} ?))"
+                    ));
+                    params.extend([timestamp.clone(), timestamp, remainder]);
+                }
             }
         }
         Ok(parts.join(" AND "))
@@ -897,6 +1007,7 @@ impl Search {
 
     /// Keep undated rows inside the non-time filters so a timeline can count them separately.
     pub(crate) fn timeline_predicate(&self, params: &mut Vec<Param>) -> Result<String> {
+        self.local_bounds(false, true)?;
         let source = self.source_predicate(params)?;
         let (from, to) = self.date_bounds()?;
         let mut dates = Vec::new();
@@ -963,9 +1074,9 @@ impl Search {
         Ok(metadata)
     }
 
-    fn truncated_candidates(&self, conn: &Connection, timeline: bool) -> Result<i64> {
+    fn truncated_candidates(&self, conn: &Connection, sort: RecordOrder) -> Result<i64> {
         let mut params = Vec::new();
-        let metadata = self.metadata_predicate(&mut params, timeline)?;
+        let metadata = self.metadata_for_order(&mut params, sort)?;
         Ok(conn.query_row(
             &format!(
                 "SELECT count(*) FROM {RECORDS_FROM} WHERE records.truncated AND ({metadata})"
@@ -978,11 +1089,11 @@ impl Search {
     fn unparsed_candidates(
         &self,
         conn: &Connection,
-        timeline: bool,
+        sort: RecordOrder,
         batch: Option<i64>,
     ) -> Result<i64> {
         let mut params = Vec::new();
-        let metadata = self.metadata_predicate(&mut params, timeline)?;
+        let metadata = self.metadata_for_order(&mut params, sort)?;
         let batch_filter = if let Some(batch) = batch {
             params.push(Param::BigInt(batch));
             " AND records.batch_id <= ?"
@@ -1007,7 +1118,7 @@ impl Search {
     fn unavailable_candidates(
         &self,
         conn: &Connection,
-        timeline: bool,
+        sort: RecordOrder,
         group_mode: Option<&GroupMode>,
     ) -> Result<i64> {
         let mut required = Vec::new();
@@ -1032,7 +1143,7 @@ impl Search {
         // Candidates can be counted from index metadata. Check each relevant
         // original once rather than replaying the text or group selector.
         let mut params = Vec::new();
-        let metadata = self.metadata_predicate(&mut params, timeline)?;
+        let metadata = self.metadata_for_order(&mut params, sort)?;
         Ok(conn.query_row(
             &format!(
                 "WITH required_originals AS (
@@ -1066,6 +1177,35 @@ impl Search {
             params_from_iter(params),
             |row| row.get(0),
         )?)
+    }
+
+    fn unknown_local_timestamps(
+        &self,
+        conn: &Connection,
+        explicitly_local: bool,
+    ) -> Result<Option<i64>> {
+        if !self.uses_local_chronology(explicitly_local) {
+            return Ok(None);
+        }
+        let source = self
+            .source
+            .context("Source-local time requires one explicit indexed source ID")?;
+        let known: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sources WHERE id = ?)",
+            [source],
+            |row| row.get(0),
+        )?;
+        ensure!(known, "Unknown indexed source {source}");
+        let mut params = Vec::new();
+        let source_scope = self.source_predicate(&mut params)?;
+        Ok(Some(conn.query_row(
+            &format!(
+                "SELECT count(*) FROM {RECORDS_FROM}
+                 WHERE ({source_scope}) AND local_timestamp IS NULL"
+            ),
+            params_from_iter(params),
+            |row| row.get(0),
+        )?))
     }
 
     fn imprecise_timestamp_candidates(
@@ -1126,6 +1266,40 @@ pub(crate) fn timestamp_bound(timestamp: DateTime<Utc>) -> [Param; 2] {
     ]
 }
 
+fn parse_local_bound(value: &str) -> Result<NaiveDateTime> {
+    let bytes = value.as_bytes();
+    ensure!(
+        (19..=29).contains(&bytes.len())
+            && bytes[..19]
+                .iter()
+                .enumerate()
+                .all(|(index, byte)| match index {
+                    4 | 7 => *byte == b'-',
+                    10 => *byte == b'T',
+                    13 | 16 => *byte == b':',
+                    _ => byte.is_ascii_digit(),
+                })
+            && (bytes.len() == 19
+                || (bytes.len() >= 21
+                    && bytes[19] == b'.'
+                    && bytes[20..].iter().all(u8::is_ascii_digit))),
+        "Use an offsetless local time YYYY-MM-DDTHH:MM:SS[.fffffffff]"
+    );
+    let timestamp = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f")
+        .context("Use an offsetless local time YYYY-MM-DDTHH:MM:SS[.fffffffff]")?;
+    ensure!(
+        timestamp.nanosecond() < 1_000_000_000,
+        "Local time does not support leap seconds"
+    );
+    Ok(timestamp)
+}
+
+fn local_bound(timestamp: NaiveDateTime) -> [Param; 2] {
+    // TIMESTAMP is a zone-free SQL type. This converts calendar components to
+    // DuckDB's integer representation without treating the source as UTC.
+    timestamp_bound(timestamp.and_utc())
+}
+
 fn submicro_ns(timestamp: DateTime<Utc>) -> i16 {
     (timestamp.timestamp_subsec_nanos() % 1000) as i16
 }
@@ -1144,10 +1318,39 @@ pub(crate) fn imprecise_timestamp_window(
 }
 
 fn timestamp_label(micros: &str, remainder: &str) -> String {
+    clock_label(micros, remainder, false)
+}
+
+fn clock_label(micros: &str, remainder: &str, local: bool) -> String {
+    let suffix = if local { "" } else { " || 'Z'" };
     format!(
         "(strftime({micros}, '%Y-%m-%dT%H:%M:%S.%f')
-          || CASE WHEN {remainder} > 0 THEN lpad(CAST({remainder} AS VARCHAR), 3, '0') ELSE '' END || 'Z')"
+          || CASE WHEN {remainder} > 0 THEN lpad(CAST({remainder} AS VARCHAR), 3, '0') ELSE '' END{suffix})"
     )
+}
+
+pub(crate) fn citation_times(conn: &Connection, ids: &[i64]) -> Result<HashMap<i64, Value>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let params = vec!["?"; ids.len()].join(",");
+    let timestamp = timestamp_label("normalized_timestamp", "normalized_submicro_ns");
+    let local = clock_label("local_timestamp", "local_submicro_ns", true);
+    let mut statement = conn.prepare(&format!(
+        "SELECT id, {timestamp}, original_timestamp, {local} FROM records WHERE id IN ({params})"
+    ))?;
+    Ok(statement
+        .query_map(params_from_iter(ids.iter()), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                json!({
+                    "timestamp":row.get::<_, Option<String>>(1)?,
+                    "original_timestamp":row.get::<_, Option<String>>(2)?,
+                    "local_timestamp":row.get::<_, Option<String>>(3)?,
+                }),
+            ))
+        })?
+        .collect::<duckdb::Result<HashMap<_, _>>>()?)
 }
 
 pub fn page(items: &mut Vec<Value>, limit: usize, offset: usize) -> Value {
@@ -1176,11 +1379,28 @@ pub fn records(
     records_page(conn, search, limit, offset, timeline, None)
 }
 
-fn record_order(timeline: bool) -> &'static str {
-    if timeline {
-        "normalized_timestamp, coalesce(normalized_submicro_ns, 0), records.id"
-    } else {
-        "records.id"
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordOrder {
+    Id,
+    Utc,
+    Local,
+}
+
+impl RecordOrder {
+    fn clock_columns(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Id => None,
+            Self::Utc => Some(("normalized_timestamp", "normalized_submicro_ns")),
+            Self::Local => Some(("local_timestamp", "local_submicro_ns")),
+        }
+    }
+
+    fn sql(self) -> String {
+        if let Some((timestamp, remainder)) = self.clock_columns() {
+            format!("{timestamp}, coalesce({remainder}, 0), records.id")
+        } else {
+            "records.id".into()
+        }
     }
 }
 
@@ -1189,12 +1409,12 @@ fn add_record_frontier(
     params: &mut Vec<Param>,
     id: i64,
     timestamp: Option<(i64, i64)>,
+    order: RecordOrder,
 ) {
-    if let Some((micros, nanos)) = timestamp {
-        predicate.push_str(
-            " AND row(normalized_timestamp, coalesce(normalized_submicro_ns, 0), records.id)
-                  > row(?, ?, ?)",
-        );
+    if let (Some((micros, nanos)), Some((column, remainder))) = (timestamp, order.clock_columns()) {
+        predicate.push_str(&format!(
+            " AND row({column}, coalesce({remainder}, 0), records.id) > row(?, ?, ?)"
+        ));
         params.push(Param::Timestamp(TimeUnit::Microsecond, micros));
         params.push(Param::BigInt(nanos));
     } else {
@@ -1208,11 +1428,12 @@ fn ordered_text_matches(
     search: &Search,
     metadata: &str,
     metadata_params: &[Param],
-    timeline: bool,
+    sort: RecordOrder,
     generation: u64,
     page: Range<usize>,
 ) -> Result<Vec<i64>> {
-    let order = record_order(timeline);
+    let order = sort.sql();
+    let (position, fraction) = sort.clock_columns().unwrap_or(("NULL::TIMESTAMP", "0"));
     let wanted = page.len();
     let mut skip = page.start;
     let mut matched = Vec::with_capacity(wanted);
@@ -1226,20 +1447,17 @@ fn ordered_text_matches(
         let mut filter = metadata.to_owned();
         let mut params = metadata_params.to_vec();
         if let Some((id, timestamp)) = frontier {
-            add_record_frontier(&mut filter, &mut params, id, timestamp);
+            add_record_frontier(&mut filter, &mut params, id, timestamp, sort);
         }
         let mut statement = conn.prepare(&format!(
-            "SELECT records.id, epoch_us(normalized_timestamp), coalesce(normalized_submicro_ns, 0)
+            "SELECT records.id, epoch_us({position}), coalesce({fraction}, 0)
              FROM {RECORDS_FROM} WHERE {filter} ORDER BY {order} LIMIT {chunk}"
         ))?;
         let candidates = statement
             .query_map(params_from_iter(params), |row| {
                 let micros: Option<i64> = row.get(1)?;
                 let nanos: i64 = row.get(2)?;
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    micros.filter(|_| timeline).map(|micros| (micros, nanos)),
-                ))
+                Ok((row.get::<_, i64>(0)?, micros.map(|micros| (micros, nanos))))
             })?
             .collect::<duckdb::Result<Vec<_>>>()?;
         let Some(last) = candidates.last().copied() else {
@@ -1292,7 +1510,7 @@ fn ordered_text_matches(
     let mut filter = metadata.to_owned();
     let mut params = metadata_params.to_vec();
     if let Some((id, timestamp)) = frontier {
-        add_record_frontier(&mut filter, &mut params, id, timestamp);
+        add_record_frontier(&mut filter, &mut params, id, timestamp, sort);
     }
     let filter = search.with_content_predicate(&mut params, filter, false)?;
     let remaining = wanted - matched.len();
@@ -1314,7 +1532,12 @@ pub fn records_page(
     timeline: bool,
     after_id: Option<i64>,
 ) -> Result<Value> {
-    records_page_projected(conn, search, limit, offset, timeline, after_id, None)
+    let order = if timeline {
+        RecordOrder::Utc
+    } else {
+        RecordOrder::Id
+    };
+    records_page_projected(conn, search, limit, offset, order, after_id, None)
 }
 
 pub(crate) fn records_page_projected(
@@ -1322,7 +1545,7 @@ pub(crate) fn records_page_projected(
     search: &Search,
     limit: usize,
     offset: usize,
-    timeline: bool,
+    sort: RecordOrder,
     after_id: Option<i64>,
     projection: Option<&projection::Selection>,
 ) -> Result<Value> {
@@ -1335,7 +1558,7 @@ pub(crate) fn records_page_projected(
             &tx,
             search,
             (limit, offset),
-            timeline,
+            sort,
             after_id,
             Some(generation),
             projection,
@@ -1348,7 +1571,7 @@ pub(crate) fn records_page_projected(
         conn,
         search,
         (limit, offset),
-        timeline,
+        sort,
         after_id,
         None,
         projection,
@@ -1359,7 +1582,7 @@ fn records_page_inner(
     conn: &Connection,
     search: &Search,
     page_size: (usize, usize),
-    timeline: bool,
+    sort: RecordOrder,
     after_id: Option<i64>,
     generation: Option<u64>,
     projection: Option<&projection::Selection>,
@@ -1367,35 +1590,43 @@ fn records_page_inner(
     let (limit, offset) = page_size;
     check_page(limit, offset)?;
     let mut params = Vec::new();
-    let mut metadata = search.metadata_predicate(&mut params, timeline)?;
+    let mut metadata = search.metadata_for_order(&mut params, sort)?;
     if let Some(id) = after_id {
         ensure!(id > 0, "The continuation record ID must be positive");
         ensure!(offset == 0, "Use an offset or a continuation record ID");
-        let timestamp = if timeline {
+        let timestamp = if let Some((column, remainder)) = sort.clock_columns() {
+            let cursor_source = if sort == RecordOrder::Local {
+                search.source
+            } else {
+                None
+            };
             Some(
                 conn.query_row(
-                    "SELECT epoch_us(normalized_timestamp), coalesce(normalized_submicro_ns, 0)
-                 FROM records WHERE id=? AND normalized_timestamp IS NOT NULL",
-                    [id],
+                    &format!(
+                        "SELECT epoch_us({column}), coalesce({remainder}, 0)
+                         FROM records WHERE id=? AND {column} IS NOT NULL
+                         AND source_id=coalesce(?::BIGINT, source_id)"
+                    ),
+                    duckdb::params![id, cursor_source],
                     |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
                 )
                 .with_context(|| {
-                    format!("Record {id} has no indexed timestamp for timeline pagination")
+                    format!("Record {id} has no indexed timestamp in this pagination scope")
                 })?,
             )
         } else {
             None
         };
-        add_record_frontier(&mut metadata, &mut params, id, timestamp);
+        add_record_frontier(&mut metadata, &mut params, id, timestamp, sort);
     }
-    let order = record_order(timeline);
+    let order = sort.sql();
     let selected = if let Some(generation) = generation {
         let ids = ordered_text_matches(
             conn,
             search,
             &metadata,
             &params,
-            timeline,
+            sort,
             generation,
             offset..offset + limit + 1,
         )?;
@@ -1415,6 +1646,8 @@ fn records_page_inner(
         )
     };
     let timestamp = timestamp_label("normalized_timestamp", "normalized_submicro_ns");
+    let local_timestamp = clock_label("local_timestamp", "local_submicro_ns", true);
+    let local_chronology = search.uses_local_chronology(sort == RecordOrder::Local);
     let (raw, fields, fields_deferred) = if projection.is_some() {
         (
             "NULL::VARCHAR".to_owned(),
@@ -1455,7 +1688,8 @@ fn records_page_inner(
          SELECT records.id, source_id, path, start_line, end_line,
                 {timestamp}, original_timestamp, {raw}, truncated, records.batch_id,
                 LEFT({fields}, 4097), {fields_deferred}, records.parse_failed, records.malformed,
-                normalized_timestamp IS NOT NULL AND normalized_submicro_ns IS NULL, {projected}
+                normalized_timestamp IS NOT NULL AND normalized_submicro_ns IS NULL, {projected},
+                {local_timestamp}
          FROM {RECORDS_FROM} SEMI JOIN selected ON selected.id = records.id
          ORDER BY {order}",
     ))?;
@@ -1476,6 +1710,11 @@ fn records_page_inner(
                 "parse_failed": if malformed { Some(true) } else { parse_failed },
                 "timestamp_microsecond_only": row.get::<_, bool>(14)?,
             });
+            if (local_chronology || item["timestamp"].is_null())
+                && let Some(local_timestamp) = row.get::<_, Option<String>>(16)?
+            {
+                item["local_timestamp"] = json!(local_timestamp);
+            }
             if projection.is_some() {
                 let data: Option<String> = row.get(15)?;
                 let selected = match data {
@@ -1513,12 +1752,12 @@ fn records_page_inner(
         reference::check_interrupted(generation)?;
     }
     let truncated = if search.uses_content() {
-        search.truncated_candidates(conn, timeline)?
+        search.truncated_candidates(conn, sort)?
     } else {
         0
     };
     let unparsed = if search.uses_fields() {
-        search.unparsed_candidates(conn, timeline, None)?
+        search.unparsed_candidates(conn, sort, None)?
     } else {
         0
     };
@@ -1542,49 +1781,140 @@ fn records_page_inner(
         Omissions {
             truncated,
             unparsed,
-            unavailable: search.unavailable_candidates(conn, timeline, None)?,
-            unknown_timestamps: search.unknown_timestamps(conn, timeline)?,
+            unavailable: search.unavailable_candidates(conn, sort, None)?,
+            unknown_timestamps: search.unknown_timestamps(conn, sort == RecordOrder::Utc)?,
+            unknown_local_timestamps: search
+                .unknown_local_timestamps(conn, sort == RecordOrder::Local)?,
             imprecise_timestamps: search.imprecise_timestamp_candidates(conn, from, to)?,
         },
     )
 }
 
 pub(crate) fn count_records(conn: &Connection, search: &Search) -> Result<Value> {
+    count_with_literals(conn, search, None)
+}
+
+pub(crate) fn count_literal_patterns(
+    conn: &Connection,
+    search: &Search,
+    patterns: &[String],
+) -> Result<Value> {
+    reference::validate_literal_patterns(patterns)?;
+    count_with_literals(conn, search, Some(patterns))
+}
+
+fn count_with_literals(
+    conn: &Connection,
+    search: &Search,
+    patterns: Option<&[String]>,
+) -> Result<Value> {
     let mut params = Vec::new();
     let metadata = search.metadata_predicate(&mut params, false)?;
     let filter = search.with_content_predicate(&mut params, metadata, false)?;
-    let page = conn.query_row(
-        &format!("SELECT count(*), count(normalized_timestamp) FROM {RECORDS_FROM} WHERE {filter}"),
+    let local_chronology = search.uses_local_chronology(false);
+    let local_count = if local_chronology {
+        ", count(local_timestamp)"
+    } else {
+        ""
+    };
+    let sql = if let Some(patterns) = patterns {
+        let mut mask = Vec::new();
+        let mut aggregates = Vec::new();
+        let mut pattern_params = Vec::new();
+        for (index, pattern) in patterns.iter().enumerate() {
+            let flag = 1_i64 << index;
+            mask.push(format!("CASE WHEN contains(lower(records.raw_message), lower(?)) THEN {flag}::BIGINT ELSE 0::BIGINT END"));
+            aggregates.push(format!("count(*) FILTER (WHERE (mask & {flag}) <> 0), min(id) FILTER (WHERE (mask & {flag}) <> 0)"));
+            pattern_params.push(Param::Text(pattern.clone()));
+        }
+        pattern_params.push(Param::Text(serde_json::to_string(patterns)?));
+        pattern_params.extend(params);
+        params = pattern_params;
+        // Keep only metadata and a bit mask per row in the scored relation.
+        // Every returned pattern reads this same mask without revisiting the record.
+        format!(
+            "WITH scored AS MATERIALIZED (
+                 SELECT records.id, normalized_timestamp, local_timestamp, records.truncated,
+                     CASE WHEN records.truncated THEN NULL
+                          WHEN records.raw_message IS NOT NULL THEN {}
+                          ELSE lia_reference_literal_mask({REFERENCE_ARGS}, ?)
+                     END AS mask
+                 FROM {RECORDS_FROM} WHERE {filter}
+             )
+             SELECT count(*), count(normalized_timestamp){local_count}, {},
+                    count(*) FILTER (WHERE mask IS NULL AND truncated),
+                    count(*) FILTER (WHERE mask IS NULL AND NOT truncated)
+             FROM scored",
+            mask.join(" | "),
+            aggregates.join(", ")
+        )
+    } else {
+        format!(
+            "SELECT count(*), count(normalized_timestamp){local_count} FROM {RECORDS_FROM} WHERE {filter}"
+        )
+    };
+    let (page, pattern_truncated, pattern_unavailable) = conn.query_row(
+        &sql,
         params_from_iter(params),
         |row| {
             let count = row.get::<_, i64>(0)?;
             let dated = row.get::<_, i64>(1)?;
-            Ok(json!({"records":count,"with_timestamp":dated,"without_timestamp":count-dated}))
+            let mut result = json!({"records":count,"with_timestamp":dated,"without_timestamp":count-dated});
+            if local_chronology {
+                let local = row.get::<_, i64>(2)?;
+                result["with_local_timestamp"] = json!(local);
+                result["without_local_timestamp"] = json!(count - local);
+            }
+            let mut omissions = (0_i64, 0_i64);
+            if let Some(patterns) = patterns {
+                let mut column = 2 + usize::from(local_chronology);
+                let mut items = Vec::with_capacity(patterns.len());
+                for pattern in patterns {
+                    let id: Option<i64> = row.get(column + 1)?;
+                    let mut item = json!({"pattern":pattern, "records":row.get::<_, i64>(column)?, "representative_id":id});
+                    if let Some(id) = id {
+                        item["ref"] = json!(format!("E{id}"));
+                    }
+                    items.push(item);
+                    column += 2;
+                }
+                result["patterns"] = json!(items);
+                omissions = (row.get(column)?, row.get(column + 1)?);
+            }
+            Ok((result, omissions.0, omissions.1))
         },
     )?;
     let truncated = if search.uses_content() {
-        search.truncated_candidates(conn, false)?
+        search.truncated_candidates(conn, RecordOrder::Id)?
     } else {
         0
     };
     let unparsed = if search.uses_fields() {
-        search.unparsed_candidates(conn, false, None)?
+        search.unparsed_candidates(conn, RecordOrder::Id, None)?
     } else {
         0
     };
     let (from, to) = search.date_bounds()?;
-    with_completeness(
+    let mut result = with_completeness(
         conn,
         search,
         page,
         Omissions {
             truncated,
             unparsed,
-            unavailable: search.unavailable_candidates(conn, false, None)?,
+            unavailable: search.unavailable_candidates(conn, RecordOrder::Id, None)?,
             unknown_timestamps: search.unknown_timestamps(conn, false)?,
+            unknown_local_timestamps: search.unknown_local_timestamps(conn, false)?,
             imprecise_timestamps: search.imprecise_timestamp_candidates(conn, from, to)?,
         },
-    )
+    )?;
+    if pattern_truncated != 0 || pattern_unavailable != 0 {
+        result["complete"] = json!(false);
+        result["indexed_scope_complete"] = json!(false);
+        result["omitted"]["pattern_truncated_records"] = json!(pattern_truncated);
+        result["omitted"]["pattern_unavailable_records"] = json!(pattern_unavailable);
+    }
+    Ok(result)
 }
 
 pub fn groups(
@@ -1654,19 +1984,32 @@ fn ranked_groups_with_status_counts(
 ) -> Result<Vec<Value>> {
     check_page(limit, offset)?;
     let mut params = Vec::new();
-    let (key, output_key, order) = match mode {
-        GroupMode::Time { interval } => {
-            (interval.label(), interval.digest("group_key"), "group_key")
-        }
-        _ => (
+    let time_bucket = mode.time_bucket();
+    let local = time_bucket.is_some_and(|(_, local)| local);
+    search.local_bounds(local, time_bucket.is_some() && !local)?;
+    let (key, output_key, order) = match time_bucket {
+        Some((interval, local)) => (
+            interval.label(local),
+            interval.digest("group_key", local),
+            "group_key",
+        ),
+        None => (
             mode.digest(&mut params, false)?,
             "group_key".into(),
             "tally DESC, sample",
         ),
     };
-    let filter = search.predicate(&mut params, false, false)?;
-    let first_label = timestamp_label("first_seen[1]", "first_seen[2]");
-    let last_label = timestamp_label("last_seen[1]", "last_seen[2]");
+    let sort = if local {
+        RecordOrder::Local
+    } else {
+        RecordOrder::Utc
+    };
+    let (clock, fraction) = sort.clock_columns().expect("group clock columns");
+    let metadata =
+        search.metadata_for_order(&mut params, if local { sort } else { RecordOrder::Id })?;
+    let filter = search.with_content_predicate(&mut params, metadata, false)?;
+    let first_label = clock_label("first_seen[1]", "first_seen[2]", local);
+    let last_label = clock_label("last_seen[1]", "last_seen[2]", local);
     let (join, unreviewed) = match review_counts {
         GroupReviewCounts::Unavailable => ("", "NULL::BIGINT"),
         GroupReviewCounts::NoReviewedRecords => ("", "count(*)"),
@@ -1677,18 +2020,18 @@ fn ranked_groups_with_status_counts(
     };
     let mut statement = conn.prepare(&format!(
         "WITH members AS MATERIALIZED (
-           SELECT {key} AS group_key, records.id, normalized_timestamp, normalized_submicro_ns, source_id
+           SELECT {key} AS group_key, records.id, {clock} AS event_time, {fraction} AS event_fraction, source_id
            FROM {RECORDS_FROM} WHERE {filter}
          ), grouped AS (
            SELECT group_key, count(*) AS tally, min(id) AS sample,
-                  min(row(normalized_timestamp, coalesce(normalized_submicro_ns, 0)))
-                      FILTER (WHERE normalized_timestamp IS NOT NULL) AS first_seen,
-                  max(row(normalized_timestamp, coalesce(normalized_submicro_ns, 0)))
-                      FILTER (WHERE normalized_timestamp IS NOT NULL) AS last_seen,
+                  min(row(event_time, coalesce(event_fraction, 0)))
+                      FILTER (WHERE event_time IS NOT NULL) AS first_seen,
+                  max(row(event_time, coalesce(event_fraction, 0)))
+                      FILTER (WHERE event_time IS NOT NULL) AS last_seen,
                   count(DISTINCT source_id) AS source_count,
-                  count(*) FILTER (WHERE normalized_timestamp IS NULL) AS undated,
-                  count(*) FILTER (WHERE normalized_timestamp IS NOT NULL
-                                   AND normalized_submicro_ns IS NULL) AS microsecond_only,
+                  count(*) FILTER (WHERE event_time IS NULL) AS undated,
+                  count(*) FILTER (WHERE event_time IS NOT NULL
+                                   AND event_fraction IS NULL) AS microsecond_only,
                   {unreviewed} AS unreviewed
            FROM members {join} WHERE group_key IS NOT NULL GROUP BY group_key
          )
@@ -1750,13 +2093,24 @@ pub(crate) fn group_page(
         ) {
             row["key_fields"] = json!(preview.fields);
         }
-        if let GroupMode::Time { interval } = mode {
+        if let Some((interval, local)) = mode.time_bucket() {
             row["bucket_start"] = row["key"].clone();
-            let end = row["key"]
-                .as_str()
-                .and_then(|start| start.parse::<DateTime<Utc>>().ok())
-                .and_then(|start| start.checked_add_signed(interval.width()));
-            row["bucket_end"] = json!(end);
+            row["bucket_end"] = if local {
+                json!(
+                    row["key"]
+                        .as_str()
+                        .and_then(|start| parse_local_bound(start).ok())
+                        .and_then(|start| start.checked_add_signed(interval.width()))
+                        .map(|end| end.format("%Y-%m-%dT%H:%M:%S%.6f").to_string())
+                )
+            } else {
+                json!(
+                    row["key"]
+                        .as_str()
+                        .and_then(|start| start.parse::<DateTime<Utc>>().ok())
+                        .and_then(|start| start.checked_add_signed(interval.width()))
+                )
+            };
         }
     }
     let Value::Object(pagination) = page(&mut rows, limit, offset) else {
@@ -1798,13 +2152,21 @@ pub(crate) fn group_coverage(
     search: &Search,
     mode: &GroupMode,
 ) -> Result<Value> {
+    let time_bucket = mode.time_bucket();
+    let local = time_bucket.is_some_and(|(_, local)| local);
+    search.local_bounds(local, time_bucket.is_some() && !local)?;
+    let sort = if local {
+        RecordOrder::Local
+    } else {
+        RecordOrder::Id
+    };
     let truncated = if search.uses_content() || mode.uses_payload() {
-        search.truncated_candidates(conn, false)?
+        search.truncated_candidates(conn, sort)?
     } else {
         0
     };
     let unparsed = if search.uses_fields() || mode.uses_fields() {
-        search.unparsed_candidates(conn, false, None)?
+        search.unparsed_candidates(conn, sort, None)?
     } else {
         0
     };
@@ -1816,9 +2178,10 @@ pub(crate) fn group_coverage(
         Omissions {
             truncated,
             unparsed,
-            unavailable: search.unavailable_candidates(conn, false, Some(mode))?,
+            unavailable: search.unavailable_candidates(conn, sort, Some(mode))?,
             unknown_timestamps: search
                 .unknown_timestamps(conn, matches!(mode, GroupMode::Time { .. }))?,
+            unknown_local_timestamps: search.unknown_local_timestamps(conn, local)?,
             imprecise_timestamps: search.imprecise_timestamp_candidates(conn, from, to)?,
         },
     )?;
@@ -1947,6 +2310,7 @@ struct Omissions {
     unparsed: i64,
     unavailable: i64,
     unknown_timestamps: i64,
+    unknown_local_timestamps: Option<i64>,
     imprecise_timestamps: i64,
 }
 
@@ -1961,6 +2325,7 @@ fn with_completeness(
         && omissions.unparsed == 0
         && omissions.unavailable == 0
         && omissions.unknown_timestamps == 0
+        && omissions.unknown_local_timestamps.unwrap_or(0) == 0
         && omissions.imprecise_timestamps == 0;
     response["indexed_scope_complete"] = json!(indexed_scope_complete);
     response["complete"] =
@@ -1973,6 +2338,10 @@ fn with_completeness(
         "unknown_timestamps": omissions.unknown_timestamps,
         "imprecise_timestamps": omissions.imprecise_timestamps,
     });
+    if let Some(unknown) = omissions.unknown_local_timestamps {
+        response["time_basis"] = json!("source_local");
+        response["omitted"]["unknown_local_timestamps"] = json!(unknown);
+    }
     Ok(response)
 }
 
@@ -2048,6 +2417,85 @@ pub fn sources(conn: &Connection, limit: usize, offset: usize) -> Result<Value> 
     Ok(page(&mut rows, limit, offset))
 }
 
+pub(crate) fn source_clock_stats(conn: &Connection, source: i64) -> Result<Value> {
+    ensure!(source > 0, "source must be positive");
+    let clock_labels = |clock: &str, local| {
+        ["min", "max", "first", "last", "first_record", "last_record"]
+            .map(|stat| {
+                clock_label(
+                    &format!("{clock}_{stat}[1]"),
+                    &format!("{clock}_{stat}[2]"),
+                    local,
+                )
+            })
+            .join(", ")
+    };
+    let utc_labels = clock_labels("utc", false);
+    let local_labels = clock_labels("local", true);
+    conn.query_row(
+        &format!("WITH clocks AS (
+            SELECT id, byte_offset,
+                   CASE WHEN normalized_timestamp IS NOT NULL THEN
+                       row(normalized_timestamp, coalesce(normalized_submicro_ns, 0),
+                           normalized_submicro_ns IS NULL) END AS utc_clock,
+                   CASE WHEN local_timestamp IS NOT NULL THEN
+                       row(local_timestamp, local_submicro_ns) END AS local_clock
+            FROM records WHERE source_id = ?
+        ), adjacent AS (
+            SELECT *, lag(utc_clock IGNORE NULLS) OVER file_order AS previous_utc,
+                      lag(local_clock IGNORE NULLS) OVER file_order AS previous_local
+            FROM clocks WINDOW file_order AS (ORDER BY byte_offset, id)
+        ), measures AS (
+            SELECT count(*) AS records,
+                   count(utc_clock) AS utc_known, min(utc_clock) AS utc_min, max(utc_clock) AS utc_max,
+                   first(utc_clock ORDER BY byte_offset, id) FILTER (WHERE utc_clock IS NOT NULL) AS utc_first,
+                   last(utc_clock ORDER BY byte_offset, id) FILTER (WHERE utc_clock IS NOT NULL) AS utc_last,
+                   first(utc_clock ORDER BY byte_offset, id) AS utc_first_record,
+                   last(utc_clock ORDER BY byte_offset, id) AS utc_last_record,
+                   count(*) FILTER (WHERE utc_clock[3]) AS utc_microsecond_only,
+                   count(*) FILTER (WHERE utc_clock[1] < previous_utc[1]
+                       OR (utc_clock[1] = previous_utc[1] AND NOT (utc_clock[3] OR previous_utc[3])
+                           AND utc_clock[2] < previous_utc[2])) AS utc_inversions,
+                   count(*) FILTER (WHERE utc_clock[1] = previous_utc[1]
+                       AND (utc_clock[3] OR previous_utc[3])) AS utc_uncertain_pairs,
+                   count(local_clock) AS local_known, min(local_clock) AS local_min, max(local_clock) AS local_max,
+                   first(local_clock ORDER BY byte_offset, id) FILTER (WHERE local_clock IS NOT NULL) AS local_first,
+                   last(local_clock ORDER BY byte_offset, id) FILTER (WHERE local_clock IS NOT NULL) AS local_last,
+                   first(local_clock ORDER BY byte_offset, id) AS local_first_record,
+                   last(local_clock ORDER BY byte_offset, id) AS local_last_record,
+                   count(*) FILTER (WHERE local_clock IS NOT NULL AND previous_local IS NOT NULL
+                       AND local_clock < previous_local) AS local_inversions
+            FROM adjacent
+        ) SELECT records, utc_known, {utc_labels}, utc_microsecond_only, utc_inversions, utc_uncertain_pairs,
+                          local_known, {local_labels}, local_inversions
+          FROM measures WHERE EXISTS (SELECT 1 FROM sources WHERE id = ?)"),
+        [source, source],
+        |row| {
+            let records = row.get::<_, i64>(0)?;
+            let read_clock = |column| -> duckdb::Result<Value> {
+                let known = row.get::<_, i64>(column)?;
+                Ok(json!({
+                    "known":known, "unknown":records-known,
+                    "min":row.get::<_, Option<String>>(column + 1)?,
+                    "max":row.get::<_, Option<String>>(column + 2)?,
+                    "first_known":row.get::<_, Option<String>>(column + 3)?,
+                    "last_known":row.get::<_, Option<String>>(column + 4)?,
+                    "first_record_timestamp":row.get::<_, Option<String>>(column + 5)?,
+                    "last_record_timestamp":row.get::<_, Option<String>>(column + 6)?,
+                }))
+            };
+            let mut utc = read_clock(1)?;
+            utc["microsecond_only"] = json!(row.get::<_, i64>(8)?);
+            utc["adjacent_inversions"] = json!(row.get::<_, i64>(9)?);
+            utc["uncertain_adjacent_pairs"] = json!(row.get::<_, i64>(10)?);
+            let mut local = read_clock(11)?;
+            local["adjacent_inversions"] = json!(row.get::<_, i64>(18)?);
+            Ok(json!({"source_id":source, "records":records, "record_order":"source_byte_offset",
+                "scope_basis":"indexed_source", "utc":utc,"local":local}))
+        },
+    ).optional()?.with_context(|| format!("Unknown indexed source {source}"))
+}
+
 pub fn overview(conn: &Connection) -> Result<Value> {
     Ok(conn.query_row(
         &format!("SELECT coalesce(sum(records), 0)::BIGINT, count(*),
@@ -2092,13 +2540,13 @@ pub fn classification_scope(
     );
     if search.uses_content() {
         ensure!(
-            search.truncated_candidates(conn, false)? == 0,
+            search.truncated_candidates(conn, RecordOrder::Id)? == 0,
             "Content-based classification cannot establish membership for truncated records; narrow the scope or select explicit record IDs"
         );
     }
     if search.uses_fields() {
         ensure!(
-            search.unparsed_candidates(conn, false, None)? == 0,
+            search.unparsed_candidates(conn, RecordOrder::Id, None)? == 0,
             "Field-based classification cannot establish membership for unparsed records; narrow the scope or select explicit record IDs"
         );
     }
@@ -2122,6 +2570,7 @@ pub fn classification_scope(
             unparsed: 0,
             unavailable: 0,
             unknown_timestamps: search.unknown_timestamps(conn, false)?,
+            unknown_local_timestamps: search.unknown_local_timestamps(conn, false)?,
             imprecise_timestamps: 0,
         },
     )?;
@@ -2152,7 +2601,10 @@ pub fn classification_scope(
 }
 
 pub(crate) fn has_unparsed_members(conn: &Connection, search: &Search, batch: i64) -> Result<bool> {
-    Ok(search.uses_fields() && search.unparsed_candidates(conn, false, Some(batch))? != 0)
+    Ok(
+        search.uses_fields()
+            && search.unparsed_candidates(conn, RecordOrder::Id, Some(batch))? != 0,
+    )
 }
 
 pub(crate) fn matching_members(
@@ -2327,6 +2779,61 @@ mod tests {
         assert_eq!(missing["items"], json!([]));
         assert_eq!(missing["complete"], false);
         assert_eq!(missing["omitted"]["unavailable_records"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn literal_pattern_counts_share_rows_and_report_unavailable_content() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("events.log");
+        let first = "Alpha Key with overlap";
+        fs::write(
+            &source,
+            format!("{first}\nalpha other\nunrelated\n{}\n", "x".repeat(200)),
+        )?;
+        let conn = import(
+            &source,
+            ingest::ImportOptions {
+                max_record_bytes: 128,
+                ..Default::default()
+            },
+        )?;
+        let patterns = ["alpha", "KEY", "overlap", "[absent]"].map(str::to_owned);
+        let search = Search {
+            source: Some(1),
+            ..Default::default()
+        };
+        let result = count_literal_patterns(&conn, &search, &patterns)?;
+        assert_eq!(result["records"], 4);
+        assert_eq!(
+            result["patterns"],
+            json!([
+                {"pattern":"alpha","records":2,"representative_id":1,"ref":"E1"},
+                {"pattern":"KEY","records":1,"representative_id":1,"ref":"E1"},
+                {"pattern":"overlap","records":1,"representative_id":1,"ref":"E1"},
+                {"pattern":"[absent]","records":0,"representative_id":null},
+            ])
+        );
+        assert_eq!(result["omitted"]["pattern_truncated_records"], 1);
+        assert_eq!(result["complete"], false);
+        assert!(count_literal_patterns(&conn, &search, &[]).is_err());
+        let subset = Search {
+            id: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(
+            count_literal_patterns(&conn, &subset, &patterns)?["patterns"][0]["representative_id"],
+            2
+        );
+
+        conn.execute("UPDATE records SET raw_message=? WHERE id=1", [first])?;
+        assert_eq!(count_literal_patterns(&conn, &search, &patterns)?, result);
+        fs::remove_file(&source)?;
+        let missing = count_literal_patterns(&conn, &search, &patterns)?;
+        assert_eq!(missing["patterns"][0]["records"], 1);
+        assert_eq!(missing["omitted"]["pattern_unavailable_records"], 2);
+        assert_eq!(missing["omitted"]["pattern_truncated_records"], 1);
+        assert_eq!(missing["indexed_scope_complete"], false);
         Ok(())
     }
 
@@ -3180,6 +3687,166 @@ mod tests {
         assert_eq!(selected["records"], 2);
         assert_eq!(selected["omitted"]["unknown_timestamps"], 1);
         assert_eq!(selected["omitted"]["unavailable_records"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn local_clock_ranges_sort_and_group_with_one_indexed_source() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let original = fixture.path().join("source.csv");
+        fs::write(
+            &original,
+            concat!(
+                "TimeCreated,EventId,Note\n",
+                "2026-10-01T02:10:00.000000003,4624,match\n",
+                "2026-10-01T02:10:00.000000001,4624,match\n",
+                "2026-10-01T03:20:00+01:00,4634,match\n",
+                "unparseable,4624,match\n",
+                "2026-10-01T02:10:00.000000003,4648,match\n"
+            ),
+        )?;
+        let mut conn = import(&original, Default::default())?;
+        let unrelated = fixture.path().join("other.log");
+        fs::write(&unrelated, "2026-10-01T02:10:00.000000002 other source\n")?;
+        ingest::import(&mut conn, &[unrelated], &Default::default())?;
+        let window = Search {
+            source: Some(1),
+            text: Some("match".into()),
+            local_from: Some("2026-10-01T02:10:00.000000001".into()),
+            local_to: Some("2026-10-01T03:00:00".into()),
+            ..Default::default()
+        };
+        let first = records_page_projected(&conn, &window, 2, 0, RecordOrder::Local, None, None)?;
+        assert_eq!(first["items"][0]["id"], 2);
+        assert_eq!(first["items"][1]["id"], 1);
+        assert_eq!(
+            first["items"][0]["local_timestamp"],
+            "2026-10-01T02:10:00.000000001"
+        );
+        assert_eq!(first["items"][0]["timestamp"], Value::Null);
+        assert_eq!(first["time_basis"], "source_local");
+        assert_eq!(first["omitted"]["unknown_local_timestamps"], 1);
+        assert_eq!(first["omitted"]["unknown_timestamps"], 0);
+        assert_eq!(first["complete"], false);
+        let resumed =
+            records_page_projected(&conn, &window, 2, 0, RecordOrder::Local, Some(1), None)?;
+        assert_eq!(resumed["items"][0]["id"], 5);
+        assert_eq!(resumed["items"].as_array().unwrap().len(), 1);
+        assert!(
+            records_page_projected(&conn, &window, 2, 0, RecordOrder::Local, Some(6), None)
+                .is_err()
+        );
+        assert_eq!(count_records(&conn, &window)?["records"], 3);
+        let exclusive = Search {
+            local_to: Some("2026-10-01T02:10:00.000000003".into()),
+            ..window.clone()
+        };
+        assert_eq!(count_records(&conn, &exclusive)?["records"], 1);
+
+        fs::remove_file(&original)?;
+        let scope = Search {
+            source: Some(1),
+            ..Default::default()
+        };
+        let mode = GroupMode::LocalTime {
+            interval: TimeInterval::Hour,
+        };
+        let grouped = groups(&conn, &scope, &mode, 10, 0)?;
+        assert_eq!(
+            grouped["items"][0]["bucket_start"],
+            "2026-10-01T02:00:00.000000"
+        );
+        assert_eq!(
+            grouped["items"][0]["bucket_end"],
+            "2026-10-01T03:00:00.000000"
+        );
+        assert_eq!(grouped["items"][0]["count"], 3);
+        assert_eq!(
+            grouped["items"][1]["first_seen"],
+            "2026-10-01T03:20:00.000000"
+        );
+        assert_eq!(grouped["items"][1]["count"], 1);
+        assert_eq!(grouped["omitted"]["unknown_local_timestamps"], 1);
+        let mut capsule = grouped["bucket_scope"].clone();
+        capsule["key_sha256"] = grouped["items"][0]["key_sha256"].clone();
+        let replay = serde_json::from_value::<BucketSelection>(capsule)?.selector(None)?;
+        assert_eq!(count_records(&conn, &replay)?["records"], 3);
+
+        let utc = records_page(&conn, &scope, 10, 0, true, None)?;
+        assert_eq!(utc["items"][0]["id"], 3);
+        assert_eq!(utc["items"][0]["timestamp"], "2026-10-01T02:20:00.000000Z");
+        assert_eq!(utc["omitted"]["unknown_timestamps"], 4);
+        let wrong = Search {
+            local_from: Some("2026-10-01T02:00:00+01:00".into()),
+            ..scope.clone()
+        };
+        assert!(
+            count_records(&conn, &wrong)
+                .unwrap_err()
+                .to_string()
+                .contains("offsetless")
+        );
+        let mixed = Search {
+            from: Some("2026-10-01T02:00:00Z".into()),
+            ..window
+        };
+        assert!(
+            count_records(&conn, &mixed)
+                .unwrap_err()
+                .to_string()
+                .contains("UTC time")
+        );
+        assert!(
+            groups(&conn, &Search::default(), &mode, 1, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("explicit indexed source")
+        );
+
+        // An additive import can give an earlier source offset a later ID.
+        conn.execute("UPDATE records SET id=20 WHERE id=2", [])?;
+        // A legacy normalized clock can have known microseconds without its fraction.
+        conn.execute(
+            "UPDATE records SET normalized_timestamp = TIMESTAMP '2026-10-01 04:00:00',
+             normalized_submicro_ns = CASE WHEN id=1 THEN 17 ELSE NULL END WHERE id IN (1,20)",
+            [],
+        )?;
+        let stats = source_clock_stats(&conn, 1)?;
+        assert_eq!(stats["records"], 5);
+        assert_eq!(
+            stats["local"],
+            json!({"known":4,"unknown":1,"adjacent_inversions":2,
+            "min":"2026-10-01T02:10:00.000000001","max":"2026-10-01T03:20:00.000000",
+            "first_known":"2026-10-01T02:10:00.000000003","last_known":"2026-10-01T02:10:00.000000003",
+            "first_record_timestamp":"2026-10-01T02:10:00.000000003","last_record_timestamp":"2026-10-01T02:10:00.000000003"})
+        );
+        assert_eq!(
+            stats["utc"],
+            json!({"known":3,"unknown":2,"adjacent_inversions":1,
+            "uncertain_adjacent_pairs":1,"microsecond_only":1,
+            "min":"2026-10-01T02:20:00.000000Z","max":"2026-10-01T04:00:00.000000017Z",
+            "first_known":"2026-10-01T04:00:00.000000017Z","last_known":"2026-10-01T02:20:00.000000Z",
+            "first_record_timestamp":"2026-10-01T04:00:00.000000017Z","last_record_timestamp":null})
+        );
+        conn.execute(
+            "UPDATE records SET local_timestamp=NULL, local_submicro_ns=NULL WHERE id=1",
+            [],
+        )?;
+        let no_local_start = source_clock_stats(&conn, 1)?;
+        assert_eq!(
+            no_local_start["local"]["first_record_timestamp"],
+            Value::Null
+        );
+        assert_eq!(
+            no_local_start["local"]["first_known"],
+            "2026-10-01T02:10:00.000000001"
+        );
+        assert!(
+            source_clock_stats(&conn, 999)
+                .unwrap_err()
+                .to_string()
+                .contains("Unknown indexed source")
+        );
         Ok(())
     }
 

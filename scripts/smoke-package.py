@@ -29,16 +29,29 @@ REPORT_MARKDOWN = (
     "The saved count [Q1] shows zero matches for the selected text and supports Finding [F1]."
 )
 EXPIRED_CALL = "fixture-expired-evidence"
+PATTERN_CALL = "fixture-keywords"
 COUNT_CALL = "fixture-save-count"
 FINDING_CALL = "fixture-save-finding"
+INVALID_DRAFT_CALL = "fixture-invalid-draft"
 DRAFT_CALL = "fixture-draft-report"
+EDIT_CALL = "fixture-edit-report"
+REVIEW_CALL = "fixture-review-report"
 REPORT_CALL = "fixture-finalize-report"
+INVALID_DRAFT_TEXT = "Malformed fixture argument. " * 320
 REPORT_STEPS = (
     (EXPIRED_CALL, "lia_read", {"id": 1, "offset": 8, "snapshot": "expired"}),
+    (PATTERN_CALL, "lia_count", {"source": 1, "patterns": ["ORIGINAL", "absent fixture"]}),
     (COUNT_CALL, "lia_count", {"text": COUNT_TEXT, "save": True}),
     (FINDING_CALL, "lia_finding", {"kind": "fact", "title": "Fixture count",
                                   "body": "The scoped text search returned zero rows.", "query_ids": [1]}),
-    (DRAFT_CALL, "lia_work_write", {"path": REPORT_PATH, "content": REPORT_MARKDOWN}),
+    (INVALID_DRAFT_CALL, "lia_work_write", {"content": INVALID_DRAFT_TEXT, "evidence": [1]}),
+    (DRAFT_CALL, "lia_work_write", {
+        "path": REPORT_PATH, "content": REPORT_MARKDOWN.replace("[E1]", "[E9]"),
+    }),
+    (EDIT_CALL, "lia_work_write", {
+        "path": REPORT_PATH, "replace": {"old": "[E9]", "new": "[E1]"},
+    }),
+    (REVIEW_CALL, "lia_case_state", {"report_review": {"path": REPORT_PATH}}),
     (REPORT_CALL, "lia_finalize_report", {"path": REPORT_PATH, "title": REPORT_TITLE}),
 )
 
@@ -60,12 +73,22 @@ class Provider(BaseHTTPRequestHandler):
         delta, finish = {"role": "assistant", "content": ANSWER}, "stop"
         if self.server.investigating:
             calls = {message.get("tool_call_id") for message in payload["messages"]}
-            if self.server.output_limited:
+            if self.server.reasoning_only:
+                delta = {"role": "assistant", "reasoning_content": (
+                    'Call lia_work_write with {"path":"from-thought.md","content":"fixture"}.'
+                )}
+            elif self.server.output_limited:
                 delta, finish = {"role": "assistant", "content": "Partial investigation."}, "length"
             elif self.server.skip_report or REPORT_CALL in calls:
                 delta = {"role": "assistant", "content": INVESTIGATION_ANSWER}
             else:
                 call, tool, args = next(step for step in REPORT_STEPS if step[0] not in calls)
+                if call == EDIT_CALL:
+                    draft = read_tool_reply(payload, DRAFT_CALL)
+                    args = dict(args, expected_sha256=draft["result"]["sha256"])
+                elif call == REPORT_CALL:
+                    review = read_tool_reply(payload, REVIEW_CALL)
+                    args = dict(args, expected_sha256=review["result"]["draft_sha256"])
                 delta = {"role": "assistant", "tool_calls": [{
                     "index": 0, "id": call, "type": "function",
                     "function": {"name": tool, "arguments": json.dumps(args)},
@@ -190,10 +213,22 @@ def run_investigation(args, source, case, original_sha, env, server):
     expired = read_tool_reply(last, EXPIRED_CALL)
     assert expired["status"] == "failed" and expired["code"] == "evidence_snapshot_expired", expired
     assert expired["restart_offset"] == 0 and "result" not in expired, expired
+    patterns = read_tool_reply(last, PATTERN_CALL)["result"]["patterns"]
+    assert [pattern["records"] for pattern in patterns] == [1, 0], patterns
+    assert patterns[0]["ref"] == "E1", patterns
     counted = read_tool_reply(last, COUNT_CALL)
     assert counted["status"] == "completed" and counted["result"]["query_id"] == 1, counted
     finding = read_tool_reply(last, FINDING_CALL)
     assert finding["status"] == "completed" and finding["result"]["id"] == 1, finding
+    invalid = read_tool_reply(last, INVALID_DRAFT_CALL)
+    assert invalid["status"] == "failed" and invalid["code"] == "invalid_arguments", invalid
+    assert invalid["missing"] == ["path"] and invalid["unknown"] == ["evidence"], invalid
+    assert "Malformed fixture argument" not in json.dumps(invalid), invalid
+    assert read_tool_reply(last, EDIT_CALL)["status"] == "completed"
+    review = read_tool_reply(last, REVIEW_CALL)
+    cards = {item["citation"]: item for item in review["result"]["items"]}
+    assert set(cards) == {"E1", "F1", "Q1"}, cards
+    assert cards["E1"]["original_status"] == "verified", cards
     saved = read_tool_reply(last, REPORT_CALL)
     assert saved["status"] == "completed" and saved["result"]["verified_evidence"] == 1, saved
     assert saved["result"]["query_count"] == 1, saved
@@ -203,7 +238,11 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert invoke([*args, "export-report", "1"], env).stdout == report
     body, footer = report.split("\n\n## LIA case and evidence references\n\n```json\n", 1)
     assert body == REPORT_MARKDOWN, body
-    metadata = json.loads(footer.removesuffix("\n```\n"))
+    references = json.loads(footer.removesuffix("\n```\n"))
+    assert set(references) == {"version", "citations", "evidence_file"}, references
+    assert references["evidence_file"] == "package-evidence.evidence.json", references
+    metadata = json.loads((case / "reports" / references["evidence_file"]).read_text(encoding="utf-8"))
+    assert json.loads(invoke([*args, "export-report", "1", "--evidence"], env).stdout) == metadata
     assert metadata["direct_evidence"] == [1], metadata
     assert metadata["direct_queries"] == [1] and metadata["findings"][0]["query_ids"] == [1], metadata
     measurement = metadata["queries"][0]
@@ -224,6 +263,17 @@ def run_investigation(args, source, case, original_sha, env, server):
     limited = invoke([*args, "investigate", str(source), "--prompt", INVESTIGATION_PROMPT], env, check=False)
     assert limited.returncode == 2 and "output token limit" in limited.stderr, limited
     verify_incomplete_trace(args, env, "length")
+
+    server.output_limited = False
+    server.reasoning_only = True
+    before = len(server.fixture_requests)
+    stalled = invoke([*args, "investigate", str(source), "--prompt", INVESTIGATION_PROMPT], env, check=False)
+    assert stalled.returncode == 2 and "without a visible response or tool call" in stalled.stderr, stalled
+    assert len(server.fixture_requests) == before + 1, server.fixture_requests[before:]
+    details = verify_incomplete_trace(args, env, "stop")
+    assert details["termination_reason"] == "no_visible_response", details
+    assert details["has_thinking"] is True and details["structured_tool_calls"] == 0, details
+    assert not (case / "work" / "from-thought.md").exists()
     assert not (case / ".lia-web.json").exists()
     assert (case / "reports" / REPORT_PATH).read_text(encoding="utf-8") == report
 
@@ -242,6 +292,7 @@ def verify_incomplete_trace(args, env, stop_reason):
                     if event.get("kind") == "run.finished")
     assert terminal["details"]["stop_reason"] == stop_reason, terminal
     assert terminal["details"]["report_status"] == "missing", terminal
+    return terminal["details"]
 
 
 def verify_append(args, source, raw, evidence, env):
@@ -267,6 +318,31 @@ def verify_append(args, source, raw, evidence, env):
     assert indexed[1]["indexed_sha256"] == sha256(raw + suffix).hexdigest(), indexed
     assert indexed[1]["raw_message"] == suffix.decode().strip(), indexed
     assert source.read_bytes() == raw + suffix
+
+
+def verify_local_clock(binary, root, env):
+    source = root / "ログ時計.csv"
+    source.write_bytes(
+        b"TimeCreated,EventId\n"
+        b"2026-10-01 07:00:00.000000002,4624\n"
+        b"2026-10-01 07:00:00.000000001,4672\n"
+        b"unknown,100\n"
+    )
+    args = [str(binary), "--workspace", str(root / "local clock case")]
+    invoke([*args, "scan", "--index", str(source)], env)
+    rows = json.loads(invoke([
+        *args, "query", "--source", "1", "--local-timeline",
+        "--local-from", "2026-10-01T07:00:00.000000001",
+        "--local-to", "2026-10-01T07:00:00.000000003",
+    ], env).stdout)
+    assert [item["id"] for item in rows["items"]] == [2, 1], rows
+    assert rows["items"][0]["local_timestamp"] == "2026-10-01T07:00:00.000000001", rows
+    assert all(item["timestamp"] is None for item in rows["items"]), rows
+    assert rows["omitted"]["unknown_local_timestamps"] == 1, rows
+    clocks = json.loads(invoke([*args, "sources", "--source", "1", "--timeline"], env).stdout)
+    assert clocks["local"]["adjacent_inversions"] == 1 and clocks["utc"]["unknown"] == 3, clocks
+    assert clocks["local"]["first_record_timestamp"] == "2026-10-01T07:00:00.000000002", clocks
+    assert clocks["local"]["last_record_timestamp"] is None, clocks
 
 
 def main():
@@ -302,6 +378,7 @@ def main():
         evidence = json.loads(invoke([*args, "read", "1"], env).stdout)
         assert evidence["sha256"] == sha256(raw).hexdigest(), evidence
         assert "fixture original line" in evidence["raw_message"], evidence
+        verify_local_clock(binary, root, env)
 
         with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
             server.fixture_requests = []
@@ -310,6 +387,7 @@ def main():
             server.investigating = False
             server.skip_report = False
             server.output_limited = False
+            server.reasoning_only = False
             provider = {
                 "api": "openai-completions",
                 "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "models": [{"id": MODEL}],

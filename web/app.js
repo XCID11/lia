@@ -61,6 +61,7 @@ let cancellationRequested = false;
 let renderedOperation;
 let stoppingView = false;
 let todoStatus = "";
+let activityActor = "investigation";
 let filesPane;
 let groupsPane;
 const sourceLabels = new Map();
@@ -463,6 +464,20 @@ function activity(items, compact = false) {
   } });
 }
 
+function activityFilters() {
+  const select = element("select", "", [
+    ["investigation", "Investigation activity"], ["model", "Model"], ["analyst", "Analyst"],
+    ["runtime", "Runtime"], ["legacy", "Legacy"], ["all", "All actors"],
+  ].map(([value, text]) => Object.assign(element("option", "", text), { value })));
+  select.value = activityActor;
+  select.addEventListener("change", () => {
+    activityActor = select.value;
+    resetPagination();
+    void render();
+  });
+  return element("div", "filter-bar", element("label", "", "Actor ", select));
+}
+
 function reportLine(line, start, citations) {
   const content = [];
   for (const citation of citations) {
@@ -543,7 +558,11 @@ async function caseView(view, id) {
   const params = { limit: pageSize, before };
   if (view === "reports" && id != null) {
     const report = await fetchJson("/api/case/reports", { id });
-    return panel(report.title, [element("p", "item-meta", report.created_at), reportView(report.markdown, report.citations)], "reports");
+    return panel(report.title, [
+      element("div", "item-tag-row", element("p", "item-meta", report.created_at),
+        report.evidence_available ? button("Evidence details", () => void showReportEvidence(id)) : null),
+      reportView(report.markdown, report.citations),
+    ], "reports");
   }
   if (view === "todos" && id != null) {
     const [task, history] = await Promise.all([
@@ -556,13 +575,16 @@ async function caseView(view, id) {
       panel("Status history", [todoHistory(entries), pager(entries.length, history, history.next_before)], null, true));
   }
   const tasks = view === "todos";
-  const data = await fetchJson("/api/case/" + view, { ...params, status: tasks ? todoStatus : null });
+  const activities = view === "activity";
+  const data = await fetchJson("/api/case/" + view, {
+    ...params, status: tasks ? todoStatus : null, actor: activities ? activityActor : null,
+  });
   const entries = list(data.items);
   const title = { todos: "Investigation tasks", reports: "Saved reports", activity: "Operations",
     classifications: "Classification decisions" }[view];
   const renderItems = { todos, reports, activity, classifications }[view];
   return panel(title, [
-    tasks ? todoFilters() : null,
+    tasks ? todoFilters() : activities ? activityFilters() : null,
     renderItems(entries),
     pager(entries.length, data, data.next_before),
   ], null, true);
@@ -795,6 +817,24 @@ function openDrawer(title, body) {
     document.body.classList.add("drawer-open");
   }
   drawer.scrollTop = 0;
+}
+
+async function showReportEvidence(id) {
+  const token = ++evidenceGeneration;
+  const title = `Report #${id} evidence`;
+  openDrawer(title, empty("Loading evidence details…"));
+  try {
+    const receipt = await fetchJson("/api/case/report-evidence", { id });
+    if (token !== evidenceGeneration || !drawer.open) return;
+    const details = receipt == null ? empty("This report has no evidence receipt.")
+      : element("pre", "log-full", JSON.stringify(receipt, null, 2));
+    openDrawer(title, details);
+  } catch (error) {
+    if (token !== evidenceGeneration || !drawer.open) return;
+    const retry = button("Retry", () => void showReportEvidence(id));
+    drawerContent.replaceChildren(empty(error.message, true), retry);
+    retry.focus();
+  }
 }
 
 async function showSavedQuery(id) {

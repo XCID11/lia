@@ -41,7 +41,11 @@ Reimporting identical content refreshes a changed file fingerprint. When reading
 
 Search is case-insensitive and literal. Add `--source`, `--id`, inclusive `--from`, exclusive `--to`, or `--timeline` to narrow the indexed scope. Use RFC3339 timestamps with explicit offsets. The index preserves nanosecond timestamps. During import, `--contains`, `--regex`, `--filename-contains`, `--since`, and `--until` constrain the imported subset. Check `complete`, `omitted`, `source_scope`, and `inventory_scope` before treating a negative search as conclusive. Results report truncated records, unknown field parses or timestamps, unavailable originals, and records filtered during indexing. Available matches are returned even when some originals are unavailable. The inventory distinguishes stale indexes, missing files, and intentional archival. To continue across a large result set, pass `next_after_id` to `query --after-id` with the same filters and sort order. `group --exact` excludes incomplete records. `group --field` keeps JSON values of different types in separate groups. `group --pattern` uses Rust regular expressions with ASCII shorthand classes and word boundaries. Select a fresh group key after upgrading when reusing a field or pattern selector. Previously frozen classifications retain their saved record membership. Normalized groups derive their keys on demand. Use `import --group-index` to precompute keys when the analysis needs repeated grouping.
 
+Within one indexed source, `query --source 1 --local-timeline --local-from 2026-10-01T02:00:00 --local-to 2026-10-01T04:00:00` searches the recorded wall clock. `group --source 1 --local-interval hour` aggregates that clock. Local bounds have no offset, and the end is exclusive. Results distinguish original timestamp text, local datetime, and UTC. Existing indexes backfill local time from stored text where possible.
+
 Use `--where JSON` on the CLI or `where` in a Pi selector for `and`, `or`, `not`, literal text, regex, and typed field conditions. A failed parse or incomplete original can leave the result of a predicate unknown, including when it is negated.
+
+Use `sources --source ID --timeline` or `lia_sources {source: ID, timeline: true}` for indexed time minima and maxima, first and last record timestamps in file order, ordering reversals, and unknown counts for both UTC and local time.
 
 ```sh
 lia -w ./case query --where '{"op":"and","terms":[{"op":"field","field":"action","value":"login_failed"},{"op":"field","field":"username","value":"alice"}]}'
@@ -71,6 +75,8 @@ lia -w ./case state
 ```
 
 Classifications retain a frozen set of matched record IDs, the selector, evidence, and actor. New classifications also record `selection_coverage` with exclusions such as filtered records or unknown timestamps. A stale or missing active original must be resolved before classifying its current source scope. An explicit record ID or a historical revision can still be used for decisions on indexed evidence. The newest applicable classification wins on overlapping records. Use `classify revise` or `classify undo` to change a decision with history intact. Earlier classifications may lack frozen membership and are identified as such.
+
+For a group classification from Pi, `lia_classify` with `action: "preview"` returns the exact affected count, representative evidence, and a review token. After checking that the evidence supports the proposed scope, use the same selector and token with `action: "set"` and cite the representative IDs. Up to three matches can be classified directly when every matched record is cited.
 
 Use `review-finding` to confirm, dismiss, or reopen a saved finding. The review records the actor, reason, and time alongside the finding's original provenance and evidence. `finding-reviews` lists the history with the newest decision first. Pass `next_before` to `findings --before` to continue in newest-first order while the investigation saves new findings.
 
@@ -107,7 +113,7 @@ The chosen model receives the bounded investigation context and excerpts that it
 
 Use `investigate` to run one prompt through Pi in print mode. This continues the case's most recent conversation and checks that Pi saved a new report. `--web` keeps the authenticated dashboard open after the run. Use `scan` for model-free discovery and indexing.
 
-`investigate` exits with `0` after normal completion with a new report, `1` for execution failures, `2` when the model reaches its output token limit or finishes without a new report, and `130` when the investigation is interrupted. Closing the dashboard after the investigation finishes preserves its exit code. Findings, tasks, and drafts saved before interruption remain available on resume.
+`investigate` exits with `0` after normal completion with a new report, `1` for execution failures, `2` when the model reaches its output token limit, stops with an empty or reasoning-only reply, or finishes without a new report, and `130` when the investigation is interrupted. Closing the dashboard after the investigation finishes preserves its exit code. Findings, tasks, and drafts saved before interruption remain available on resume.
 
 In the source checkout, generate reproducible synthetic cases with expected evidence and verdicts using `python3 scripts/eval-investigations.py /tmp/lia-eval`. The optional evaluation run records citations, classification accuracy, duration, tool calls, and provider-reported tokens. [Evaluation instructions](scripts/eval-investigations.md)
 
@@ -119,9 +125,11 @@ lia -w ./case investigate ./logs --prompt "Investigate unusual authentication ev
 
 Ask Pi to list inputs, sample specific files and try parser settings before indexing. The evidence IDs in search and group results lead to verified original text and nearby records. Pi can pass a returned `bucket_scope` with the group's `key_sha256` to `within`, then apply a further `where` filter or group again using `fields` or `interval`. The count tool reports the number of indexed matches with coverage information. Ask Pi to save supported findings and next steps, and to group and classify the relevant records with a reason. Updating a finding preserves its original citations and past decisions. The case tools distinguish unindexed inputs, excluded and unparsed records, omitted timestamps and unavailable originals.
 
-Pass `fields` to `lia_query` or `lia_read` to get selected values from a record. Use literal top-level field names or JSON Pointers for nested fields. A null value, a missing field, and an unavailable record are reported separately. For chronological queries use `sort: "timestamp"` and give explicit `from` or `to` bounds as needed. Use `lia_sources {source: ID, schema: true}` for sampled field names, nested paths, types, and examples, with the parser and timestamp settings. Sample counts describe the inspected prefix. Pass nested paths to `lia_group` in `paths`.
+Pass `fields` to `lia_query` or `lia_read` to get selected values from a record. Use literal top-level field names or JSON Pointers for nested fields. A null value, a missing field, and an unavailable record are reported separately. Copy the `E` reference from a result into `lia_read`. For UTC order use `sort: "timestamp"` with `from` or `to` bounds. Within one source use `sort: "local_timestamp"` and `local_from` or `local_to`, or `local_interval` in `lia_group`. Use `lia_sources {source: ID, schema: true}` for sampled field names, types, examples, and parser settings. Pass nested group paths in `paths`.
 
 Pass `save: true` to `lia_query`, `lia_count`, or `lia_group` to save a bounded measurement with its selector, capture time, and coverage. Reopen it with `lia_case_state {query_id: ID}`. The saved result describes the index at capture time. Attach its ID in a Finding's `query_ids` or cite it in a report as `[Q3]`. Compare the saved selector with the claim, and check whether the collection could have recorded the event before interpreting a zero.
+
+Use `lia_count` with `patterns` to count up to 12 literal keywords in one pass through the selected records. It returns a separate count and a representative evidence reference for each keyword. A record can contribute to more than one keyword.
 
 With `capture: true`, `lia_group` ranks up to 40 buckets once and pages through those results for five minutes. Continue with the returned `snapshot` and `next_offset`. Counts and coverage reflect `captured_at`. Representative labels are read when displayed, and a new search or classification resolves the selected bucket against current evidence.
 
@@ -129,7 +137,7 @@ For repeated searches of a short interval, ask Pi to use `lia_materialize` on an
 
 Use `lia chat --report-dir DIRECTORY` to select an existing export directory. The default is `reports/` in the case. Read the `reporting` skill, then save a Markdown draft under `work/` with `lia_work_write`. Put Finding citations such as `[F12]`, log evidence such as `[E42]`, and saved measurements such as `[Q3]` in the Markdown body. Call `lia_finalize_report` with the draft's relative path and a title. The Core extracts the citations, checks them against the case, and publishes to the same relative path in the report directory. The dashboard opens the references from the published report. When reporting a checked scope with no findings, pass `no_findings: true` and describe the scope and limitations.
 
-A failed publication keeps the draft available for editing or retry. Work file edits use the current SHA-256. Pass `append: true` to add a section. Reports and record exports require fresh output paths. The record export tool writes bounded JSONL pages under `work/` with evidence IDs, indexed SHA-256, original positions, and excerpt availability. See the selected skill provenance with `/lia-skills`.
+A failed publication keeps the draft available for editing or retry. Use `lia_case_state {report_review: {path: "draft.md"}}` to compare cited records, Finding titles, and saved query scopes with the draft lines. For a local correction, pass `replace: {old, new}` and the current SHA-256 to `lia_work_write`. The old text must occur exactly once. Use `append: true` to add a section. Pass a reviewed `draft_sha256` as `expected_sha256` when publishing that exact draft. The published Markdown names its companion `.evidence.json` receipt. Open the receipt from the dashboard or use `export-report ID --evidence`. The record export tool writes bounded JSONL pages under `work/` with evidence IDs, indexed SHA-256, original positions, and excerpt availability.
 
 ## Diagnostics and recovery
 
@@ -140,7 +148,7 @@ lia -w ./case trace list
 lia -w ./case trace export 1 > trace-1.jsonl
 ```
 
-`traces.sqlite` records provider request and response metadata, completion and usage, loaded skill identity, and tool operation IDs. Pi traces include redacted structured request and completion bodies up to 128 KiB per event and 2 MiB per run, with omissions described in the event metadata. Use the run's Pi session ID and tool operation IDs to match the transcript and audit records. Historical traces produced by the former agent can also contain original HTTP or SSE captures. Trace export still reads version 1 and 2 events from existing cases. Previous reports, findings, classifications, and evidence references remain accessible. The former Rust agent's conversation checkpoints are separate from Pi sessions.
+`traces.sqlite` records provider timings and token usage, stop reasons, compactions, skill reads, and tool results through the end of the run. The request immediately after a compaction identifies that compaction so it can be compared with ordinary requests. Redacted structured bodies have separate caps of 128 KiB per event and 2 MiB per run. Use the Pi session ID and tool operation IDs to match traces with the transcript. Historical traces from the former agent can also contain original HTTP or SSE captures. Trace export still reads version 1 and 2 events from existing cases.
 
 ## Extend log parsing and investigation skills
 

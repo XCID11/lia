@@ -1,6 +1,6 @@
 use crate::{
     coverage, ingest, inventory, query, reference,
-    state::{Activity, State},
+    state::{Activity, ActivityActor, State},
     web, web_files, web_timeline,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -434,6 +434,16 @@ pub fn audited(
     arguments: &Value,
     run: impl FnOnce() -> Result<Value>,
 ) -> Result<Value> {
+    audited_as(state, tool, arguments, ActivityActor::Analyst, run)
+}
+
+pub fn audited_as(
+    state: &State,
+    tool: &str,
+    arguments: &Value,
+    actor: ActivityActor,
+    run: impl FnOnce() -> Result<Value>,
+) -> Result<Value> {
     let started_at = Utc::now().to_rfc3339();
     let start = Instant::now();
     let result = run();
@@ -456,6 +466,7 @@ pub fn audited(
     let error = result.as_ref().err().map(|e| format!("{e:#}"));
     state.record_activity(Activity {
         tool,
+        actor,
         arguments,
         started_at: &started_at,
         duration_ms: start.elapsed().as_millis().min(i64::MAX as u128) as i64,

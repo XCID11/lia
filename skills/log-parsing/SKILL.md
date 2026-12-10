@@ -11,4 +11,6 @@ description: Identify record boundaries, extract searchable fields, and normaliz
 4. Use the supported declarative parser settings. Test representative and malformed inputs and track invalid records, unknown timestamps, and records excluded by filters.
 5. Compare imported counts and representative evidence references with the original. Keep raw evidence available when the parser is incomplete.
 
-Preview a proposed parser and filters before applying them to a large input. Check `original_timestamp`, `timestamp_basis`, parse failures, unknown timestamps, and exclusions. Retain records with unresolved offsets and use identifiers and source order for correlation. Document the import settings and how missing times limit time filters. Preserve source references for derived files.
+Preview a proposed parser and filters before applying them to a large input. Check `original_timestamp`, `timestamp_basis`, parse failures, unknown timestamps, and exclusions. Document the import settings and preserve source references for derived files.
+
+To search as-recorded clock times for one indexed `source`, use `local_from` inclusive and `local_to` exclusive with offset-free ISO timestamps such as `2025-01-02T03:04:05`. Use `sort: "local_timestamp"` for that source's clock order. Keep these separate from UTC `from` and `to`. Check `unknown_local_timestamps` for omissions. Use source order and independent identifiers to confirm chronology when a clock hour repeats. Establish UTC offsets or cross-source alignment with independent timestamp evidence.

@@ -1,10 +1,11 @@
 use crate::{
-    case_files::CaseFiles,
+    case_files::{CaseFiles, WorkEdit, report_evidence_name},
     coverage,
     ingest::{self, ImportOptions, LogFormat, ParserDefinition, ParserRule},
     inventory, materialize, projection,
     query::{
-        self, BucketSelection, GroupMode, GroupScope, Predicate, RecordStatus, Search, TimeInterval,
+        self, BucketSelection, GroupMode, GroupScope, Predicate, RecordOrder, RecordStatus, Search,
+        TimeInterval,
     },
     report::{Citations, FOOTER_PREFIX, FOOTER_SUFFIX, FOOTER_VERSION},
     runtime::{
@@ -20,6 +21,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use duckdb::{Connection, OptionalExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -70,8 +72,9 @@ impl Context<'_> {
     pub(crate) fn execute(&mut self, name: &str, args: &Value) -> Result<Value> {
         if matches!(
             name,
-            "inspect_source" | "index_source" | "materialize" | "unmaterialize" | "classify"
-        ) {
+            "inspect_source" | "index_source" | "materialize" | "unmaterialize"
+        ) || name == "classify" && args["action"] != "preview"
+        {
             self.groups.capture = None;
         }
         let protected =
@@ -104,11 +107,19 @@ impl Context<'_> {
             }
             "work_write" => {
                 let input: WorkWriteArgs = serde_json::from_value(args.clone())?;
-                return self.files.write_work(
+                let edit = match (input.content.as_deref(), &input.replace, input.append) {
+                    (Some(text), None, false) => WorkEdit::Write(text),
+                    (Some(text), None, true) => WorkEdit::Append(text),
+                    (None, Some(replace), false) => WorkEdit::Replace {
+                        old: &replace.old,
+                        new: &replace.new,
+                    },
+                    _ => bail!("Supply content or replace. Append requires content."),
+                };
+                return self.files.edit_work(
                     &input.path,
-                    &input.content,
+                    edit,
                     input.expected_sha256.as_deref(),
-                    input.append,
                     &protected,
                 );
             }
@@ -122,6 +133,12 @@ impl Context<'_> {
             "finalize_report" => {
                 let input: FinalizeReportArgs = serde_json::from_value(args.clone())?;
                 let markdown = self.files.read_report_draft(&input.path, &protected)?;
+                if let Some(expected) = input.expected_sha256 {
+                    ensure!(
+                        crate::report_review::draft_sha256(&markdown) == expected,
+                        "The report draft changed since review. Review the current draft or confirm its new SHA-256."
+                    );
+                }
                 return self.publish_report(
                     ReportArgs {
                         title: input.title,
@@ -134,6 +151,22 @@ impl Context<'_> {
                     },
                     true,
                     &protected,
+                );
+            }
+            "case_state" if args.get("report_review").is_some() => {
+                ensure!(
+                    args.as_object().is_some_and(|fields| fields.len() == 1),
+                    "Use report_review without other case filters"
+                );
+                let request: crate::report_review::Request =
+                    serde_json::from_value(args["report_review"].clone())?;
+                let markdown = self.files.read_report_draft(&request.path, &protected)?;
+                return crate::report_review::read(
+                    self.conn,
+                    self.state,
+                    request,
+                    &markdown,
+                    self.cancelled,
                 );
             }
             "export_records" => {
@@ -445,19 +478,23 @@ impl Context<'_> {
             .and_then(|name| name.to_str())
             .unwrap_or("case");
         let details = json!({
-            "version":FOOTER_VERSION, "case":case_name, "case_id":self.case_id, "recorded_at":Utc::now(), "scope":search.audit_scope()?,
+            "version":FOOTER_VERSION, "evidence_file":report_evidence_name(&args.path)?,
+            "case":case_name, "case_id":self.case_id, "recorded_at":Utc::now(), "scope":search.audit_scope()?,
             "source_scope":query::source_scope(self.conn,&search)?,
             "inventory_scope":inventory::coverage(self.conn,search.source)?,
             "no_findings":args.no_findings,"citations":citations.ids,
             "direct_evidence":direct_evidence,"direct_queries":citations.ids.queries,"findings":findings,"evidence":evidence,"queries":queries,
         });
-        let full_report = format!(
-            "{markdown}{FOOTER_PREFIX}{}{FOOTER_SUFFIX}",
-            serde_json::to_string_pretty(&details)?
+        let evidence_json = serde_json::to_string(&details)?;
+        let full_report = format!("{markdown}{FOOTER_PREFIX}{evidence_json}{FOOTER_SUFFIX}");
+        ensure!(
+            full_report.len() <= MAX_REPORT_BYTES,
+            "Report and evidence metadata exceed the size limit"
         );
-        let mut receipt = self
-            .files
-            .write_report(&args.path, &full_report, protected)?;
+        let rendered = crate::report::published_markdown(&full_report);
+        let mut receipt =
+            self.files
+                .write_report(&args.path, &rendered, &evidence_json, protected)?;
         let report_id = self
             .state
             .record_report(&args.title, &full_report)
@@ -521,6 +558,7 @@ impl GroupCapture {
                 | GroupMode::Fields { .. }
                 | GroupMode::FieldPaths { .. }
                 | GroupMode::Time { .. }
+                | GroupMode::LocalTime { .. }
         );
         let mut value = if include_labels {
             let mut value = query::group_page(
@@ -726,6 +764,7 @@ fn model_group_page(mut data: Value, replay: Value, details: bool) -> Value {
 fn model_query_page(mut data: Value, details: bool, projected: bool) -> Value {
     if let Some(items) = data["items"].as_array_mut() {
         for item in items {
+            add_record_ref(item, "id");
             shorten(
                 item,
                 "original_timestamp",
@@ -775,6 +814,23 @@ fn model_query_page(mut data: Value, details: bool, projected: bool) -> Value {
         compact_model_coverage(&mut data);
     }
     data
+}
+
+fn add_record_ref(item: &mut Value, id_key: &str) {
+    if let Some(id) = item.get(id_key).and_then(Value::as_i64) {
+        item["ref"] = json!(format!("E{id}"));
+    }
+}
+
+fn add_read_refs(result: &mut Value) {
+    add_record_ref(result, "record_id");
+    for key in ["items", "neighbors"] {
+        if let Some(items) = result.get_mut(key).and_then(Value::as_array_mut) {
+            for item in items {
+                add_read_refs(item);
+            }
+        }
+    }
 }
 
 fn compact_model_coverage(data: &mut Value) {
@@ -831,54 +887,60 @@ pub(crate) fn tools() -> Vec<Tool> {
         "description":"Saved query IDs (Q citations) from a query, count or group capture."});
     let compound = json!({
         "type":"object","additionalProperties":false,"required":["op"],
-        "description":"Compose content and typed field filters. For op field give a field and exactly one of value or value_json.",
+        "description":"Predicate node. Use text for a literal, pattern for regex, field with value or value_json for equality, terms for and/or, or term for not.",
         "properties":{
             "op":{"type":"string","enum":["text","regex","field","and","or","not"]},
-            "text":{"type":"string","description":"Case-insensitive literal for op text."},
-            "pattern":{"type":"string","description":"Rust regular expression for op regex."},
-            "field":{"type":"string","description":"Literal top-level field name for op field."},
-            "value":{"description":"Exact typed JSON value for op field, including null."},
-            "value_json":{"type":"string","maxLength":4096,"description":"JSON text for op field. Use it for signed or unsigned 64-bit integers, also inside arrays and objects, to keep their precision through Pi. Example: \"9007199254740993\" compares an integer."},
-            "terms":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","description":"Child predicate node."}},
-            "term":{"type":"object","description":"Child predicate for op not."}
+            "text":{"type":"string"},"pattern":{"type":"string"},
+            "field":{"type":"string","description":"Literal top-level field name."},
+            "value":{"description":"Typed JSON, including null."},
+            "value_json":{"type":"string","maxLength":4096,"description":"JSON text preserves large integers, including inside arrays and objects."},
+            "terms":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object"}},
+            "term":{"type":"object"}
         }
     });
     let within = json!({
         "type":"object","additionalProperties":false,"required":["key_sha256","scope","grouping"],
-        "description":"Select a previous bucket. Copy the response's bucket_scope and add the bucket's key_sha256. Add where or classification to narrow the parent scope.",
+        "description":"Copy bucket_scope from lia_group and add the row's key_sha256. Narrow it with where or classification.",
         "properties":{
-            "key_sha256":{"type":"string"},
-            "scope":{"type":"object","description":"Copy scope from bucket_scope."},
-            "grouping":{"type":"object","description":"Copy grouping from bucket_scope."},
-            "canonical_where":{"type":"object","description":"Copy canonical_where from bucket_scope when present to retain exact field values."},
+            "key_sha256":{"type":"string"},"scope":{"type":"object"},"grouping":{"type":"object"},
+            "canonical_where":{"type":"object"}
         }
     });
     let classification = json!({"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,
-        "items":{"type":"string","enum":["benign","suspicious","undetermined","unreviewed"]},
-        "description":"Include indexed records with any of these effective states. The latest active decision wins. Unreviewed means no active decision applies."});
-    let group_filters = json!({
-        "text":{"type":"string","description":"Case-insensitive literal text filter."},
-        "where":compound,
-        "within":within,
+        "items":{"type":"string","enum":["benign","suspicious","undetermined","unreviewed"]}});
+    // The model sees the complete predicate and bucket contract on lia_query.
+    // Rust validates those same nested objects for every receiving tool.
+    let search_filters = json!({
+        "text":{"type":"string","minLength":1},
+        "where":{"type":"object"},
+        "within":{"type":"object"},
         "classification":classification,
-        "source":{"type":"integer","minimum":1,"description":"Indexed source ID."},
-        "from":{"type":"string","description":"Inclusive RFC3339 lower bound."},
-        "to":{"type":"string","description":"Exclusive RFC3339 upper bound."},
-        "field":{"type":"string","description":"Group by one top-level JSON field, preserving its type."},
-        "fields":{"type":"array","minItems":2,"maxItems":4,"items":{"type":"string"},"description":"Group by an ordered tuple of fields. A row belongs to a tuple when all its fields are present; JSON null is a value."},
-        "paths":{"type":"array","minItems":1,"maxItems":4,"items":{"type":"string"},"description":"Group by ordered RFC 6901 JSON pointers such as /event/action. Use pointers reported by source schema."},
-        "interval":{"type":"string","enum":["minute","hour","day"],"description":"Aggregate records into chronological UTC time buckets."},
-        "pattern":{"type":"string","description":"Group by the first non-empty match of a Rust regular expression."},
-        "exact":{"type":"boolean","description":"Set true to group by exact message text."}
+        "source":{"type":"integer","minimum":1},
+        "from":{"type":"string"},
+        "to":{"type":"string"},
+        "local_from":{"type":"string","description":"Inclusive offsetless YYYY-MM-DDTHH:MM:SS[.fraction]; requires one source and no UTC bounds."},
+        "local_to":{"type":"string","description":"Exclusive offsetless local bound for the same indexed source."}
     });
-    let mut group_properties = group_filters.clone();
+    let mut group_properties = search_filters.clone();
+    group_properties["field"] = json!({"type":"string","description":"One top-level JSON field."});
+    group_properties["fields"] = json!({"type":"array","minItems":2,"maxItems":4,"items":{"type":"string"},"description":"Ordered top-level fields."});
+    group_properties["paths"] = json!({"type":"array","minItems":1,"maxItems":4,"items":{"type":"string"},"description":"Ordered JSON Pointers from source schema."});
+    group_properties["interval"] =
+        json!({"type":"string","enum":["minute","hour","day"],"description":"UTC buckets."});
+    group_properties["local_interval"] = json!({"type":"string","enum":["minute","hour","day"],"description":"Buckets on one indexed source's clock; requires source, with no UTC bounds."});
+    group_properties["pattern"] =
+        json!({"type":"string","description":"First nonempty regex match."});
+    group_properties["exact"] = json!({"type":"boolean","description":"Group by exact message."});
     group_properties["offset"] =
-        json!({"type":"integer","minimum":0,"description":"Use the previous page's next_offset."});
-    group_properties["capture"] = json!({"type":"boolean","description":"Keep the next 40 ranked buckets in Core for efficient paging. Ranked counts and coverage are measured as of captured_at. Representative labels are read on each page and can become unavailable."});
-    group_properties["snapshot"] = json!({"type":"string","description":"Opaque token from this session's group capture. Send it with offset only. At the end of a captured window, reuse the original selectors and next_offset to continue."});
-    group_properties["save"] = json!({"type":"boolean","description":"Save this measured window of up to 40 buckets and return a query_id for a [Q] citation. Saved rows include counts, key digests, representative IDs and bounded typed or UTC labels where available. Original messages are not stored."});
-    let details = json!({"type":"boolean","description":"Include additional metadata and full coverage counters."});
+        json!({"type":"integer","minimum":0,"description":"Use next_offset to continue."});
+    group_properties["capture"] =
+        json!({"type":"boolean","description":"Keep up to 40 ranked buckets for paging."});
+    group_properties["snapshot"] =
+        json!({"type":"string","description":"Continue a capture with snapshot and offset only."});
+    let details = json!({"type":"boolean","description":"Expand metadata and coverage."});
+    let save = json!({"type":"boolean","description":"Save this measurement and return its query_id for a [Q] citation."});
     group_properties["details"] = details.clone();
+    group_properties["save"] = save.clone();
     let options = json!({
         "type":"object","additionalProperties":false,"description":"Complete import options. Omit to use the registered defaults.","properties":{
             "format":{"type":"string","enum":["text","csv","tsv","jsonl","json"]},
@@ -899,25 +961,25 @@ pub(crate) fn tools() -> Vec<Tool> {
             },"required":["type"]}
         }
     });
-    let mut query_properties = json!({
-        "text":{"type":"string","minLength":1,"description":"Case-insensitive literal substring. Put structured rules in where; term is only an operand inside a where NOT rule."},
-        "where":compound, "within":within, "classification":classification, "source":{"type":"integer","minimum":1}, "id":{"type":"integer","minimum":1},
-        "from":{"type":"string","description":"Inclusive RFC3339 lower bound."},
-        "to":{"type":"string","description":"Exclusive RFC3339 upper bound."},
-        "group":{"type":"string","description":"Legacy normalized group key. Prefer within for new bucket selections."},
-        "group_scope":{"type":"object","description":"Legacy group arguments paired with group. Prefer within."},
-        "field_match":{"type":"object","additionalProperties":false,"required":["field","value"],"properties":{
-            "field":{"type":"string","description":"Literal top-level field name."},
-            "value":{"description":"Exact JSON value. null, strings, numbers, arrays and objects are supported."}
-        }}
-    });
-    let selector =
-        json!({"type":"object","additionalProperties":false,"properties":query_properties});
-    let mut count_properties = query_properties.clone();
-    count_properties["selector"] =
-        json!({"type":"object","description":"Legacy wrapper for the same filters."});
+    let selector = json!({"type":"object","description":"Use lia_query filters only. Omit order, paging, fields, details and save."});
+    let mut count_properties = search_filters.clone();
+    count_properties["id"] = json!({"type":"integer","minimum":1});
+    count_properties["patterns"] = json!({"type":"array","minItems":1,"maxItems":crate::reference::MAX_LITERAL_PATTERNS,
+        "items":{"type":"string","minLength":1,"maxLength":crate::reference::MAX_LITERAL_PATTERN_BYTES},
+        "description":"Case-insensitive literals. Return each record count and a representative ref; matches can overlap."});
     count_properties["details"] = details.clone();
-    count_properties["save"] = json!({"type":"boolean","description":"Save the measured count, indexed scope and coverage, and return a query_id for a [Q] citation."});
+    count_properties["save"] = save.clone();
+    let mut query_properties = search_filters;
+    query_properties["id"] = json!({"type":"integer","minimum":1});
+    query_properties["text"]["description"] =
+        json!("Case-insensitive literal substring. Use where for structured predicates.");
+    query_properties["where"] = compound;
+    query_properties["within"] = within;
+    query_properties["source"]["description"] = json!("Indexed source ID.");
+    query_properties["from"]["description"] = json!("Inclusive RFC3339 bound.");
+    query_properties["to"]["description"] = json!("Exclusive RFC3339 bound.");
+    query_properties["classification"]["description"] =
+        json!("Match any listed effective review state.");
     let cache_window = json!({
         "source_id":{"type":"integer","minimum":1,"description":"Indexed source ID."},
         "day":{"type":"string","description":"Select one UTC calendar day in YYYY-MM-DD, or use from and to."},
@@ -930,17 +992,19 @@ pub(crate) fn tools() -> Vec<Tool> {
     cache_write["max_total_bytes"] = json!({"type":"integer","minimum":0,"maximum":materialize::DEFAULT_MAX_TOTAL_BYTES,
         "description":"Optional lower total case cache allowance."});
     query_properties["offset"] = json!({"type":"integer","minimum":0});
-    query_properties["sort"] = json!({"type":"string","enum":["id","timestamp"],"description":"Use id (default) or ascending normalized UTC timestamp. Timestamp sorting discloses omitted dates. Set from or to to filter by date."});
+    query_properties["sort"] = json!({"type":"string","enum":["id","timestamp","local_timestamp"],"description":"Order by ID (default), known UTC timestamp, or one indexed source's offsetless local_timestamp. Missing timestamps are disclosed."});
     query_properties["after_id"] = json!({"type":"integer","minimum":1,"description":"Use the previous result's next_after_id with the same scope and ordering."});
     query_properties["limit"] = json!({"type":"integer","minimum":1,"maximum":QUERY_MAX_PAGE_SIZE,"description":"Records per page. Defaults to 5."});
     query_properties["details"] = details.clone();
-    query_properties["save"] = json!({"type":"boolean","description":"Save the returned page's record IDs, scope and coverage without log text and return a query_id for a [Q] citation."});
+    query_properties["save"] = save;
     let selected_fields = json!({
         "type":"array","minItems":1,"maxItems":projection::MAX_FIELDS,"uniqueItems":true,
         "items":{"type":"string","minLength":1,"maxLength":256},
-        "description":"Return only these typed fields, without raw text. Use exact top-level names or RFC 6901 pointers like /event/action. Missing fields and oversized values are listed separately. For read, omit text offset and snapshot."
+        "description":"Typed fields without raw text. Use literal names or JSON Pointers such as /event/action."
     });
     query_properties["fields"] = selected_fields.clone();
+    let read_id = json!({"anyOf":[{"type":"integer","minimum":1},
+        {"type":"string","pattern":"^E[1-9][0-9]{0,18}$"}]});
     [
         ("overview", "Get the current case's inventory and indexed totals, recent findings, open tasks and operations.", json!({
             "objective":{"type":"string","description":"Optional exact investigation objective for counting no-finding reviews."}
@@ -962,16 +1026,18 @@ pub(crate) fn tools() -> Vec<Tool> {
             "id":{"type":"integer","minimum":1}, "options":options
         }), json!(["id"])),
         ("index_source", "Index or refresh one selected inventory file. Compatible scopes on a verified original are additive. Review preview_import first when supplying options.", json!({
-            "id":{"type":"integer","minimum":1}, "options":options,
+            "id":{"type":"integer","minimum":1},
+            "options":{"type":"object","description":"Use the same options as lia_preview_import, or omit for registered defaults."},
             "replace_scope":{"type":"boolean","description":"Replace the current index scope and retain the previous one for exact historical citations."}
         }), json!(["id"])),
         ("source_no_finding", "Record no relevant finding for one objective. Use the exact objective and SHA-256 from a complete inspect_source result in this session, and provide a reason.", json!({
             "id":{"type":"integer","minimum":1},"objective":{"type":"string"},"sha256":{"type":"string"},"note":{"type":"string"}
         }), json!(["id","objective","sha256","note"])),
-        ("sources", "List indexed source revisions and saved import scopes. Set schema with one indexed source ID to see fields and examples from a bounded sample of its live original.", json!({
+        ("sources", "List indexed revisions and import scopes, sample source schema, or summarize indexed source clocks.", json!({
             "source":{"type":"integer","minimum":1,"description":"Select one indexed source ID."},
             "id":{"type":"integer","minimum":1,"description":"Alias for source. Supply only one of the two."},
             "schema":{"type":"boolean","description":"Sample field names, observed types, values, missing counts and timestamp parsing. Field counts apply to sampled parsed records."},
+            "timeline":{"type":"boolean","description":"Summarize UTC and local clocks for one indexed source. Inversions compare consecutive known times in source byte order. Omit schema and offset."},
             "offset":{"type":"integer","minimum":0,"description":"Use next_offset to page the current source list, import scopes or schema fields."}
         }), json!([])),
         ("case_state", "Read saved findings, open tasks and recent queries. Use finding_id, todo_id or query_id for details. Set queries to list saved searches, counts and groups.", json!({
@@ -981,6 +1047,11 @@ pub(crate) fn tools() -> Vec<Tool> {
             "query_id":{"type":"integer","minimum":1,"description":"Read one saved search, count or group by Q ID. May be paired with query_offset only."},
             "query_offset":{"type":"integer","minimum":0,"description":"For a saved group, read its next_offset within the saved window."},
             "queries":{"type":"boolean","description":"List saved searches, counts and groups. Use next_before as before to continue that list."},
+            "report_review":{"type":"object","additionalProperties":false,"required":["path"],"description":"Read a draft's E/F/Q citations together. Compare cited evidence with draft lines before publishing.","properties":{
+                "path":{"type":"string","description":"Relative .md draft path under work/."},
+                "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Optional additional source fields or JSON pointers."},
+                "offset":{"type":"integer","minimum":0,"description":"Use the prior page's next_offset."}
+            }},
             "text":{"type":"string","description":"Literal search for findings by title and body."},
             "offset":{"type":"integer","minimum":0,"description":"Finding list offset."},
             "before":{"type":"integer","minimum":1,"description":"Use the finding list's next_before to continue with the same filters."},
@@ -988,13 +1059,13 @@ pub(crate) fn tools() -> Vec<Tool> {
             "body_offset":{"type":"integer","minimum":0,"description":"For one finding, pass its body_next_offset to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
-        ("query", "Search indexed records. Returns evidence IDs, small excerpts or selected fields, and next_after_id when more records match. Missing content and nonzero omissions are disclosed. Read an evidence ID for verified source details.", query_properties, json!([])),
-        ("count", "Count records matching these filters without excerpts. Check complete and any omissions before treating this as an exact count over the originals.", count_properties, json!([])),
-        ("group", "Group indexed records by message, fields, regex match or UTC interval. To select a bucket, copy bucket_scope into within and add the bucket's key_sha256. Set capture to reuse ranked pages.", group_properties, json!([])),
-        ("read", "Verify and read evidence. Read one record with id, or use ids for a list of results. With exactly one record, continue a long page or include nearby records.", json!({
-            "id":{"type":"integer","minimum":1,"description":"One record ID. Use id or ids."},
-            "ids":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"integer","minimum":1},
-                   "description":"Record IDs; the result uses items. With one ID, continuation is inside items[0]."},
+        ("query", "Search indexed records. Results include an evidence ref, excerpts or selected fields, omissions and next_after_id for continuation.", query_properties, json!([])),
+        ("count", "Count indexed records with the same filters as lia_query. Check complete and omissions.", count_properties, json!([])),
+        ("group", "Group indexed records with lia_query filters. Choose one grouping option, or omit it for normalized messages. For replay add the row's key_sha256 to bucket_scope in within.", group_properties, json!([])),
+        ("read", "Read verified evidence by ID or copied E ref. Set fields for typed values without raw text. Omit fields to page original text with next_offset and snapshot.", json!({
+            "id":read_id,
+            "ids":{"type":"array","minItems":1,"maxItems":8,"items":read_id,
+                   "description":"Read a list of refs or IDs; a single result can continue from items[0]."},
             "offset":{"type":"integer","minimum":0,"description":"For one record, pass its next_offset, which counts characters."},
             "context":{"type":"integer","minimum":1,"maximum":4,"description":"Adjacent records before and after one record. Omit offset and snapshot with context."},
             "snapshot":{"type":"string","description":"Opaque token from this run's last single-record page. Omit for a fresh verification."},
@@ -1030,11 +1101,12 @@ pub(crate) fn tools() -> Vec<Tool> {
             "title":{"type":"string"}, "description":{"type":"string"}, "finding_id":{"type":"integer","minimum":1},
             "status":{"type":"string","enum":["pending","in_progress","completed","skipped"]}, "reason":{"type":"string"}
         }), json!(["action"])),
-        ("classify", "For set, use selector with the reviewed query filters or within bucket, and cite evidence. Give all only for an intentional whole-case decision. Revise or undo a saved decision by its ID.", json!({
-            "action":{"type":"string","enum":["set","revise","undo"]}, "id":{"type":"integer","minimum":1},
+        ("classify", "Preview a scope with an exact count and evidence samples. Set with the preview review token and sampled evidence, or for up to three records cite every exact member. Revise or undo by decision ID.", json!({
+            "action":{"type":"string","enum":["preview","set","revise","undo"]}, "id":{"type":"integer","minimum":1},
             "status":{"type":"string","enum":["suspicious","benign","undetermined"]},
             "reason":{"type":"string"}, "evidence":evidence_ids, "selector":selector,
-            "all":{"type":"boolean","description":"Set true if you intentionally classify the whole indexed case and omit selector."}
+            "review":{"type":"string","description":"Token from preview of the same scope."},
+            "all":{"type":"boolean","description":"Use for the entire indexed case without selector."}
         }), json!(["action"])),
         ("coverage", "Count suspicious, benign, undetermined and unreviewed records in the indexed case and disclose omissions.", json!({"details":details}), json!([])),
         ("activity", "Read the case's actual operation history, most recent first.", json!({
@@ -1049,9 +1121,11 @@ pub(crate) fn tools() -> Vec<Tool> {
             "path":{"type":"string"}, "offset":{"type":"integer","minimum":0},
             "limit":{"type":"integer","minimum":4,"maximum":4096}
         }), json!(["path"])),
-        ("work_write", "Create a case work file. To edit, give its current SHA-256. Set append to add text at the end.", json!({
-            "path":{"type":"string"}, "content":{"type":"string"}, "expected_sha256":{"type":"string"}, "append":{"type":"boolean"}
-        }), json!(["path","content"])),
+        ("work_write", "Write content, append content, or replace one exact passage. Edits require the current SHA-256.", json!({
+            "path":{"type":"string"}, "content":{"type":"string"}, "expected_sha256":{"type":"string"}, "append":{"type":"boolean"},
+            "replace":{"type":"object","additionalProperties":false,"required":["old","new"],
+                "properties":{"old":{"type":"string","minLength":1},"new":{"type":"string"}}}
+        }), json!(["path"])),
         ("export_records", "Write one bounded page of indexed excerpts as a new case work JSONL file with evidence IDs, hashes, and original coordinates. Use next_after_id with the same filters and order for the next file.", json!({
             "path":{"type":"string","description":"Relative .jsonl path for a new work file."},
             "selector":selector,
@@ -1063,6 +1137,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         ("finalize_report", "Validate citations in a saved Markdown draft and publish it as a new report.", json!({
             "path":{"type":"string","description":"Relative .md path under work/. Publishes at the same relative path under reports/."},
             "title":{"type":"string"}, "scope":selector,
+            "expected_sha256":{"type":"string","description":"Optional draft_sha256 returned by report review, to prevent publishing an edited draft."},
             "no_findings":{"type":"boolean","description":"Set true for a report without Finding citations when reporting no findings."}
         }), json!(["path","title"])),
         ("save_report", "Save authored Markdown in one call. For authored reports, prefer work_write and finalize_report.", json!({
@@ -1257,12 +1332,44 @@ struct InventoryArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadArgs {
-    id: Option<i64>,
-    ids: Option<Vec<i64>>,
+    id: Option<EvidenceIdentifier>,
+    ids: Option<Vec<EvidenceIdentifier>>,
     offset: Option<usize>,
     snapshot: Option<String>,
     context: Option<i64>,
     fields: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum EvidenceIdentifier {
+    Id(i64),
+    Reference(String),
+}
+
+impl EvidenceIdentifier {
+    fn id(self) -> Result<i64> {
+        let id = match self {
+            Self::Id(id) => id,
+            Self::Reference(reference) => {
+                let digits = reference
+                    .strip_prefix('E')
+                    .context("Use an evidence ref such as E12.")?;
+                ensure!(
+                    !digits.is_empty()
+                        && digits.len() <= 19
+                        && !digits.starts_with('0')
+                        && digits.bytes().all(|digit| digit.is_ascii_digit()),
+                    "Use an evidence ref such as E12."
+                );
+                digits
+                    .parse()
+                    .context("Evidence ref is outside the supported ID range.")?
+            }
+        };
+        ensure!(id > 0, "Evidence ID must be positive.");
+        Ok(id)
+    }
 }
 
 #[derive(Deserialize)]
@@ -1356,6 +1463,11 @@ enum TodoArgs {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum ClassificationArgs {
+    Preview {
+        selector: Option<Box<QueryArgs>>,
+        #[serde(default)]
+        all: bool,
+    },
     Set {
         status: String,
         reason: String,
@@ -1363,6 +1475,7 @@ enum ClassificationArgs {
         selector: Option<Box<QueryArgs>>,
         #[serde(default)]
         all: bool,
+        review: Option<String>,
     },
     Revise {
         id: i64,
@@ -1403,10 +1516,18 @@ struct WorkReadArgs {
 #[serde(deny_unknown_fields)]
 struct WorkWriteArgs {
     path: String,
-    content: String,
+    content: Option<String>,
     expected_sha256: Option<String>,
+    replace: Option<WorkReplacement>,
     #[serde(default)]
     append: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkReplacement {
+    old: String,
+    new: String,
 }
 
 #[derive(Deserialize)]
@@ -1504,6 +1625,7 @@ struct FinalizeReportArgs {
     title: String,
     path: String,
     scope: Option<QueryArgs>,
+    expected_sha256: Option<String>,
     #[serde(default)]
     no_findings: bool,
 }
@@ -1523,16 +1645,28 @@ struct CountArgs {
 }
 
 impl CountArgs {
-    fn read(input: &Value) -> Result<(Search, bool)> {
+    fn read(input: &Value) -> Result<(Search, bool, Option<Vec<String>>)> {
+        let mut input = input.clone();
+        let patterns = input
+            .as_object_mut()
+            .context("Count arguments must be an object")?
+            .remove("patterns")
+            .filter(|value| !value.is_null())
+            .map(serde_json::from_value)
+            .transpose()?;
         let (selector, details) = if input.get("selector").is_some() {
-            let input: Self = serde_json::from_value(input.clone())?;
+            let input: Self = serde_json::from_value(input)?;
             (input.selector.unwrap_or_default(), input.details)
         } else {
-            let mut input: QueryArgs = serde_json::from_value(input.clone())?;
+            let mut input: QueryArgs = serde_json::from_value(input)?;
             let details = input.details.take();
             (input, details)
         };
-        Ok((selector.unpaged_selector()?, details.unwrap_or_default()))
+        Ok((
+            selector.unpaged_selector()?,
+            details.unwrap_or_default(),
+            patterns,
+        ))
     }
 }
 
@@ -1548,6 +1682,8 @@ struct QueryArgs {
     id: Option<i64>,
     from: Option<String>,
     to: Option<String>,
+    local_from: Option<String>,
+    local_to: Option<String>,
     group: Option<String>,
     group_scope: Option<GroupArgs>,
     field_match: Option<FieldMatch>,
@@ -1565,17 +1701,20 @@ struct QueryArgs {
 enum QuerySort {
     Id,
     Timestamp,
+    LocalTimestamp,
 }
 
 impl QueryArgs {
-    fn timeline_order(&self) -> Result<bool> {
+    fn record_order(&self) -> Result<RecordOrder> {
         ensure!(
             self.timeline.is_none() || self.sort.is_none(),
-            "Use sort alone for query order. Use id or timestamp."
+            "Use sort alone for query order. Choose id, timestamp or local_timestamp."
         );
         Ok(match self.sort {
-            Some(sort) => matches!(sort, QuerySort::Timestamp),
-            None => self.timeline.unwrap_or_default(),
+            Some(QuerySort::Timestamp) => RecordOrder::Utc,
+            Some(QuerySort::LocalTimestamp) => RecordOrder::Local,
+            None if self.timeline.unwrap_or_default() => RecordOrder::Utc,
+            _ => RecordOrder::Id,
         })
     }
 
@@ -1608,6 +1747,8 @@ impl QueryArgs {
                     && self.id.is_none()
                     && self.from.is_none()
                     && self.to.is_none()
+                    && self.local_from.is_none()
+                    && self.local_to.is_none()
                     && self.group.is_none()
                     && self.group_scope.is_none()
                     && self.field_match.is_none(),
@@ -1632,6 +1773,8 @@ impl QueryArgs {
                     && self.id.is_none()
                     && self.from.is_none()
                     && self.to.is_none()
+                    && self.local_from.is_none()
+                    && self.local_to.is_none()
                     && scope.offset.is_none()
                     && scope.capture.is_none()
                     && scope.snapshot.is_none()
@@ -1647,6 +1790,8 @@ impl QueryArgs {
                     id: self.id,
                     from: self.from,
                     to: self.to,
+                    local_from: self.local_from,
+                    local_to: self.local_to,
                     ..Default::default()
                 },
                 GroupMode::Normalized,
@@ -1682,10 +1827,13 @@ struct GroupArgs {
     source: Option<i64>,
     from: Option<String>,
     to: Option<String>,
+    local_from: Option<String>,
+    local_to: Option<String>,
     field: Option<String>,
     fields: Option<Vec<String>>,
     paths: Option<Vec<String>>,
     interval: Option<TimeInterval>,
+    local_interval: Option<TimeInterval>,
     pattern: Option<String>,
     exact: Option<bool>,
     offset: Option<usize>,
@@ -1697,12 +1845,23 @@ struct GroupArgs {
 
 impl GroupArgs {
     fn selector(self) -> Result<(Search, GroupMode)> {
+        ensure!(
+            self.interval.is_none() || self.local_interval.is_none(),
+            "Choose interval for UTC or local_interval for one source's clock"
+        );
+        let time_group = self
+            .interval
+            .map(|interval| GroupMode::Time { interval })
+            .or_else(|| {
+                self.local_interval
+                    .map(|interval| GroupMode::LocalTime { interval })
+            });
         let mode = match (
             self.field,
             self.fields,
             self.paths,
             self.pattern,
-            self.interval,
+            time_group,
             self.exact.unwrap_or_default(),
         ) {
             (Some(field), None, None, None, None, false) => GroupMode::Field { field },
@@ -1715,17 +1874,21 @@ impl GroupArgs {
                 GroupMode::FieldPaths { paths }
             }
             (None, None, None, Some(pattern), None, false) => GroupMode::Pattern { pattern },
-            (None, None, None, None, Some(interval), false) => GroupMode::Time { interval },
+            (None, None, None, None, Some(mode), false) => mode,
             (None, None, None, None, None, true) => GroupMode::Exact,
             (None, None, None, None, None, false) => GroupMode::Normalized,
-            _ => bail!("Use one of field, fields, paths, pattern, interval or exact"),
+            _ => {
+                bail!("Use one of field, fields, paths, pattern, interval, local_interval or exact")
+            }
         };
         if let Some(within) = self.within {
             ensure!(
                 self.text.is_none()
                     && self.source.is_none()
                     && self.from.is_none()
-                    && self.to.is_none(),
+                    && self.to.is_none()
+                    && self.local_from.is_none()
+                    && self.local_to.is_none(),
                 "Use within to inherit source, time and group conditions, then add where or classification filters if needed"
             );
             let mut search = within.selector(self.predicate)?;
@@ -1738,6 +1901,8 @@ impl GroupArgs {
             source: self.source,
             from: self.from,
             to: self.to,
+            local_from: self.local_from,
+            local_to: self.local_to,
             ..Default::default()
         };
         search.restrict_classification(self.classification)?;
@@ -1753,6 +1918,8 @@ struct SourcesArgs {
     source: Option<i64>,
     #[serde(default)]
     schema: bool,
+    #[serde(default)]
+    timeline: bool,
 }
 
 fn source_schema(
@@ -1899,6 +2066,18 @@ fn execute(
         "sources" => {
             let input: SourcesArgs = serde_json::from_value(args.clone())?;
             let offset = input.offset.unwrap_or_default();
+            if input.timeline {
+                ensure!(
+                    !input.schema && offset == 0,
+                    "Use timeline with one source and omit schema and offset"
+                );
+                return query::source_clock_stats(
+                    conn,
+                    input
+                        .source
+                        .context("timeline requires one indexed source ID")?,
+                );
+            }
             if input.schema {
                 return source_schema(
                     conn,
@@ -2051,7 +2230,7 @@ fn execute(
             let mut query: QueryArgs = serde_json::from_value(replay.clone())?;
             let offset = query.offset.unwrap_or_default();
             let after_id = query.after_id;
-            let timeline = query.timeline_order()?;
+            let sort = query.record_order()?;
             let limit = query.limit.unwrap_or(QUERY_PAGE_SIZE);
             ensure!(
                 (1..=QUERY_MAX_PAGE_SIZE).contains(&limit),
@@ -2073,7 +2252,7 @@ fn execute(
                     &search,
                     limit,
                     offset,
-                    timeline,
+                    sort,
                     after_id,
                     selection.as_ref(),
                 )?,
@@ -2108,10 +2287,13 @@ fn execute(
         }
         "count" => {
             let (replay, save) = save_selection(args)?;
-            let (mut search, details) = CountArgs::read(&replay)?;
+            let (mut search, details, patterns) = CountArgs::read(&replay)?;
             let _filter = coverage::prepare_filter(conn, state, &mut search)?;
-            let mut result =
-                with_inventory_coverage(conn, &search, query::count_records(conn, &search)?)?;
+            let measured = match patterns {
+                Some(patterns) => query::count_literal_patterns(conn, &search, &patterns)?,
+                None => query::count_records(conn, &search)?,
+            };
+            let mut result = with_inventory_coverage(conn, &search, measured)?;
             if save {
                 ensure!(
                     !cancelled.load(Ordering::Relaxed),
@@ -2134,7 +2316,9 @@ fn execute(
         }
         "read" => {
             let input: ReadArgs = serde_json::from_value(args.clone())?;
-            read_records(conn, input, evidence, cancelled)
+            let mut result = read_records(conn, input, evidence, cancelled)?;
+            add_read_refs(&mut result);
+            Ok(result)
         }
         "finding" => {
             let input: FindingArgs = serde_json::from_value(args.clone())?;
@@ -2243,7 +2427,13 @@ fn execute(
                 ),
             }
         }
-        "classify" => classify(conn, state, scope, serde_json::from_value(args.clone())?),
+        "classify" => classify(
+            conn,
+            state,
+            scope,
+            serde_json::from_value(args.clone())?,
+            cancelled,
+        ),
         "coverage" => {
             let input: DetailsArgs = serde_json::from_value(args.clone())?;
             let mut result = crate::coverage::summary(conn, state)?;
@@ -2294,15 +2484,19 @@ fn read_records(
     cancelled: &AtomicBool,
 ) -> Result<Value> {
     let list = input.ids.is_some();
-    let mut ids = match (input.id, input.ids) {
+    let ids = match (input.id, input.ids) {
         (Some(id), None) => vec![id],
         (None, Some(ids)) => ids,
         _ => bail!("Supply either id for one record or ids for a list."),
     };
     ensure!(
-        (1..=8).contains(&ids.len()) && ids.iter().all(|&id| id > 0),
-        "Use 1–8 positive evidence IDs."
+        (1..=8).contains(&ids.len()),
+        "Use 1–8 evidence IDs or refs."
     );
+    let mut ids = ids
+        .into_iter()
+        .map(EvidenceIdentifier::id)
+        .collect::<Result<Vec<_>>>()?;
     let offset = input.offset.unwrap_or_default();
     if let Some(fields) = input.fields {
         ensure!(
@@ -2385,41 +2579,19 @@ fn classify(
     state: &State,
     context: &inventory::ReviewScope<'_>,
     args: ClassificationArgs,
+    cancelled: &AtomicBool,
 ) -> Result<Value> {
     let actor = pi_actor(context);
-    match args {
+    let (selector, all, decision) = match args {
+        ClassificationArgs::Preview { selector, all } => (selector, all, None),
         ClassificationArgs::Set {
             status,
             reason,
             evidence,
             selector,
             all,
-        } => {
-            let mut search = selector.unwrap_or_default().unpaged_selector()?;
-            ensure!(
-                all || !search.is_empty(),
-                "Classify set needs a selector with the reviewed filters. For a bucket, put bucket_scope and its key_sha256 in selector.within. Use all only for an intentional whole-case decision."
-            );
-            validate_evidence(conn, &evidence)?;
-            let _filter = coverage::prepare_filter(conn, state, &mut search)?;
-            let selection = query::classification_scope(conn, &search, all)?;
-            let mut scope = search.audit_scope()?;
-            scope["selection_coverage"] = selection.coverage.clone();
-            let id = state.record_classification(
-                &scope,
-                selection.max_batch_id,
-                selection.records,
-                &status,
-                &reason,
-                &evidence,
-                &actor,
-                &selection.members,
-            )?;
-            Ok(
-                json!({"id":id, "max_batch_id":selection.max_batch_id, "records":selection.records,
-                "selection_coverage":selection.coverage}),
-            )
-        }
+            review,
+        } => (selector, all, Some((status, reason, evidence, review))),
         ClassificationArgs::Revise {
             id,
             status,
@@ -2427,13 +2599,98 @@ fn classify(
             evidence,
         } => {
             validate_evidence(conn, &evidence)?;
-            Ok(json!({"id":state.revise_classification(id, &status, &reason, &evidence, &actor)?}))
+            return Ok(
+                json!({"id":state.revise_classification(id, &status, &reason, &evidence, &actor)?}),
+            );
         }
         ClassificationArgs::Undo { id } => {
             state.undo_classification(id, &actor)?;
-            Ok(json!({"id":id, "revoked":true}))
+            return Ok(json!({"id":id, "revoked":true}));
         }
+    };
+    let mut search = selector.unwrap_or_default().unpaged_selector()?;
+    ensure!(
+        all || !search.is_empty(),
+        "Classify set needs a selector with the reviewed filters. Use the same selector for preview and set. Use all only for an intentional whole-case decision."
+    );
+    let _filter = coverage::prepare_filter(conn, state, &mut search)?;
+    let selection = query::classification_scope(conn, &search, all)?;
+    let mut scope = search.audit_scope()?;
+    let representative_ids = classification_representatives(&selection);
+    let review_token = || -> Result<String> {
+        let reviewed = serde_json::to_vec(&(
+            context.session,
+            &scope,
+            selection.max_batch_id,
+            &selection.members,
+        ))?;
+        Ok(format!("{:x}", Sha256::digest(reviewed)))
+    };
+
+    if let Some((status, reason, evidence, review)) = decision {
+        let reviewed_members = representative_ids.iter().all(|id| evidence.contains(id));
+        if selection.records > 3 || !reviewed_members || review.is_some() {
+            ensure!(
+                review.as_deref() == Some(&review_token()?),
+                "Preview this classification scope first. Confirm its count and representative records, then use the returned review token with the same selector."
+            );
+            ensure!(
+                reviewed_members,
+                "Cite the preview's representative IDs in evidence after checking them. Narrow and preview again if they do not support the same decision."
+            );
+        }
+        validate_evidence(conn, &evidence)?;
+        scope["selection_coverage"] = selection.coverage.clone();
+        scope["representative_ids"] = json!(representative_ids);
+        let id = state.record_classification(
+            &scope,
+            selection.max_batch_id,
+            selection.records,
+            &status,
+            &reason,
+            &evidence,
+            &actor,
+            &selection.members,
+        )?;
+        return Ok(json!({
+            "id":id, "max_batch_id":selection.max_batch_id, "records":selection.records,
+            "selection_coverage":selection.coverage,
+        }));
     }
+
+    let representatives = ingest::read_evidence_many(conn, &representative_ids, cancelled)?
+        .into_iter()
+        .map(|record| {
+            let page = evidence_page(&record, 0, 192)?;
+            Ok(json!({
+                "id":record.record_id, "source_id":record.source_id, "line":record.start_line,
+                "original_status":record.original_status, "excerpt_truncated":page["truncated"],
+                "excerpt":record.payload_available.then(|| page["raw_message"].clone()),
+            }))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(json!({
+        "review":review_token()?, "records":selection.records,
+        "complete":selection.coverage["complete"], "omitted":selection.coverage["omitted"],
+        "representatives":representatives,
+    }))
+}
+
+fn classification_representatives(selection: &query::ClassificationSelection) -> Vec<i64> {
+    let ranks = [0, selection.records / 2, selection.records - 1];
+    let mut ids = Vec::new();
+    let mut start = 0;
+    for &(first, last) in &selection.members {
+        let end = start + (last - first + 1);
+        for rank in ranks {
+            if (start..end).contains(&rank) {
+                ids.push(first + rank - start);
+            }
+        }
+        start = end;
+    }
+    ids.dedup();
+    ids
 }
 
 fn pi_actor(context: &inventory::ReviewScope<'_>) -> String {
@@ -2632,6 +2889,118 @@ mod tests {
     }
 
     #[test]
+    fn broad_classification_binds_review_to_exact_members_and_requires_sample_evidence()
+    -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("events.log");
+        let original = "match marker\nother\n".repeat(5);
+        fs::write(&source, &original)?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        crate::reference::register(&conn)?;
+        let cancelled = AtomicBool::new(false);
+        let options = ImportOptions::default();
+        ingest::import_with_cancel(
+            &mut conn,
+            std::slice::from_ref(&source),
+            &options,
+            &cancelled,
+        )?;
+        let state = State::open(&fixture.path().join("investigation.sqlite"))?;
+        let files = CaseFiles::new(fixture.path(), None)?;
+        let mut pager = EvidencePager::default();
+        let mut groups = GroupPager::default();
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &scope,
+            cancelled: &cancelled,
+            evidence: &mut pager,
+            groups: &mut groups,
+            files: &files,
+            case_id: "fixture",
+        };
+        let selector = json!({"source":1,"text":"marker"});
+        let mut set = json!({
+            "action":"set","status":"undetermined","selector":selector,
+            "reason":"Representative fixture records need follow-up", "evidence":[1,5,9],
+        });
+        assert!(
+            context
+                .execute("classify", &set)
+                .unwrap_err()
+                .to_string()
+                .contains("Preview")
+        );
+        let preview_args = json!({"action":"preview","selector":selector});
+        let preview = context.execute("classify", &preview_args)?;
+        assert_eq!(preview["records"], 5);
+        let representatives = preview["representatives"].as_array().unwrap();
+        assert_eq!(
+            representatives
+                .iter()
+                .map(|item| item["id"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 5, 9]
+        );
+        assert_eq!(representatives[1]["excerpt"], "match marker");
+        set["review"] = preview["review"].clone();
+        set["evidence"] = json!([1, 9]);
+        assert!(
+            context
+                .execute("classify", &set)
+                .unwrap_err()
+                .to_string()
+                .contains("representative IDs")
+        );
+        set["evidence"] = json!([1, 5, 9]);
+        set["selector"]["text"] = json!("match marker");
+        assert!(
+            context
+                .execute("classify", &set)
+                .unwrap_err()
+                .to_string()
+                .contains("Preview")
+        );
+        assert!(state.classifications()?.is_empty());
+        set["selector"] = selector;
+        assert_eq!(context.execute("classify", &set)?["records"], 5);
+        assert_eq!(state.classifications()?.len(), 1);
+        fs::write(&source, format!("{original}match marker\n"))?;
+        ingest::import_with_cancel(
+            &mut conn,
+            std::slice::from_ref(&source),
+            &options,
+            &cancelled,
+        )?;
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &scope,
+            cancelled: &cancelled,
+            evidence: &mut pager,
+            groups: &mut groups,
+            files: &files,
+            case_id: "fixture",
+        };
+        assert!(
+            context
+                .execute("classify", &set)
+                .unwrap_err()
+                .to_string()
+                .contains("Preview")
+        );
+        assert_eq!(context.execute("classify", &preview_args)?["records"], 6);
+        assert_eq!(state.classifications()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn saved_query_evidence_is_idempotent_paged_and_stable_after_import() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path().join("case");
@@ -2705,7 +3074,10 @@ mod tests {
                 1
             );
             assert_eq!(
-                context.execute("count", &json!({"source":1,"save":true}))?["query_id"],
+                context.execute(
+                    "count",
+                    &json!({"source":1,"patterns":["CODE","absent-fixture"],"save":true})
+                )?["query_id"],
                 2
             );
             assert_eq!(
@@ -2741,6 +3113,10 @@ mod tests {
         assert_eq!(
             state.saved_query(2)?["payload"]["measurement"]["records"],
             45
+        );
+        assert_eq!(
+            state.saved_query(2)?["payload"]["measurement"]["patterns"][0],
+            json!({"pattern":"CODE","records":45,"representative_id":1,"ref":"E1"})
         );
         fs::write(
             &source,
@@ -3176,12 +3552,21 @@ mod tests {
         assert_eq!(report["evidence_count"], 1);
         assert_eq!(report["verified_originals"], 1);
         let written = fs::read_to_string(root.join("reports/fixture.md"))?;
+        let stored = state.report_markdown(report["id"].as_i64().unwrap())?;
+        assert_eq!(written, crate::report::published_markdown(&stored));
+        let companion: Value = serde_json::from_str(&fs::read_to_string(
+            root.join("reports/fixture.evidence.json"),
+        )?)?;
         assert_eq!(
-            written,
-            state.report_markdown(report["id"].as_i64().unwrap())?
+            companion,
+            crate::report::evidence_metadata(&stored).unwrap()
         );
-        assert!(written.contains("\"case_id\": \"fixture-id\""));
-        assert!(written.contains(evidence["sha256"].as_str().unwrap()));
+        assert_eq!(companion["case_id"], "fixture-id");
+        assert_eq!(
+            companion["evidence"][0]["verified_sha256"],
+            evidence["sha256"]
+        );
+        assert!(!written.contains(evidence["sha256"].as_str().unwrap()));
         assert_eq!(crate::report::view_links(&written).len(), 2);
         let empty_report = context.execute(
             "save_report",
@@ -3219,15 +3604,27 @@ mod tests {
             "work_write",
             &json!({"path":draft_path,"content":corrected,"expected_sha256":staged["sha256"]}),
         )?;
-        let published = context.execute("finalize_report", &args)?;
+        let review =
+            context.execute("case_state", &json!({"report_review":{"path":draft_path}}))?;
+        assert_eq!(review["items"][0]["citation"], format!("F{finding_id}"));
+        let mut verified_args = args.clone();
+        verified_args["expected_sha256"] = json!("not-the-reviewed-draft");
+        assert!(
+            context
+                .execute("finalize_report", &verified_args)
+                .unwrap_err()
+                .to_string()
+                .contains("changed since review")
+        );
+        assert!(!root.join("reports").join(draft_path).exists());
+        verified_args["expected_sha256"] = review["draft_sha256"].clone();
+        let published = context.execute("finalize_report", &verified_args)?;
         let exported = fs::read_to_string(root.join("reports").join(draft_path))?;
         assert_eq!(published["evidence_count"], 1);
         assert_eq!(published["verified_evidence"], 1);
         assert_eq!(crate::report::view_links(&exported).len(), 2);
-        assert_eq!(
-            state.report_markdown(published["id"].as_i64().unwrap())?,
-            exported
-        );
+        let stored = state.report_markdown(published["id"].as_i64().unwrap())?;
+        assert_eq!(crate::report::published_markdown(&stored), exported);
         assert_eq!(
             fs::read_to_string(root.join("work").join(draft_path))?,
             corrected
@@ -3393,10 +3790,15 @@ mod tests {
         assert_eq!(selected["omitted_fields"], json!(["padding"]));
         assert!(selected.get("raw").is_none());
         assert_eq!(selected["id"], 1);
+        assert_eq!(selected["ref"], "E1");
 
-        let result = context.execute("read", &json!({"ids":[1],"context":1,"fields":fields}))?;
+        let result = context.execute(
+            "read",
+            &json!({"ids":[selected["ref"]],"context":1,"fields":fields}),
+        )?;
         let evidence = &result["items"][0];
         assert_eq!(evidence["record_id"], 1);
+        assert_eq!(evidence["ref"], "E1");
         assert_eq!(evidence["verification_mode"], "fresh");
         assert_eq!(
             evidence["indexed_sha256"],
@@ -3407,6 +3809,7 @@ mod tests {
             selected["parsed_fields_json"]
         );
         assert_eq!(evidence["neighbors"][0]["parsed_fields"]["exact"], 42);
+        assert_eq!(evidence["neighbors"][0]["ref"], "E2");
         assert!(evidence.get("raw_message").is_none());
         assert!(evidence["neighbors"][0].get("raw_message").is_none());
         let unreadable = context.execute("read", &json!({"ids":[3,4],"fields":fields}))?;
@@ -3497,7 +3900,7 @@ mod tests {
         assert_eq!(first_page["next_offset"], 1024);
         let next = context.execute(
             "read",
-            &json!({"ids":[1],"offset":first_page["next_offset"],
+            &json!({"ids":[first_page["ref"]],"offset":first_page["next_offset"],
             "snapshot":first_page["snapshot"]}),
         )?;
         assert_eq!(next["items"][0]["record_id"], 1);
@@ -3522,7 +3925,7 @@ mod tests {
             Some(crate::runtime::EvidencePageError::SnapshotExpired)
         ));
         assert_eq!(
-            context.execute("read", &json!({"ids":[1,2],"offset":0}))?["items"][1]["record_id"],
+            context.execute("read", &json!({"ids":[1,"E2"],"offset":0}))?["items"][1]["record_id"],
             2
         );
         assert!(
