@@ -18,6 +18,12 @@ ANSWER = "This response came from the local Pi fixture."
 TOKEN = "lia-fixture-key"
 MODEL = "zip-fixture"
 PROMPT = "Describe the investigation using the test provider."
+INVESTIGATION_PROMPT = "Write a report about the indexed synthetic evidence."
+INVESTIGATION_ANSWER = "The packaged investigation saved its evidence report."
+REPORT_TITLE = "Packaged evidence report"
+REPORT_PATH = "package-evidence.md"
+REPORT_MARKDOWN = "# Packaged evidence report\n\nThe fixture original line is recorded in [E1]."
+REPORT_CALL = "fixture-save-report"
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -34,13 +40,27 @@ class Provider(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
-        for delta, finish in (({"role": "assistant", "content": ANSWER}, None), ({}, "stop")):
+        delta, finish = {"role": "assistant", "content": ANSWER}, "stop"
+        if self.server.investigating:
+            if any(message.get("tool_call_id") == REPORT_CALL for message in payload["messages"]):
+                delta = {"role": "assistant", "content": INVESTIGATION_ANSWER}
+            else:
+                delta = {"role": "assistant", "tool_calls": [{
+                    "index": 0, "id": REPORT_CALL, "type": "function", "function": {
+                        "name": "lia_save_report", "arguments": json.dumps({
+                            "title": REPORT_TITLE, "path": REPORT_PATH, "markdown": REPORT_MARKDOWN,
+                            "evidence": [1],
+                        }),
+                    },
+                }]}
+                finish = "tool_calls"
+        for update, stop in ((delta, None), ({}, finish)):
             chunk = {
                 "id": "fixture-response",
                 "object": "chat.completion.chunk",
                 "model": MODEL,
                 "created": 1,
-                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                "choices": [{"index": 0, "delta": update, "finish_reason": stop}],
             }
             self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
         self.wfile.write(b"data: [DONE]\n\n")
@@ -120,6 +140,73 @@ def run_chat(args, source, case, env, server):
         assert not dashboard.exists(), "Dashboard descriptor survived normal Pi exit."
 
 
+def verify_provider_request(request):
+    path, authorization, payload = request
+    assert path == "/v1/chat/completions", path
+    assert authorization == f"Bearer {TOKEN}", "Pi did not use the explicit fixture credential."
+    names = [tool["function"]["name"] for tool in payload["tools"]]
+    assert "lia_inventory" in names and "lia_save_report" in names, names
+    assert all(name.startswith("lia_") for name in names), names
+    return payload
+
+
+def run_investigation(args, source, case, original_sha, env, server):
+    server.investigating = True
+    before = len(server.fixture_requests)
+    result = invoke([*args, "investigate", str(source), "--prompt", INVESTIGATION_PROMPT], env)
+    assert INVESTIGATION_ANSWER in result.stdout, (result.stdout, result.stderr)
+    assert "Saved report #1" in result.stderr, result.stderr
+    assert not (case / ".lia-web.json").exists(), "Dashboard descriptor survived noninteractive Pi exit."
+
+    requests = server.fixture_requests[before:]
+    assert len(requests) == 2, requests
+    first, last = map(verify_provider_request, requests)
+    objectives = [str(message.get("content", "")) for message in first["messages"] if message["role"] == "user"]
+    assert any(INVESTIGATION_PROMPT in prompt and "lia_save_report" in prompt for prompt in objectives), objectives
+    receipt = next(message for message in last["messages"] if message.get("tool_call_id") == REPORT_CALL)["content"]
+    if isinstance(receipt, list):
+        receipt = receipt[0]["text"]
+    saved = json.loads(receipt)
+    assert saved["status"] == "completed" and saved["result"]["verified_evidence"] == 1, saved
+
+    report = (case / "reports" / REPORT_PATH).read_text(encoding="utf-8")
+    assert invoke([*args, "export-report", "1"], env).stdout == report
+    body, footer = report.split("\n\n## LIA case and evidence references\n\n```json\n", 1)
+    assert body == REPORT_MARKDOWN, body
+    metadata = json.loads(footer.removesuffix("\n```\n"))
+    assert metadata["direct_evidence"] == [1], metadata
+    assert len(metadata["evidence"]) == 1, metadata
+    citation = metadata["evidence"][0]
+    assert citation["record_id"] == 1 and citation["original_status"] == "verified", citation
+    assert citation["verified_sha256"] == original_sha, citation
+    assert Path(citation["path"]).samefile(source), citation
+
+
+def verify_append(args, source, raw, evidence, env):
+    suffix = b"2026-10-01T07:00:00Z fixture appended line\n"
+    with source.open("ab") as original:
+        original.write(suffix)
+
+    prefix = json.loads(invoke([*args, "read", "1"], env).stdout)
+    assert prefix["original_status"] == "verified_prefix", prefix
+    assert prefix["payload_available"] and prefix["raw_message"] == evidence["raw_message"], prefix
+    assert prefix["verified_byte_size"] == len(raw) and prefix["sha256"] == evidence["sha256"], prefix
+
+    scan = json.loads(invoke([*args, "scan", "--index", str(source)], env).stdout)
+    assert scan["status"] == "completed", scan
+    assert scan["imported"]["records"] == 1 and scan["imported"]["appended_sources"] == 1, scan
+    assert scan["imported"]["replaced_sources"] == 0, scan
+
+    indexed = json.loads(invoke([*args, "read", "1", "2"], env).stdout)["items"]
+    assert [item["record_id"] for item in indexed] == [1, 2], indexed
+    assert all(item["source_id"] == evidence["source_id"] for item in indexed), indexed
+    assert indexed[0]["indexed_sha256"] == evidence["sha256"], indexed
+    assert indexed[0]["raw_message"] == evidence["raw_message"], indexed
+    assert indexed[1]["indexed_sha256"] == sha256(raw + suffix).hexdigest(), indexed
+    assert indexed[1]["raw_message"] == suffix.decode().strip(), indexed
+    assert source.read_bytes() == raw + suffix
+
+
 def main():
     archive = Path(sys.argv[1]).resolve(strict=True)
     with TemporaryDirectory(prefix="lia zip smoke ") as temp:
@@ -149,6 +236,7 @@ def main():
             server.fixture_requests = []
             server.request_received = Event()
             server.reply_allowed = Event()
+            server.investigating = False
             provider = {"providers": {"fixture": {
                 "api": "openai-completions", "apiKey": "$LIA_PI_KEY_FIXTURE",
                 "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "models": [{"id": MODEL}],
@@ -161,11 +249,8 @@ def main():
             try:
                 run_chat(args, source, case, env, server)
                 assert len(server.fixture_requests) == 1, server.fixture_requests
-                path, authorization, payload = server.fixture_requests[0]
-                assert path == "/v1/chat/completions", path
-                assert authorization == f"Bearer {TOKEN}", "Pi did not use the explicit fixture credential."
-                names = [tool["function"]["name"] for tool in payload["tools"]]
-                assert "lia_inventory" in names and all(name.startswith("lia_") for name in names), names
+                verify_provider_request(server.fixture_requests[0])
+                run_investigation(args, source, case, evidence["sha256"], env, server)
             finally:
                 server.shutdown()
                 worker.join()
@@ -174,7 +259,9 @@ def main():
         rows = json.loads(invoke([*args, "query", "--text", "fixture original line"], env).stdout)
         assert [item["id"] for item in rows["items"]] == [1], rows
         assert source.read_bytes() == raw
-    print("Extracted ZIP passed offline scan, evidence, bundled Pi, dashboard, case lock, and clean exit.")
+        if os.name == "nt" or sys.platform.startswith("linux"):
+            verify_append(args, source, raw, evidence, env)
+    print("Extracted ZIP passed offline scan, cited Pi investigation, chat, dashboard, case lock, and clean exit.")
 
 
 if __name__ == "__main__":
