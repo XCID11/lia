@@ -76,13 +76,17 @@ Use `review-finding` to confirm, dismiss, or reopen a saved finding. The review 
 
 Start the dashboard with `scan --web`, `chat`, or `view`. A dashboard started by `scan --web` stays open after the offline work finishes. Use the link printed by LIA to authenticate the browser. `view` reuses an active case's dashboard. Other commands that open the same case DB report a busy case until the active Core exits.
 
+Use **Stop server** to end a standalone `lia view`. In a dashboard opened by `chat`, `investigate --web`, or `scan --web`, the terminal command controls the server lifecycle. Closing the browser leaves the terminal command running.
+
+**Timeline** shows UTC event counts, active classifications, and a record grid. Select a time bucket to narrow the grid or Shift-click to extend the range. Use record order to include events without a timestamp. **Files** lists discovered inputs and indexed files together, with recorded hashes, previous revisions, and saved import scopes in the side pane. **Groups** supports nested fields through JSON Pointer paths, including a Windows Event Log preset. Open a group to inspect the matching records in Timeline.
+
 `reports` lists saved reports and `export-report ID` writes Markdown to stdout. Use `todo list --status open`, `todo show ID`, and `todo history ID` to retrieve tasks and their decisions. `activity` shows saved operations and their outcomes. Findings, reports, ToDo lists, and activity expose cursor pagination.
 
 ## Configure Pi and Polystrata
 
 `lia chat` starts the bundled Pi terminal interface and shows its dedicated profile directory. Use Pi's `/login`, `/model`, and `/resume` commands to manage provider authentication, choose a model, and revisit a case conversation. The most recent case conversation opens by default. Pi writes conversations under the case's `pi-sessions/` and starts in its `work/` directory. A new branch or conversation still sees the current case DB.
 
-The dedicated profile is normally `$XDG_CONFIG_HOME/lia/pi` or `~/.config/lia/pi`. Set `LIA_PI_PROFILE` to an absolute path to choose another LIA profile. Only explicitly named model-key variables with the `LIA_PI_KEY_` prefix are carried into Pi. The launcher preserves your home directory and isolates Pi's settings, auth files, project context, and skill loading from the normal Pi installation.
+The packaged executable uses its adjacent `config/` directory for `auth.json`, `models.json`, `settings.json`, `skills/`, and `prompts/`. The bundled runtime lives in `pi/`. Set `LIA_PI_PROFILE` to an absolute path to keep using an existing dedicated profile or select one on another drive. Source builds use the OS profile default, `$XDG_CONFIG_HOME/lia/pi` or `~/.config/lia/pi` on Linux and `%LOCALAPPDATA%\LIA\pi` on Windows. Only explicitly named model-key variables with the `LIA_PI_KEY_` prefix are carried into Pi. The launcher isolates Pi's settings, auth files, project context, and skills from a normal Pi installation.
 
 For Qwen4 via Polystrata, use the endpoint and exact served model ID from your deployment. Save the following in the dedicated profile's `models.json` and choose the model from `/model`. `LIA_PI_KEY_POLYSTRATA` can be supplied in the parent environment when the endpoint requires a key.
 

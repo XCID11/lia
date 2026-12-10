@@ -107,6 +107,8 @@ fi
 app="$staging/$release"
 app_pi="$app/pi"
 mkdir -p -- "$app_pi"
+mkdir -m 0700 -- "$app/config"
+mkdir -- "$app/config/skills" "$app/config/prompts"
 install -m 0755 -- "$binary" "$app/lia"
 install -m 0644 -- "$root/LICENSE" "$root/README.md" "$app/"
 install -m 0644 -- "$source_pi/package.json" "$source_pi/package-lock.json" "$source_pi/PI.LICENSE" "$app_pi/"

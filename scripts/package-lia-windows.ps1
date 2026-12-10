@@ -69,6 +69,9 @@ try {
     $AppPi = Join-Path $App 'pi'
     $NodeBin = Join-Path $AppPi 'node/bin'
     [void] [IO.Directory]::CreateDirectory($NodeBin)
+    foreach ($Directory in @('config/skills', 'config/prompts')) {
+        [void] [IO.Directory]::CreateDirectory((Join-Path $App $Directory))
+    }
     Copy-Item -LiteralPath $Binary -Destination (Join-Path $App 'lia.exe')
     foreach ($File in @('LICENSE', 'README.md')) {
         Copy-Item -LiteralPath (Join-Path $Root $File) -Destination $App

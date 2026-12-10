@@ -1,28 +1,26 @@
 import { renderGraph } from "./graph.js";
+import { filesView } from "./files.js";
+import { createTimeline } from "./timeline.js";
+import { renderActivity, renderActivityDetails } from "./activity.js";
+import { groupsView } from "./groups.js";
 
 const views = {
-  overview: ["Overview", "Sources, evidence, and investigation progress."],
-  inventory: ["Inventory", "Discovered files, indexing status, and review notes."],
-  sources: ["Sources", "Imported files and their fingerprints."],
-  groups: ["Event groups", "Recurring events and representative records."],
-  timeline: ["Timeline", "Search log messages and follow records back to their source."],
-  findings: ["Findings", "Observations, hypotheses, and their supporting records."],
-  graph: ["Graph", "Explore relationships among entities and findings."],
-  classifications: ["Classifications", "Decisions, their evidence, and the import batches they cover."],
-  todos: ["To-do", "Track outstanding investigation work."],
-  activity: ["Activity", "Operations recorded by the investigation runtime."],
-  reports: ["Reports", "Saved reports for this workspace."],
+  overview: "Overview", timeline: "Timeline", files: "Files", groups: "Groups",
+  findings: "Findings", graph: "Graph", classifications: "Classifications", todos: "Tasks",
+  activity: "Activity", reports: "Reports",
 };
 
 const content = document.querySelector("#content");
 const refreshButton = document.querySelector("#refresh");
 const cancelButton = document.querySelector("#cancel-scan");
+const stopButton = document.querySelector("#stop-view");
 const cancelError = document.querySelector("#cancel-error");
 const drawer = document.querySelector("#evidence");
+const drawerTitle = document.querySelector("#drawer-title");
 const drawerContent = document.querySelector("#evidence-content");
 const number = new Intl.NumberFormat();
 const pageSize = 40;
-const metadataViews = new Set(["overview", "inventory", "sources"]);
+const metadataViews = new Set(["overview", "files"]);
 let accessHeaders = {};
 
 function readDashboardAccess() {
@@ -48,6 +46,8 @@ let caseItemId = null;
 let pageOffset = 0;
 const pageCursors = [null];
 let overviewCounts;
+let overviewVolume;
+let volumeError;
 let overviewError;
 let renderedMetadataRevision;
 let renderedFindingsCount;
@@ -59,9 +59,12 @@ let coverageError;
 let coverageLoading = false;
 let cancellationRequested = false;
 let renderedOperation;
-let inventoryFilter = "";
+let stoppingView = false;
 let todoStatus = "";
-let recordFilter = { q: "", source: null, group: null, timeline: false, day: "" };
+let filesPane;
+let groupsPane;
+const sourceLabels = new Map();
+let logQueue = Promise.resolve();
 
 function element(tag, className = "", ...children) {
   const node = document.createElement(tag);
@@ -115,7 +118,7 @@ function pill(value) {
     suspicious: "danger", missing: "danger", changed: "danger", revoked: "danger", unavailable: "danger",
     dismissed: "danger", failed: "danger",
     undetermined: "warning", in_progress: "warning", blocked: "warning", outcome_unknown: "warning",
-    unreviewed: "warning", unindexed: "warning", stale: "warning", reviewed: "good", indexed: "good", active: "good",
+    stale: "warning",
   };
   const text = key === "verified_indexed" ? "Verified indexed revision" : label(value);
   return element("span", "pill " + (palette[key] || ""), text);
@@ -187,12 +190,37 @@ async function cancelScan() {
   await refreshState();
 }
 
-async function fetchJson(path, parameters = {}) {
+async function stopView() {
+  if (stoppingView) return;
+  stoppingView = true;
+  stopButton.disabled = true;
+  cancelError.hidden = true;
+  try {
+    const response = await fetch("/api/dashboard/stop", {
+      method: "POST", mode: "same-origin", credentials: "omit",
+      headers: { ...accessHeaders, "X-LIA-Action": "stop-view" },
+    });
+    if (!response.ok) {
+      const detail = await response.json().catch(() => null);
+      throw new Error(detail?.error ?? "Could not stop this view.");
+    }
+    refreshButton.disabled = true;
+    stopButton.hidden = true;
+    connect("idle", "Server stopped");
+  } catch (error) {
+    stoppingView = false;
+    stopButton.disabled = false;
+    cancelError.textContent = error.message;
+    cancelError.hidden = false;
+  }
+}
+
+async function fetchJson(path, parameters = {}, { signal } = {}) {
   const url = new URL(path, location.origin);
   for (const [key, value] of Object.entries(parameters)) {
     if (value != null && value !== "") url.searchParams.set(key, String(value));
   }
-  const response = await fetch(url, { headers: accessHeaders, credentials: "omit" });
+  const response = await fetch(url, { headers: accessHeaders, credentials: "omit", signal });
   if (!response.ok) {
     const failure = await response.json().catch(() => null);
     throw Object.assign(new Error(failure?.error || "Request failed (" + response.status + ")."), {
@@ -202,8 +230,22 @@ async function fetchJson(path, parameters = {}) {
   return response.json();
 }
 
-function readLogs(resource, params) {
-  return fetchJson("/api/logs/" + resource, params);
+function readLogs(resource, params, options) {
+  const run = async () => {
+    const data = await fetchJson("/api/logs/" + resource, params, options);
+    if (["records", "files", "sources"].includes(resource)) {
+      for (const item of list(data.items)) {
+        const source = item.source_id ?? (resource === "sources" ? item.id : null);
+        const name = item.relative_path ?? item.path?.split(/[/\\]/u).at(-1);
+        if (source != null && name) sourceLabels.set(String(source), name);
+      }
+    }
+    return data;
+  };
+  if (resource === "evidence") return run();
+  const next = logQueue.then(run);
+  logQueue = next.catch(() => {});
+  return next;
 }
 
 function metadataRevision() {
@@ -218,10 +260,12 @@ function caseListRevision(view) {
 }
 
 async function refreshState() {
+  if (stoppingView) return false;
   if (stateRequest) return stateRequest;
   stateRequest = (async () => {
     try {
       const next = await fetchJson("/api/state");
+      if (stoppingView) return false;
       const body = JSON.stringify(next);
       const changed = lastStateBody !== body || Boolean(stateError);
       if (changed) {
@@ -238,17 +282,19 @@ async function refreshState() {
       cancelButton.hidden = !next.can_cancel_scan && !operation;
       cancelButton.disabled = cancellationRequested || Boolean(operation?.cancellation_requested);
       cancelButton.textContent = operation ? "Cancel operation" : "Cancel scan";
+      stopButton.hidden = !next.can_stop_view;
       const status = operation ? ["busy", cancelButton.disabled ? "Cancelling operation" : label(operation.tool)] : {
         scanning: ["busy", cancellationRequested ? "Cancelling scan" : "Scanning"],
         investigating: ["busy", "Investigating"],
-        ready: ["ready", "Workspace online"],
+        ready: ["ready", "Ready"],
         failed: ["offline", "Scan failed"],
         cancelled: ["idle", "Scan cancelled"],
         partial: ["idle", "Partial progress saved"],
-      }[next.runtime_status] ?? ["ready", "Workspace online"];
+      }[next.runtime_status] ?? ["ready", "Connected"];
       connect(...status);
       return changed;
     } catch (error) {
+      if (stoppingView) return false;
       const changed = stateError !== error.message;
       stateError = error.message;
       cancelButton.disabled = true;
@@ -259,76 +305,6 @@ async function refreshState() {
     }
   })();
   return stateRequest;
-}
-
-const groupColumns = [
-  ["Event pattern"], ["Records", "cell-number"], ["First seen", "cell-nowrap"],
-  ["Last seen", "cell-nowrap"], ["Evidence"],
-];
-function groupTable(groups, complete = true) {
-  return table(groupColumns, groups, (group) => {
-    const pattern = typeof group.key === "string"
-      ? element("code", "", group.key + (group.key_truncated ? "…" : ""))
-      : element("span", "hint", "Pattern preview unavailable");
-    const id = group.representative_id;
-    return [
-      [pattern, group.key_sha256
-        ? element("div", "hint", timelineLink("Browse group", { group: group.key_sha256 })) : null],
-      count(group.count), blank(group.first_seen), blank(group.last_seen),
-      id == null ? "—" : button("Record " + id, () => showEvidence(id)),
-    ];
-  }, complete ? "No event groups are available." : "No groups in the evaluated records.");
-}
-
-function timelineLink(name, filter) {
-  const node = link(name, "timeline");
-  node.addEventListener("click", () => {
-    recordFilter = { q: "", source: null, group: null, timeline: false, day: recordFilter.day, ...filter };
-    if (activeView === "timeline") {
-      resetPagination();
-      void render();
-    }
-  });
-  return node;
-}
-
-function sourcesTable(sources) {
-  return table([["Source"], ["Format"], ["Status"], ["Storage"], ["Records", "cell-number"], [""]], sources, (source) => {
-    let storage = "—";
-    if (source.materialized === true) {
-      storage = pill("Materialized");
-    } else if (source.cached_records > 0) {
-      storage = pill("Partial (" + count(source.cached_records) + " / " + count(source.records) + ")");
-    } else if (source.cached_records === 0 || source.materialized === false) {
-      storage = pill("Reference");
-    }
-    const status = source.archived ? pill("Archived")
-      : typeof source.active === "boolean" ? pill(source.active ? "Active" : "Inactive") : "—";
-    return [
-      [element("div", "item-title", blank(source.path)),
-        source.filtered || source.parse_failures
-          ? element("div", "hint", count(source.filtered || 0) + " filtered · " + count(source.parse_failures || 0) + " parse failures")
-          : null,
-        source.sha256 && description("SHA-256", source.sha256)],
-      blank(source.format) + (source.compressed ? " / GZIP" : ""),
-      status, storage, count(source.records), timelineLink("Browse records", { source: source.id }),
-    ];
-  }, "No source files have been imported.");
-}
-
-function inventoryTable(files) {
-  return table([["File"], ["Size (bytes)", "cell-number"], ["Status"], ["Review"], [""]], files, (file) => [
-    [element("div", "item-title", blank(file.path)),
-      element("div", "hint", "Inventory #" + file.inventory_id),
-      file.relocated_to_path && element("div", "hint", "Moved to " + file.relocated_to_path),
-      file.sha256 && description("SHA-256", file.sha256)],
-    count(file.byte_size),
-    pill(file.status || (!file.present ? "Missing" : file.source_id != null ? "Indexed" : "Unindexed")),
-    file.review_note != null ? description("Reviewed, no finding", file.review_note)
-      : file.historical_review_note != null ? description("Earlier review", file.historical_review_note) : "—",
-    file.present && file.source_id != null
-      ? timelineLink("Browse records", { source: file.source_id }) : null,
-  ], inventoryFilter ? "No inventory files match this path filter." : "No files have been registered in the inventory.");
 }
 
 function incompleteNotice(data, title = "Incomplete results") {
@@ -391,96 +367,6 @@ function messageText(raw, available, truncated, variant) {
   }
   if (!raw) return element("p", "log-message-status", "Empty record");
   return element("pre", variant, raw + (truncated ? "…" : ""));
-}
-
-function recordsTable(records, complete = true) {
-  return table([
-    ["ID", "cell-mono cell-nowrap"], ["Timestamp", "cell-nowrap"], ["Source"], ["Log message"],
-  ], records, (record) => [
-    button("#" + record.id, () => showEvidence(record.id), "link-button"),
-    [blank(record.timestamp ?? record.original_timestamp),
-      record.timestamp_microsecond_only ? element("div", "hint", "Microsecond precision")
-        : !record.timestamp && record.original_timestamp ? element("div", "hint", "Unnormalized") : null],
-    [element("div", "", blank(record.path ?? record.source_id)), element("div", "hint",
-      record.start_line ? "Line " + record.start_line : "")],
-    messageText(record.raw, record.raw_available, record.raw_truncated, "cell-log"),
-  ], complete ? "No records match these filters." : "No matches in the evaluated records.");
-}
-
-function recordFilters() {
-  const form = element("form", "filter-bar");
-  const text = element("input");
-  text.type = "search";
-  text.placeholder = "Search message text";
-  text.maxLength = 128;
-  text.value = recordFilter.q;
-  const day = element("input");
-  day.type = "date";
-  day.value = recordFilter.day;
-  const order = element("select", "", element("option", "", "Import order"), element("option", "", "Timestamped records"));
-  order.options[0].value = "false";
-  order.options[1].value = "true";
-  order.value = String(recordFilter.timeline);
-  const search = element("button", "primary-button", "Search");
-  form.append(
-    element("label", "", "Message contains", text),
-    element("label", "", "UTC day", day),
-    element("label", "", "Show", order),
-    search,
-  );
-  if (recordFilter.source != null) {
-    form.append(button("Clear source #" + recordFilter.source, () => {
-      recordFilter.source = null;
-      resetPagination();
-      void render();
-    }));
-  }
-  if (recordFilter.group) {
-    form.append(button("Clear group filter", () => {
-      recordFilter.group = null;
-      resetPagination();
-      void render();
-    }));
-  }
-  if (recordFilter.day) {
-    form.append(button("Clear UTC day", () => {
-      recordFilter.day = "";
-      resetPagination();
-      void render();
-    }));
-  }
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    recordFilter.q = text.value;
-    recordFilter.day = day.value;
-    recordFilter.timeline = order.value === "true";
-    resetPagination();
-    void render();
-  });
-  return form;
-}
-
-function inventoryFilters() {
-  const input = element("input");
-  input.type = "search";
-  input.maxLength = 128;
-  input.value = inventoryFilter;
-  const form = element("form", "filter-bar",
-    element("label", "", "Path contains", input), element("button", "primary-button", "Filter"));
-  if (inventoryFilter) {
-    form.append(button("Clear path filter", () => {
-      inventoryFilter = "";
-      resetPagination();
-      void render();
-    }));
-  }
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    inventoryFilter = input.value;
-    resetPagination();
-    void render();
-  });
-  return form;
 }
 
 function pager(size, data, nextCursor = null) {
@@ -560,23 +446,14 @@ function classifications(items) {
 }
 
 function activity(items, compact = false) {
-  return listPanel(items, (entry) => {
-    const operation = entry.operation;
-    const active = operation?.id === snapshot.core_operation?.operation_id;
-    const status = operation?.status === "uncertain" || (operation?.status === "in_progress" && !active)
-      ? "outcome_unknown" : operation?.status;
-    const elapsed = (operation && !operation.finished_at) || entry.duration_ms == null
-      ? null : count(entry.duration_ms) + " ms";
-    return [
-      element("div", "item-title", blank(entry.tool)),
-      element("div", "item-meta", status ? pill(status) : null, entry.started_at, elapsed,
-        entry.result_count == null ? null : count(entry.result_count) + " results",
-        entry.truncated ? pill("Truncated") : null, entry.error && !status ? pill("Error") : null),
-      entry.error ? element("p", "item-body", entry.error) : null,
-      !compact && entry.arguments ? description("View arguments", entry.arguments) : null,
-      !compact ? element("div", "item-tag-row", evidenceButtons(entry.references)) : null,
-    ];
-  }, "No activity has been recorded.");
+  const options = {
+    compact, activeOperationId: snapshot.core_operation?.operation_id, onEvidence: showEvidence,
+    sourceLabel: (id) => sourceLabels.get(String(id)),
+  };
+  return renderActivity(items, { ...options, onDetails: (entry) => {
+    ++evidenceGeneration;
+    openDrawer("Activity details", renderActivityDetails(entry, options));
+  } });
 }
 
 function reportLine(line, start, citations) {
@@ -703,9 +580,7 @@ function inventoryPanel(stats) {
   const totals = element("dl", "inventory-stats", values.map(([name, total]) =>
     element("div", "", element("dt", "", name), element("dd", "", count(total)))
   ));
-  const section = panel("Source inventory", totals, "inventory");
-  section.classList.add("wide");
-  return section;
+  return panel("Files", totals, "files");
 }
 
 async function calculateCoverage() {
@@ -755,24 +630,45 @@ function coveragePanel() {
   return panel("Classification coverage", [body, coverageError ? empty(coverageError, true) : null]);
 }
 
+function volumePanel() {
+  if (volumeError) return panel("Event volume", empty(volumeError, true), "timeline");
+  const bins = list(overviewVolume?.buckets);
+  const unknown = overviewVolume?.unknown_timestamps;
+  if (!bins.length) return panel("Event volume", element("div", "volume-empty",
+    overviewVolume ? "No indexed records with a timestamp." : "Loading event counts…",
+    unknown ? element("span", "hint", count(unknown) + " records without timestamps") : null), "timeline");
+  const peak = Math.max(1, ...bins.map((bin) => Number(bin.count) || 0));
+  const bars = element("div", "volume-bars");
+  for (const bin of bins) {
+    const amount = Number(bin.count) || 0;
+    const node = amount ? button("", () => openTimeline({ from: bin.start, to: bin.end }), "volume-bar")
+      : element("span", "volume-bar");
+    node.style.setProperty("--volume", `${amount ? Math.max(3, 100 * amount / peak) : 0}%`);
+    node.title = `${bin.start} · ${count(amount)} records`;
+    node.setAttribute("aria-label", node.title);
+    bars.append(element("div", "volume-slot", node));
+  }
+  const since = (value) => String(value ?? "").slice(0, 16).replace("T", " ");
+  return panel("Event volume", element("div", "volume-chart", bars,
+    element("div", "volume-axis", element("span", "", since(bins[0].start)),
+      element("span", "", unknown ? `${count(unknown)} undated · UTC` : "UTC"),
+      element("span", "", since(bins.at(-1).end)))), "timeline");
+}
+
 function updateOverview() {
-  const openGroups = link("Open event groups", "groups");
-  openGroups.className = "quiet-button";
-  const groupPanel = panel("Event groups", element("div", "coverage-header",
-    element("p", "hint", "Explore recurring patterns and representative records."), openGroups));
   const open = list(snapshot.open_todos);
   const history = panel("Recent activity", activity(list(snapshot.activity).slice(0, 4), true), "activity", true);
-  history.classList.add("wide");
-  const coverage = coveragePanel();
-  coverage.classList.add("wide");
-  content.replaceChildren(overviewMetrics(), element("div", "overview-grid", groupPanel,
+  content.replaceChildren(volumePanel(), overviewMetrics(), element("div", "overview-grid",
+    overviewCounts?.inventory ? inventoryPanel(overviewCounts.inventory) : null,
+    coveragePanel(),
     panel("Open tasks", open.length ? todos(open) : empty("No open tasks."), "todos", true),
-    overviewCounts?.inventory ? inventoryPanel(overviewCounts.inventory) : null, coverage, history));
+    history));
   if (overviewError) content.prepend(element("p", "empty error state-message", overviewError));
   if (stateError) content.prepend(element("p", "empty error state-message", stateError));
 }
 
 async function render(background = false) {
+  if (stoppingView) return;
   const token = ++generation;
   cleanupGraph?.();
   cleanupGraph = null;
@@ -791,6 +687,30 @@ async function render(background = false) {
       overviewCounts = logs;
       overviewError = null;
       renderedMetadataRevision = revision;
+      try {
+        const volume = await readLogs("timeline", { interval: "hour" });
+        if (token !== generation) return;
+        overviewVolume = volume;
+        volumeError = null;
+      } catch (error) {
+        if (token === generation && !overviewVolume) volumeError = error.message;
+      }
+      return;
+    }
+    if (activeView === "timeline") {
+      if (!content.contains(timeline.element)) content.replaceChildren(timeline.element);
+      await timeline.refresh();
+      return;
+    }
+    if (activeView === "files" || activeView === "groups") {
+      const view = activeView;
+      const existing = view === "files" ? filesPane : groupsPane;
+      const pane = existing ?? (view === "files" ? filesView : groupsView)({ readLogs, openTimeline });
+      if (view === "files") filesPane = pane;
+      else groupsPane = pane;
+      if (!content.contains(pane)) content.replaceChildren(pane);
+      if (existing) pane.dispatchEvent(new Event("lia-refresh"));
+      renderedMetadataRevision = metadataRevision();
       return;
     }
     if (activeView === "graph") {
@@ -812,79 +732,33 @@ async function render(background = false) {
       }
       return;
     }
-    if (["inventory", "sources", "groups", "timeline", "findings"].includes(activeView)) {
-      const current = activeView;
-      const selectedFinding = current === "findings" ? findingId : null;
-      const filters = current === "timeline" ? recordFilters()
-        : current === "inventory" ? inventoryFilters()
-        : selectedFinding ? element("div", "filter-bar", link("All findings", "findings")) : null;
-      const title = {
-        inventory: "Discovered files", sources: "Indexed files", groups: "Patterns", timeline: "Log records",
-        findings: selectedFinding ? "Finding #" + selectedFinding : "Saved findings",
-      }[current];
+    if (activeView === "findings") {
+      const selected = findingId;
+      const filters = selected ? element("div", "filter-bar", link("All findings", "findings")) : null;
       const body = element("div", "", filters, empty("Loading…"));
-      const section = panel(title, body, null, true);
-      const filterButtons = filters?.querySelectorAll("button") ?? [];
-      for (const control of filterButtons) control.disabled = true;
+      const section = panel(selected ? "Finding #" + selected : "Saved findings", body, null, true);
       if (!background) content.replaceChildren(section);
-      try {
-        const revision = metadataRevision();
-        const findingsCount = snapshot.counts?.findings;
-        const findingReviews = snapshot.counts?.finding_reviews;
-        const resource = current === "timeline" ? "records" : current;
-        const params = { offset: pageOffset, limit: pageSize };
-        const cursor = pageCursors[Math.floor(pageOffset / pageSize)];
-        if (current === "timeline") {
-          Object.assign(params, recordFilter);
-          if (cursor != null) {
-            delete params.offset;
-            params.after_id = cursor;
-          }
+      const findingsCount = snapshot.counts?.findings;
+      const reviews = snapshot.counts?.finding_reviews;
+      const cursor = selected == null ? pageCursors[Math.floor(pageOffset / pageSize)] : null;
+      const data = await fetchJson("/api/findings", {
+        id: selected, before: cursor, offset: cursor == null ? pageOffset : null, limit: pageSize,
+      });
+      if (token !== generation || (background && selected && drawer.open)) return;
+      const items = list(data.items);
+      body.replaceChildren(element("div", "", filters, findings(items, selected),
+        selected ? null : pager(items.length, data, data.next_before)));
+      if (background) {
+        const focused = selected && content.contains(document.activeElement) ? document.activeElement : null;
+        content.replaceChildren(section);
+        if (focused) {
+          Array.from(section.querySelectorAll("a,button")).find((control) =>
+            control.tagName === focused.tagName && control.textContent === focused.textContent
+          )?.focus({ preventScroll: true });
         }
-        if (current === "findings" && selectedFinding == null && cursor != null) {
-          delete params.offset;
-          params.before = cursor;
-        }
-        if (current === "inventory") params.q = inventoryFilter;
-        const data = current === "findings"
-          ? await fetchJson("/api/findings", { ...params, id: selectedFinding })
-          : await readLogs(resource, params);
-        if (token !== generation || (background && selectedFinding && drawer.open)) return;
-        const items = list(data.items);
-        const output = {
-          inventory: inventoryTable,
-          sources: sourcesTable,
-          groups: (rows) => groupTable(rows, data.complete),
-          timeline: (rows) => recordsTable(rows, data.complete),
-          findings: (rows) => findings(rows, selectedFinding),
-        }[current](items);
-        const nextCursor = current === "timeline" ? data.next_after_id
-          : current === "findings" ? data.next_before : null;
-        body.replaceChildren(element("div", "", filters, incompleteNotice(data), previewNotice(data, current), output,
-          selectedFinding ? null : pager(items.length, data, nextCursor)));
-        if (background) {
-          const focused = selectedFinding && content.contains(document.activeElement)
-            ? document.activeElement : null;
-          content.replaceChildren(section);
-          if (focused) {
-            const replacement = Array.from(section.querySelectorAll("a,button")).find((control) =>
-              control.tagName === focused.tagName && control.textContent === focused.textContent
-            );
-            replacement?.focus({ preventScroll: true });
-          }
-        }
-        if (metadataViews.has(current)) renderedMetadataRevision = revision;
-        if (current === "findings") {
-          renderedFindingsCount = findingsCount;
-          renderedFindingReviews = findingReviews;
-        }
-      } catch (error) {
-        if (token === generation && !background) {
-          body.replaceChildren(filters || document.createDocumentFragment(), empty(error.message, true));
-        }
-      } finally {
-        for (const control of filterButtons) control.disabled = false;
       }
+      renderedFindingsCount = findingsCount;
+      renderedFindingReviews = reviews;
     }
   } catch (error) {
     if (token === generation && !background) {
@@ -893,17 +767,27 @@ async function render(background = false) {
     }
   } finally {
     if (token === generation) {
-      refreshButton.disabled = false;
+      refreshButton.disabled = stoppingView;
       if (activeView === "overview") updateOverview();
     }
   }
 }
 
+function openDrawer(title, body) {
+  drawerTitle.textContent = title;
+  drawerContent.replaceChildren(body);
+  if (!drawer.open) {
+    if (matchMedia("(min-width: 1024px)").matches) drawer.show();
+    else drawer.showModal();
+    document.body.classList.add("drawer-open");
+  }
+  drawer.scrollTop = 0;
+}
+
 async function showEvidence(id, offset = 0, previousOffsets = [], snapshotToken = null) {
   const token = ++evidenceGeneration;
   const moving = drawer.open;
-  if (!drawer.open) drawer.showModal();
-  drawerContent.replaceChildren(empty("Loading source evidence…"));
+  openDrawer("Record #" + id, empty("Loading source evidence…"));
   try {
     const data = await readLogs("evidence", { id, offset, snapshot: snapshotToken });
     if (token !== evidenceGeneration || !drawer.open) return;
@@ -974,23 +858,33 @@ async function showEvidence(id, offset = 0, previousOffsets = [], snapshotToken 
   }
 }
 
+const timeline = createTimeline({ readLogs, showEvidence, incompleteNotice, previewNotice });
+
+function openTimeline(filters) {
+  const within = typeof filters.within === "string" ? JSON.parse(filters.within) : filters.within;
+  timeline.setFilters({ ...filters, within });
+  if (location.hash === "#timeline") void render();
+  else location.hash = "timeline";
+}
+
 function navigate() {
   readDashboardAccess();
   const route = location.hash.slice(1);
   if (route === "main") return;
+  if (activeView === "timeline") timeline.deactivate();
+  if (drawer.open) drawer.close();
   findingId = /^findings\/([1-9]\d*)$/.exec(route)?.[1] ?? null;
   const item = /^(todos|reports)\/([1-9]\d*)$/.exec(route);
   caseItemId = item?.[2] ?? null;
-  activeView = findingId ? "findings" : item?.[1] ?? (Object.hasOwn(views, route) ? route : "overview");
+  const view = route === "inventory" || route === "sources" ? "files" : route;
+  activeView = findingId ? "findings" : item?.[1] ?? (Object.hasOwn(views, view) ? view : "overview");
   resetPagination();
   renderedMetadataRevision = undefined;
   renderedFindingsCount = undefined;
   renderedFindingReviews = undefined;
   renderedCaseRevision = undefined;
-  const [title, subtitle] = views[activeView];
+  const title = views[activeView];
   document.querySelector("#title").textContent = title;
-  document.querySelector("#breadcrumb").textContent = title;
-  document.querySelector("#subtitle").textContent = subtitle;
   document.title = title + " · LIA";
   for (const anchor of document.querySelectorAll("#navigation a")) {
     if (anchor.hash === "#" + activeView) anchor.setAttribute("aria-current", "page");
@@ -1002,11 +896,19 @@ function navigate() {
 window.addEventListener("hashchange", navigate);
 refreshButton.addEventListener("click", () => void render());
 cancelButton.addEventListener("click", () => void cancelScan());
+stopButton.addEventListener("click", () => void stopView());
+drawer.addEventListener("close", () => {
+  ++evidenceGeneration;
+  document.body.classList.remove("drawer-open");
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && drawer.open && !drawer.matches(":modal")) drawer.close();
+});
 navigate();
 void refreshState();
 
 window.setInterval(async () => {
-  if (document.hidden) return;
+  if (document.hidden || stoppingView) return;
   const token = generation;
   const changed = await refreshState();
   if (token !== generation || refreshButton.disabled || drawer.open) return;

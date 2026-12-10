@@ -1,0 +1,322 @@
+const numbers = new Intl.NumberFormat();
+
+const titles = {
+  case_state: "Case state",
+  export_records: "Export records",
+  index_source: "Index file",
+  inspect_source: "Inspect file",
+  preview_import: "Preview parser",
+  save_report: "Save report",
+  source_no_finding: "Review file",
+  source_visibility: "Change file visibility",
+  work_read: "Read work file",
+  work_write: "Save work file",
+};
+
+function object(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+function list(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function text(value) {
+  return typeof value === "string" ? value : "";
+}
+
+function preview(value, length = 104) {
+  const cleaned = text(value).replace(/\s+/gu, " ").trim();
+  return cleaned.length > length ? cleaned.slice(0, length).trimEnd() + "…" : cleaned;
+}
+
+function label(value) {
+  return text(value).replaceAll("_", " ").replace(/^./u, (first) => first.toUpperCase());
+}
+
+function id(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function count(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function quantity(value, unit, plural = unit + "s") {
+  return numbers.format(value) + " " + (value === 1 ? unit : plural);
+}
+
+function node(tag, className, ...children) {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  element.append(...children.flat().filter((child) => child != null && child !== ""));
+  return element;
+}
+
+function quote(value) {
+  return "“" + preview(value) + "”";
+}
+
+function evidenceIds(entry, input) {
+  return [...new Set([...list(entry.references), ...list(input.evidence)].map(id).filter(Boolean))];
+}
+
+function recordLinks(ids, onEvidence, limit = ids.length) {
+  return ids.slice(0, limit).map((value) => {
+    const label = "Record #" + value;
+    if (!onEvidence) return node("span", "", label);
+    const button = node("button", "link-button", label);
+    button.type = "button";
+    button.addEventListener("click", () => onEvidence(value));
+    return button;
+  });
+}
+
+function sourceName(source, sourceLabel) {
+  const value = id(source);
+  if (value == null) return "";
+  return preview(sourceLabel?.(value)) || "source #" + value;
+}
+
+function predicateText(predicate, exact = false, depth = 0) {
+  const value = object(predicate);
+  if (depth > 2) return "…";
+  switch (value.op) {
+    case "text":
+      return text(value.text) ? "text contains " + quote(value.text) : "";
+    case "regex":
+      return text(value.pattern) ? "text matches " + quote(value.pattern) : "";
+    case "field": {
+      if (!text(value.field)) return "";
+      const operand = text(value.value_json) || (exact ? text(value.value) : JSON.stringify(value.value));
+      return operand ? preview(value.field, 50) + " = " + preview(operand, 64) : preview(value.field, 50);
+    }
+    case "and":
+    case "or": {
+      const terms = list(value.terms);
+      const joiner = value.op === "and" ? " AND " : " OR ";
+      const first = terms.slice(0, 3).map((term) => predicateText(term, exact, depth + 1)).filter(Boolean);
+      if (terms.length > 3) first.push("…");
+      return first.length ? "(" + first.join(joiner) + ")" : "";
+    }
+    case "not": {
+      const term = predicateText(value.term, exact, depth + 1);
+      return term ? "NOT " + term : "";
+    }
+    default:
+      return "";
+  }
+}
+
+function selector(input, sourceLabel) {
+  const filters = object(input.selector ?? input.scope ?? input);
+  const source = sourceName(filters.source ?? filters.source_id, sourceLabel);
+  const parts = [];
+  if (id(filters.id)) parts.push("record #" + filters.id);
+  if (text(filters.text)) parts.push("text contains " + quote(filters.text));
+  const predicate = predicateText(filters.canonical_where ?? filters.where, Boolean(filters.canonical_where));
+  if (predicate) parts.push(predicate);
+  if (text(filters.from)) parts.push("from " + preview(filters.from));
+  if (text(filters.to)) parts.push("before " + preview(filters.to));
+  const classes = list(filters.classification).filter((value) => typeof value === "string");
+  if (classes.length) parts.push("classification " + classes.join(", "));
+  if (filters.group || filters.within || list(filters.group_filters).length) parts.push("selected group");
+  return { target: source || "indexed records", criteria: parts.join(" · ") };
+}
+
+function grouping(input) {
+  const group = object(input.grouping ?? input);
+  if (text(group.field)) return preview(group.field);
+  const fields = list(group.fields).map((value) => preview(value, 56)).filter(Boolean);
+  if (fields.length) return fields.join(", ");
+  if (text(group.interval)) return "UTC " + preview(group.interval, 16);
+  if (text(group.pattern)) return "pattern " + quote(group.pattern);
+  if (group.mode === "exact" || group.exact === true) return "exact message";
+  return "normalized message";
+}
+
+function fileTarget(input) {
+  const paths = [...list(input.paths), input.path].map((value) => text(value)).filter(Boolean);
+  if (paths.length === 0) {
+    const file = id(input.inventory_id ?? input.id);
+    return file == null ? "file" : "file #" + file;
+  }
+  const parts = paths[0].split(/[/\\]/u).filter(Boolean);
+  const name = preview(parts.at(-1) || paths[0]);
+  return paths.length > 1 ? name + " and " + quantity(paths.length - 1, "other path") : name;
+}
+
+export function describeActivity(entry, { activeOperationId, sourceLabel } = {}) {
+  const tool = text(entry.tool);
+  const args = object(entry.arguments);
+  const input = object(args.input ?? args);
+  const result = object(entry.result);
+  const operation = object(entry.operation);
+  const hasInputs = Boolean(entry.arguments) && args.omitted !== true;
+  const returned = count(entry.result_count);
+  const total = count(result.total);
+  const finding = tool === "finding" ? id(result.id) : null;
+  const report = tool === "save_report" ? id(result.report_id) : null;
+  const status = operation.status === "uncertain"
+    || (operation.status === "in_progress" && operation.id !== activeOperationId)
+    ? "outcome_unknown" : operation.status || (entry.error ? "failed" : "");
+  const elapsed = operation.id && !operation.finished_at ? null : count(entry.duration_ms);
+  const reason = preview(input.reason, 180);
+  const target = () => selector(input, sourceLabel);
+  const title = titles[tool] || label(tool) || "Operation";
+  let summary = "";
+  let resultLabel = "";
+  let totalMissing = false;
+
+  switch (tool) {
+    case "query": {
+      const {target: scope, criteria} = target();
+      if (hasInputs) summary = "Search " + scope + (criteria ? " where " + criteria : "");
+      if (returned != null) resultLabel = quantity(returned, "record") + " returned";
+      if (total != null) resultLabel += (resultLabel ? " · " : "") + quantity(total, "match", "matches") + " total";
+      totalMissing = returned != null && total == null;
+      break;
+    }
+    case "group": {
+      const {target: scope, criteria} = target();
+      if (text(input.snapshot)) summary = "Continue grouped results";
+      else if (hasInputs) summary = "Group " + scope + " by " + grouping(input) + (criteria ? " · " + criteria : "");
+      if (returned != null) resultLabel = quantity(returned, "group") + " returned";
+      if (total != null) resultLabel += (resultLabel ? " · " : "") + quantity(total, "group") + " total";
+      totalMissing = returned != null && total == null;
+      break;
+    }
+    case "count": {
+      const {target: scope, criteria} = target();
+      if (hasInputs) summary = "Count " + scope + (criteria ? " where " + criteria : "");
+      if (returned != null) resultLabel = quantity(returned, "matching indexed record");
+      break;
+    }
+    case "classify":
+    case "revise_classification":
+    case "undo_classification": {
+      const action = input.action || ({ revise_classification: "revise", undo_classification: "undo" })[tool];
+      const classification = id(input.id) ? " #" + input.id : "";
+      const decision = text(input.status);
+      if (action === "undo") summary = "Revoke classification" + classification;
+      else if (action === "revise") summary = "Revise classification" + classification + (decision ? " to " + decision : "");
+      else {
+        const records = count(result.records) ?? returned;
+        summary = "Classify " + (records == null ? "records" : quantity(records, "record"))
+          + (decision ? " as " + decision : "");
+      }
+      break;
+    }
+    case "finding":
+    case "entity":
+    case "todo":
+      summary = preview(input.title, 180);
+      if (!summary && tool === "todo" && id(input.id)) {
+        summary = "Task #" + input.id + (text(input.status) ? " → " + label(input.status) : "");
+      }
+      break;
+    case "inventory":
+      if (hasInputs && list(input.paths).length) summary = "Discover files in " + fileTarget(input);
+      else if (text(input.path)) summary = "Filter file inventory by " + quote(input.path);
+      if (returned != null) resultLabel = quantity(returned, "file");
+      break;
+    case "import":
+      if (hasInputs) summary = "Import " + fileTarget(input);
+      if (returned != null) resultLabel = quantity(returned, "record") + " indexed";
+      break;
+    case "index_source":
+    case "inspect_source":
+    case "preview_import":
+    case "source_no_finding":
+      if (hasInputs) summary = title + " · " + fileTarget(input);
+      if (tool === "index_source" && returned != null) resultLabel = quantity(returned, "record") + " indexed";
+      break;
+    case "save_report":
+      summary = preview(input.title, 180) || preview(input.path);
+      break;
+    case "read": {
+      const ids = [...list(input.ids), input.id].map(id).filter(Boolean);
+      if (ids.length) summary = "Read " + (ids.length === 1 ? "record #" + ids[0] : quantity(ids.length, "record"));
+      if (returned != null) resultLabel = quantity(returned, "record") + " returned";
+      break;
+    }
+    default:
+      summary = preview(input.title, 180) || preview(input.path);
+      if (returned != null) resultLabel = quantity(returned, "result");
+      break;
+  }
+
+  return {
+    title, summary, status, resultLabel, totalMissing, reason, elapsed, finding, report,
+    references: evidenceIds(entry, input),
+  };
+}
+
+function activityTime(value) {
+  const timestamp = text(value);
+  if (!timestamp) return null;
+  const date = new Date(timestamp);
+  const time = Number.isNaN(date.getTime()) ? timestamp : date.toISOString().slice(11, 19) + " UTC";
+  return Object.assign(node("time", "cell-mono activity-time", time), { dateTime: timestamp, title: timestamp });
+}
+
+function statusPill(value) {
+  if (!value || value === "completed") return null;
+  const tone = value === "failed" ? "danger" : "warning";
+  return node("span", "pill " + tone, label(value));
+}
+
+function linkedResult(kind, value) {
+  const label = kind === "findings" ? "Finding" : "Report";
+  return Object.assign(node("a", "", label + " #" + value), { href: "#" + kind + "/" + value });
+}
+
+export function renderActivity(items, options = {}) {
+  const {compact = false, onDetails, onEvidence} = options;
+  if (!items.length) return node("p", "empty", "No activity has been recorded.");
+  return node("ol", "item-list activity-list", items.map((entry) => {
+    const details = describeActivity(entry, options);
+    const links = recordLinks(details.references, onEvidence, 3);
+    if (details.references.length > links.length) links.push(node("span", "", "…"));
+    const finding = details.finding && linkedResult("findings", details.finding);
+    const report = details.report && linkedResult("reports", details.report);
+    const button = !compact && onDetails && node("button", "quiet-button activity-details", "Details");
+    if (button) {
+      button.type = "button";
+      button.setAttribute("aria-label", "Details for " + details.title + " operation #" + entry.id);
+      button.addEventListener("click", () => onDetails(entry));
+    }
+    const summary = details.summary && node("div", "item-title activity-summary", details.summary);
+    const total = !compact && details.totalMissing
+      ? node("span", "activity-total", entry.tool === "group" ? "Group total unavailable" : "Match total unavailable") : null;
+    const countLine = details.resultLabel || total || finding || report || links.length
+      ? node("div", "item-meta activity-results", details.resultLabel, total, finding || null, report || null, links) : null;
+    return node("li", "activity-item",
+      node("div", "item-meta activity-meta", activityTime(entry.started_at),
+        node("strong", "", details.title), details.elapsed == null ? null : numbers.format(details.elapsed) + " ms",
+        statusPill(details.status), entry.truncated ? node("span", "pill", "Truncated") : null, button || null),
+      summary || null, countLine,
+      details.reason ? node("div", "item-body activity-reason", "Reason · " + details.reason) : null,
+      entry.error ? node("p", "item-body activity-error", preview(entry.error, 250)) : null,
+    );
+  }));
+}
+
+export function renderActivityDetails(entry, options = {}) {
+  const details = describeActivity(entry, options);
+  const sections = [
+    node("div", "item-meta", activityTime(entry.started_at),
+      details.elapsed == null ? null : numbers.format(details.elapsed) + " ms", statusPill(details.status),
+      entry.truncated ? node("span", "pill", "Truncated") : null),
+    entry.error ? node("p", "item-body activity-error", entry.error) : null,
+    details.references.length ? node("div", "item-tag-row", recordLinks(details.references, options.onEvidence)) : null,
+    node("h3", "", "Stored arguments"),
+    entry.arguments == null
+      ? node("p", "hint", "No stored arguments are available.")
+      : node("pre", "log-full", JSON.stringify(entry.arguments, null, 2)),
+  ];
+  if (Object.keys(object(entry.result)).length) {
+    sections.push(node("h3", "", "Stored result metadata"), node("pre", "log-full", JSON.stringify(entry.result, null, 2)));
+  }
+  return node("section", "activity-detail", sections);
+}

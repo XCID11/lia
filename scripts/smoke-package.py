@@ -16,6 +16,7 @@ from zipfile import ZipFile
 
 ANSWER = "This response came from the local Pi fixture."
 TOKEN = "lia-fixture-key"
+EXPLICIT_TOKEN = "lia-explicit-fixture-key"
 MODEL = "zip-fixture"
 PROMPT = "Describe the investigation using the test provider."
 INVESTIGATION_PROMPT = "Write a report about the indexed synthetic evidence."
@@ -91,6 +92,9 @@ def verify_archive(archive, root):
     assert (app / "pi" / "extension" / "lia.ts").is_file()
     assert (app / "pi" / "prompts" / "SYSTEM.md").is_file()
     assert (app / "pi" / "skills" / "log-discovery" / "SKILL.md").is_file()
+    assert (app / "config" / "skills").is_dir()
+    assert (app / "config" / "prompts").is_dir()
+    assert set(item.name for item in (app / "config").iterdir()) == {"skills", "prompts"}
     assert not (app / "pi" / "node" / "bin" / "npm").exists()
     assert not (app / "pi" / "node" / "bin" / "npm.cmd").exists()
     # ZIP extraction through Unix Python does not restore Unix mode bits.
@@ -140,10 +144,10 @@ def run_chat(args, source, case, env, server):
         assert not dashboard.exists(), "Dashboard descriptor survived normal Pi exit."
 
 
-def verify_provider_request(request):
+def verify_provider_request(request, token=TOKEN):
     path, authorization, payload = request
     assert path == "/v1/chat/completions", path
-    assert authorization == f"Bearer {TOKEN}", "Pi did not use the explicit fixture credential."
+    assert authorization == f"Bearer {token}", "Pi did not use the selected profile's fixture credential."
     names = [tool["function"]["name"] for tool in payload["tools"]]
     assert "lia_inventory" in names and "lia_save_report" in names, names
     assert all(name.startswith("lia_") for name in names), names
@@ -160,7 +164,7 @@ def run_investigation(args, source, case, original_sha, env, server):
 
     requests = server.fixture_requests[before:]
     assert len(requests) == 2, requests
-    first, last = map(verify_provider_request, requests)
+    first, last = [verify_provider_request(request, EXPLICIT_TOKEN) for request in requests]
     objectives = [str(message.get("content", "")) for message in first["messages"] if message["role"] == "user"]
     assert any(INVESTIGATION_PROMPT in prompt and "lia_save_report" in prompt for prompt in objectives), objectives
     receipt = next(message for message in last["messages"] if message.get("tool_call_id") == REPORT_CALL)["content"]
@@ -222,12 +226,21 @@ def main():
         source = root / "監査 evidence.log"
         raw = b"2026-10-01T06:00:00Z fixture original line\n"
         source.write_bytes(raw)
-        profile = root / "private Pi profile"
-        profile.mkdir()
+        portable_profile = binary.parent / "config"
+        explicit_profile = root / "existing Pi profile"
+        explicit_profile.mkdir()
         no_tools = root / "empty path"
         no_tools.mkdir()
+        previous_default = root / "previous default profile parent"
+        previous_profile = previous_default / ("LIA" if os.name == "nt" else "lia") / "pi"
+        previous_profile.mkdir(parents=True)
+        previous_auth = previous_profile / "auth.json"
+        legacy_auth = b'{"fixture":{"type":"api_key","key":"unused-legacy-fixture-key"}}'
+        previous_auth.write_bytes(legacy_auth)
         env = dict(os.environ)
-        env.update(PATH=str(no_tools), LIA_PI_PROFILE=str(profile), LIA_PI_KEY_FIXTURE=TOKEN)
+        env.pop("LIA_PI_PROFILE", None)
+        env.update(PATH=str(no_tools), LOCALAPPDATA=str(previous_default), XDG_CONFIG_HOME=str(previous_default),
+                   LIA_PI_KEY_FIXTURE=TOKEN, LIA_PI_KEY_EXPLICIT_FIXTURE=EXPLICIT_TOKEN)
         # Wrong ambient key must not supersede the explicit LIA key.
         env["OPENAI_API_KEY"] = "ambient-fixture-value"
         args = [str(binary), "--workspace", str(case)]
@@ -244,20 +257,32 @@ def main():
             server.reply_allowed = Event()
             server.investigating = False
             server.skip_report = False
-            provider = {"providers": {"fixture": {
-                "api": "openai-completions", "apiKey": "$LIA_PI_KEY_FIXTURE",
+            provider = {
+                "api": "openai-completions",
                 "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "models": [{"id": MODEL}],
-            }}}
-            (profile / "models.json").write_text(json.dumps(provider), encoding="utf-8")
+            }
             settings = {"defaultProvider": "fixture", "defaultModel": MODEL, "enableAnalytics": False}
-            (profile / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+            for profile, key in ((portable_profile, "$LIA_PI_KEY_FIXTURE"),
+                                 (explicit_profile, "$LIA_PI_KEY_EXPLICIT_FIXTURE")):
+                config = {"providers": {"fixture": {**provider, "apiKey": key}}}
+                (profile / "models.json").write_text(json.dumps(config), encoding="utf-8")
+                (profile / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
             worker = Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
                 run_chat(args, source, case, env, server)
+                assert (portable_profile / "tmp").is_dir()
+                assert not (explicit_profile / "tmp").exists()
                 assert len(server.fixture_requests) == 1, server.fixture_requests
                 verify_provider_request(server.fixture_requests[0])
-                run_investigation(args, source, case, evidence["sha256"], env, server)
+                portable_files = {item.name: item.read_bytes() for item in portable_profile.iterdir() if item.is_file()}
+                override_env = dict(env, LIA_PI_PROFILE=str(explicit_profile))
+                run_investigation(args, source, case, evidence["sha256"], override_env, server)
+                assert (explicit_profile / "tmp").is_dir()
+                assert {item.name: item.read_bytes() for item in portable_profile.iterdir() if item.is_file()} == portable_files
+                assert set(previous_profile.iterdir()) == {previous_auth}
+                assert previous_auth.read_bytes() == legacy_auth
+                assert not any(b"unused-legacy-fixture-key" in contents for contents in portable_files.values())
             finally:
                 server.shutdown()
                 worker.join()

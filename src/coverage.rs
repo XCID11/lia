@@ -32,7 +32,7 @@ pub fn summary(conn: &Connection, state: &State) -> Result<Value> {
 }
 
 fn indexed_summary(conn: &Connection, state: &State) -> Result<Value> {
-    let (rules, legacy, mut boundaries) = match boundaries(conn, state, None) {
+    let (rules, legacy, mut boundaries) = match boundaries(conn, state, None, false) {
         Ok(result) => result,
         Err(error) => return Ok(error.downcast::<Unavailable>()?.response()),
     };
@@ -58,6 +58,7 @@ fn boundaries(
     conn: &Connection,
     state: &State,
     requested: Option<&Search>,
+    frozen_only: bool,
 ) -> Result<(usize, usize, Vec<Boundary>)> {
     let active = state.classifications()?;
     let unavailable = |reason| Unavailable {
@@ -109,6 +110,11 @@ fn boundaries(
                     if !contributes {
                         continue;
                     }
+                }
+                if frozen_only {
+                    return Err(unavailable(
+                        "Some classifications lack frozen membership. Recreate those decisions to show classification colours for these records.",
+                    ).into());
                 }
                 if selector.uses_versioned_group_keys() || selector.has_submicrosecond_bounds()? {
                     return Err(unavailable(
@@ -162,7 +168,7 @@ fn boundaries(
 }
 
 #[derive(Debug)]
-struct Unavailable {
+pub(crate) struct Unavailable {
     rules: usize,
     reason: &'static str,
 }
@@ -201,7 +207,7 @@ pub(crate) fn prepare_filter<'a>(
             .iter()
             .all(|status| statuses.contains(status))
     {
-        let (_, _, mut boundaries) = boundaries(conn, state, Some(search))?;
+        let (_, _, mut boundaries) = boundaries(conn, state, Some(search), false)?;
         for_each_effective(&mut boundaries, |start, stop, status| {
             if statuses.contains(&RecordStatus::ALL[status]) != negate {
                 let (first, last) = (start as i64, (stop - 1) as i64);
@@ -215,6 +221,69 @@ pub(crate) fn prepare_filter<'a>(
             }
         });
     }
+    stage_filter(conn, search, negate, ranges)
+}
+
+pub(crate) type StatusRange = (i64, i64, RecordStatus);
+
+/// Resolve newest applicable decisions without reopening original payloads.
+pub(crate) fn effective_status_ranges(
+    conn: &Connection,
+    state: &State,
+    search: &Search,
+) -> Result<Vec<StatusRange>> {
+    let (_, _, mut boundaries) = boundaries(conn, state, Some(search), true)?;
+    let mut ranges: Vec<StatusRange> = Vec::new();
+    for_each_effective(&mut boundaries, |start, stop, status| {
+        let start = start as i64;
+        let end = (stop - 1) as i64;
+        let status = RecordStatus::ALL[status];
+        if let Some((_, prior, previous_status)) = ranges.last_mut()
+            && *previous_status == status
+            && prior.checked_add(1) == Some(start)
+        {
+            *prior = end;
+        } else {
+            ranges.push((start, end, status));
+        }
+    });
+    Ok(ranges)
+}
+
+pub(crate) fn prepare_filter_from_ranges<'a>(
+    conn: &'a Connection,
+    search: &mut Search,
+    statuses: &[StatusRange],
+) -> Result<FilterTables<'a>> {
+    let Some(wanted) = &search.classification else {
+        return Ok(FilterTables(None));
+    };
+    ensure!(
+        wanted.len() <= RecordStatus::ALL.len(),
+        "Choose up to four classification statuses"
+    );
+    let negate = wanted.contains(&RecordStatus::Unreviewed);
+    let mut ranges = Membership::new();
+    for &(first, last, status) in statuses {
+        if wanted.contains(&status) != negate {
+            if let Some((_, previous)) = ranges.last_mut()
+                && previous.checked_add(1) == Some(first)
+            {
+                *previous = last;
+            } else {
+                ranges.push((first, last));
+            }
+        }
+    }
+    stage_filter(conn, search, negate, ranges)
+}
+
+fn stage_filter<'a>(
+    conn: &'a Connection,
+    search: &mut Search,
+    negate: bool,
+    ranges: Membership,
+) -> Result<FilterTables<'a>> {
     let (ranges, tables) = if ranges.len() <= INLINE_RANGES {
         (ClassifiedRanges::Inline(ranges), FilterTables(None))
     } else {

@@ -15,16 +15,41 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, sync::Semaphore, task::spawn_blocking};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, Semaphore},
+    task::spawn_blocking,
+};
 
 const INDEX: &str = include_str!("../web/index.html");
 const STYLE: &str = include_str!("../web/style.css");
 const SCRIPT: &str = include_str!("../web/app.js");
 const GRAPH_STYLE: &str = include_str!("../web/graph.css");
 const GRAPH_SCRIPT: &str = include_str!("../web/graph.js");
+const FILES_STYLE: &str = include_str!("../web/files.css");
+const FILES_SCRIPT: &str = include_str!("../web/files.js");
+const TIMELINE_STYLE: &str = include_str!("../web/timeline.css");
+const TIMELINE_SCRIPT: &str = include_str!("../web/timeline.js");
+const ACTIVITY_SCRIPT: &str = include_str!("../web/activity.js");
+const GROUPS_SCRIPT: &str = include_str!("../web/groups.js");
 
 pub type LogReader = Arc<dyn Fn(&str, &WebQuery) -> Result<Value> + Send + Sync>;
 pub type CancelScan = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ViewStop {
+    interrupt: CancelScan,
+    notified: Arc<Notify>,
+}
+
+impl ViewStop {
+    pub fn new(interrupt: CancelScan) -> Self {
+        Self {
+            interrupt,
+            notified: Arc::new(Notify::new()),
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(default)]
@@ -39,6 +64,17 @@ pub struct WebQuery {
     pub timeline: Option<bool>,
     pub after_id: Option<i64>,
     pub snapshot: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    #[serde(rename = "where")]
+    pub predicate: Option<String>,
+    pub field: Option<String>,
+    pub value_json: Option<String>,
+    pub classification: Option<String>,
+    pub interval: Option<String>,
+    pub within: Option<String>,
+    pub fields: Option<String>,
+    pub scope_offset: usize,
 }
 
 impl Default for WebQuery {
@@ -54,9 +90,36 @@ impl Default for WebQuery {
             timeline: None,
             after_id: None,
             snapshot: None,
+            from: None,
+            to: None,
+            predicate: None,
+            field: None,
+            value_json: None,
+            classification: None,
+            interval: None,
+            within: None,
+            fields: None,
+            scope_offset: 0,
         }
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct InvalidLogFilters(pub String);
+
+impl From<anyhow::Error> for InvalidLogFilters {
+    fn from(error: anyhow::Error) -> Self {
+        Self(error.to_string())
+    }
+}
+
+impl std::fmt::Display for InvalidLogFilters {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidLogFilters {}
 
 #[derive(Clone)]
 struct WebState {
@@ -65,6 +128,7 @@ struct WebState {
     log_slot: Arc<Semaphore>,
     evidence_slot: Arc<Semaphore>,
     cancel: Option<CancelScan>,
+    stop_view: Option<ViewStop>,
     core: Option<Arc<crate::core::Api>>,
     access: Access,
 }
@@ -88,11 +152,13 @@ pub async fn serve(
     cancel: Option<CancelScan>,
     core: Option<Arc<crate::core::Api>>,
     access: Access,
+    stop_view: Option<ViewStop>,
 ) -> Result<()> {
     ensure!(
         listener.local_addr()?.ip().is_loopback(),
         "Dashboard requires a loopback listener"
     );
+    let stopping = stop_view.clone();
     axum::serve(
         listener,
         router(WebState {
@@ -101,10 +167,18 @@ pub async fn serve(
             log_slot: Arc::new(Semaphore::new(1)),
             evidence_slot: Arc::new(Semaphore::new(1)),
             cancel,
+            stop_view,
             core,
             access,
         }),
     )
+    .with_graceful_shutdown(async move {
+        if let Some(view) = stopping {
+            view.notified.notified().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    })
     .await
     .context("Serve dashboard")
 }
@@ -132,6 +206,30 @@ fn router(state: WebState) -> Router {
             "/graph.js",
             get(|| async { asset("text/javascript; charset=utf-8", GRAPH_SCRIPT) }),
         )
+        .route(
+            "/files.css",
+            get(|| async { asset("text/css; charset=utf-8", FILES_STYLE) }),
+        )
+        .route(
+            "/files.js",
+            get(|| async { asset("text/javascript; charset=utf-8", FILES_SCRIPT) }),
+        )
+        .route(
+            "/timeline.css",
+            get(|| async { asset("text/css; charset=utf-8", TIMELINE_STYLE) }),
+        )
+        .route(
+            "/timeline.js",
+            get(|| async { asset("text/javascript; charset=utf-8", TIMELINE_SCRIPT) }),
+        )
+        .route(
+            "/activity.js",
+            get(|| async { asset("text/javascript; charset=utf-8", ACTIVITY_SCRIPT) }),
+        )
+        .route(
+            "/groups.js",
+            get(|| async { asset("text/javascript; charset=utf-8", GROUPS_SCRIPT) }),
+        )
         .route("/api/state", get(investigation_state))
         .route(
             "/api/dashboard/ready",
@@ -141,6 +239,7 @@ fn router(state: WebState) -> Router {
         .route("/api/case/{resource}", get(case_page))
         .route("/api/logs/{resource}", get(log_data))
         .route("/api/scan/cancel", post(cancel_scan))
+        .route("/api/dashboard/stop", post(stop_view))
         .route("/api/core/info", get(core_info))
         .route("/api/core/tool", post(core_call))
         .route("/api/core/trace", post(core_trace))
@@ -316,6 +415,7 @@ async fn investigation_state(State(state): State<WebState>) -> Response {
         if let Some(core) = state.core {
             snapshot["core_operation"] = core.progress();
         }
+        snapshot["can_stop_view"] = json!(state.stop_view.is_some());
         Ok(snapshot)
     })
     .await;
@@ -478,6 +578,28 @@ async fn cancel_scan(State(state): State<WebState>, headers: HeaderMap) -> Respo
     }
 }
 
+async fn stop_view(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    if !same_origin(&headers)
+        || headers
+            .get("x-lia-action")
+            .is_none_or(|value| value != "stop-view")
+    {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Stopping a view requires a same-origin request.",
+        );
+    }
+    let Some(view) = state.stop_view else {
+        return error(
+            StatusCode::CONFLICT,
+            "Only a standalone view can be stopped here.",
+        );
+    };
+    (view.interrupt)();
+    view.notified.notify_one();
+    StatusCode::ACCEPTED.into_response()
+}
+
 async fn log_data(
     State(state): State<WebState>,
     Path(resource): Path<String>,
@@ -485,13 +607,56 @@ async fn log_data(
 ) -> Response {
     if !matches!(
         resource.as_str(),
-        "overview" | "inventory" | "sources" | "groups" | "records" | "evidence" | "coverage"
+        "overview"
+            | "inventory"
+            | "sources"
+            | "groups"
+            | "records"
+            | "evidence"
+            | "coverage"
+            | "files"
+            | "file"
+            | "timeline"
     ) {
         return error(StatusCode::NOT_FOUND, "Unknown data resource.");
     }
     if query.q.as_ref().is_some_and(|q| q.len() > 512)
         || query.source.is_some_and(|id| id < 1)
         || query.id.is_some_and(|id| id < 1)
+        || query.from.as_ref().is_some_and(|from| from.len() > 64)
+        || query.to.as_ref().is_some_and(|to| to.len() > 64)
+        || query.day.is_some() && (query.from.is_some() || query.to.is_some())
+        || query
+            .predicate
+            .as_ref()
+            .is_some_and(|filter| filter.len() > 8192)
+        || query
+            .field
+            .as_ref()
+            .is_some_and(|field| field.is_empty() || field.len() > 256)
+        || query
+            .value_json
+            .as_ref()
+            .is_some_and(|value| value.len() > 4096)
+        || query.field.is_some() != query.value_json.is_some()
+        || query
+            .within
+            .as_ref()
+            .is_some_and(|within| within.len() > 16_384)
+        || query
+            .classification
+            .as_ref()
+            .is_some_and(|statuses| statuses.len() > 64)
+        || query
+            .interval
+            .as_ref()
+            .is_some_and(|interval| interval.len() > 16)
+        || query
+            .fields
+            .as_ref()
+            .is_some_and(|fields| fields.len() > 1024)
+        || query.scope_offset > 1_000_000
+        || (resource == "file" && (query.id.is_some() == query.source.is_some()))
         || query
             .after_id
             .is_some_and(|id| id < 1 || resource != "records" || query.offset != 0)
@@ -549,6 +714,12 @@ fn data_response(result: std::result::Result<Result<Value>, tokio::task::JoinErr
             )
         }
         Ok(Err(err)) => {
+            if let Some(filters) = err.downcast_ref::<InvalidLogFilters>() {
+                return error(StatusCode::BAD_REQUEST, &filters.0);
+            }
+            if let Some(missing) = err.downcast_ref::<crate::web_files::FileNotFound>() {
+                return error(StatusCode::NOT_FOUND, &missing.to_string());
+            }
             if let Some(missing) = err.downcast_ref::<crate::state::StateItemNotFound>() {
                 return error(StatusCode::NOT_FOUND, &missing.to_string());
             }
@@ -584,6 +755,73 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn standalone_view_stop_requires_dashboard_access_and_same_origin() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let case = tempfile::tempdir()?;
+        crate::state::State::open(&case.path().join("investigation.sqlite"))?;
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let base = format!("http://{address}");
+        let credential = format!("Lia {}", "a".repeat(64));
+        let root = case.path().to_owned();
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let stop = ViewStop::new(Arc::new({
+            let interrupted = interrupted.clone();
+            move || interrupted.store(true, Ordering::Relaxed)
+        }));
+        let service = tokio::spawn(serve(
+            root,
+            listener,
+            Arc::new(|_, _| Ok(json!({}))),
+            None,
+            None,
+            Access::new(address.port(), "a".repeat(64)),
+            Some(stop),
+        ));
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let target = format!("{base}/api/dashboard/stop");
+        assert_eq!(
+            client.post(&target).send().await?.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let stop_request = || {
+            client
+                .post(&target)
+                .header(header::AUTHORIZATION, &credential)
+                .header("X-LIA-Action", "stop-view")
+        };
+        assert_eq!(
+            stop_request()
+                .header(header::ORIGIN, "http://example.invalid")
+                .send()
+                .await?
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(!interrupted.load(Ordering::Relaxed));
+        let info: Value = client
+            .get(format!("{base}/api/state"))
+            .header(header::AUTHORIZATION, &credential)
+            .send()
+            .await?
+            .json()
+            .await?;
+        assert_eq!(info["can_stop_view"], true);
+        assert_eq!(
+            stop_request()
+                .header(header::ORIGIN, &base)
+                .send()
+                .await?
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(3), service).await???;
+        assert!(interrupted.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn dashboard_and_extension_credentials_have_separate_scope() -> Result<()> {
         let case = tempfile::tempdir()?;
         crate::state::State::open(&case.path().join("investigation.sqlite"))?;
@@ -610,6 +848,7 @@ mod tests {
                 None,
                 Some(service_core),
                 access,
+                None,
             )
             .await
         });
@@ -636,6 +875,17 @@ mod tests {
         let entry = client.get(&base).send().await?;
         assert_eq!(entry.status(), StatusCode::OK);
         assert!(!entry.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(
+            client
+                .post(format!("{base}/api/dashboard/stop"))
+                .header(header::AUTHORIZATION, &credential)
+                .header(header::ORIGIN, &base)
+                .header("X-LIA-Action", "stop-view")
+                .send()
+                .await?
+                .status(),
+            StatusCode::CONFLICT
+        );
         assert_eq!(
             client
                 .get(&state)

@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
     env,
+    ffi::OsString,
     fs::{self, DirBuilder, File, Metadata},
     io::{ErrorKind, Read},
     net::SocketAddr,
@@ -37,14 +38,9 @@ impl Launch {
         token: &str,
         skill_dir: Option<&Path>,
     ) -> Result<Self> {
-        Self::prepare(
-            Bundle::locate()?,
-            case_root,
-            &profile_path()?,
-            core_url,
-            token,
-            skill_dir,
-        )
+        let (bundle, portable_profile) = Bundle::locate()?;
+        let profile = profile_path(env::var_os("LIA_PI_PROFILE"), portable_profile)?;
+        Self::prepare(bundle, case_root, &profile, core_url, token, skill_dir)
     }
 
     fn prepare(
@@ -208,19 +204,22 @@ struct Bundle {
 }
 
 impl Bundle {
-    fn locate() -> Result<Self> {
+    fn locate() -> Result<(Self, Option<PathBuf>)> {
         let executable = env::current_exe().context("Locate LIA executable")?;
         let distribution = executable
             .parent()
             .context("LIA executable has no directory")?;
         let bundle = distribution.join("pi");
         if bundle.is_dir() {
-            return Self::open(&bundle, &bundle);
+            return Ok((
+                Self::open(&bundle, &bundle)?,
+                Some(distribution.join("config")),
+            ));
         }
         let development = Path::new(env!("CARGO_MANIFEST_DIR"));
         let bundle = development.join("pi");
         if bundle.join("node").is_dir() {
-            return Self::open(&bundle, development);
+            return Ok((Self::open(&bundle, development)?, None));
         }
         bail!(
             "Bundled Pi is missing. Use an extracted LIA release or run scripts/package-lia.sh --prepare for a source build"
@@ -257,13 +256,16 @@ impl Bundle {
     }
 }
 
-pub fn profile_path() -> Result<PathBuf> {
-    if let Some(profile) = env::var_os("LIA_PI_PROFILE") {
+fn profile_path(explicit: Option<OsString>, portable: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(profile) = explicit {
         let profile = PathBuf::from(profile);
         ensure!(
             profile.is_absolute(),
             "LIA_PI_PROFILE must be an absolute path"
         );
+        return Ok(profile);
+    }
+    if let Some(profile) = portable {
         return Ok(profile);
     }
     #[cfg(windows)]
@@ -520,6 +522,24 @@ fn inherit_env(key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_profile_is_portable_unless_explicitly_overridden() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let portable = root.path().join("distribution/config");
+        let explicit = root.path().join("existing-profile");
+        assert_eq!(profile_path(None, Some(portable.clone()))?, portable);
+        assert_eq!(
+            profile_path(
+                Some(explicit.clone().into_os_string()),
+                Some(portable.clone())
+            )?,
+            explicit
+        );
+        assert!(profile_path(Some("relative-profile".into()), Some(portable.clone())).is_err());
+        assert!(!explicit.exists() && !portable.exists());
+        Ok(())
+    }
 
     #[test]
     fn launch_selects_explicit_skills_and_separates_case_storage() -> Result<()> {

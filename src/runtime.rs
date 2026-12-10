@@ -1,7 +1,7 @@
 use crate::{
     coverage, ingest, inventory, query, reference,
     state::{Activity, State},
-    web,
+    web, web_files, web_timeline,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
@@ -509,6 +509,110 @@ pub fn with_inventory_coverage(
     Ok(result)
 }
 
+fn dashboard_search(input: &web::WebQuery) -> Result<query::Search> {
+    let predicate = input
+        .predicate
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?;
+    let day = input.day.map(utc_day_window).transpose()?;
+    let (from, to) = if let Some((from, to)) = day {
+        (Some(from), Some(to))
+    } else {
+        (
+            web_time(input.from.as_deref())?,
+            web_time(input.to.as_deref())?,
+        )
+    };
+    let text = input.q.clone().filter(|text| !text.is_empty());
+    let mut search = if let Some(bucket) = &input.within {
+        ensure!(input.group.is_none(), "Choose one group selector.");
+        let bucket: query::BucketSelection = serde_json::from_str(bucket)?;
+        let mut search = bucket.selector(predicate)?;
+        ensure!(
+            input.source.is_none() || search.source.is_none() || input.source == search.source,
+            "The selected source is outside this group."
+        );
+        ensure!(
+            input.id.is_none() || search.id.is_none() || input.id == search.id,
+            "The selected record is outside this group."
+        );
+        search.source = input.source.or(search.source);
+        search.id = input.id.or(search.id);
+        search.from = from
+            .max(web_time(search.from.as_deref())?)
+            .map(|date| date.to_rfc3339());
+        let inherited_to = web_time(search.to.as_deref())?;
+        search.to = match (to, inherited_to) {
+            (Some(requested), Some(inherited)) => Some(requested.min(inherited)),
+            _ => to.or(inherited_to),
+        }
+        .map(|date| date.to_rfc3339());
+        search.add_predicate(text.map(|text| query::Predicate::Text { text }));
+        search
+    } else {
+        query::Search {
+            from: from.map(|date| date.to_rfc3339()),
+            to: to.map(|date| date.to_rfc3339()),
+            text,
+            predicate,
+            source: input.source,
+            id: input.id,
+            group: input.group.clone().map(|key_sha256| query::GroupScope {
+                mode: query::GroupMode::Normalized,
+                key_sha256,
+            }),
+            ..Default::default()
+        }
+    };
+    if let (Some(from), Some(to)) = (
+        web_time(search.from.as_deref())?,
+        web_time(search.to.as_deref())?,
+    ) {
+        ensure!(from < to, "The start time must precede the end time.");
+    }
+    if let (Some(field), Some(value)) = (&input.field, &input.value_json) {
+        if field.starts_with('/') {
+            let key_sha256 = reference::field_path_key(field, &serde_json::from_str(value)?)?;
+            search = search.within_bucket(query::GroupScope {
+                mode: query::GroupMode::FieldPaths {
+                    paths: vec![field.clone()],
+                },
+                key_sha256,
+            })?;
+        } else {
+            let field_match = serde_json::from_value(json!({
+                "op":"field", "field":field, "value_json":value,
+            }))?;
+            search.add_predicate(Some(field_match));
+        }
+    }
+    if let Some(states) = input.classification.as_deref() {
+        let states = states
+            .split(',')
+            .map(|name| match name {
+                "benign" => Ok(query::RecordStatus::Benign),
+                "suspicious" => Ok(query::RecordStatus::Suspicious),
+                "undetermined" => Ok(query::RecordStatus::Undetermined),
+                "unreviewed" => Ok(query::RecordStatus::Unreviewed),
+                _ => bail!("Unknown classification state."),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        search.restrict_classification(Some(states))?;
+    }
+    Ok(search)
+}
+
+fn web_time(value: Option<&str>) -> Result<Option<DateTime<Utc>>> {
+    value
+        .map(|value| {
+            DateTime::parse_from_rfc3339(value)
+                .map(|date| date.to_utc())
+                .context("Use RFC3339 timestamps with a UTC offset.")
+        })
+        .transpose()
+}
+
 pub fn web_reader(
     connection: Connection,
     evidence_connection: Connection,
@@ -554,19 +658,6 @@ pub fn web_reader(
         let conn = connection
             .lock()
             .map_err(|_| anyhow!("log reader lock poisoned"))?;
-        let window = input.day.map(utc_day_window).transpose()?;
-        let search = query::Search {
-            from: window.map(|(from, _)| from.to_rfc3339()),
-            to: window.map(|(_, to)| to.to_rfc3339()),
-            text: input.q.clone().filter(|text| !text.is_empty()),
-            source: input.source,
-            id: input.id,
-            group: input.group.clone().map(|key_sha256| query::GroupScope {
-                mode: query::GroupMode::Normalized,
-                key_sha256,
-            }),
-            ..Default::default()
-        };
         let limit = input.limit.clamp(1, 100);
         let scope = review
             .as_ref()
@@ -595,29 +686,61 @@ pub fn web_reader(
             ),
             "coverage" => coverage::summary(&conn, &State::open_read_only(&state_path)?),
             "sources" => query::sources(&conn, limit, input.offset),
-            "records" => with_inventory_coverage(
+            "files" => web_files::list(&conn, limit, input.offset, input.q.as_deref()),
+            "file" => web_files::detail(
                 &conn,
-                &search,
-                query::records_page(
+                input.id,
+                input.source,
+                limit,
+                input.offset,
+                input.scope_offset,
+                scope.as_ref(),
+            ),
+            "records" | "groups" | "timeline" => {
+                let search = dashboard_search(input).map_err(web::InvalidLogFilters::from)?;
+                let state = State::open_read_only(&state_path)?;
+                if resource == "timeline" {
+                    let interval = input
+                        .interval
+                        .as_deref()
+                        .unwrap_or("auto")
+                        .parse::<web_timeline::HistogramInterval>()
+                        .map_err(|err| web::InvalidLogFilters(format!("{err}")))?;
+                    return web_timeline::histogram(&conn, &state, &search, interval);
+                }
+                if resource == "groups" {
+                    let mode = match input.fields.as_deref() {
+                        Some(encoded) => query::GroupMode::FieldPaths {
+                            paths: serde_json::from_str(encoded)
+                                .context("Invalid group field paths.")
+                                .map_err(web::InvalidLogFilters::from)?,
+                        },
+                        None => query::GroupMode::Normalized,
+                    };
+                    return with_inventory_coverage(
+                        &conn,
+                        &search,
+                        web_timeline::groups_page(
+                            &conn,
+                            &state,
+                            &search,
+                            &mode,
+                            limit,
+                            input.offset,
+                        )?,
+                    );
+                }
+                let records = web_timeline::records_page(
                     &conn,
+                    &state,
                     &search,
                     limit,
                     input.offset,
                     input.timeline.unwrap_or(false),
                     input.after_id,
-                )?,
-            ),
-            "groups" => with_inventory_coverage(
-                &conn,
-                &search,
-                query::groups(
-                    &conn,
-                    &search,
-                    &query::GroupMode::Normalized,
-                    limit,
-                    input.offset,
-                )?,
-            ),
+                )?;
+                with_inventory_coverage(&conn, &search, records)
+            }
             _ => bail!("unknown resource"),
         }
     })

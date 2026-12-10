@@ -400,6 +400,9 @@ pub enum GroupMode {
     Fields {
         fields: Vec<String>,
     },
+    FieldPaths {
+        paths: Vec<String>,
+    },
     Time {
         interval: TimeInterval,
     },
@@ -487,6 +490,22 @@ fn tuple_result(
     ))
 }
 
+fn field_paths_result(
+    paths: &[String],
+    params: &mut Vec<Param>,
+    function: &str,
+    required: bool,
+) -> Result<String> {
+    reference::validate_group_field_paths(paths)?;
+    Ok(field_expression(
+        &serde_json::to_string(paths)?,
+        params,
+        "field_paths",
+        function,
+        required,
+    ))
+}
+
 fn field_expression(
     selection: &str,
     params: &mut Vec<Param>,
@@ -536,7 +555,10 @@ impl GroupMode {
     }
 
     fn uses_fields(&self) -> bool {
-        matches!(self, Self::Field { .. } | Self::Fields { .. })
+        matches!(
+            self,
+            Self::Field { .. } | Self::Fields { .. } | Self::FieldPaths { .. }
+        )
     }
 
     fn digest(&self, params: &mut Vec<Param>, required: bool) -> Result<String> {
@@ -566,6 +588,7 @@ impl GroupMode {
             }
             Self::Field { field } => field_result(field, params, "sha256", required)?,
             Self::Fields { fields } => tuple_result(fields, params, "sha256", required)?,
+            Self::FieldPaths { paths } => field_paths_result(paths, params, "sha256", required)?,
             Self::Time { interval } => return Ok(interval.digest(&interval.label())),
             Self::Pattern { pattern } => {
                 bind_pattern(pattern, params)?;
@@ -594,7 +617,9 @@ impl GroupMode {
             Self::Normalized => {
                 "AND records.normalized_sha256 IS NULL AND records.normalized_message IS NULL"
             }
-            Self::Field { .. } | Self::Fields { .. } => "AND records.parsed_fields IS NULL",
+            Self::Field { .. } | Self::Fields { .. } | Self::FieldPaths { .. } => {
+                "AND records.parsed_fields IS NULL"
+            }
             _ => "",
         };
         let parsed = if self.uses_fields() {
@@ -617,6 +642,7 @@ impl GroupMode {
             Self::Exact => preview(513),
             Self::Field { field } => field_result(field, params, "preview", false)?,
             Self::Fields { fields } => tuple_result(fields, params, "preview", false)?,
+            Self::FieldPaths { paths } => field_paths_result(paths, params, "preview", false)?,
             Self::Time { interval } => interval.label(),
             Self::Pattern { pattern } => {
                 bind_pattern(pattern, params)?;
@@ -783,7 +809,10 @@ impl Search {
         self.group_scopes().any(|scope| {
             matches!(
                 scope.mode,
-                GroupMode::Field { .. } | GroupMode::Fields { .. } | GroupMode::Pattern { .. }
+                GroupMode::Field { .. }
+                    | GroupMode::Fields { .. }
+                    | GroupMode::FieldPaths { .. }
+                    | GroupMode::Pattern { .. }
             )
         })
     }
@@ -856,7 +885,7 @@ impl Search {
         Ok(parts.join(" AND "))
     }
 
-    fn predicate(
+    pub(crate) fn predicate(
         &self,
         params: &mut Vec<Param>,
         timeline: bool,
@@ -864,6 +893,28 @@ impl Search {
     ) -> Result<String> {
         let metadata = self.metadata_predicate(params, timeline)?;
         self.with_content_predicate(params, metadata, require_original)
+    }
+
+    /// Keep undated rows inside the non-time filters so a timeline can count them separately.
+    pub(crate) fn timeline_predicate(&self, params: &mut Vec<Param>) -> Result<String> {
+        let source = self.source_predicate(params)?;
+        let (from, to) = self.date_bounds()?;
+        let mut dates = Vec::new();
+        for (bound, predicate) in [(from, AT_OR_AFTER_TIMESTAMP), (to, BEFORE_TIMESTAMP)] {
+            if let Some(bound) = bound {
+                dates.push(predicate);
+                params.extend(timestamp_bound(bound));
+            }
+        }
+        let metadata = if dates.is_empty() {
+            source
+        } else {
+            format!(
+                "({source}) AND (normalized_timestamp IS NULL OR ({}))",
+                dates.join(" AND ")
+            )
+        };
+        self.with_content_predicate(params, metadata, false)
     }
 
     fn with_content_predicate(
@@ -1473,7 +1524,32 @@ pub fn groups(
     limit: usize,
     offset: usize,
 ) -> Result<Value> {
-    let rows = ranked_groups(conn, search, mode, limit, offset)?;
+    groups_with_status_counts(
+        conn,
+        search,
+        mode,
+        limit,
+        offset,
+        GroupReviewCounts::Unavailable,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum GroupReviewCounts {
+    Unavailable,
+    NoReviewedRecords,
+    Staged,
+}
+
+pub(crate) fn groups_with_status_counts(
+    conn: &Connection,
+    search: &Search,
+    mode: &GroupMode,
+    limit: usize,
+    offset: usize,
+    review_counts: GroupReviewCounts,
+) -> Result<Value> {
+    let rows = ranked_groups_with_status_counts(conn, search, mode, limit, offset, review_counts)?;
     let coverage = group_coverage(conn, search, mode)?;
     group_page(conn, mode, rows, limit, offset, coverage)
 }
@@ -1484,6 +1560,24 @@ pub(crate) fn ranked_groups(
     mode: &GroupMode,
     limit: usize,
     offset: usize,
+) -> Result<Vec<Value>> {
+    ranked_groups_with_status_counts(
+        conn,
+        search,
+        mode,
+        limit,
+        offset,
+        GroupReviewCounts::Unavailable,
+    )
+}
+
+fn ranked_groups_with_status_counts(
+    conn: &Connection,
+    search: &Search,
+    mode: &GroupMode,
+    limit: usize,
+    offset: usize,
+    review_counts: GroupReviewCounts,
 ) -> Result<Vec<Value>> {
     check_page(limit, offset)?;
     let mut params = Vec::new();
@@ -1500,6 +1594,14 @@ pub(crate) fn ranked_groups(
     let filter = search.predicate(&mut params, false, false)?;
     let first_label = timestamp_label("first_seen[1]", "first_seen[2]");
     let last_label = timestamp_label("last_seen[1]", "last_seen[2]");
+    let (join, unreviewed) = match review_counts {
+        GroupReviewCounts::Unavailable => ("", "NULL::BIGINT"),
+        GroupReviewCounts::NoReviewedRecords => ("", "count(*)"),
+        GroupReviewCounts::Staged => (
+            "ASOF LEFT JOIN temp.main.lia_timeline_status AS c ON members.id >= c.first_id",
+            "count(*) FILTER (WHERE c.last_id IS NULL OR members.id > c.last_id OR c.status = 3)",
+        ),
+    };
     let mut statement = conn.prepare(&format!(
         "WITH members AS MATERIALIZED (
            SELECT {key} AS group_key, records.id, normalized_timestamp, normalized_submicro_ns, source_id
@@ -1513,17 +1615,18 @@ pub(crate) fn ranked_groups(
                   count(DISTINCT source_id) AS source_count,
                   count(*) FILTER (WHERE normalized_timestamp IS NULL) AS undated,
                   count(*) FILTER (WHERE normalized_timestamp IS NOT NULL
-                                   AND normalized_submicro_ns IS NULL) AS microsecond_only
-           FROM members WHERE group_key IS NOT NULL GROUP BY group_key
+                                   AND normalized_submicro_ns IS NULL) AS microsecond_only,
+                  {unreviewed} AS unreviewed
+           FROM members {join} WHERE group_key IS NOT NULL GROUP BY group_key
          )
          SELECT {output_key}, tally, sample, {first_label}, {last_label}, source_count,
-                undated, microsecond_only
+                undated, microsecond_only, unreviewed
          FROM grouped ORDER BY {order} LIMIT {} OFFSET {offset}",
         limit + 1
     ))?;
     let rows = statement
         .query_map(params_from_iter(params), |row| {
-            Ok(json!({
+            let mut group = json!({
                 "key_sha256": row.get::<_, String>(0)?,
                 "count": row.get::<_, i64>(1)?,
                 "representative_id": row.get::<_, i64>(2)?,
@@ -1532,7 +1635,11 @@ pub(crate) fn ranked_groups(
                 "source_count": row.get::<_, i64>(5)?,
                 "undated_records": row.get::<_, i64>(6)?,
                 "microsecond_only_records": row.get::<_, i64>(7)?,
-            }))
+            });
+            if let Some(unreviewed) = row.get::<_, Option<i64>>(8)? {
+                group["unreviewed"] = json!(unreviewed);
+            }
+            Ok(group)
         })?
         .collect::<duckdb::Result<Vec<_>>>()?;
     Ok(rows)
@@ -1564,7 +1671,10 @@ pub(crate) fn group_page(
         if matches!(mode, GroupMode::Field { .. }) {
             row["key_type"] = json!(preview.field_type);
         }
-        if matches!(mode, GroupMode::Fields { .. }) {
+        if matches!(
+            mode,
+            GroupMode::Fields { .. } | GroupMode::FieldPaths { .. }
+        ) {
             row["key_fields"] = json!(preview.fields);
         }
         if let GroupMode::Time { interval } = mode {
@@ -1686,7 +1796,7 @@ fn group_previews(
                     ..Default::default()
                 }
             }
-            (GroupMode::Fields { .. }, Some(label)) => {
+            (GroupMode::Fields { .. } | GroupMode::FieldPaths { .. }, Some(label)) => {
                 let fields: Vec<reference::TupleFieldPreview> = serde_json::from_str(&label)?;
                 let label = fields
                     .iter()
@@ -2262,6 +2372,87 @@ mod tests {
             key_sha256: before["items"][0]["key_sha256"].as_str().unwrap().into(),
         })?;
         assert_eq!(count_records(&conn, &select)?["records"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn field_paths_group_nested_windows_events_and_replay_exact_typed_buckets() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("windows.jsonl");
+        let login = r#"{"winlog":{"channel":"Security","event_id":4625,"a/b":[null]},"winlog.event_id":"literal"}"#;
+        fs::write(
+            &source,
+            format!(
+                "{login}\n{login}\n{{\"winlog\":{{\"channel\":\"Security\",\"event_id\":\"4625\",\"a/b\":[null]}}}}\n{{\"winlog\":{{\"channel\":\"System\",\"event_id\":7045}}}}\n"
+            ),
+        )?;
+        let conn = import(&source, Default::default())?;
+        let scope = Search::default();
+        let mode = GroupMode::FieldPaths {
+            paths: vec![
+                "/winlog/channel".into(),
+                "/winlog/event_id".into(),
+                "/winlog/a~1b/0".into(),
+            ],
+        };
+        let result = groups(&conn, &scope, &mode, 10, 0)?;
+        let buckets = result["items"].as_array().unwrap();
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[0]["count"], 2);
+        assert_eq!(buckets[0]["key_fields"][0]["label"], "Security");
+        assert_eq!(buckets[0]["key_fields"][1]["label"], "4625");
+        assert_eq!(buckets[0]["key_fields"][1]["field_type"], "UBIGINT");
+        assert_eq!(buckets[0]["key_fields"][2]["field_type"], "NULL");
+        assert_eq!(buckets[1]["key_fields"][1]["field_type"], "VARCHAR");
+        assert_ne!(buckets[0]["key_sha256"], buckets[1]["key_sha256"]);
+
+        conn.execute_batch(
+            "CREATE TEMP TABLE lia_timeline_status (first_id BIGINT, last_id BIGINT, status TINYINT);
+             INSERT INTO lia_timeline_status VALUES (1,1,0), (3,3,2);",
+        )?;
+        let reviewed =
+            groups_with_status_counts(&conn, &scope, &mode, 10, 0, GroupReviewCounts::Staged)?;
+        assert_eq!(reviewed["items"][0]["unreviewed"], 1);
+        assert_eq!(reviewed["items"][1]["unreviewed"], 0);
+        assert!(buckets[0].get("unreviewed").is_none());
+        let pending = groups_with_status_counts(
+            &conn,
+            &scope,
+            &mode,
+            10,
+            0,
+            GroupReviewCounts::NoReviewedRecords,
+        )?;
+        assert_eq!(pending["items"][0]["unreviewed"], 2);
+
+        let mut capsule = result["bucket_scope"].clone();
+        capsule["key_sha256"] = buckets[0]["key_sha256"].clone();
+        let replay = serde_json::from_value::<BucketSelection>(capsule)?.selector(None)?;
+        assert_eq!(
+            classification_scope(&conn, &replay, false)?.members,
+            [(1, 2)]
+        );
+
+        let parsed: Value = serde_json::from_str(login)?;
+        conn.execute(
+            "UPDATE records SET raw_message=?, parsed_fields=? WHERE id=1",
+            duckdb::params![login, serde_json::to_string(&parsed)?],
+        )?;
+        conn.execute("UPDATE records SET raw_message=? WHERE id=2", [login])?;
+        assert_eq!(groups(&conn, &scope, &mode, 10, 0)?, result);
+
+        let literal = GroupMode::Field {
+            field: "winlog.event_id".into(),
+        };
+        let literal = groups(&conn, &scope, &literal, 10, 0)?;
+        assert_eq!(literal["items"][0]["key"], "literal");
+        assert_eq!(literal["items"][0]["count"], 2);
+        for invalid in ["winlog.event_id", "/winlog/~2event_id"] {
+            let mode = GroupMode::FieldPaths {
+                paths: vec![invalid.into()],
+            };
+            assert!(groups(&conn, &scope, &mode, 10, 0).is_err());
+        }
         Ok(())
     }
 

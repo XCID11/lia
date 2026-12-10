@@ -159,8 +159,12 @@ const RELATION_COLUMNS: &str = "id,from_id,to_id,kind,basis,note,evidence,create
 const ACTIVITY_COLUMNS: &str =
     "id,tool,arguments,started_at,duration_ms,result_count,record_refs,truncated,error";
 const ACTIVITY_OPERATIONS_JOIN: &str = "LEFT JOIN (
-    SELECT operation_id,activity_id,status,finished_at FROM case_operations
+    SELECT operation_id,activity_id,status,finished_at,result FROM case_operations
 ) o ON o.operation_id=json_extract(activity.arguments,'$.operation_id') AND o.activity_id=activity.id";
+const ACTIVITY_RESULT_ID: &str =
+    "CASE WHEN activity.tool IN ('finding','entity','relate','todo','classify','save_report')
+    AND json_valid(o.result) THEN CASE WHEN typeof(json_extract(o.result,'$.id'))='integer'
+    THEN json_extract(o.result,'$.id') END END";
 const SOURCE_METADATA_ACTIVITY: &str = "error IS NULL AND (
     tool IN ('import','index_source','inspect_source','source_no_finding','materialize','unmaterialize','source_visibility')
     OR CASE WHEN tool='inventory' AND json_valid(arguments) THEN (
@@ -1816,13 +1820,19 @@ fn activity_rows(
     limit: i64,
     compact: bool,
 ) -> Result<Vec<Value>> {
-    let (operation_columns, operation_join) = if schema_version(db)? >= 4 {
+    let has_operations = schema_version(db)? >= 4;
+    let (operation_columns, operation_join) = if has_operations {
         (
             "o.operation_id,o.status,o.finished_at",
             ACTIVITY_OPERATIONS_JOIN,
         )
     } else {
         ("NULL,NULL,NULL", "")
+    };
+    let result_id = if has_operations && !compact {
+        ACTIVITY_RESULT_ID
+    } else {
+        "NULL"
     };
     let columns = if compact {
         "id,tool,'null',started_at,duration_ms,result_count,'[]',truncated,
@@ -1838,7 +1848,7 @@ fn activity_rows(
     collect(
         db,
         &format!(
-            "SELECT {columns},{operation_columns}
+            "SELECT {columns},{operation_columns},{result_id}
                   FROM activity {operation_join} WHERE {cursor}
                   ORDER BY activity.id DESC LIMIT ?2"
         ),
@@ -1848,6 +1858,13 @@ fn activity_rows(
             if let Some(id) = row.get::<_, Option<String>>(9)? {
                 item["operation"] = json!({"id":id,"status":row.get::<_, String>(10)?,
                     "finished_at":row.get::<_, Option<String>>(11)?});
+            }
+            if let Some(id) = row.get::<_, Option<i64>>(12)?.filter(|id| *id > 0) {
+                item["result"] = if item["tool"] == "save_report" {
+                    json!({"report_id":id})
+                } else {
+                    json!({"id":id})
+                };
             }
             if compact {
                 let object = item.as_object_mut().expect("activity is a JSON object");
@@ -2720,6 +2737,43 @@ mod tests {
             state.snapshot()?["activity"].as_array().unwrap().len() as i64,
             MAX_DASHBOARD_ACTIVITY + 3
         );
+        Ok(())
+    }
+
+    #[test]
+    fn activity_exposes_only_result_ids_from_saved_receipts() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let state = State::open(&directory.path().join("investigation.sqlite"))?;
+        state.run_operation(
+            "fixture.finding",
+            "finding",
+            &json!({"title":"Fixture Finding"}),
+            OperationKind::Sqlite,
+            || Ok(json!({"id":7,"body":"private finding body"})),
+        )?;
+        state.run_operation(
+            "fixture.report",
+            "save_report",
+            &json!({"path":"fixture.md"}),
+            OperationKind::External,
+            || Ok(json!({"id":9,"markdown":"private report Markdown"})),
+        )?;
+        state.run_operation(
+            "fixture.read",
+            "inspect_source",
+            &json!({"id":1}),
+            OperationKind::External,
+            || Ok(json!({"id":1,"text":"private log content"})),
+        )?;
+
+        let first = state.activity_page(2, None)?;
+        assert!(first["items"][0].get("result").is_none());
+        assert_eq!(first["items"][1]["result"], json!({"report_id":9}));
+        let older = state.activity_page(2, first["next_before"].as_i64())?;
+        assert_eq!(older["items"][0]["result"], json!({"id":7}));
+        for entry in state.dashboard_snapshot()?["activity"].as_array().unwrap() {
+            assert!(entry.get("result").is_none());
+        }
         Ok(())
     }
 

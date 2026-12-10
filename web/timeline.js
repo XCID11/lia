@@ -1,0 +1,528 @@
+const PAGE_SIZE = 40;
+const STATUS = [
+  ["unreviewed", "Unreviewed"],
+  ["benign", "Benign"],
+  ["suspicious", "Suspicious"],
+  ["undetermined", "Undetermined"],
+];
+const NUMBERS = new Intl.NumberFormat();
+const VALID_ID = /^[1-9][0-9]*$/;
+const EMPTY_FILTERS = { source: "", q: "", field: "", value_json: "", from: "", to: "",
+  classification: null, group: null, within: null };
+
+function element(tag, className, ...children) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  for (const child of children.flat()) if (child != null) node.append(child);
+  return node;
+}
+
+function action(label, run, className = "quiet-button") {
+  const control = element("button", className, label);
+  control.type = "button";
+  control.addEventListener("click", run);
+  return control;
+}
+
+function option(value, label) {
+  const node = element("option", "", label);
+  node.value = value;
+  return node;
+}
+
+function input(type, placeholder = "") {
+  return Object.assign(element("input", ""), { type, placeholder });
+}
+
+function labelled(label, control) {
+  return element("label", "timeline-control", label, control);
+}
+
+function sourceName(path, id) {
+  if (typeof path !== "string" || !path) return `Source ${id ?? "—"}`;
+  return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
+}
+
+function safeId(value, exact) {
+  const id = exact ?? (typeof value === "string" || Number.isSafeInteger(value) ? String(value) : "");
+  return VALID_ID.test(id) ? id : null;
+}
+
+function timeLabel(value) {
+  return typeof value === "string" ? value.replace("T", " ").replace(/Z$/, "") : "—";
+}
+
+function inputTime(value) {
+  return value ? value.slice(0, 19) : "";
+}
+
+function utcInput(value) {
+  return value ? value + (value.length === 16 ? ":00Z" : "Z") : "";
+}
+
+function fieldsFor(record) {
+  if (typeof record.parsed_fields_json === "string") {
+    try {
+      return JSON.parse(record.parsed_fields_json, (_, value, context) =>
+        typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)
+          ? context?.source ?? value : value);
+    } catch {
+      return null;
+    }
+  }
+  return record.parsed_fields;
+}
+
+function columnValue(fields, path) {
+  if (!fields || typeof fields !== "object") return "—";
+  const parts = path.startsWith("/")
+    ? path.slice(1).split("/").map((part) => part.replaceAll("~1", "/").replaceAll("~0", "~"))
+    : Object.hasOwn(fields, path) ? [path] : path.split(".");
+  const value = parts.reduce(
+    (item, key) => item && typeof item === "object" && Object.hasOwn(item, key) ? item[key] : undefined, fields,
+  );
+  if (value === undefined) return "—";
+  if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) return "Open original";
+  return typeof value === "string" ? value : JSON.stringify(value);
+}
+
+function statusLabel(status) {
+  return STATUS.find(([key]) => key === status)?.[1];
+}
+
+function statusDot(status) {
+  const dot = element("span", `timeline-dot status-${status}`);
+  dot.setAttribute("aria-hidden", "true");
+  return dot;
+}
+
+export function createTimeline({ readLogs, showEvidence, incompleteNotice, previewNotice }) {
+  let filters = { ...EMPTY_FILTERS };
+  let interval = "auto";
+  let order = "time";
+  let chartBounds = {};
+  let histogram;
+  let histogramKey;
+  let histogramError;
+  let anchor = null;
+  let selected = null;
+  let result;
+  let gridError;
+  let page = 0;
+  let cursors = [null];
+  let revision = 0;
+  let queue = Promise.resolve();
+  let sourcesLoaded = false;
+  let defaultsChosen = false;
+  const sources = new Map();
+  const fields = new Set();
+  const columns = [];
+
+  const sourceBox = input("search", "All sources");
+  sourceBox.inputMode = "numeric";
+  sourceBox.maxLength = 19;
+  sourceBox.setAttribute("list", "timeline-source-options");
+  const sourceOptions = element("datalist", "");
+  sourceOptions.id = "timeline-source-options";
+  const textBox = input("search", "Message contains");
+  textBox.maxLength = 512;
+  const fieldBox = input("text", "Field or /path");
+  fieldBox.title = "Use /winlog/event_id for a nested field";
+  fieldBox.setAttribute("list", "timeline-field-options");
+  fieldBox.maxLength = 128;
+  const fieldOptions = element("datalist", "");
+  fieldOptions.id = "timeline-field-options";
+  const valueBox = input("text", 'e.g. 4625 or "alice"');
+  valueBox.maxLength = 4096;
+  const fromBox = input("datetime-local");
+  const toBox = input("datetime-local");
+  fromBox.step = toBox.step = "1";
+  const intervalBox = element("select", "",
+    option("auto", "Auto"), option("minute", "Minute"), option("hour", "Hour"),
+    option("day", "Day"), option("week", "Week"), option("month", "Month"), option("year", "Year"),
+  );
+  const orderBox = element("select", "", option("time", "Timestamp"), option("record", "Record ID"));
+  const apply = Object.assign(element("button", "primary-button", "Apply"), { type: "submit" });
+  const checks = new Map(STATUS.map(([status]) => [status, input("checkbox")]));
+  const classifications = element("fieldset", "timeline-classifications",
+    element("legend", "timeline-sr", "Classification"),
+    STATUS.map(([status, label]) => element("label", "timeline-classification",
+      checks.get(status), statusDot(status), label,
+    )),
+  );
+  const scope = element("div", "timeline-scope");
+  const feedback = element("p", "timeline-feedback");
+  feedback.hidden = true;
+  feedback.role = "alert";
+  const clearTime = action("Clear range", () => {
+    filters = { ...filters, from: "", to: "" };
+    chartBounds = {};
+    anchor = null;
+    syncControls();
+    resetPage();
+    void load();
+  });
+  const clearGroup = action("Clear group", () => {
+    filters = { ...filters, group: null, within: null };
+    syncControls();
+    resetPage();
+    void load();
+  });
+  scope.append(clearGroup, clearTime);
+  const filterForm = element("form", "timeline-filters",
+    element("div", "timeline-inputs", labelled("Source", sourceBox), labelled("Text", textBox),
+      labelled("Field", fieldBox), labelled("JSON value", valueBox), apply),
+    element("div", "timeline-ranges", labelled("From (UTC)", fromBox), labelled("To (UTC, exclusive)", toBox),
+      classifications, scope),
+    sourceOptions, fieldOptions, feedback,
+  );
+
+  const chart = element("div", "timeline-chart");
+  const chartSummary = element("p", "timeline-summary");
+  chartSummary.setAttribute("aria-live", "polite");
+  const chartPanel = element("section", "timeline-histogram",
+    element("header", "timeline-toolbar", element("h2", "", "Event volume"), labelled("UTC bucket", intervalBox)),
+    chart, chartSummary);
+  chartPanel.setAttribute("aria-label", "Event histogram");
+
+  const columnBox = input("text", "Field or /path");
+  columnBox.setAttribute("list", "timeline-field-options");
+  columnBox.setAttribute("aria-label", "Column field");
+  columnBox.maxLength = 128;
+  const columnItems = element("div", "timeline-column-items");
+  const addColumn = () => {
+    const name = columnBox.value.trim();
+    if (!name || columns.includes(name)) return;
+    defaultsChosen = true;
+    columns.push(name);
+    columnBox.value = "";
+    renderColumns();
+    renderTable();
+  };
+  const columnForm = element("form", "timeline-column-form", columnBox, action("Add column", addColumn), columnItems);
+  columnForm.addEventListener("submit", (event) => { event.preventDefault(); addColumn(); });
+  const columnMenu = element("details", "timeline-columns", element("summary", "", "Columns"), columnForm);
+  const tableArea = element("div", "timeline-results");
+  const pageText = element("span", "timeline-page-caption");
+  pageText.setAttribute("aria-live", "polite");
+  const back = action("Previous", () => { if (page > 0) { page--; void load(); } });
+  const next = action("Next", () => {
+    const id = safeId(result?.next_after_id, result?.next_after_id_text);
+    if (!id || !result?.truncated) return;
+    cursors[++page] = id;
+    void load();
+  });
+  const gridPanel = element("section", "timeline-grid-panel",
+    element("header", "timeline-toolbar", element("h2", "", "Records"), labelled("Order", orderBox), columnMenu),
+    tableArea, element("div", "timeline-pagination", pageText, back, next),
+  );
+  const root = element("div", "timeline-workbench", filterForm, chartPanel, gridPanel);
+
+  function resetPage() { page = 0; cursors = [null]; }
+
+  function syncControls() {
+    sourceBox.value = filters.source ?? "";
+    textBox.value = filters.q;
+    fieldBox.value = filters.field;
+    valueBox.value = filters.value_json;
+    fromBox.value = inputTime(filters.from);
+    toBox.value = inputTime(filters.to);
+    for (const [status, check] of checks) check.checked = filters.classification?.includes(status) ?? true;
+    intervalBox.value = interval;
+    orderBox.value = order;
+    clearTime.hidden = !filters.from && !filters.to;
+    clearGroup.hidden = !filters.group && !filters.within;
+    sourceBox.disabled = Boolean(filters.within);
+  }
+
+  function readFilters() {
+    const source = sourceBox.value.trim();
+    const field = fieldBox.value.trim();
+    const value_json = valueBox.value.trim();
+    const classification = [...checks].filter(([, check]) => check.checked).map(([name]) => name);
+    const from = utcInput(fromBox.value);
+    const to = utcInput(toBox.value);
+    if (source && (!VALID_ID.test(source) || BigInt(source) > 9223372036854775807n)) {
+      throw new Error("Enter a numeric source ID, or leave it blank for all sources.");
+    }
+    if (Boolean(field) !== Boolean(value_json)) throw new Error("Enter both the field name and its JSON value.");
+    if (value_json) {
+      try { JSON.parse(value_json); }
+      catch { throw new Error('Enter a JSON value. Use quotes around text, such as "alice".'); }
+    }
+    if (!classification.length) throw new Error("Select at least one classification.");
+    if (from && to && Date.parse(from) >= Date.parse(to)) throw new Error("The end of the range must be after its start.");
+    return { ...filters, source, q: textBox.value.trim(), field, value_json, from, to,
+      classification: classification.length === STATUS.length ? null : classification };
+  }
+
+  filterForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    try {
+      const updated = readFilters();
+      if (inputTime(filters.from) !== inputTime(updated.from) || inputTime(filters.to) !== inputTime(updated.to)) {
+        chartBounds = { from: updated.from, to: updated.to };
+        anchor = null;
+      }
+      filters = updated;
+      feedback.hidden = true;
+      syncControls();
+      resetPage();
+      void load();
+    } catch (error) {
+      feedback.textContent = error.message;
+      feedback.hidden = false;
+    }
+  });
+  intervalBox.addEventListener("change", () => { interval = intervalBox.value; anchor = null; void load(false, false); });
+  orderBox.addEventListener("change", () => { order = orderBox.value; resetPage(); void load(); });
+
+  function commonParams() {
+    return { source: filters.source, q: filters.q, group: filters.group,
+      within: filters.within ? JSON.stringify(filters.within) : null,
+      classification: filters.classification?.join(","),
+      field: filters.field, value_json: filters.value_json };
+  }
+
+  function findFields(value, prefix = "", depth = 0) {
+    if (!value || typeof value !== "object" || depth > 3 || fields.size >= 100) return;
+    for (const [key, item] of Object.entries(value)) {
+      if (fields.size >= 100) break;
+      const path = `${prefix}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`;
+      fields.add(!prefix && key && !key.startsWith("/") ? key : path);
+      findFields(item, path, depth + 1);
+    }
+  }
+
+  function renderOptions() {
+    sourceOptions.replaceChildren(...Array.from(sources, ([id, name]) => option(id, `${name} · #${id}`)));
+    fieldOptions.replaceChildren(...[...fields].sort().map((name) => option(name, name)));
+  }
+
+  function renderColumns() {
+    columnItems.replaceChildren(...columns.map((field) => action(`Remove ${field}`, () => {
+      columns.splice(columns.indexOf(field), 1);
+      renderColumns();
+      renderTable();
+    }, "link-button")));
+  }
+
+  function bucketRange(index, extend) {
+    const bins = histogram.buckets;
+    if (!extend || anchor == null) anchor = index;
+    const first = bins[Math.min(anchor, index)];
+    const last = bins[Math.max(anchor, index)];
+    const from = Date.parse(histogram.from) > Date.parse(first.start) ? histogram.from : first.start;
+    const to = Date.parse(histogram.to) < Date.parse(last.end) ? histogram.to : last.end;
+    filters = { ...filters, from, to };
+    syncControls();
+    resetPage();
+    void load();
+  }
+
+  function renderChart() {
+    const previousFocus = document.activeElement?.dataset?.timelineBucket;
+    const bins = histogram?.buckets ?? [];
+    const problem = histogramError ?? (histogram?.available === false
+      ? histogram.classification_error || "The event histogram is unavailable." : null);
+    if (problem || !bins.length) {
+      chart.replaceChildren(element("p", problem ? "timeline-feedback" : "timeline-empty",
+        problem ?? (histogram ? "No matching timestamped records." : "Loading event volume…")));
+    } else {
+      const peak = bins.reduce((max, bin) => Math.max(max, bin.count), 1);
+      const every = Math.max(1, Math.ceil(bins.length / 7));
+      const labelsKnown = histogram.classification_complete !== false;
+      const bars = bins.map((bin, index) => {
+        const details = STATUS.map(([name, label]) => `${label} ${NUMBERS.format(bin[name] ?? 0)}`).join(", ");
+        const text = `${timeLabel(bin.start)} UTC, ${NUMBERS.format(bin.count)} records` + (labelsKnown ? `, ${details}` : "");
+        const hit = action("", (event) => bucketRange(index, event.shiftKey), "timeline-bucket");
+        hit.dataset.timelineBucket = String(index);
+        hit.title = text;
+        hit.setAttribute("aria-label", text);
+        hit.setAttribute("aria-pressed", String(Boolean(filters.from || filters.to)
+          && (!filters.from || Date.parse(bin.end) > Date.parse(filters.from))
+          && (!filters.to || Date.parse(bin.start) < Date.parse(filters.to))));
+        const height = element("span", "timeline-volume");
+        height.style.height = `${100 * bin.count / peak}%`;
+        height.setAttribute("aria-hidden", "true");
+        if (labelsKnown) {
+          for (const [status] of STATUS) if (bin[status] > 0) {
+            const segment = element("span", `timeline-segment status-${status}`);
+            segment.style.flexGrow = bin[status];
+            height.append(segment);
+          }
+        } else height.append(element("span", "timeline-segment status-unreviewed"));
+        hit.append(height);
+        const tick = index % every === 0 ? timeLabel(bin.start).slice(5, 16) : "";
+        return element("div", "timeline-bin", hit, element("span", "timeline-tick", tick));
+      });
+      chart.replaceChildren(element("div", "timeline-plot", bars));
+      if (previousFocus != null) bars[Number(previousFocus)]?.querySelector("button")?.focus({ preventScroll: true });
+    }
+    const notes = [];
+    if (bins.length) notes.push(`${timeLabel(histogram.from ?? bins[0].start)} – ${timeLabel(histogram.to ?? bins.at(-1).end)} UTC`);
+    if (bins.length && histogram.interval && (histogram.interval !== interval || histogram.interval_step > 1)) {
+      const unit = histogram.interval;
+      notes.push(histogram.interval_step > 1 ? `${histogram.interval_step} ${unit}s per bucket`
+        : `Shown by ${unit}`);
+    }
+    if (histogram?.unknown_timestamps > 0) notes.push(`${NUMBERS.format(histogram.unknown_timestamps)} without a timestamp`);
+    if (!problem && histogram?.classification_complete === false) notes.push("Classification breakdown unavailable");
+    if (!problem && histogram?.complete === false) notes.push("Partial coverage");
+    chartSummary.replaceChildren(...[notes.join(" · "),
+      bins.length > 1 ? element("span", "timeline-hint", "Shift-click to extend the range") : null,
+      histogram?.unknown_timestamps > 0 && order === "time" && !filters.from && !filters.to
+        ? action("View in record order", () => { order = "record"; syncControls(); resetPage(); void load(); }, "link-button") : null,
+    ].filter(Boolean));
+  }
+
+  function renderTable() {
+    const rows = result?.items ?? [];
+    const notices = result ? [incompleteNotice?.(result), previewNotice?.(result, "timeline")].filter(Boolean) : [];
+    let output;
+    if (gridError || !rows.length) {
+      const message = gridError ?? (result ? (result.complete === false
+        ? "No matches in the evaluated records." : "No records match these filters.") : "Loading records…");
+      output = element("p", gridError ? "timeline-feedback" : "timeline-empty", message);
+    } else {
+      const heads = ["ID", "Timestamp (UTC)", "Source", "Classification", ...columns, "Message"];
+      const header = element("tr", "", heads.map((name) => Object.assign(element("th", "", name), { scope: "col" })));
+      const body = rows.map((record) => {
+        const id = safeId(record.id, record.id_text);
+        const status = statusLabel(record.classification);
+        const fields = fieldsFor(record);
+        const time = element("td", "timeline-compact timeline-time", record.timestamp ? timeLabel(record.timestamp) : "Unknown");
+        if (!record.timestamp && record.original_timestamp) time.title = `Original timestamp ${record.original_timestamp}`;
+        else if (record.timestamp_microsecond_only) time.title = "Indexed to microsecond precision";
+        const idControl = id ? action(`#${id}`, () => open(id), "link-button") : "—";
+        if (id) idControl.setAttribute("aria-label", `Open evidence record ${id}`);
+        const source = element("td", "timeline-source", record.relative_path ?? sourceName(record.path, record.source_id));
+        if (record.path) source.title = record.path;
+        const line = element("tr", id === selected && id ? "timeline-selected" : "",
+          element("td", "timeline-compact", idControl), time, source,
+          element("td", "timeline-class", status ? [statusDot(record.classification), status] : "—"),
+          columns.map((name) => {
+            const value = columnValue(fields, name);
+            return Object.assign(element("td", "timeline-field", value), { title: value });
+          }),
+          element("td", "timeline-message", record.raw_available === false || record.raw == null
+            ? "Original text unavailable" : `${record.raw}${record.raw_truncated ? "…" : ""}`),
+        );
+        if (id) line.addEventListener("click", (event) => {
+          if (!event.target.closest("button, a") && window.getSelection()?.type !== "Range") open(id);
+        });
+        function open(key) {
+          tableArea.querySelector(".timeline-selected")?.classList.remove("timeline-selected");
+          line.classList.add("timeline-selected");
+          selected = key;
+          void showEvidence(key);
+        }
+        return line;
+      });
+      const table = element("table", "timeline-grid", element("thead", "", header), element("tbody", "", body));
+      table.setAttribute("aria-label", "Timeline records");
+      output = element("div", "timeline-table-wrap", table);
+    }
+    tableArea.replaceChildren(...notices, output);
+    pageText.textContent = rows.length ? `${NUMBERS.format(page * PAGE_SIZE + 1)}–${NUMBERS.format(page * PAGE_SIZE + rows.length)}` : "";
+    back.disabled = page === 0;
+    next.disabled = !result?.truncated || !safeId(result.next_after_id, result.next_after_id_text);
+  }
+
+  function load(forceChart = false, refreshRows = true) {
+    const current = ++revision;
+    refreshRows ||= !result;
+    const filtersForChart = { ...commonParams(), ...chartBounds, interval };
+    const chartKey = JSON.stringify(filtersForChart);
+    const filtersForGrid = { ...commonParams(), from: filters.from, to: filters.to,
+      timeline: order === "time", limit: PAGE_SIZE, after_id: cursors[page] };
+    if (histogramKey !== chartKey || forceChart) {
+      histogramKey = null;
+      histogram = null;
+      histogramError = null;
+      renderChart();
+    } else renderChart();
+    if (refreshRows) {
+      tableArea.setAttribute("aria-busy", "true");
+      result = null;
+      gridError = null;
+      renderTable();
+      back.disabled = next.disabled = true;
+    }
+    queue = queue.catch(() => {}).then(async () => {
+      if (current !== revision) return;
+      if (refreshRows) {
+        try {
+          const value = await readLogs("records", filtersForGrid);
+          if (current !== revision) return;
+          result = value;
+          for (const record of result.items ?? []) {
+            const id = safeId(record.source_id, record.source_id_text);
+            if (id && record.path) sources.set(id, sourceName(record.path, id));
+            findFields(fieldsFor(record));
+          }
+          if (!defaultsChosen && result.items?.length) {
+            const eventId = ["/winlog/event_id", "winlog.event_id", "event_id", "EventID"].find((name) => fields.has(name));
+            if (eventId) columns.push(eventId);
+            defaultsChosen = true;
+            renderColumns();
+          }
+        } catch (error) {
+          if (current !== revision) return;
+          gridError = error.message;
+          result = null;
+        }
+        tableArea.removeAttribute("aria-busy");
+        renderOptions();
+        renderTable();
+      }
+      if (histogramKey !== chartKey) {
+        try {
+          const value = await readLogs("timeline", filtersForChart);
+          if (current !== revision) return;
+          histogram = value;
+          histogramKey = chartKey;
+          histogramError = null;
+        } catch (error) {
+          if (current !== revision) return;
+          histogramError = error.message;
+        }
+        renderChart();
+      }
+      if (!sourcesLoaded && current === revision) {
+        try {
+          const response = await readLogs("sources", { limit: 80 });
+          if (current !== revision) return;
+          for (const source of response.items ?? []) {
+            const id = safeId(source.id, source.id_text);
+            if (id) sources.set(id, sourceName(source.path, id));
+          }
+          sourcesLoaded = true;
+          renderOptions();
+        } catch {
+          // Records already loaded can still supply source choices.
+        }
+      }
+    });
+    return queue;
+  }
+
+  syncControls();
+  renderChart();
+  renderColumns();
+  renderTable();
+  return {
+    element: root,
+    setFilters(nextFilters) {
+      filters = { ...EMPTY_FILTERS, ...nextFilters };
+      chartBounds = { from: filters.from, to: filters.to };
+      anchor = null;
+      selected = null;
+      feedback.hidden = true;
+      resetPage();
+      syncControls();
+    },
+    refresh() { sourcesLoaded = false; return load(true); },
+    deactivate() { revision++; },
+  };
+}

@@ -89,6 +89,10 @@ pub(crate) fn inventory_present(conn: &Connection) -> Result<bool> {
     exists(conn, "inventory_files")
 }
 
+pub(crate) fn roots_present(conn: &Connection) -> Result<bool> {
+    exists(conn, "inventory_roots")
+}
+
 fn has_inventory_column(conn: &Connection, name: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT count(*) > 0 FROM information_schema.columns
@@ -558,7 +562,7 @@ fn matching_options(stored: &str, requested: &str, selection_covered: bool) -> R
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-enum FileStatus {
+pub(crate) enum FileStatus {
     Indexed,
     Archived,
     Relocated,
@@ -594,7 +598,7 @@ impl FileCounts {
     }
 }
 
-fn recorded_status(
+pub(crate) fn recorded_status(
     present: bool,
     requested: &str,
     indexed: Option<&str>,
@@ -625,12 +629,14 @@ fn recorded_status(
     })
 }
 
-const LATEST_INDEXED_BY_PATH: &str = "
-SELECT * FROM (
-    SELECT * FROM sources
-    QUALIFY row_number() OVER (PARTITION BY path ORDER BY coalesce(location_order, id) DESC) = 1
-) WHERE active OR archived
+pub(crate) const LATEST_SOURCE_BY_PATH: &str = "
+SELECT * FROM sources
+QUALIFY row_number() OVER (PARTITION BY path ORDER BY coalesce(location_order, id) DESC) = 1
 ";
+
+fn latest_indexed_by_path() -> String {
+    format!("SELECT * FROM ({LATEST_SOURCE_BY_PATH}) WHERE active OR archived")
+}
 
 fn selection_covered_sql(conn: &Connection) -> Result<&'static str> {
     if !exists(conn, "source_import_scopes")? {
@@ -653,9 +659,9 @@ fn selection_covered_sql(conn: &Connection) -> Result<&'static str> {
 pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
     let explicit = source_id.is_some();
     let (selection, join) = if explicit {
-        ("SELECT * FROM sources WHERE id = ?", "LEFT JOIN")
+        ("SELECT * FROM sources WHERE id = ?".to_owned(), "LEFT JOIN")
     } else {
-        (LATEST_INDEXED_BY_PATH, "FULL OUTER JOIN")
+        (latest_indexed_by_path(), "FULL OUTER JOIN")
     };
     let registered = if inventory_present(conn)? {
         let identity = if has_inventory_column(conn, "file_identity")? {
@@ -861,7 +867,10 @@ fn metadata_matches(
         && (identity.is_none() || stored_identity.is_none() || *identity == stored_identity)
 }
 
-fn inventory_rows(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<Option<String>> {
+pub(crate) fn inventory_rows(
+    conn: &Connection,
+    scope: Option<&ReviewScope<'_>>,
+) -> Result<Option<String>> {
     if !inventory_present(conn)? {
         return Ok(None);
     }
@@ -908,16 +917,18 @@ fn inventory_rows(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<
         ),
     };
     let selection_covered = selection_covered_sql(conn)?;
+    let latest_indexed = latest_indexed_by_path();
     Ok(Some(format!(
         "WITH review_key AS (SELECT CAST(? AS VARCHAR) AS session, CAST(? AS VARCHAR) AS objective),
-         latest_indexed AS ({LATEST_INDEXED_BY_PATH}),
+         latest_indexed AS ({latest_indexed}),
          inventory AS (
              SELECT i.id, i.path, i.byte_size, i.present, s.id AS source_id,
                     {sha256} AS sha256, {fully_read} AS fully_read, {note} AS review_note,
                     i.options AS requested_options, s.options AS indexed_options,
                     ({matches_revision}) AS matches_revision, coalesce(s.archived,FALSE) AS archived,
                     {relocated} AS relocated_to, {destination} AS relocated_to_path,
-                    {historical_note} AS historical_review_note, {selection_covered} AS selection_covered
+                    {historical_note} AS historical_review_note, {selection_covered} AS selection_covered,
+                    i.inspected_sha256 IS NOT NULL AS inspected_digest
              FROM inventory_files i LEFT JOIN latest_indexed s ON i.path=s.path
              {join_destination}
              CROSS JOIN review_key k

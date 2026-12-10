@@ -14,6 +14,8 @@ mod skills;
 mod state;
 mod trace;
 mod web;
+mod web_files;
+mod web_timeline;
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -842,6 +844,7 @@ async fn run() -> Result<()> {
             conn.try_clone()?,
             None,
             Some(api.clone()),
+            false,
         )
         .await?;
         if prompt.is_none() || keep_web {
@@ -1116,6 +1119,7 @@ async fn run() -> Result<()> {
                     conn.try_clone()?,
                     Some(cancel),
                     None,
+                    false,
                 )
                 .await?;
                 dashboard.print_link();
@@ -1438,7 +1442,8 @@ fn classify(conn: &duckdb::Connection, state: &State, command: Classify) -> Resu
             audited(
                 state,
                 "classify",
-                &json!({"scope": scope, "status": decision.status.as_str(), "allow_all": all}),
+                &json!({"scope": scope, "status": decision.status.as_str(), "allow_all": all,
+                    "reason": decision.reason, "evidence": decision.evidence}),
                 || {
                     let _filter = coverage::prepare_filter(conn, state, &mut search)?;
                     let selection = query::classification_scope(conn, &search, all)?;
@@ -1708,6 +1713,7 @@ impl Dashboard {
         conn: duckdb::Connection,
         cancel: Option<web::CancelScan>,
         core: Option<Arc<core::Api>>,
+        standalone: bool,
     ) -> Result<Self> {
         let initial_status = if cancel.is_some() {
             "scanning"
@@ -1739,6 +1745,15 @@ impl Dashboard {
         let state_path = workspace.state_path();
         let cancelled = Arc::new(AtomicBool::new(false));
         let interrupt = conn.interrupt_handle();
+        let stop_view = standalone.then(|| {
+            let cancelled = cancelled.clone();
+            let interrupt = interrupt.clone();
+            web::ViewStop::new(Arc::new(move || {
+                cancelled.store(true, Ordering::Relaxed);
+                reference::interrupt();
+                interrupt.interrupt();
+            }))
+        });
         let pager = Arc::new(Mutex::new(runtime::EvidencePager::default()));
         let logs = Arc::new(RwLock::new(Some(runtime::web_reader(
             conn,
@@ -1759,10 +1774,9 @@ impl Dashboard {
                 .as_ref()
                 .context("dashboard log reader is unavailable")?(resource, input)
         });
-        let task =
-            tokio::spawn(
-                async move { web::serve(root, listener, reader, cancel, core, access).await },
-            );
+        let task = tokio::spawn(async move {
+            web::serve(root, listener, reader, cancel, core, access, stop_view).await
+        });
         let dashboard = Self {
             active,
             address,
@@ -1856,7 +1870,8 @@ async fn view(path: &Path, port: u16, memory: &str, threads: i64) -> Result<()> 
     if let Some(workspace) = Workspace::acquire(path, false)? {
         let connection = workspace.connect(true, memory, threads)?;
         State::open_read_only(&workspace.state_path())?;
-        let dashboard = Dashboard::start(Arc::new(workspace), port, connection, None, None).await?;
+        let dashboard =
+            Dashboard::start(Arc::new(workspace), port, connection, None, None, true).await?;
         dashboard.print_link();
         let stopping = Arc::new(tokio::sync::Notify::new());
         let cancelled = Arc::new(AtomicBool::new(false));

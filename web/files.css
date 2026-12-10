@@ -1,0 +1,138 @@
+.lia-files-layout:not([data-inspecting]) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.lia-files [hidden] {
+  display: none;
+}
+
+.lia-files-table tbody tr {
+  cursor: pointer;
+}
+
+.lia-files-table {
+  table-layout: fixed;
+}
+
+.lia-files-table th:not(:first-child) {
+  width: clamp(68px, 11vw, 92px);
+}
+
+.lia-files-table .cell-number {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lia-files-table tr[data-selected] > td {
+  background: var(--surface);
+}
+
+.lia-files-table .lia-file-select {
+  display: block;
+  width: 100%;
+  padding: 0;
+  min-height: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-weight: 620;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lia-files-table .lia-file-select:hover {
+  text-decoration: underline;
+}
+
+.lia-file-hash {
+  display: block;
+  color: var(--muted);
+  font: 11px/1.4 var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.lia-files-table .lia-file-hash {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lia-files .detail-pane {
+  padding: 8px;
+}
+
+.lia-files .detail-pane > header {
+  margin-bottom: 8px;
+}
+
+@media (min-width: 851px) {
+  .lia-files .detail-pane {
+    position: sticky;
+    top: calc(var(--topbar-height) + 8px);
+    max-height: calc(100dvh - var(--topbar-height) - 16px);
+    overflow: auto;
+  }
+}
+
+.lia-file-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.lia-file-heading h2 {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.lia-file-actions:not(:empty) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-block-start: 8px;
+}
+
+.lia-file-facts {
+  display: grid;
+  grid-template-columns: minmax(72px, max-content) minmax(0, 1fr);
+  gap: 3px 8px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.lia-file-facts dt {
+  color: var(--muted);
+}
+
+.lia-file-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.lia-file-section {
+  margin-block-start: 12px;
+  padding-block-start: 10px;
+  border-block-start: 1px solid var(--border);
+}
+
+.lia-file-section h3 {
+  margin-block-end: 6px;
+  font-size: 12px;
+}
+
+.lia-file-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.lia-file-list > li {
+  padding-block: 5px;
+}
+
+.lia-file-list > li + li {
+  border-block-start: 1px solid var(--border);
+}
