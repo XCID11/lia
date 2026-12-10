@@ -86,14 +86,27 @@ pub async fn chat_loop(
                     state,
                     "query",
                     &json!({"scope": search, "limit": 10}),
-                    || query::records(conn, &search, 10, 0, false),
+                    || {
+                        with_inventory_coverage(
+                            conn,
+                            &search,
+                            query::records(conn, &search, 10, 0, false)?,
+                        )
+                    },
                 )
             }
             "/groups" => audited(
                 state,
                 "group",
                 &json!({"grouping": "normalized", "limit": 20}),
-                || query::groups(conn, &Search::default(), &GroupMode::Normalized, 20, 0),
+                || {
+                    let search = Search::default();
+                    with_inventory_coverage(
+                        conn,
+                        &search,
+                        query::groups(conn, &search, &GroupMode::Normalized, 20, 0)?,
+                    )
+                },
             ),
             "/read" => arg.parse::<i64>().context("use /read <id>").and_then(|id| {
                 audited(state, "read", &json!({"id": id}), || {
@@ -107,22 +120,31 @@ pub async fn chat_loop(
             }
             _ => {
                 if let Some(agent) = agent {
-                    let pending;
-                    let prompt = if command == "/resume" {
-                        pending = agent::pending_prompt(db, session)?;
-                        match pending.as_deref() {
-                            Some(prompt) => prompt,
-                            None => {
-                                println!("This session has no unfinished model turn.");
-                                continue;
-                            }
-                        }
+                    let pending = if command == "/resume" {
+                        let Some(pending) = agent::pending_prompt(db, session)? else {
+                            println!("This session has no unfinished model turn.");
+                            continue;
+                        };
+                        Some(pending)
                     } else {
-                        line
+                        None
                     };
-                    if let Err(error) =
-                        model_turn(agent, db, session, catalog, prompt, conn, state, cancelled)
-                            .await
+                    let prompt = pending.as_ref().map_or(line, |objective| &objective.prompt);
+                    let resume_sha256 = pending
+                        .as_ref()
+                        .map(|objective| objective.objective_sha256.as_str());
+                    if let Err(error) = model_turn(
+                        agent,
+                        db,
+                        session,
+                        catalog,
+                        prompt,
+                        resume_sha256,
+                        conn,
+                        state,
+                        cancelled,
+                    )
+                    .await
                     {
                         eprintln!("{}", terminal_text(&format!("{error:#}")));
                         output(
@@ -150,6 +172,7 @@ pub async fn model_turn(
     session: &str,
     catalog: &SkillCatalog,
     prompt: &str,
+    resume_objective_sha256: Option<&str>,
     conn: &Connection,
     state: &State,
     cancelled: &AtomicBool,
@@ -161,9 +184,16 @@ pub async fn model_turn(
         document.content,
         serde_json::to_string(&skills)?
     );
+    let objective_sha256;
     let scope = inventory::ReviewScope {
         session,
-        objective: prompt,
+        objective_sha256: match resume_objective_sha256 {
+            Some(sha256) => sha256,
+            None => {
+                objective_sha256 = agent::objective_sha256(prompt);
+                &objective_sha256
+            }
+        },
     };
     let trace_context = json!({
         "system_document": document,
@@ -179,6 +209,7 @@ pub async fn model_turn(
             &system,
             &trace_context,
             prompt,
+            resume_objective_sha256,
             &tools,
             cancelled,
             |tool, args| {
@@ -226,8 +257,9 @@ fn tools() -> Vec<Tool> {
             "text":{"type":"string"}, "source":{"type":"integer"},
             "offset":{"type":"integer","minimum":0},
         }), json!([])),
-        ("read", "Verify one or several evidence records. Records from the same original share one file verification.", json!({
-            "id":{"type":"integer"},"ids":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"integer"}}
+        ("read", "Verify one or several evidence records. For one record, pass the returned next_offset to read its next page.", json!({
+            "id":{"type":"integer"},"ids":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"integer"}},
+            "offset":{"type":"integer","minimum":0,"description":"Character offset for a single record; starts at zero."}
         }), json!([])),
         ("skill", "Read a trusted skill by its advertised name.", json!({"name":{"type":"string"}}), json!(["name"])),
         ("finding", "Record a supported observation or hypothesis locally. Supply existing record IDs.", json!({
@@ -253,6 +285,7 @@ struct RecordArgs {
 struct ReadArgs {
     id: Option<i64>,
     ids: Option<Vec<i64>>,
+    offset: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -400,27 +433,22 @@ fn model_tool(
             )
         }
         "read" => {
-            use anyhow::ensure;
             let input: ReadArgs = serde_json::from_value(args.clone())?;
-            match (input.id, input.ids) {
-                (Some(id), None) => {
-                    let mut evidence = serde_json::to_value(ingest::read_evidence_with_cancel(
-                        conn, id, cancelled,
-                    )?)?;
-                    shorten(&mut evidence, "raw_message", "truncated", 1024);
-                    Ok(evidence)
-                }
-                (None, Some(ids)) => {
-                    ensure!((1..=8).contains(&ids.len()), "Use 1–8 evidence IDs");
+            match (input.id, input.ids, input.offset) {
+                (Some(id), None, offset) => evidence_page(
+                    ingest::read_evidence_with_cancel(conn, id, cancelled)?,
+                    offset.unwrap_or_default(),
+                    1024,
+                ),
+                (None, Some(ids), None) => {
+                    anyhow::ensure!((1..=8).contains(&ids.len()), "Use 1–8 evidence IDs");
                     let mut result = Vec::new();
                     for item in ingest::read_evidence_many(conn, &ids, cancelled)? {
-                        let mut item = serde_json::to_value(item)?;
-                        shorten(&mut item, "raw_message", "truncated", 256);
-                        result.push(item);
+                        result.push(evidence_page(item, 0, 256)?);
                     }
                     Ok(json!({"items":result}))
                 }
-                _ => bail!("Use id or ids for evidence reads"),
+                _ => bail!("Use id or ids for evidence reads; offset applies to one id"),
             }
         }
         "skill" => {
@@ -445,6 +473,39 @@ fn model_tool(
         }
         _ => bail!("tool is unavailable"),
     }
+}
+
+fn evidence_page(mut evidence: ingest::Evidence, offset: usize, limit: usize) -> Result<Value> {
+    let original_record_truncated = evidence.truncated;
+    let mut next_offset = None;
+    if evidence.payload_available {
+        let text = &evidence.raw_message;
+        let start = if offset == 0 {
+            0
+        } else {
+            let (index, character) = text
+                .char_indices()
+                .nth(offset - 1)
+                .context("Offset exceeds the available evidence text")?;
+            index + character.len_utf8()
+        };
+        let remaining = &text[start..];
+        let end = if let Some((end, _)) = remaining.char_indices().nth(limit) {
+            next_offset = Some(offset + limit);
+            evidence.truncated = true;
+            end
+        } else {
+            remaining.len()
+        };
+        if start != 0 || end != text.len() {
+            evidence.raw_message = remaining[..end].to_owned();
+        }
+    }
+    let mut value = serde_json::to_value(evidence)?;
+    value["original_record_truncated"] = json!(original_record_truncated);
+    value["offset"] = json!(offset);
+    value["next_offset"] = json!(next_offset);
+    Ok(value)
 }
 
 fn shorten(value: &mut Value, field: &str, flag: &str, max_chars: usize) {

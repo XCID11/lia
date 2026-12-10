@@ -16,6 +16,10 @@ use tokio::time::{self, Instant};
 
 use crate::trace::TraceRun;
 
+const TRACE_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 256 * 1024;
+const MAX_SSE_WIRE_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     /// OpenAI-compatible base URL (ending in /v1) or full chat completions URL.
@@ -32,6 +36,7 @@ pub struct Limits {
     pub max_rounds: usize,
     pub max_tool_calls: usize,
     pub max_request_bytes: usize,
+    /// Bounds the assembled assistant content and tool calls, or a JSON response.
     pub max_response_bytes: usize,
     pub max_tool_result_bytes: usize,
     pub max_output_tokens: usize,
@@ -111,6 +116,7 @@ impl Agent {
         system: &str,
         trace_context: &Value,
         prompt: &str,
+        resume_objective_sha256: Option<&str>,
         tools: &[Tool],
         cancelled: &AtomicBool,
         mut execute: impl FnMut(&str, Value) -> Result<Value>,
@@ -129,6 +135,19 @@ impl Agent {
         );
         let safe_session = redact.text(session);
         let safe_prompt = redact.text(prompt);
+        let objective = match resume_objective_sha256 {
+            Some(digest) => {
+                ensure!(
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+                    "invalid model objective identifier"
+                );
+                Cow::Borrowed(digest)
+            }
+            None => Cow::Owned(objective_sha256(prompt)),
+        };
         let run = TraceRun::start(
             &history_db.with_file_name(crate::trace::FILE_NAME),
             &safe_session,
@@ -140,8 +159,13 @@ impl Agent {
                 "allow_external": self.config.allow_external,
                 "authentication_configured": self.config.api_key_env.is_some(),
                 "limits": self.config.limits,
+                "stream_limits": {
+                    "trace_body_bytes": TRACE_RESPONSE_BYTES,
+                    "wire_bytes": MAX_SSE_WIRE_BYTES,
+                    "event_bytes": MAX_SSE_EVENT_BYTES,
+                },
                 "system_sha256": digest(system),
-                "objective_sha256": digest(&safe_prompt),
+                "objective_sha256": objective,
             })),
         )?;
         let audit = Audit { run, redact };
@@ -167,7 +191,7 @@ impl Agent {
             let key = key?;
             let allowed = validate_tools(tools)?;
             let history = History::open(history_db)?;
-            let (turn, mut prior, resume) = match history.pending(&safe_session, &safe_prompt)? {
+            let (turn, mut prior, resume) = match history.pending(&safe_session, &objective)? {
                 Some(mut turn) => {
                     let prior = history.selected(&safe_session, &turn.checkpoint.prior_turn_ids)?;
                     let previous = turn.checkpoint.trace_id;
@@ -189,12 +213,17 @@ impl Agent {
                     (turn, prior, Some(previous))
                 }
                 None => {
+                    ensure!(
+                        resume_objective_sha256.is_none(),
+                        "this session no longer has an unfinished turn for the selected objective"
+                    );
                     let prior =
                         history.recent(&safe_session, self.config.limits.max_request_bytes)?;
                     let turn = history.begin(
                         &safe_session,
                         &audit.redact.text(system),
                         &safe_prompt,
+                        &objective,
                         prior.turn_ids(),
                         audit.run.id(),
                     )?;
@@ -900,6 +929,10 @@ fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
+pub fn objective_sha256(prompt: &str) -> String {
+    digest(prompt)
+}
+
 async fn wait_for_cancel(cancelled: &AtomicBool) {
     while !cancelled.load(Ordering::Relaxed) {
         time::sleep(Duration::from_millis(25)).await;
@@ -908,8 +941,13 @@ async fn wait_for_cancel(cancelled: &AtomicBool) {
 
 struct History(Connection);
 
+pub struct PendingObjective {
+    pub prompt: String,
+    pub objective_sha256: String,
+}
+
 /// Read the objective for the most recently attempted unfinished turn in this session.
-pub fn pending_prompt(history_db: &Path, session: &str) -> Result<Option<String>> {
+pub fn pending_prompt(history_db: &Path, session: &str) -> Result<Option<PendingObjective>> {
     if !history_db.try_exists()? {
         return Ok(None);
     }
@@ -1077,30 +1115,26 @@ impl History {
         Ok(PriorHistory { completed, turns })
     }
 
-    fn pending_prompt(&self, session: &str) -> Result<Option<String>> {
-        let messages: Option<String> = self
+    fn pending_prompt(&self, session: &str) -> Result<Option<PendingObjective>> {
+        Ok(self
             .0
             .query_row(
-                "SELECT t.messages FROM agent_turns t JOIN agent_checkpoints c ON c.turn_id = t.id
+                "SELECT json_extract(t.messages, '$[0].content'), c.objective_sha256
+             FROM agent_turns t JOIN agent_checkpoints c ON c.turn_id = t.id
              WHERE t.session = ? AND t.status <> 'complete'
              ORDER BY t.updated_at DESC, t.id DESC LIMIT 1",
                 [session],
-                |row| row.get(0),
+                |row| {
+                    Ok(PendingObjective {
+                        prompt: row.get(0)?,
+                        objective_sha256: row.get(1)?,
+                    })
+                },
             )
-            .optional()?;
-        messages
-            .map(|messages| {
-                let messages: Vec<Value> = serde_json::from_str(&messages)?;
-                Ok(messages
-                    .first()
-                    .and_then(|message| message["content"].as_str())
-                    .context("unfinished model turn is missing its objective")?
-                    .to_owned())
-            })
-            .transpose()
+            .optional()?)
     }
 
-    fn pending(&self, session: &str, prompt: &str) -> Result<Option<PendingTurn>> {
+    fn pending(&self, session: &str, objective_sha256: &str) -> Result<Option<PendingTurn>> {
         let row: Option<(i64, String, String)> = self
             .0
             .query_row(
@@ -1108,7 +1142,7 @@ impl History {
              FROM agent_turns t JOIN agent_checkpoints c ON c.turn_id = t.id
              WHERE t.session = ? AND c.objective_sha256 = ? AND t.status <> 'complete'
              ORDER BY t.id DESC LIMIT 1",
-                params![session, digest(prompt)],
+                params![session, objective_sha256],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
@@ -1127,6 +1161,7 @@ impl History {
         session: &str,
         system: &str,
         prompt: &str,
+        objective_sha256: &str,
         prior_turn_ids: Vec<i64>,
         trace_id: i64,
     ) -> Result<PendingTurn> {
@@ -1142,7 +1177,7 @@ impl History {
         transaction.execute(
             "INSERT INTO agent_checkpoints(turn_id, objective_sha256, checkpoint)
              VALUES(?, ?, ?)",
-            params![id, digest(prompt), serde_json::to_string(&checkpoint)?],
+            params![id, objective_sha256, serde_json::to_string(&checkpoint)?],
         )?;
         transaction.commit()?;
         Ok(PendingTurn {
@@ -1205,6 +1240,7 @@ struct Completion {
     fragments: BTreeMap<u64, Fragments>,
     finish_reason: Option<String>,
     output_tokens: Option<usize>,
+    semantic_bytes: usize,
 }
 
 #[derive(Default)]
@@ -1263,7 +1299,12 @@ impl Completion {
         })
     }
 
-    fn consume(&mut self, envelope: Value, on_delta: &mut impl FnMut(&str)) -> Result<()> {
+    fn consume(
+        &mut self,
+        envelope: Value,
+        semantic_limit: usize,
+        on_delta: &mut impl FnMut(&str),
+    ) -> Result<()> {
         ensure!(
             envelope.get("error").is_none(),
             "model stream reported an error"
@@ -1289,6 +1330,7 @@ impl Completion {
             &choice["message"]
         };
         if let Some(text) = delta["content"].as_str() {
+            self.charge(text.len(), semantic_limit)?;
             self.content.push_str(text);
             on_delta(text);
         }
@@ -1303,15 +1345,39 @@ impl Completion {
                     item["type"].as_str().is_none_or(|kind| kind == "function"),
                     "unsupported model tool-call type"
                 );
+                let id = item["id"].as_str().unwrap_or_default();
+                let name = item["function"]["name"].as_str().unwrap_or_default();
+                let arguments = item["function"]["arguments"].as_str().unwrap_or_default();
+                let new_call = !self.fragments.contains_key(&index);
+                let overhead = if new_call {
+                    std::mem::size_of::<Fragments>()
+                } else {
+                    0
+                };
+                self.charge(
+                    id.len() + name.len() + arguments.len() + overhead,
+                    semantic_limit,
+                )?;
                 let call = self.fragments.entry(index).or_default();
-                append(&mut call.id, &item["id"]);
-                append(&mut call.name, &item["function"]["name"]);
-                append(&mut call.arguments, &item["function"]["arguments"]);
+                call.id.push_str(id);
+                call.name.push_str(name);
+                call.arguments.push_str(arguments);
             }
         }
         if let Some(reason) = choice["finish_reason"].as_str() {
+            self.charge(reason.len(), semantic_limit)?;
             self.finish_reason = Some(reason.to_owned());
         }
+        Ok(())
+    }
+
+    fn charge(&mut self, bytes: usize, limit: usize) -> Result<()> {
+        if bytes > limit.saturating_sub(self.semantic_bytes) {
+            return Err(
+                RunStop::Limited("model response exceeded the assembled byte limit").into(),
+            );
+        }
+        self.semantic_bytes += bytes;
         Ok(())
     }
 
@@ -1364,12 +1430,6 @@ impl Completion {
     }
 }
 
-fn append(target: &mut String, value: &Value) {
-    if let Some(part) = value.as_str() {
-        target.push_str(part);
-    }
-}
-
 struct ProviderCapture {
     started: Instant,
     outbound_started: bool,
@@ -1416,7 +1476,7 @@ impl ProviderCapture {
 
 async fn receive(
     mut response: Response,
-    max_bytes: usize,
+    semantic_limit: usize,
     capture: &mut ProviderCapture,
     on_delta: &mut impl FnMut(&str),
 ) -> Result<()> {
@@ -1432,6 +1492,7 @@ async fn receive(
         .media_type()
         .eq_ignore_ascii_case("text/event-stream");
     let mut stream = EventStream::default();
+    let mut json_body = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
@@ -1441,28 +1502,42 @@ async fn receive(
             .first_body_after_ms
             .get_or_insert_with(|| elapsed_ms(capture.started));
         capture.received_byte_count += chunk.len();
-        let take = chunk.len().min(max_bytes - capture.body.len());
+        let take = chunk.len().min(TRACE_RESPONSE_BYTES - capture.body.len());
         capture.body.extend_from_slice(&chunk[..take]);
-        if take < chunk.len() {
-            capture.body_truncated = true;
-            if status.is_success() {
-                return Err(RunStop::Limited("model response exceeded the byte limit").into());
-            }
-            break;
+        capture.body_truncated |= take < chunk.len();
+        if !status.is_success() {
+            ensure!(
+                !capture.body_truncated,
+                "model endpoint returned HTTP {status}"
+            );
+            continue;
         }
-        if status.is_success() && sse && stream.push(&chunk, &mut capture.completion, on_delta)? {
-            capture.stream_done = true;
-            return Ok(());
+        if sse {
+            if capture.received_byte_count > MAX_SSE_WIRE_BYTES {
+                return Err(RunStop::Limited("model stream exceeded the wire byte limit").into());
+            }
+            if stream.push(&chunk, &mut capture.completion, semantic_limit, on_delta)? {
+                capture.stream_done = true;
+                return Ok(());
+            }
+        } else {
+            if capture.received_byte_count > semantic_limit {
+                return Err(RunStop::Limited("model JSON response exceeded the byte limit").into());
+            }
+            json_body.extend_from_slice(&chunk);
         }
     }
-    capture.body_complete = !capture.body_truncated;
+    capture.body_complete = true;
     ensure!(status.is_success(), "model endpoint returned HTTP {status}");
     if sse {
-        capture.stream_done = stream.push(b"\n\n", &mut capture.completion, on_delta)?;
+        capture.stream_done =
+            stream.push(b"\n\n", &mut capture.completion, semantic_limit, on_delta)?;
     } else {
-        capture
-            .completion
-            .consume(serde_json::from_slice(&capture.body)?, on_delta)?;
+        capture.completion.consume(
+            serde_json::from_slice(&json_body)?,
+            semantic_limit,
+            on_delta,
+        )?;
     }
     Ok(())
 }
@@ -1471,6 +1546,7 @@ async fn receive(
 struct EventStream {
     line: Vec<u8>,
     data: Vec<u8>,
+    event_bytes: usize,
 }
 
 impl EventStream {
@@ -1478,9 +1554,14 @@ impl EventStream {
         &mut self,
         chunk: &[u8],
         completion: &mut Completion,
+        semantic_limit: usize,
         on_delta: &mut impl FnMut(&str),
     ) -> Result<bool> {
         for line in chunk.split_inclusive(|byte| *byte == b'\n') {
+            self.event_bytes += line.len();
+            if self.event_bytes > MAX_SSE_EVENT_BYTES {
+                return Err(RunStop::Limited("model SSE event exceeded the byte limit").into());
+            }
             self.line.extend_from_slice(line);
             if !self.line.ends_with(b"\n") {
                 continue;
@@ -1489,12 +1570,19 @@ impl EventStream {
                 .line
                 .strip_suffix(b"\r\n")
                 .unwrap_or(&self.line[..self.line.len() - 1]);
-            if line.is_empty() && !self.data.is_empty() {
+            if line.is_empty() {
+                self.event_bytes = 0;
                 if self.data == b"[DONE]" {
                     return Ok(true);
                 }
-                completion.consume(serde_json::from_slice(&self.data)?, on_delta)?;
-                self.data.clear();
+                if !self.data.is_empty() {
+                    completion.consume(
+                        serde_json::from_slice(&self.data)?,
+                        semantic_limit,
+                        on_delta,
+                    )?;
+                    self.data.clear();
+                }
             } else if let Some(data) = line.strip_prefix(b"data:") {
                 if !self.data.is_empty() {
                     self.data.push(b'\n');
@@ -1545,7 +1633,7 @@ mod tests {
         let mut completion = Completion::default();
         let mut displayed = String::new();
         for chunk in wire.as_bytes().chunks(3) {
-            sse.push(chunk, &mut completion, &mut |delta| {
+            sse.push(chunk, &mut completion, 262_144, &mut |delta| {
                 displayed.push_str(delta)
             })
             .unwrap();
@@ -1557,6 +1645,106 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "query");
         assert_eq!(calls[0].arguments, json!({"q": "status"}));
+    }
+
+    #[test]
+    fn stream_bounds_each_event_and_the_assembled_completion() {
+        let mut sse = EventStream::default();
+        let mut completion = Completion::default();
+        let error = sse
+            .push(
+                &vec![b'a'; MAX_SSE_EVENT_BYTES + 1],
+                &mut completion,
+                1024,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert_eq!(exit_status(&error), "limited");
+        assert!(error.to_string().contains("SSE event"));
+
+        let mut sse = EventStream::default();
+        let delta = b"data: {\"choices\":[{\"delta\":{\"content\":\"abcdef\"}}]}\n\n";
+        assert!(!sse.push(delta, &mut completion, 10, &mut |_| {}).unwrap());
+        let error = sse
+            .push(delta, &mut completion, 10, &mut |_| {})
+            .unwrap_err();
+        assert_eq!(exit_status(&error), "limited");
+        assert!(error.to_string().contains("assembled byte limit"));
+        assert_eq!(completion.content, "abcdef");
+    }
+
+    #[tokio::test]
+    async fn valid_reasoning_stream_can_exceed_the_trace_prefix() {
+        use axum::{Router, routing::post};
+
+        let chunk = json!({
+            "id": "chatcmpl-fixture",
+            "object": "chat.completion.chunk",
+            "model": "qwen-fixture",
+            "system_fingerprint": "local-model-fixture",
+            "choices": [{"index": 0, "delta": {"reasoning_content": " next"},
+                         "logprobs": null, "finish_reason": null}]
+        });
+        let mut wire = format!("data: {chunk}\n\n").repeat(1_250);
+        assert!(wire.len() > TRACE_RESPONSE_BYTES);
+        let final_event = json!({
+            "choices": [{"index": 0, "delta": {"content": "Reviewed fixture."}, "finish_reason": "stop"}]
+        });
+        wire.push_str(&format!("data: {final_event}\n\n"));
+        wire.push_str("data: {\"choices\":[],\"usage\":{\"completion_tokens\":1258}}\n\n");
+        wire.push_str("data: [DONE]\n\n");
+        let wire_len = wire.len();
+        let router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let wire = wire.clone();
+                async move { ([("content-type", "text/event-stream")], wire) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let agent = Agent::new(AgentConfig {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            model: "qwen-fixture".into(),
+            api_key_env: None,
+            allow_external: false,
+            temperature: None,
+            limits: Limits::default(),
+        })
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("investigation.sqlite");
+        let mut displayed = String::new();
+        let answer = agent
+            .run(
+                &database,
+                "fixture",
+                "System",
+                &Value::Null,
+                "Review fixture",
+                None,
+                &[],
+                &AtomicBool::new(false),
+                |_, _| unreachable!(),
+                |chunk| displayed.push_str(chunk),
+            )
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(answer, "Reviewed fixture.");
+        assert_eq!(displayed, answer);
+        let events = trace_events(&database);
+        let response = event(&events, "model.response");
+        assert_eq!(response["data"]["stream_done"], true);
+        assert_eq!(response["data"]["body_truncated"], true);
+        assert_eq!(response["data"]["received_byte_count"], wire_len);
+        assert_eq!(response["body"]["byte_count"], TRACE_RESPONSE_BYTES);
+        assert_eq!(
+            event(&events, "model.completion")["data"]["output_tokens"],
+            1258
+        );
     }
 
     #[test]
@@ -1641,6 +1829,7 @@ mod tests {
                 "Analyze local evidence.",
                 &json!({"skill_catalog":[{"name":"querying"}]}),
                 "Find errors.",
+                None,
                 &tools,
                 &AtomicBool::new(false),
                 |name, arguments| {
@@ -1743,6 +1932,7 @@ mod tests {
                     "System",
                     &Value::Null,
                     "Prompt",
+                    None,
                     &[],
                     &AtomicBool::new(false),
                     |_, _| unreachable!(),
@@ -1807,6 +1997,7 @@ mod tests {
                 "System",
                 &Value::Null,
                 "Prompt",
+                None,
                 &[],
                 &cancelled,
                 |_, _| unreachable!(),
@@ -1857,8 +2048,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let objective = format!("Review the fixture for {endpoint}.");
         let agent = Agent::new(AgentConfig {
-            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            endpoint,
             model: "fixture".into(),
             api_key_env: None,
             allow_external: false,
@@ -1885,7 +2078,8 @@ mod tests {
                 "fixture",
                 "System",
                 &Value::Null,
-                "Objective",
+                &objective,
+                None,
                 &tools,
                 &cancelled,
                 &mut execute,
@@ -1894,10 +2088,9 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(exit_status(&error), "limited");
-        assert_eq!(
-            pending_prompt(&database, "fixture").unwrap().as_deref(),
-            Some("Objective")
-        );
+        let pending = pending_prompt(&database, "fixture").unwrap().unwrap();
+        assert_eq!(pending.prompt, "Review the fixture for [REDACTED].");
+        assert_eq!(pending.objective_sha256, objective_sha256(&objective));
 
         let answer = agent
             .run(
@@ -1905,7 +2098,8 @@ mod tests {
                 "fixture",
                 "System",
                 &Value::Null,
-                "Objective",
+                &pending.prompt,
+                Some(&pending.objective_sha256),
                 &tools,
                 &cancelled,
                 &mut execute,
@@ -1935,6 +2129,10 @@ mod tests {
             1
         );
         assert_eq!(event(&resumed_trace, "tool.start")["call_id"], "second");
+        assert_eq!(
+            resumed_trace[0]["run"]["metadata"]["objective_sha256"],
+            pending.objective_sha256
+        );
     }
 
     #[tokio::test]
@@ -1988,11 +2186,18 @@ mod tests {
             redact: Redact::new(&endpoint, &agent.endpoint, None),
         };
         let earlier = history
-            .begin("fixture", "System", "Objective", vec![], audit.run.id())
+            .begin(
+                "fixture",
+                "System",
+                "Objective",
+                &objective_sha256("Objective"),
+                vec![],
+                audit.run.id(),
+            )
             .unwrap();
         assert!(
             history
-                .pending("fixture", "Different objective")
+                .pending("fixture", &objective_sha256("Different objective"))
                 .unwrap()
                 .is_none()
         );
@@ -2038,6 +2243,7 @@ mod tests {
                 "System",
                 &Value::Null,
                 "Objective",
+                None,
                 &[fixture_tool()],
                 &AtomicBool::new(false),
                 |_, _| panic!("uncertain mutation must not be run again"),
@@ -2128,6 +2334,7 @@ mod tests {
                     "System",
                     &Value::Null,
                     "Objective",
+                    None,
                     &tools,
                     &AtomicBool::new(false),
                     &mut execute,

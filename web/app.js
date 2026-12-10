@@ -22,6 +22,11 @@ const drawer = document.querySelector("#evidence");
 const drawerContent = document.querySelector("#evidence-content");
 const number = new Intl.NumberFormat();
 const pageSize = 40;
+const metadataViews = new Set(["overview", "inventory", "sources"]);
+const metadataTools = new Set([
+  "import", "index_source", "inspect_source", "source_no_finding",
+  "materialize", "unmaterialize", "source_visibility",
+]);
 
 let snapshot = {};
 let lastStateBody;
@@ -34,6 +39,7 @@ let activeView = "overview";
 let pageOffset = 0;
 let overviewCounts;
 let overviewError;
+let renderedMetadataRevision;
 let coverage;
 let coverageTime;
 let coverageError;
@@ -85,9 +91,9 @@ function pill(value) {
   const key = String(value ?? "").toLowerCase().replaceAll(" ", "_");
   const palette = {
     benign: "good", done: "good", complete: "good", verified: "good", verified_indexed: "good", completed: "good",
-    suspicious: "danger", missing: "danger", changed: "danger", revoked: "danger",
+    suspicious: "danger", missing: "danger", changed: "danger", revoked: "danger", unavailable: "danger",
     undetermined: "warning", in_progress: "warning", blocked: "warning",
-    unreviewed: "warning", unindexed: "warning", reviewed: "good", indexed: "good", active: "good",
+    unreviewed: "warning", unindexed: "warning", stale: "warning", reviewed: "good", indexed: "good", active: "good",
   };
   const text = key === "verified_indexed" ? "Verified indexed revision" : label(value);
   return element("span", "pill " + (palette[key] || ""), text);
@@ -171,6 +177,14 @@ async function fetchJson(path, parameters = {}) {
 
 function readLogs(resource, params) {
   return fetchJson("/api/logs/" + resource, params);
+}
+
+function metadataRevision() {
+  const operation = list(snapshot.activity).find((entry) =>
+    !entry.error && (metadataTools.has(entry.tool) || (entry.tool === "inventory"
+      && (Array.isArray(entry.arguments?.paths) || entry.arguments?.omitted)))
+  );
+  return (snapshot.runtime_status ?? "") + "/" + (operation?.id ?? "");
 }
 
 async function refreshState() {
@@ -272,7 +286,7 @@ function inventoryTable(files) {
       element("div", "hint", "Inventory #" + file.inventory_id),
       file.sha256 && description("SHA-256", file.sha256)],
     count(file.byte_size),
-    pill(!file.present ? "Missing" : file.source_id != null ? "Indexed" : "Unindexed"),
+    pill(file.status || (!file.present ? "Missing" : file.source_id != null ? "Indexed" : "Unindexed")),
     file.review_note == null ? "—" : description("Reviewed, no finding", file.review_note),
     file.present && file.source_id != null
       ? timelineLink("Browse records", { source: file.source_id }) : null,
@@ -297,15 +311,24 @@ function incompleteNotice(data) {
     reasons.push(count(omitted.unavailable_records) + (omitted.unavailable_records === 1
       ? " unavailable record was omitted." : " unavailable records were omitted."));
   }
+  if (omitted.unknown_timestamps > 0) {
+    reasons.push(count(omitted.unknown_timestamps) + (omitted.unknown_timestamps === 1
+      ? " record had no normalized timestamp." : " records had no normalized timestamp."));
+  }
   const filtered = data.source_scope?.filtered_records;
   if (filtered > 0) {
     reasons.push(count(filtered) + (filtered === 1 ? " record was" : " records were")
       + " filtered out during indexing.");
   }
-  const unindexed = data.unindexed_inventory_files;
-  if (unindexed > 0) {
-    reasons.push(count(unindexed) + (unindexed === 1 ? " inventory file is" : " inventory files are")
-      + " outside the current index.");
+  const inventory = data.inventory_scope ?? {};
+  for (const [total, singular, plural] of [
+    [inventory.unindexed ?? data.unindexed_inventory_files, "file needs indexing", "files need indexing"],
+    [inventory.stale, "file needs reindexing", "files need reindexing"],
+    [inventory.missing, "file is missing", "files are missing"],
+    [inventory.unavailable, "file is unavailable", "files are unavailable"],
+    [inventory.archived_excluded, "archived file was excluded", "archived files were excluded"],
+  ]) {
+    if (total > 0) reasons.push(count(total) + " " + (total === 1 ? singular : plural) + ".");
   }
   return element("aside", "query-notice",
     element("strong", "", "Incomplete results"),
@@ -603,21 +626,25 @@ function updateOverview() {
   if (stateError) content.prepend(element("p", "empty error state-message", stateError));
 }
 
-async function render() {
+async function render(background = false) {
   const token = ++generation;
   cleanupGraph?.();
   cleanupGraph = null;
   refreshButton.disabled = true;
   try {
     if (activeView === "overview") {
-      overviewError = null;
-      updateOverview();
-      await refreshState();
-      if (token !== generation) return;
-      updateOverview();
+      if (!background) {
+        overviewError = null;
+        updateOverview();
+        await refreshState();
+        if (token !== generation) return;
+      }
+      const revision = metadataRevision();
       const logs = await readLogs("overview");
       if (token !== generation) return;
       overviewCounts = logs;
+      overviewError = null;
+      renderedMetadataRevision = revision;
       return;
     }
     if (["inventory", "sources", "groups", "timeline"].includes(activeView)) {
@@ -625,8 +652,10 @@ async function render() {
       const filters = current === "timeline" ? recordFilters() : null;
       const title = { inventory: "Discovered files", sources: "Indexed files", groups: "Patterns", timeline: "Log records" }[current];
       const body = element("div", "", filters, empty("Loading…"));
-      content.replaceChildren(panel(title, body, null, true));
+      const section = panel(title, body, null, true);
+      if (!background) content.replaceChildren(section);
       try {
+        const revision = metadataRevision();
         const resource = current === "timeline" ? "records" : current;
         const params = { offset: pageOffset, limit: pageSize, ...(filters ? recordFilter : {}) };
         const data = await readLogs(resource, params);
@@ -640,15 +669,19 @@ async function render() {
         }[current](items);
         body.replaceChildren(element("div", "", filters, incompleteNotice(data), output,
           pager(items.length, data.truncated, data.next_offset)));
+        if (background) content.replaceChildren(section);
+        if (metadataViews.has(current)) renderedMetadataRevision = revision;
       } catch (error) {
-        if (token === generation) body.replaceChildren(filters || document.createDocumentFragment(), empty(error.message, true));
+        if (token === generation && !background) {
+          body.replaceChildren(filters || document.createDocumentFragment(), empty(error.message, true));
+        }
       }
     } else {
       await refreshState();
       if (token === generation) stateData();
     }
   } catch (error) {
-    if (token === generation) {
+    if (token === generation && !background) {
       if (activeView === "overview") overviewError = error.message;
       else content.replaceChildren(empty(error.message, true));
     }
@@ -692,6 +725,7 @@ function navigate() {
   if (route === "main") return;
   activeView = Object.hasOwn(views, route) ? route : "overview";
   pageOffset = 0;
+  renderedMetadataRevision = undefined;
   const [title, subtitle] = views[activeView];
   document.querySelector("#title").textContent = title;
   document.querySelector("#breadcrumb").textContent = title;
@@ -713,16 +747,17 @@ void refreshState();
 window.setInterval(async () => {
   if (document.hidden) return;
   const token = generation;
-  const wasScanning = snapshot.runtime_status === "scanning";
-  if (!await refreshState() || token !== generation || refreshButton.disabled || drawer.open) return;
-  if (wasScanning && snapshot.runtime_status !== "scanning"
-      && ["overview", "inventory", "sources", "groups", "timeline"].includes(activeView)) {
-    void render();
+  const changed = await refreshState();
+  if (token !== generation || refreshButton.disabled || drawer.open) return;
+  const readingDetails = content.contains(document.activeElement) || content.querySelector("details[open]");
+  if (metadataViews.has(activeView) && !stateError && !readingDetails && !coverageLoading
+      && metadataRevision() !== renderedMetadataRevision) {
+    void render(true);
     return;
   }
+  if (!changed) return;
   if (activeView === "overview") updateOverview();
-  if (["activity", "classifications", "findings", "todos", "reports"].includes(activeView)
-      && !content.contains(document.activeElement) && !content.querySelector("details[open]")) {
+  if (["activity", "classifications", "findings", "todos", "reports"].includes(activeView) && !readingDetails) {
     stateData();
   }
 }, 4000);

@@ -17,14 +17,13 @@ struct Source {
     cached_records: i64,
     materialized: bool,
     byte_size: i64,
-    modified_unix_ns: Option<i64>,
 }
 
 fn source(conn: &Connection, source_id: i64) -> Result<Source> {
     conn.query_row(
         "SELECT path, options, sha256, records,
                 CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
-                materialized, byte_size, modified_unix_ns
+                materialized, byte_size
          FROM sources WHERE id = ?",
         [source_id],
         |row| {
@@ -36,7 +35,6 @@ fn source(conn: &Connection, source_id: i64) -> Result<Source> {
                 cached_records: row.get(4)?,
                 materialized: row.get(5)?,
                 byte_size: row.get(6)?,
-                modified_unix_ns: row.get(7)?,
             })
         },
     )
@@ -61,9 +59,10 @@ pub fn materialize(
         serde_json::from_str(&source.options).context("Read stored import options")?;
     let lower = timestamp_bound(from);
     let upper = timestamp_bound(to);
-    let (matched, missing, indexed_bytes) = tx.query_row(
+    let (matched, missing, indexed_bytes, latest_missing_batch) = tx.query_row(
         "SELECT count(*), count(*) FILTER (WHERE raw_message IS NULL),
-                coalesce(sum(least(byte_length, ?)) FILTER (WHERE raw_message IS NULL), 0)::UBIGINT
+                coalesce(sum(least(byte_length, ?)) FILTER (WHERE raw_message IS NULL), 0)::UBIGINT,
+                max(batch_id) FILTER (WHERE raw_message IS NULL)
          FROM records
          WHERE source_id = ? AND normalized_timestamp >= ? AND normalized_timestamp < ?",
         params![
@@ -77,6 +76,7 @@ pub fn materialize(
                 row.get::<_, i64>(0)?,
                 row.get::<_, i64>(1)?,
                 row.get::<_, u64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
             ))
         },
     )?;
@@ -117,7 +117,7 @@ pub fn materialize(
             raw_message VARCHAR NOT NULL
         )",
     )?;
-    {
+    let fingerprint = {
         // Original range coordinates are stable under the workspace lock.
         // Use a second connection so this cursor and the appender can coexist.
         let index = tx.try_clone()?;
@@ -131,10 +131,9 @@ pub fn materialize(
         let mut next = next_range(&mut targets)?;
         let mut appender =
             tx.appender_to_catalog_and_db("lia_materialize_stage", "temp", "main")?;
-        ingest::visit_payloads(
+        let fingerprint = ingest::visit_payloads(
             Path::new(&source.path),
             &source.options,
-            &source.sha256,
             cancelled,
             |offset, length, raw| {
                 if let Some((expected_offset, expected_length)) = next {
@@ -161,7 +160,14 @@ pub fn materialize(
         .with_context(|| format!("Read original for source {source_id}"))?;
         ensure!(next.is_none(), "Original is missing indexed record ranges");
         appender.flush()?;
-    }
+        fingerprint
+    };
+    let revision_batch = ingest::indexed_revision_batch(&tx, source_id, &fingerprint)?
+        .context("Original source hash does not match an indexed revision")?;
+    ensure!(
+        latest_missing_batch.is_some_and(|batch| batch <= revision_batch),
+        "Original revision does not contain every selected record"
+    );
     check_cancelled(cancelled)?;
     let updated = tx.execute(
         "UPDATE records
@@ -188,7 +194,13 @@ pub fn materialize(
     check_cancelled(cancelled)?;
     tx.commit()?;
 
-    Ok(result(updated, staged_bytes, cached_total, fully_cached))
+    let mut summary = result(updated, staged_bytes, cached_total, fully_cached);
+    summary["verified_revision"] = json!({
+        "batch_id": revision_batch,
+        "sha256": fingerprint.sha256,
+        "byte_size": fingerprint.byte_size,
+    });
+    Ok(summary)
 }
 
 pub fn unmaterialize(
@@ -248,7 +260,6 @@ pub fn unmaterialize(
         ingest::verify_reference_source(
             Path::new(&source.path),
             source.byte_size,
-            source.modified_unix_ns,
             &source.sha256,
             cancelled,
         )
@@ -418,6 +429,60 @@ mod tests {
         assert_eq!(repeated["records"], 2);
         assert_eq!(repeated["cached_now"], 0);
         assert_eq!(repeated["already_materialized"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn restored_intermediate_revision_can_read_and_cache_only_its_own_prefix() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("events.log");
+        let paths = std::slice::from_ref(&path);
+        let first = "2025-03-01T00:00:00Z first event\n";
+        let second = "2025-03-01T01:00:00Z second event\n";
+        let third = "2025-03-01T02:00:00Z third event\n";
+        let mut db = Connection::open_in_memory()?;
+        ingest::init(&db)?;
+        let options = ImportOptions::default();
+        let intermediate = format!("{first}{second}");
+        for prefix in [
+            first.to_owned(),
+            intermediate.clone(),
+            format!("{intermediate}{third}"),
+        ] {
+            fs::write(&path, prefix)?;
+            ingest::import(&mut db, paths, &options)?;
+        }
+        fs::write(&path, &intermediate)?;
+        let cancelled = AtomicBool::new(false);
+        let live = ingest::read_evidence_many(&db, &[3, 1, 2], &cancelled)?;
+        assert_eq!(live[0].original_status, "changed");
+        assert!(!live[0].payload_available);
+        assert_eq!(live[1].original_status, "verified_indexed");
+        assert_eq!(live[1].raw_message, first.trim_end());
+        assert_eq!(live[1].sha256, live[2].sha256);
+        assert_ne!(live[1].sha256, live[1].indexed_sha256);
+        assert_eq!(live[2].original_status, "verified_indexed");
+
+        let start = "2025-03-01T00:00:00Z".parse()?;
+        let stop = "2025-03-01T02:00:00Z".parse()?;
+        let too_far = "2025-03-02T00:00:00Z".parse()?;
+        assert!(materialize(&mut db, 1, start, too_far, 1024, 1024, &cancelled).is_err());
+        assert_eq!(workspace_cached_payload_bytes(&db)?, 0);
+        let cached = materialize(&mut db, 1, start, stop, 1024, 1024, &cancelled)?;
+        assert_eq!(cached["cached_now"], 2);
+        assert_eq!(cached["verified_revision"]["batch_id"], 2);
+        assert_eq!(cached["verified_revision"]["byte_size"], intermediate.len());
+        assert_eq!(cached["verified_revision"]["sha256"], live[1].sha256);
+
+        // A restored prefix supports verified reads, but ordinary reference
+        // queries still require the source's latest indexed extent.
+        assert!(unmaterialize(&mut db, 1, start, stop, &cancelled).is_err());
+        fs::remove_file(path)?;
+        let cached = ingest::read_evidence_many(&db, &[1, 2, 3], &cancelled)?;
+        assert_eq!(cached[0].raw_message, first.trim_end());
+        assert_eq!(cached[1].raw_message, second.trim_end());
+        assert!(cached[0].materialized && cached[1].materialized);
+        assert!(!cached[2].payload_available);
         Ok(())
     }
 

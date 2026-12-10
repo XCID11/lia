@@ -18,8 +18,13 @@ pub(crate) const RECORDS_FROM: &str = "records JOIN sources ON sources.id = reco
 pub(crate) const CONTENT_UNAVAILABLE: &str =
     "Original source content is unavailable for a referenced record";
 const REFERENCE_ARGS: &str = "sources.path, sources.byte_size,
-    sources.compressed, sources.modified_unix_ns, records.byte_offset, records.byte_length,
-    COALESCE(CAST(json_extract(sources.options, '$.max_record_bytes') AS BIGINT), 1048576)";
+    sources.compressed, coalesce(sources.modified_unix_ns, 0::BIGINT), records.byte_offset, records.byte_length,
+    COALESCE(CAST(json_extract(sources.options, '$.max_record_bytes') AS BIGINT), 1048576),
+    sources.sha256, coalesce(sources.file_identity, '')";
+const SOURCE_AVAILABLE: &str =
+    "lia_reference_preview(sources.path, sources.byte_size, sources.compressed,
+        coalesce(sources.modified_unix_ns, 0::BIGINT), 0::BIGINT, 0::BIGINT, 1::BIGINT,
+        sources.sha256, coalesce(sources.file_identity, ''), 1::BIGINT) IS NOT NULL";
 
 fn preview(chars: usize) -> String {
     format!(
@@ -28,25 +33,32 @@ fn preview(chars: usize) -> String {
     )
 }
 
-fn text_match(text: &str, params: &mut Vec<Param>) -> String {
+fn text_match(text: &str, params: &mut Vec<Param>, require_original: bool) -> String {
     params.push(Param::Text(text.to_owned()));
     if !text.is_ascii() {
-        return format!("contains(lower({}), lower(?))", raw(true));
+        return format!("contains(lower({}), lower(?))", raw(require_original));
     }
     params.push(Param::Text(text.to_owned()));
     format!(
         "coalesce(contains(lower(records.raw_message), lower(?)),
-          lia_reference_contains({REFERENCE_ARGS}, ?), error('{CONTENT_UNAVAILABLE}'))"
+          lia_reference_contains({REFERENCE_ARGS}, ?){})",
+        unavailable_error(require_original)
     )
 }
 
-fn raw(required: bool) -> String {
-    let fallback = if required {
+fn unavailable_error(require_original: bool) -> String {
+    if require_original {
         format!(", error('{CONTENT_UNAVAILABLE}')")
     } else {
         String::new()
-    };
-    format!("coalesce(records.raw_message, lia_reference_raw({REFERENCE_ARGS}){fallback})")
+    }
+}
+
+fn raw(required: bool) -> String {
+    format!(
+        "coalesce(records.raw_message, lia_reference_raw({REFERENCE_ARGS}){})",
+        unavailable_error(required)
+    )
 }
 
 pub(crate) fn referenced_fields(raw: &str) -> String {
@@ -143,20 +155,32 @@ impl GroupMode {
                 )
             }
             Self::Exact => {
-                let fallback = if required {
-                    format!(", error('{CONTENT_UNAVAILABLE}')")
-                } else {
-                    String::new()
-                };
                 format!(
                     "coalesce(sha256(records.raw_message),
-                         lia_reference_exact_sha256({REFERENCE_ARGS}){fallback})"
+                         lia_reference_exact_sha256({REFERENCE_ARGS}){})",
+                    unavailable_error(required)
                 )
             }
             _ => format!("sha256({})", self.display(params, required)?),
         };
         // A captured prefix cannot prove equality of complete records.
         Ok(format!("CASE WHEN NOT records.truncated THEN {digest} END"))
+    }
+
+    fn needs_original(&self) -> String {
+        let extra = match self {
+            Self::Normalized => {
+                "AND records.normalized_sha256 IS NULL AND records.normalized_message IS NULL"
+            }
+            Self::Field { .. } => "AND records.parsed_fields IS NULL",
+            _ => "",
+        };
+        let parsed = if matches!(self, Self::Field { .. }) {
+            format!("AND NOT {KNOWN_UNPARSED}")
+        } else {
+            String::new()
+        };
+        format!("(records.raw_message IS NULL AND NOT records.truncated {extra} {parsed})")
     }
 
     fn preview_expression(&self, params: &mut Vec<Param>) -> Result<String> {
@@ -195,13 +219,10 @@ impl Search {
             .is_some_and(|scope| matches!(scope.mode, GroupMode::Field { .. }))
     }
 
-    fn metadata_predicate(&self, params: &mut Vec<Param>, timeline: bool) -> Result<String> {
+    fn source_predicate(&self, params: &mut Vec<Param>) -> Result<String> {
         let mut parts = vec!["TRUE".to_owned()];
         if self.source.is_none() && self.id.is_none() {
             parts.push(CURRENT_SOURCE.into());
-        }
-        if timeline {
-            parts.push("normalized_timestamp IS NOT NULL".into());
         }
         for (value, column) in [(self.source, "source_id"), (self.id, "records.id")] {
             if let Some(value) = value {
@@ -209,6 +230,14 @@ impl Search {
                 parts.push(format!("{column} = ?"));
                 params.push(Param::BigInt(value));
             }
+        }
+        Ok(parts.join(" AND "))
+    }
+
+    fn metadata_predicate(&self, params: &mut Vec<Param>, timeline: bool) -> Result<String> {
+        let mut parts = vec![self.source_predicate(params)?];
+        if timeline {
+            parts.push("normalized_timestamp IS NOT NULL".into());
         }
         let from = self
             .from
@@ -232,7 +261,12 @@ impl Search {
         Ok(parts.join(" AND "))
     }
 
-    fn predicate(&self, params: &mut Vec<Param>, timeline: bool) -> Result<String> {
+    fn predicate(
+        &self,
+        params: &mut Vec<Param>,
+        timeline: bool,
+        require_original: bool,
+    ) -> Result<String> {
         let metadata = self.metadata_predicate(params, timeline)?;
         let mut content = Vec::new();
         if let Some(text) = &self.text {
@@ -240,7 +274,7 @@ impl Search {
                 !text.is_empty() && text.len() <= 4096,
                 "search text must be 1–4096 bytes"
             );
-            content.push(text_match(text, params));
+            content.push(text_match(text, params, require_original));
         }
         if let Some(group) = &self.group {
             ensure!(
@@ -251,7 +285,10 @@ impl Search {
                         .all(|byte| byte.is_ascii_hexdigit()),
                 "group key must be a SHA-256 digest"
             );
-            content.push(format!("{} = ?", group.mode.digest(params, true)?));
+            content.push(format!(
+                "{} = ?",
+                group.mode.digest(params, require_original)?
+            ));
             params.push(Param::Text(group.key_sha256.to_ascii_lowercase()));
         }
         // The content reader must never see rows outside the indexed scope.
@@ -304,6 +341,64 @@ impl Search {
             |row| row.get(0),
         )?)
     }
+
+    fn unavailable_candidates(
+        &self,
+        conn: &Connection,
+        timeline: bool,
+        group_mode: Option<&GroupMode>,
+    ) -> Result<i64> {
+        let mut required = Vec::new();
+        if self.text.is_some() {
+            required.push("records.raw_message IS NULL".to_owned());
+        }
+        required.extend(
+            self.group
+                .as_ref()
+                .map(|scope| &scope.mode)
+                .into_iter()
+                .chain(group_mode)
+                .map(GroupMode::needs_original),
+        );
+        if required.is_empty() {
+            return Ok(0);
+        }
+
+        // Candidates can be counted from index metadata. Check each relevant
+        // original once rather than replaying the text or group selector.
+        let mut params = Vec::new();
+        let metadata = self.metadata_predicate(&mut params, timeline)?;
+        Ok(conn.query_row(
+            &format!(
+                "WITH required_originals AS (
+                   SELECT source_id, count(*) AS candidates FROM {RECORDS_FROM}
+                   WHERE ({metadata}) AND ({})
+                   GROUP BY source_id
+                 )
+                 SELECT coalesce(sum(candidates) FILTER (WHERE NOT ({SOURCE_AVAILABLE})), 0)::BIGINT
+                 FROM required_originals JOIN sources ON sources.id = required_originals.source_id",
+                required.join(" OR "),
+            ),
+            params_from_iter(params),
+            |row| row.get(0),
+        )?)
+    }
+
+    fn unknown_timestamps(&self, conn: &Connection, timeline: bool) -> Result<i64> {
+        if !timeline && self.from.is_none() && self.to.is_none() {
+            return Ok(0);
+        }
+        let mut params = Vec::new();
+        let source_scope = self.source_predicate(&mut params)?;
+        Ok(conn.query_row(
+            &format!(
+                "SELECT count(*) FROM {RECORDS_FROM}
+                 WHERE ({source_scope}) AND normalized_timestamp IS NULL"
+            ),
+            params_from_iter(params),
+            |row| row.get(0),
+        )?)
+    }
 }
 
 pub(crate) fn timestamp_bound(timestamp: DateTime<Utc>) -> Param {
@@ -337,7 +432,7 @@ pub fn records(
 ) -> Result<Value> {
     check_page(limit, offset)?;
     let mut params = Vec::new();
-    let filter = search.predicate(&mut params, timeline)?;
+    let filter = search.predicate(&mut params, timeline, false)?;
     let order = if timeline {
         "normalized_timestamp, records.id"
     } else {
@@ -405,9 +500,12 @@ pub fn records(
         conn,
         search,
         page(&mut rows, limit, offset),
-        truncated,
-        unparsed,
-        0,
+        Omissions {
+            truncated,
+            unparsed,
+            unavailable: search.unavailable_candidates(conn, timeline, None)?,
+            unknown_timestamps: search.unknown_timestamps(conn, timeline)?,
+        },
     )
 }
 
@@ -420,51 +518,34 @@ pub fn groups(
 ) -> Result<Value> {
     check_page(limit, offset)?;
     let mut params = Vec::new();
-    // Normalized groups can use an optional persisted digest even without the original.
-    // Unindexed unavailable rows appear in the incomplete count, not in a misleading empty bucket.
-    let key = mode.digest(&mut params, !matches!(mode, GroupMode::Normalized))?;
-    let filter = search.predicate(&mut params, false)?;
+    let key = mode.digest(&mut params, false)?;
+    let filter = search.predicate(&mut params, false, false)?;
     let mut statement = conn.prepare(&format!(
         "WITH members AS MATERIALIZED (
-           SELECT {key} AS group_key, records.id, normalized_timestamp, source_id, records.truncated
+           SELECT {key} AS group_key, records.id, normalized_timestamp, source_id
            FROM {RECORDS_FROM} WHERE {filter}
          ), grouped AS (
            SELECT group_key, count(*) AS tally, min(id) AS sample,
                   strftime(min(normalized_timestamp), '%Y-%m-%dT%H:%M:%S.%fZ') AS first_seen,
                   strftime(max(normalized_timestamp), '%Y-%m-%dT%H:%M:%S.%fZ') AS last_seen,
-                  count(DISTINCT source_id) AS source_count,
-                  count(*) FILTER (WHERE NOT truncated) AS complete_rows
-           FROM members GROUP BY group_key
+                  count(DISTINCT source_id) AS source_count
+           FROM members WHERE group_key IS NOT NULL GROUP BY group_key
          )
-         SELECT * FROM (
-           SELECT * FROM grouped WHERE group_key IS NULL
-           UNION ALL
-           SELECT * FROM (SELECT * FROM grouped WHERE group_key IS NOT NULL
-               ORDER BY tally DESC, sample LIMIT {} OFFSET {offset})
-         )
-         ORDER BY group_key IS NOT NULL, tally DESC, sample",
+         SELECT * FROM grouped ORDER BY tally DESC, sample LIMIT {} OFFSET {offset}",
         limit + 1
     ))?;
-    let mut omitted_unavailable = 0;
-    let mut groups = statement.query(params_from_iter(params))?;
-    let mut rows = Vec::new();
-    while let Some(row) = groups.next()? {
-        let Some(key): Option<String> = row.get(0)? else {
-            if matches!(mode, GroupMode::Normalized) {
-                omitted_unavailable = row.get::<_, i64>(6)?;
-            }
-            continue;
-        };
-        rows.push(json!({
-            "key_sha256": key,
-            "count": row.get::<_, i64>(1)?,
-            "representative_id": row.get::<_, i64>(2)?,
-            "first_seen": row.get::<_, Option<String>>(3)?,
-            "last_seen": row.get::<_, Option<String>>(4)?,
-            "source_count": row.get::<_, i64>(5)?,
-        }));
-    }
-    drop(groups);
+    let mut rows = statement
+        .query_map(params_from_iter(params), |row| {
+            Ok(json!({
+                "key_sha256": row.get::<_, String>(0)?,
+                "count": row.get::<_, i64>(1)?,
+                "representative_id": row.get::<_, i64>(2)?,
+                "first_seen": row.get::<_, Option<String>>(3)?,
+                "last_seen": row.get::<_, Option<String>>(4)?,
+                "source_count": row.get::<_, i64>(5)?,
+            }))
+        })?
+        .collect::<duckdb::Result<Vec<_>>>()?;
 
     // Aggregate compact keys first and resolve labels for just the returned buckets.
     let representatives: Vec<i64> = rows
@@ -492,9 +573,12 @@ pub fn groups(
         conn,
         search,
         page(&mut rows, limit, offset),
-        truncated,
-        unparsed,
-        omitted_unavailable,
+        Omissions {
+            truncated,
+            unparsed,
+            unavailable: search.unavailable_candidates(conn, false, Some(mode))?,
+            unknown_timestamps: search.unknown_timestamps(conn, false)?,
+        },
     )?;
     result["grouping"] = serde_json::to_value(mode)?;
     Ok(result)
@@ -537,24 +621,33 @@ fn bounded(text: Option<String>, max_chars: usize) -> (Option<String>, bool) {
     (Some(text), false)
 }
 
+struct Omissions {
+    truncated: i64,
+    unparsed: i64,
+    unavailable: i64,
+    unknown_timestamps: i64,
+}
+
 fn with_completeness(
     conn: &Connection,
     search: &Search,
     mut response: Value,
-    truncated: i64,
-    unparsed: i64,
-    unavailable: i64,
+    omissions: Omissions,
 ) -> Result<Value> {
     let source_scope = source_scope(conn, search)?;
-    let indexed_scope_complete = truncated == 0 && unparsed == 0 && unavailable == 0;
+    let indexed_scope_complete = omissions.truncated == 0
+        && omissions.unparsed == 0
+        && omissions.unavailable == 0
+        && omissions.unknown_timestamps == 0;
     response["indexed_scope_complete"] = json!(indexed_scope_complete);
     response["complete"] =
         json!(indexed_scope_complete && (search.id.is_some() || source_scope["complete"] == true));
     response["source_scope"] = source_scope;
     response["omitted"] = json!({
-        "truncated_candidates": truncated,
-        "unparsed_candidates": unparsed,
-        "unavailable_records": unavailable,
+        "truncated_candidates": omissions.truncated,
+        "unparsed_candidates": omissions.unparsed,
+        "unavailable_records": omissions.unavailable,
+        "unknown_timestamps": omissions.unknown_timestamps,
     });
     Ok(response)
 }
@@ -697,7 +790,7 @@ pub(crate) fn matching_members(
     batch: i64,
 ) -> Result<(i64, Membership)> {
     let mut params = Vec::new();
-    let predicate = search.predicate(&mut params, false)?;
+    let predicate = search.predicate(&mut params, false, true)?;
     params.insert(0, Param::BigInt(batch));
     let mut statement = conn.prepare(&format!(
         "WITH ordered AS (
@@ -781,6 +874,103 @@ mod tests {
             &AtomicBool::new(false),
         )?;
         Ok(conn)
+    }
+
+    #[test]
+    fn available_text_and_groups_survive_a_missing_original() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let present = dir.path().join("present.jsonl");
+        let missing = dir.path().join("missing.jsonl");
+        fs::write(
+            &present,
+            "{\"actor\":\"apple\",\"message\":\"sample event\"}\n",
+        )?;
+        fs::write(
+            &missing,
+            "{\"actor\":\"pear\",\"message\":\"sample event\"}\n",
+        )?;
+        let mut conn = import(&present, ingest::ImportOptions::default())?;
+        ingest::import_with_cancel(
+            &mut conn,
+            std::slice::from_ref(&missing),
+            &ingest::ImportOptions::default(),
+            &AtomicBool::new(false),
+        )?;
+        fs::remove_file(&missing)?;
+
+        let search = Search {
+            text: Some("sample event".into()),
+            ..Default::default()
+        };
+        let page = records(&conn, &search, 10, 0, false)?;
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["items"][0]["id"], 1);
+        assert_eq!(page["complete"], false);
+        assert_eq!(page["omitted"]["unavailable_records"], 1);
+
+        for mode in [
+            GroupMode::Normalized,
+            GroupMode::Exact,
+            GroupMode::Field {
+                field: "actor".into(),
+            },
+            GroupMode::Pattern {
+                pattern: "sample event".into(),
+            },
+        ] {
+            let grouped = groups(&conn, &Search::default(), &mode, 10, 0)?;
+            assert_eq!(grouped["items"].as_array().unwrap().len(), 1);
+            assert_eq!(grouped["items"][0]["count"], 1);
+            assert_eq!(grouped["complete"], false);
+            assert_eq!(grouped["omitted"]["unavailable_records"], 1);
+        }
+
+        let group = groups(&conn, &Search::default(), &GroupMode::Normalized, 10, 0)?;
+        let selector = Search {
+            group: Some(GroupScope {
+                mode: GroupMode::Normalized,
+                key_sha256: group["items"][0]["key_sha256"].as_str().unwrap().to_owned(),
+            }),
+            ..Default::default()
+        };
+        let selected = records(&conn, &selector, 10, 0, false)?;
+        assert_eq!(selected["items"].as_array().unwrap().len(), 1);
+        assert_eq!(selected["omitted"]["unavailable_records"], 1);
+        for strict in [&search, &selector] {
+            assert!(
+                classification_scope(&conn, strict, false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(CONTENT_UNAVAILABLE)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_dates_disclose_undated_metadata_candidates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("events.log");
+        fs::write(&source, "2026-12-10T03:00:00Z dated event\nundated event\n")?;
+        let conn = import(&source, ingest::ImportOptions::default())?;
+        let query = Search {
+            from: Some("2026-12-10T00:00:00Z".into()),
+            ..Default::default()
+        };
+
+        for page in [
+            records(&conn, &query, 10, 0, false)?,
+            records(&conn, &Search::default(), 10, 0, true)?,
+            groups(&conn, &query, &GroupMode::Normalized, 10, 0)?,
+        ] {
+            assert_eq!(page["items"].as_array().unwrap().len(), 1);
+            assert_eq!(page["complete"], false);
+            assert_eq!(page["omitted"]["unknown_timestamps"], 1);
+        }
+        let all = records(&conn, &Search::default(), 10, 0, false)?;
+        assert_eq!(all["items"].as_array().unwrap().len(), 2);
+        assert_eq!(all["complete"], true);
+        Ok(())
     }
 
     #[test]

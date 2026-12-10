@@ -188,13 +188,16 @@ pub fn with_inventory_coverage(
     search: &query::Search,
     mut result: Value,
 ) -> Result<Value> {
-    if search.source.is_none() && search.id.is_none() {
-        let inventory = inventory::stats(conn)?;
-        let unindexed = inventory["unindexed"].as_i64().unwrap_or_default();
-        result["unindexed_inventory_files"] = json!(unindexed);
-        if unindexed > 0 {
+    if search.id.is_none() {
+        let scope = inventory::coverage(conn, search.source)?;
+        result["unindexed_inventory_files"] = json!(
+            scope["unindexed"].as_i64().unwrap_or_default()
+                + scope["stale"].as_i64().unwrap_or_default()
+        );
+        if scope["complete"] == false {
             result["complete"] = json!(false);
         }
+        result["inventory_scope"] = scope;
     }
     Ok(result)
 }
@@ -226,7 +229,10 @@ pub fn web_reader(
         let limit = input.limit.clamp(1, 100);
         let scope = review
             .as_ref()
-            .map(|(session, objective)| inventory::ReviewScope { session, objective });
+            .map(|(session, objective_sha256)| inventory::ReviewScope {
+                session,
+                objective_sha256,
+            });
         match resource {
             "overview" => {
                 let mut data = query::overview(&conn)?;

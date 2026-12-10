@@ -1,6 +1,6 @@
 use crate::{
     ingest::{self, ImportOptions},
-    reference::modified_unix_ns,
+    reference::{file_identity, metadata_identity, modified_unix_ns},
 };
 use anyhow::{Context, Result, ensure};
 use duckdb::{Connection, OptionalExt, params};
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
-    fs::{self, File},
+    fs::{self, File, Metadata},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
@@ -19,13 +19,7 @@ const SMALL_SOURCE_BYTES: usize = 2 * 1024;
 
 pub struct ReviewScope<'a> {
     pub session: &'a str,
-    pub objective: &'a str,
-}
-
-impl ReviewScope<'_> {
-    fn objective_sha256(&self) -> String {
-        format!("{:x}", Sha256::digest(self.objective.as_bytes()))
-    }
+    pub objective_sha256: &'a str,
 }
 
 pub fn init(conn: &Connection) -> Result<()> {
@@ -39,7 +33,8 @@ pub fn init(conn: &Connection) -> Result<()> {
             options VARCHAR NOT NULL,
             present BOOLEAN NOT NULL DEFAULT TRUE,
             inspected_sha256 VARCHAR,
-            inspected_complete BOOLEAN NOT NULL DEFAULT FALSE
+            inspected_complete BOOLEAN NOT NULL DEFAULT FALSE,
+            file_identity VARCHAR
          );
          CREATE TABLE IF NOT EXISTS inventory_scoped_reviews (
             inventory_id BIGINT NOT NULL,
@@ -50,6 +45,12 @@ pub fn init(conn: &Connection) -> Result<()> {
             PRIMARY KEY(inventory_id, sha256, session, objective_sha256)
          );",
     )?;
+    if !has_inventory_identity(conn)? {
+        conn.execute(
+            "ALTER TABLE inventory_files ADD COLUMN IF NOT EXISTS file_identity VARCHAR",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -61,6 +62,30 @@ fn exists(conn: &Connection, table: &str) -> Result<bool> {
         [table],
         |row| row.get(0),
     )?)
+}
+
+pub(crate) fn inventory_present(conn: &Connection) -> Result<bool> {
+    exists(conn, "inventory_files")
+}
+
+fn has_inventory_identity(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT count(*) > 0 FROM information_schema.columns
+         WHERE table_catalog = current_database() AND table_schema = 'main'
+           AND table_name = 'inventory_files' AND column_name = 'file_identity'",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+fn original_metadata(path: &Path) -> std::io::Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file().then_some(metadata)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub fn refresh(
@@ -78,7 +103,9 @@ pub fn refresh(
     let options_json = serde_json::to_string(options)?;
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(
-        "CREATE TEMP TABLE inventory_observed (path VARCHAR, byte_size BIGINT, modified_ns BIGINT);",
+        "CREATE TEMP TABLE inventory_observed (
+             path VARCHAR, byte_size BIGINT, modified_ns BIGINT, file_identity VARCHAR
+         );",
     )?;
     {
         let mut observed_rows =
@@ -91,7 +118,8 @@ pub fn refresh(
             observed_rows.append_row(params![
                 path,
                 i64::try_from(metadata.len())?,
-                modified_unix_ns(&metadata)
+                modified_unix_ns(&metadata),
+                metadata_identity(&metadata)
             ])?;
         }
         observed_rows.flush()?;
@@ -111,8 +139,7 @@ pub fn refresh(
             let path = Path::new(&path);
             if !observed.contains(path)
                 && roots.iter().any(|root| path.starts_with(root))
-                && fs::symlink_metadata(path)
-                    .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                && original_metadata(path).is_ok_and(|metadata| metadata.is_none())
             {
                 remove.execute([id])?;
                 missing += 1;
@@ -121,17 +148,23 @@ pub fn refresh(
     }
     tx.execute(
         "UPDATE inventory_files i SET
-            inspected_sha256 = CASE WHEN i.byte_size = o.byte_size AND i.modified_ns IS NOT DISTINCT FROM o.modified_ns
+            inspected_sha256 = CASE WHEN i.byte_size = o.byte_size
+                                    AND i.modified_ns IS NOT DISTINCT FROM o.modified_ns
+                                    AND (i.file_identity IS NULL OR o.file_identity IS NULL
+                                         OR i.file_identity = o.file_identity)
                                     THEN i.inspected_sha256 END,
             inspected_complete = i.inspected_complete AND i.byte_size = o.byte_size
-                                 AND i.modified_ns IS NOT DISTINCT FROM o.modified_ns,
-            byte_size = o.byte_size, modified_ns = o.modified_ns, options = ?, present = TRUE
+                                 AND i.modified_ns IS NOT DISTINCT FROM o.modified_ns
+                                 AND (i.file_identity IS NULL OR o.file_identity IS NULL
+                                      OR i.file_identity = o.file_identity),
+            byte_size = o.byte_size, modified_ns = o.modified_ns, file_identity = o.file_identity,
+            options = ?, present = TRUE
          FROM inventory_observed o WHERE i.path = o.path",
         [&options_json],
     )?;
     tx.execute(
-        "INSERT INTO inventory_files(path, byte_size, modified_ns, options)
-         SELECT o.path, o.byte_size, o.modified_ns, ? FROM inventory_observed o
+        "INSERT INTO inventory_files(path, byte_size, modified_ns, file_identity, options)
+         SELECT o.path, o.byte_size, o.modified_ns, o.file_identity, ? FROM inventory_observed o
          WHERE NOT EXISTS (SELECT 1 FROM inventory_files i WHERE i.path = o.path)
          ORDER BY o.path",
         [&options_json],
@@ -154,36 +187,43 @@ pub fn scoped_stats(conn: &Connection, scope: &ReviewScope<'_>) -> Result<Value>
 }
 
 fn inventory_stats(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<Value> {
-    let (mut files, mut present, mut indexed, mut fully_read, mut reviewed) = (0, 0, 0, 0, 0);
+    let (mut files, mut present, mut fully_read, mut reviewed) = (0, 0, 0, 0);
+    let mut tally = FileCounts::default();
     if let Some(rows) = inventory_rows(conn, scope)? {
         let mut statement = conn.prepare(&format!(
             "{rows}
-             SELECT count(*), count(*) FILTER (WHERE present),
-                    count(*) FILTER (WHERE present AND fully_read),
+             SELECT count(*), count(*) FILTER (WHERE present AND fully_read),
                     count(*) FILTER (WHERE present AND review_note IS NOT NULL),
-                    requested_options, indexed_options
-             FROM inventory GROUP BY requested_options, indexed_options",
+                    present, requested_options, indexed_options, matches_revision, archived
+             FROM inventory GROUP BY present, requested_options, indexed_options, matches_revision, archived",
         ))?;
         let mut counts = statement.query(params![
             scope.map(|scope| scope.session),
-            scope.map(ReviewScope::objective_sha256),
+            scope.map(|scope| scope.objective_sha256),
         ])?;
         while let Some(row) = counts.next()? {
-            files += row.get::<_, i64>(0)?;
-            let present_for_options: i64 = row.get(1)?;
-            present += present_for_options;
-            fully_read += row.get::<_, i64>(2)?;
-            reviewed += row.get::<_, i64>(3)?;
-            if let Some(stored) = row.get::<_, Option<String>>(5)? {
-                let requested: String = row.get(4)?;
-                if matching_options(&stored, &requested)? {
-                    indexed += present_for_options;
-                }
-            }
+            let count: i64 = row.get(0)?;
+            let is_present: bool = row.get(3)?;
+            files += count;
+            present += if is_present { count } else { 0 };
+            fully_read += row.get::<_, i64>(1)?;
+            reviewed += row.get::<_, i64>(2)?;
+            tally.add(
+                recorded_status(
+                    is_present,
+                    &row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?.as_deref(),
+                    row.get(6)?,
+                    row.get(7)?,
+                )?,
+                count,
+            );
         }
     }
     Ok(json!({
-        "files": files, "present": present, "indexed": indexed, "unindexed": present - indexed,
+        "files": files, "present": present, "indexed": tally.indexed,
+        "unindexed": tally.unindexed + tally.stale, "missing": tally.missing,
+        "stale": tally.stale, "archived_excluded": tally.archived,
         "fully_read": fully_read, "reviewed_no_finding": reviewed, "review_scope": scope_json(scope),
     }))
 }
@@ -213,29 +253,35 @@ fn inventory_page(
     if let Some(rows) = inventory_rows(conn, scope)? {
         let mut statement = conn.prepare(&format!(
             "{rows} SELECT id, path, byte_size, present, source_id, sha256, fully_read,
-                            review_note, requested_options, indexed_options
+                            review_note, requested_options, indexed_options, matches_revision, archived
              FROM inventory ORDER BY id LIMIT ? OFFSET ?",
         ))?;
         let mut rows = statement.query(params![
             scope.map(|scope| scope.session),
-            scope.map(ReviewScope::objective_sha256),
+            scope.map(|scope| scope.objective_sha256),
             i64::try_from(limit + 1)?,
             i64::try_from(offset)?,
         ])?;
         while let Some(row) = rows.next()? {
-            let mut source_id = row.get(4)?;
-            if let Some(stored) = row.get::<_, Option<String>>(9)? {
-                let requested: String = row.get(8)?;
-                if !matching_options(&stored, &requested)? {
-                    source_id = None;
-                }
-            }
+            let present = row.get(3)?;
+            let status = recorded_status(
+                present,
+                &row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(9)?.as_deref(),
+                row.get(10)?,
+                row.get(11)?,
+            )?;
             entries.push(InventoryEntry {
                 inventory_id: row.get(0)?,
                 path: row.get(1)?,
                 byte_size: row.get(2)?,
-                present: row.get(3)?,
-                source_id,
+                present,
+                source_id: if status == FileStatus::Indexed {
+                    row.get(4)?
+                } else {
+                    None
+                },
+                status,
                 sha256: row.get(5)?,
                 fully_read: row.get(6)?,
                 review_note: row.get(7)?,
@@ -253,7 +299,7 @@ fn inventory_page(
 fn scope_json(scope: Option<&ReviewScope<'_>>) -> Value {
     scope.map_or(
         Value::Null,
-        |scope| json!({"session": scope.session, "objective_sha256": scope.objective_sha256()}),
+        |scope| json!({"session": scope.session, "objective_sha256": scope.objective_sha256}),
     )
 }
 
@@ -264,6 +310,7 @@ struct InventoryEntry {
     byte_size: i64,
     present: bool,
     source_id: Option<i64>,
+    status: FileStatus,
     sha256: Option<String>,
     fully_read: bool,
     review_note: Option<String>,
@@ -274,31 +321,242 @@ fn matching_options(stored: &str, requested: &str) -> Result<bool> {
         || ingest::source_options_match(stored, &serde_json::from_str(requested)?)?)
 }
 
+#[derive(Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum FileStatus {
+    Indexed,
+    Archived,
+    Stale,
+    Unindexed,
+    Missing,
+    Unavailable,
+}
+
+#[derive(Default)]
+struct FileCounts {
+    indexed: i64,
+    archived: i64,
+    stale: i64,
+    unindexed: i64,
+    missing: i64,
+    unavailable: i64,
+}
+
+impl FileCounts {
+    fn add(&mut self, status: FileStatus, count: i64) {
+        let field = match status {
+            FileStatus::Indexed => &mut self.indexed,
+            FileStatus::Archived => &mut self.archived,
+            FileStatus::Stale => &mut self.stale,
+            FileStatus::Unindexed => &mut self.unindexed,
+            FileStatus::Missing => &mut self.missing,
+            FileStatus::Unavailable => &mut self.unavailable,
+        };
+        *field += count;
+    }
+}
+
+fn recorded_status(
+    present: bool,
+    requested: &str,
+    indexed: Option<&str>,
+    matches_revision: bool,
+    archived: bool,
+) -> Result<FileStatus> {
+    Ok(match indexed {
+        Some(stored) if !present && archived && matching_options(stored, requested)? => {
+            FileStatus::Archived
+        }
+        _ if !present => FileStatus::Missing,
+        None => FileStatus::Unindexed,
+        Some(stored) if matches_revision && matching_options(stored, requested)? => {
+            if archived {
+                FileStatus::Archived
+            } else {
+                FileStatus::Indexed
+            }
+        }
+        Some(_) => FileStatus::Stale,
+    })
+}
+
+const LATEST_INDEXED_BY_PATH: &str = "
+SELECT * FROM sources WHERE active OR archived
+QUALIFY row_number() OVER (PARTITION BY path ORDER BY id DESC) = 1
+";
+
+/// File-level coverage for active originals, or one explicitly selected index.
+/// This checks live metadata without reading the contents of the originals.
+pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
+    let explicit = source_id.is_some();
+    let (selection, join) = if explicit {
+        ("SELECT * FROM sources WHERE id = ?", "LEFT JOIN")
+    } else {
+        (LATEST_INDEXED_BY_PATH, "FULL OUTER JOIN")
+    };
+    let registered = if inventory_present(conn)? {
+        let identity = if has_inventory_identity(conn)? {
+            "file_identity"
+        } else {
+            "NULL::VARCHAR"
+        };
+        format!(
+            "SELECT path, options, inspected_sha256, byte_size, modified_ns, present,
+                    {identity} AS file_identity FROM inventory_files"
+        )
+    } else {
+        "SELECT NULL::VARCHAR AS path, NULL::VARCHAR AS options,
+                NULL::VARCHAR AS inspected_sha256, NULL::BIGINT AS byte_size,
+                NULL::BIGINT AS modified_ns, FALSE AS present,
+                NULL::VARCHAR AS file_identity WHERE FALSE"
+            .to_owned()
+    };
+    let mut statement = conn.prepare(&format!(
+        "WITH selected AS ({selection}), registered AS ({registered})
+         SELECT coalesce(s.path,i.path), s.id, s.byte_size, s.modified_unix_ns,
+                s.file_identity, s.sha256, s.options, coalesce(s.active,FALSE),
+                coalesce(s.archived,FALSE), i.options, i.inspected_sha256, i.byte_size,
+                i.modified_ns, i.file_identity, coalesce(i.present,FALSE)
+         FROM selected s {join} registered i ON i.path=s.path",
+    ))?;
+    let mut rows = statement.query(duckdb::params_from_iter(source_id))?;
+    let mut files = 0;
+    let mut tally = FileCounts::default();
+    let mut historical = false;
+    let mut archived = false;
+    let mut original_status = None;
+    while let Some(row) = rows.next()? {
+        files += 1;
+        let source_active: bool = row.get(7)?;
+        let source_archived: bool = row.get(8)?;
+        historical |= explicit && !source_active;
+        archived |= explicit && source_archived;
+        let path: String = row.get(0)?;
+        let indexed: Option<i64> = row.get(1)?;
+        let status = if indexed.is_none() {
+            if row.get::<_, bool>(14)? {
+                FileStatus::Unindexed
+            } else {
+                FileStatus::Missing
+            }
+        } else {
+            let requested: Option<String> = row.get(9)?;
+            let matches_options = explicit
+                || match requested {
+                    Some(requested) => matching_options(&row.get::<_, String>(6)?, &requested)?,
+                    None => true,
+                };
+            let intentionally_archived = !explicit && source_archived && matches_options;
+            match original_metadata(Path::new(&path)) {
+                Ok(Some(meta)) => {
+                    let identity = metadata_identity(&meta);
+                    let observed_sha: Option<String> = row.get(10)?;
+                    let known_hash_mismatch = observed_sha.is_some()
+                        && metadata_matches(
+                            &meta,
+                            &identity,
+                            row.get(11)?,
+                            row.get(12)?,
+                            row.get(13)?,
+                        )
+                        && observed_sha != row.get::<_, Option<String>>(5)?;
+                    if !matches_options
+                        || known_hash_mismatch
+                        || !metadata_matches(
+                            &meta,
+                            &identity,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        )
+                    {
+                        FileStatus::Stale
+                    } else if intentionally_archived {
+                        FileStatus::Archived
+                    } else {
+                        FileStatus::Indexed
+                    }
+                }
+                Ok(None) | Err(_) if intentionally_archived => FileStatus::Archived,
+                Ok(None) => FileStatus::Missing,
+                Err(_) => FileStatus::Unavailable,
+            }
+        };
+        if explicit {
+            original_status = Some(status);
+        }
+        tally.add(status, 1);
+    }
+    if let Some(source_id) = source_id {
+        ensure!(files == 1, "Unknown source {source_id}");
+    }
+    let complete =
+        historical || tally.missing + tally.stale + tally.unindexed + tally.unavailable == 0;
+    Ok(json!({
+        "scope": if explicit { "source" } else { "inventory" },
+        "source_id": source_id, "files": files, "indexed": tally.indexed,
+        "missing": tally.missing, "unavailable": tally.unavailable,
+        "stale": tally.stale, "unindexed": tally.unindexed, "archived_excluded": tally.archived,
+        "historical": historical, "archived": archived, "original_status": original_status,
+        "complete": complete,
+    }))
+}
+
+fn metadata_matches(
+    metadata: &Metadata,
+    identity: &Option<String>,
+    bytes: Option<i64>,
+    mtime: Option<i64>,
+    stored_identity: Option<String>,
+) -> bool {
+    i64::try_from(metadata.len()).ok() == bytes
+        && modified_unix_ns(metadata) == mtime
+        && (identity.is_none() || stored_identity.is_none() || *identity == stored_identity)
+}
+
 fn inventory_rows(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<Option<String>> {
-    if !exists(conn, "inventory_files")? {
+    if !inventory_present(conn)? {
         return Ok(None);
     }
+    let identity_match = if has_inventory_identity(conn)? {
+        "AND (i.file_identity IS NULL OR s.file_identity IS NULL OR i.file_identity=s.file_identity)"
+    } else {
+        ""
+    };
+    let matches_revision = format!(
+        "i.present AND s.id IS NOT NULL AND s.byte_size=i.byte_size
+         AND s.modified_unix_ns IS NOT DISTINCT FROM i.modified_ns
+         AND (i.inspected_sha256 IS NULL OR i.inspected_sha256=s.sha256)
+         {identity_match}"
+    );
+    let sha256 =
+        format!("coalesce(i.inspected_sha256, CASE WHEN {matches_revision} THEN s.sha256 END)");
     let (join_review, fully_read, note) = match scope {
         Some(_) if exists(conn, "inventory_scoped_reviews")? => (
-            "LEFT JOIN inventory_scoped_reviews r
-               ON i.present AND r.inventory_id=i.id AND r.sha256=coalesce(i.inspected_sha256,s.sha256)
-                  AND r.session=k.session AND r.objective_sha256=k.objective",
+            format!(
+                "LEFT JOIN inventory_scoped_reviews r
+                 ON i.present AND r.inventory_id=i.id AND r.sha256={sha256}
+                    AND r.session=k.session AND r.objective_sha256=k.objective"
+            ),
             "r.inventory_id IS NOT NULL",
             "r.review_note",
         ),
-        Some(_) => ("", "FALSE", "NULL::VARCHAR"),
-        None => ("", "i.present AND i.inspected_complete", "NULL::VARCHAR"),
+        Some(_) => (String::new(), "FALSE", "NULL::VARCHAR"),
+        None => (
+            String::new(),
+            "i.present AND i.inspected_complete",
+            "NULL::VARCHAR",
+        ),
     };
     Ok(Some(format!(
         "WITH review_key AS (SELECT CAST(? AS VARCHAR) AS session, CAST(? AS VARCHAR) AS objective),
+         latest_indexed AS ({LATEST_INDEXED_BY_PATH}),
          inventory AS (
              SELECT i.id, i.path, i.byte_size, i.present, s.id AS source_id,
-                    coalesce(i.inspected_sha256,s.sha256) AS sha256, {fully_read} AS fully_read,
-                    {note} AS review_note, i.options AS requested_options, s.options AS indexed_options
-             FROM inventory_files i LEFT JOIN sources s
-               ON i.present AND s.path=i.path AND s.active AND s.byte_size=i.byte_size
-                  AND s.modified_unix_ns IS NOT DISTINCT FROM i.modified_ns
-                  AND (i.inspected_sha256 IS NULL OR i.inspected_sha256=s.sha256)
+                    {sha256} AS sha256, {fully_read} AS fully_read, {note} AS review_note,
+                    i.options AS requested_options, s.options AS indexed_options,
+                    ({matches_revision}) AS matches_revision, coalesce(s.archived,FALSE) AS archived
+             FROM inventory_files i LEFT JOIN latest_indexed s ON i.path=s.path
              CROSS JOIN review_key k
              {join_review}
          )",
@@ -333,9 +591,8 @@ pub fn index(conn: &Connection, id: i64, cancelled: &AtomicBool) -> Result<Value
         cancelled,
     )?;
     let archived = result.archived_sources.first().copied();
-    let meta = fs::symlink_metadata(&path)?;
-    let (source_id, bytes, mtime, sha256, indexed_options, active) = conn.query_row(
-        "SELECT id, byte_size, modified_unix_ns, sha256, options, active
+    let (source_id, indexed_options, active) = conn.query_row(
+        "SELECT id, options, active
          FROM sources WHERE path=? AND ((? IS NULL AND active) OR id=?)",
         params![
             path.to_str().context("Source path is not UTF-8")?,
@@ -345,11 +602,8 @@ pub fn index(conn: &Connection, id: i64, cancelled: &AtomicBool) -> Result<Value
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, bool>(5)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
             ))
         },
     )?;
@@ -357,9 +611,6 @@ pub fn index(conn: &Connection, id: i64, cancelled: &AtomicBool) -> Result<Value
         ingest::source_options_match(&indexed_options, &options)?,
         "Indexed source options do not match the requested inventory scope"
     );
-    if i64::try_from(meta.len())? == bytes && modified_unix_ns(&meta) == mtime {
-        observe(conn, id, bytes, mtime, Some(&sha256), None)?;
-    }
     let mut result = serde_json::to_value(result)?;
     result["inventory_id"] = json!(id);
     result["source_id"] = json!(source_id);
@@ -367,19 +618,38 @@ pub fn index(conn: &Connection, id: i64, cancelled: &AtomicBool) -> Result<Value
     Ok(result)
 }
 
+/// Record exactly the revision the index transaction verified. Existing inventory
+/// import options belong to discovery and are not changed by a direct import.
+pub(crate) fn observe_indexed_revision(
+    conn: &Connection,
+    path: &str,
+    bytes: i64,
+    mtime: Option<i64>,
+    sha256: &str,
+    file_identity: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE inventory_files SET
+           inspected_complete=inspected_complete AND coalesce(inspected_sha256=?4,FALSE),
+           inspected_sha256=?4, byte_size=?2, modified_ns=?3, file_identity=?5,
+           present=TRUE WHERE path=?1",
+        params![path, bytes, mtime, sha256, file_identity],
+    )?;
+    Ok(())
+}
+
 fn observe(
     conn: &Connection,
     id: i64,
-    bytes: i64,
-    mtime: Option<i64>,
-    sha256: Option<&str>,
+    revision: &SmallInspection,
     complete: Option<bool>,
 ) -> Result<()> {
     conn.execute(
         "UPDATE inventory_files SET
            inspected_complete=coalesce(?5, inspected_complete AND coalesce(inspected_sha256=?4,FALSE)),
-           inspected_sha256=?4, byte_size=?2, modified_ns=?3, present=TRUE WHERE id=?1",
-        params![id, bytes, mtime, sha256, complete],
+           inspected_sha256=?4, byte_size=?2, modified_ns=?3, file_identity=?6,
+           present=TRUE WHERE id=?1",
+        params![id, revision.bytes, revision.mtime, revision.sha256, complete, revision.file_identity],
     )?;
     Ok(())
 }
@@ -388,6 +658,7 @@ struct SmallInspection {
     path: PathBuf,
     bytes: i64,
     mtime: Option<i64>,
+    file_identity: Option<String>,
     sha256: Option<String>,
     body: Option<String>,
     reason: Option<&'static str>,
@@ -400,11 +671,13 @@ fn read_small(conn: &Connection, id: i64) -> Result<SmallInspection> {
     ensure!(before.is_file(), "Source is no longer a regular file");
     let bytes = i64::try_from(before.len())?;
     let mtime = modified_unix_ns(&before);
+    let observed_identity = file_identity(&file)?;
     if before.len() > SMALL_SOURCE_BYTES as u64 {
         return Ok(SmallInspection {
             path,
             bytes,
             mtime,
+            file_identity: observed_identity,
             sha256: None,
             body: None,
             reason: Some("Source exceeds the inline inspection limit; select it for indexing."),
@@ -418,7 +691,8 @@ fn read_small(conn: &Connection, id: i64) -> Result<SmallInspection> {
     ensure!(
         raw.len() == before.len() as usize
             && before.len() == after.len()
-            && modified_unix_ns(&after) == mtime,
+            && modified_unix_ns(&after) == mtime
+            && file_identity(&file)? == observed_identity,
         "Source changed during inspection"
     );
     let sha256 = format!("{:x}", Sha256::digest(&raw));
@@ -441,6 +715,7 @@ fn read_small(conn: &Connection, id: i64) -> Result<SmallInspection> {
         path,
         bytes,
         mtime,
+        file_identity: observed_identity,
         sha256: Some(sha256),
         body,
         reason,
@@ -463,19 +738,12 @@ fn inspect_registered(
     let observed = read_small(conn, id)?;
     let complete = observed.body.is_some();
     let tx = conn.unchecked_transaction()?;
-    observe(
-        &tx,
-        id,
-        observed.bytes,
-        observed.mtime,
-        observed.sha256.as_deref(),
-        Some(complete),
-    )?;
+    observe(&tx, id, &observed, Some(complete))?;
     if let (true, Some(scope), Some(sha256)) = (complete, scope, &observed.sha256) {
         tx.execute(
             "INSERT INTO inventory_scoped_reviews(inventory_id,sha256,session,objective_sha256)
              VALUES (?1,?2,?3,?4) ON CONFLICT DO NOTHING",
-            params![id, sha256, scope.session, scope.objective_sha256()],
+            params![id, sha256, scope.session, scope.objective_sha256],
         )?;
     }
     tx.commit()?;
@@ -503,7 +771,7 @@ pub fn no_finding(
         "Expected the SHA-256 from the complete inspection"
     );
     let sha256 = expected_sha256.to_ascii_lowercase();
-    let objective = scope.objective_sha256();
+    let objective = scope.objective_sha256;
     let inspected = conn.query_row(
         "SELECT EXISTS(
            SELECT 1 FROM inventory_scoped_reviews
@@ -519,20 +787,13 @@ pub fn no_finding(
 
     let current = read_small(conn, id)?;
     if current.body.is_none() || current.sha256.as_deref() != Some(sha256.as_str()) {
-        observe(
-            conn,
-            id,
-            current.bytes,
-            current.mtime,
-            current.sha256.as_deref(),
-            None,
-        )?;
+        observe(conn, id, &current, None)?;
         anyhow::bail!(
             "Source changed since it was read; review the new content before recording this outcome"
         );
     }
     let tx = conn.unchecked_transaction()?;
-    observe(&tx, id, current.bytes, current.mtime, Some(&sha256), None)?;
+    observe(&tx, id, &current, None)?;
     let updated = tx.execute(
         "UPDATE inventory_scoped_reviews SET review_note=?5
          WHERE inventory_id=?1 AND sha256=?2 AND session=?3 AND objective_sha256=?4",
@@ -571,15 +832,15 @@ mod tests {
         )?;
         let first = ReviewScope {
             session: "case one",
-            objective: "Review sign-ins",
+            objective_sha256: &crate::agent::objective_sha256("Review sign-ins"),
         };
         let second = ReviewScope {
             session: first.session,
-            objective: "Review file changes",
+            objective_sha256: &crate::agent::objective_sha256("Review file changes"),
         };
         let other_session = ReviewScope {
             session: "case two",
-            objective: first.objective,
+            objective_sha256: first.objective_sha256,
         };
 
         let unchecked = inspect_small(&conn, 1)?;
@@ -641,7 +902,102 @@ mod tests {
         let archived = index(&conn, 1, &cancelled)?;
         assert_eq!(archived["source_id"], 1);
         assert_eq!(archived["active"], false);
-        assert_eq!(stats(&conn)?["unindexed"], 1);
+        let archived_stats = stats(&conn)?;
+        assert_eq!(archived_stats["unindexed"], 0);
+        assert_eq!(archived_stats["archived_excluded"], 1);
+        assert_eq!(list(&conn, 10, 0)?["items"][0]["status"], "archived");
+        Ok(())
+    }
+
+    #[test]
+    fn coverage_distinguishes_unindexed_archived_stale_and_nonregular_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let names = ["a.log", "b.log", "c.log", "d.log", "e.log"];
+        let paths: Vec<_> = names.iter().map(|name| dir.path().join(name)).collect();
+        for path in &paths {
+            fs::write(path, "original log\n")?;
+        }
+        let conn = database()?;
+        let options = ImportOptions::default();
+        let input = &[dir.path().to_owned()];
+        let cancelled = AtomicBool::new(false);
+        refresh(&conn, input, &options, &cancelled)?;
+        ingest::import_with_cancel(
+            &mut conn.try_clone()?,
+            &[
+                paths[0].clone(),
+                paths[1].clone(),
+                paths[2].clone(),
+                paths[4].clone(),
+            ],
+            &options,
+            &cancelled,
+        )?;
+        let source = |path: &Path| -> Result<i64> {
+            Ok(conn.query_row(
+                "SELECT id FROM sources WHERE path=?",
+                [path.canonicalize()?.to_string_lossy().as_ref()],
+                |row| row.get(0),
+            )?)
+        };
+        let archived_id = source(&paths[1])?;
+        let missing_id = source(&paths[2])?;
+        ingest::archive_source(&conn, archived_id)?;
+        fs::remove_file(&paths[1])?;
+        fs::remove_file(&paths[2])?;
+        fs::create_dir(&paths[2])?;
+        fs::write(&paths[4], "longer updated log\n")?;
+        let all = coverage(&conn, None)?;
+        for status in [
+            "indexed",
+            "archived_excluded",
+            "missing",
+            "unindexed",
+            "stale",
+        ] {
+            assert_eq!(all[status], 1, "{status}: {all}");
+        }
+        assert_eq!(all["complete"], false);
+        let missing = coverage(&conn, Some(missing_id))?;
+        assert_eq!(missing["complete"], false);
+        assert_eq!(missing["missing"], 1);
+        let archive = coverage(&conn, Some(archived_id))?;
+        assert_eq!(archive["complete"], true);
+        assert_eq!(archive["archived"], true);
+        assert_eq!(archive["archived_excluded"], 0);
+        assert_eq!(archive["missing"], 1);
+        refresh(&conn, input, &options, &cancelled)?;
+        assert_eq!(stats(&conn)?["missing"], 1);
+        assert_eq!(list(&conn, 10, 0)?["items"][2]["status"], "missing");
+        Ok(())
+    }
+
+    #[test]
+    fn direct_import_updates_inventory_and_invalidates_only_the_old_review() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.log");
+        fs::write(&path, "first revision\n")?;
+        let conn = database()?;
+        let cancelled = AtomicBool::new(false);
+        let options = ImportOptions::default();
+        let input = std::slice::from_ref(&path);
+        refresh(&conn, input, &options, &cancelled)?;
+        let scope = ReviewScope {
+            session: "case",
+            objective_sha256: &crate::agent::objective_sha256("Review events"),
+        };
+        let old = inspect_scoped(&conn, 1, &scope)?;
+        let sha256 = old["sha256"].as_str().unwrap();
+        no_finding(&conn, 1, &scope, sha256, "No finding in first revision")?;
+        ingest::import_with_cancel(&mut conn.try_clone()?, input, &options, &cancelled)?;
+        assert_eq!(scoped_stats(&conn, &scope)?["reviewed_no_finding"], 1);
+        fs::write(&path, "replacement revision\n")?;
+        ingest::import_with_cancel(&mut conn.try_clone()?, input, &options, &cancelled)?;
+        let listing = scoped_list(&conn, 10, 0, &scope)?;
+        assert_eq!(listing["items"][0]["status"], "indexed");
+        assert_ne!(listing["items"][0]["sha256"], sha256);
+        assert_eq!(listing["items"][0]["review_note"], Value::Null);
+        assert_eq!(stats(&conn)?["unindexed"], 0);
         Ok(())
     }
 
@@ -656,7 +1012,7 @@ mod tests {
         )?;
         let scope = ReviewScope {
             session: "case one",
-            objective: "Review files",
+            objective_sha256: &crate::agent::objective_sha256("Review files"),
         };
         assert_eq!(stats(&conn)?["fully_read"], 1);
         assert_eq!(scoped_stats(&conn, &scope)?["fully_read"], 0);

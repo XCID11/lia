@@ -79,6 +79,123 @@ pub(crate) fn modified_unix_ns(metadata: &Metadata) -> Option<i64> {
     }
 }
 
+pub(crate) fn file_identity(file: &File) -> io::Result<Option<String>> {
+    let metadata = file.metadata()?;
+    Ok(handle_identity(file, &metadata))
+}
+
+#[cfg(unix)]
+pub(crate) fn metadata_identity(metadata: &Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    (metadata.ino() != 0 && metadata.ctime() != 0 && metadata.ctime_nsec() != 0).then(|| {
+        format!(
+            "unix:{}:{}:{}:{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn metadata_identity(_: &Metadata) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+fn handle_identity(_: &File, metadata: &Metadata) -> Option<String> {
+    metadata_identity(metadata)
+}
+
+#[cfg(windows)]
+fn handle_identity(file: &File, _: &Metadata) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    fn information<T: Default>(file: &File, class: i32) -> Option<T> {
+        let mut info = T::default();
+        // These calls use the documented information class for T. The file
+        // handle remains valid for the call, and Win32 fills T on success.
+        let success = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                class,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<T>() as u32,
+            )
+        };
+        (success != 0).then_some(info)
+    }
+
+    let id: FILE_ID_INFO = information(file, FileIdInfo)?;
+    let basic: FILE_BASIC_INFO = information(file, FileBasicInfo)?;
+    if id.FileId.Identifier.iter().all(|byte| *byte == 0) || basic.ChangeTime == 0 {
+        return None;
+    }
+    let id_hex: String = id
+        .FileId
+        .Identifier
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(format!(
+        "windows:{}:{id_hex}:{}",
+        id.VolumeSerialNumber, basic.ChangeTime
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileSnapshot {
+    size: u64,
+    mtime: Option<i64>,
+    identity: Option<String>,
+}
+
+impl FileSnapshot {
+    fn for_file(file: &File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source is not a regular file",
+            ));
+        }
+        Ok(Self::new(&metadata, handle_identity(file, &metadata)))
+    }
+
+    fn at_path(path: &Path) -> io::Result<Self> {
+        let metadata = canonical_file_metadata(path)?;
+        #[cfg(windows)]
+        if metadata_identity(&metadata).is_none() {
+            return Self::for_file(&File::open(path)?);
+        }
+        Ok(Self::new(&metadata, metadata_identity(&metadata)))
+    }
+
+    fn new(metadata: &Metadata, identity: Option<String>) -> Self {
+        Self {
+            size: metadata.len(),
+            mtime: modified_unix_ns(metadata),
+            identity,
+        }
+    }
+}
+
+fn canonical_file_metadata(path: &Path) -> io::Result<Metadata> {
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_file() || path.canonicalize()? != path {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source path changed",
+        ));
+    }
+    Ok(metadata)
+}
+
 pub(crate) struct SourceReader {
     stream: Stream,
     offset: u64,
@@ -93,23 +210,15 @@ enum Stream {
 }
 
 impl SourceReader {
+    #[cfg(test)]
     pub(crate) fn open(path: &Path, compressed: bool) -> io::Result<Self> {
-        if !matches!(path.symlink_metadata(), Ok(meta) if meta.is_file())
-            || path.canonicalize()? != path
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "source path changed",
-            ));
-        }
+        canonical_file_metadata(path)?;
         let file = File::open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "source is not a file",
-            ));
-        }
+        let size = FileSnapshot::for_file(&file)?.size;
+        Ok(Self::from_file(file, compressed, size))
+    }
+
+    fn from_file(file: File, compressed: bool, size: u64) -> Self {
         let stream = if compressed {
             Stream::Gzip(Some(Box::new(MultiGzDecoder::new(BufReader::new(file)))))
         } else {
@@ -118,26 +227,24 @@ impl SourceReader {
         let window_size = if compressed {
             READ_AHEAD
         } else {
-            metadata.len().clamp(1, READ_AHEAD as u64) as usize
+            size.clamp(1, READ_AHEAD as u64) as usize
         };
-        Ok(Self {
+        Self {
             stream,
             offset: 0,
             window_start: 0,
             window_len: 0,
             window: vec![0; window_size],
-        })
+        }
     }
 
-    pub(crate) fn metadata(&self) -> io::Result<Metadata> {
+    fn file(&self) -> io::Result<&File> {
         match &self.stream {
-            Stream::Plain(file) => file.metadata(),
+            Stream::Plain(file) => Ok(file),
             Stream::Gzip(stream) => stream
                 .as_ref()
-                .ok_or_else(|| io::Error::other("source decoder could not be reopened"))?
-                .get_ref()
-                .get_ref()
-                .metadata(),
+                .map(|decoder| decoder.get_ref().get_ref())
+                .ok_or_else(|| io::Error::other("source decoder could not be reopened")),
         }
     }
 
@@ -232,6 +339,9 @@ impl SourceReader {
         visit: impl FnOnce(&[u8]) -> T,
     ) -> io::Result<T> {
         check_interrupted(generation)?;
+        if count == 0 {
+            return Ok(visit(&[]));
+        }
         let start = offset
             .checked_sub(self.window_start)
             .filter(|start| *start <= self.window_len as u64);
@@ -354,50 +464,122 @@ impl Read for Stream {
 struct Revision<'a> {
     path: &'a str,
     size: u64,
-    mtime: i64,
+    mtime: Option<i64>,
     compressed: bool,
+    sha256: &'a str,
+    identity: &'a str,
 }
 
 impl Revision<'_> {
-    fn matches(self, metadata: &Metadata) -> bool {
-        metadata.is_file()
-            && metadata.len() == self.size
-            && modified_unix_ns(metadata) == Some(self.mtime)
-    }
-
-    fn on_disk(self) -> bool {
-        let path = Path::new(self.path);
-        path.symlink_metadata()
-            .is_ok_and(|metadata| self.matches(&metadata))
-            && path.canonicalize().is_ok_and(|canonical| canonical == path)
-    }
-
-    fn open(self) -> Option<SourceReader> {
-        let reader = SourceReader::open(Path::new(self.path), self.compressed).ok()?;
-        reader
-            .metadata()
-            .is_ok_and(|meta| self.matches(&meta))
-            .then_some(reader)
+    fn open(
+        self,
+        snapshot: &FileSnapshot,
+        already_verified: bool,
+        generation: u64,
+    ) -> io::Result<Option<SourceReader>> {
+        let mut file = File::open(self.path)?;
+        if FileSnapshot::for_file(&file)? != *snapshot {
+            return Err(io::Error::other("source changed while opening"));
+        }
+        let trusted =
+            snapshot.identity.as_deref() == Some(self.identity) && snapshot.mtime == self.mtime;
+        if !trusted && !already_verified {
+            let mut hash = Sha256::new();
+            let mut buffer = vec![0; READ_CHUNK];
+            let mut read = 0;
+            loop {
+                let count = fill_interrupted(&mut file, &mut buffer, generation)?;
+                if count == 0 {
+                    break;
+                }
+                read += count as u64;
+                hash.update(&buffer[..count]);
+            }
+            if read != snapshot.size || FileSnapshot::for_file(&file)? != *snapshot {
+                return Err(io::Error::other(
+                    "source changed while verifying its digest",
+                ));
+            }
+            if format!("{:x}", hash.finalize()) != self.sha256 {
+                return Ok(None);
+            }
+            file.rewind()?;
+        }
+        if FileSnapshot::at_path(Path::new(self.path))? != *snapshot {
+            return Err(io::Error::other("source path changed while opening"));
+        }
+        Ok(Some(SourceReader::from_file(
+            file,
+            self.compressed,
+            snapshot.size,
+        )))
     }
 }
 
 struct CacheEntry {
     path: String,
     size: u64,
-    mtime: i64,
+    mtime: Option<i64>,
     compressed: bool,
+    sha256: String,
+    identity: String,
     thread: Option<ThreadId>,
+    observed: Option<FileSnapshot>,
     reader: Option<SourceReader>,
 }
 
 impl CacheEntry {
+    fn new(revision: Revision<'_>, thread: Option<ThreadId>) -> Self {
+        Self {
+            path: revision.path.to_owned(),
+            size: revision.size,
+            mtime: revision.mtime,
+            compressed: revision.compressed,
+            sha256: revision.sha256.to_owned(),
+            identity: revision.identity.to_owned(),
+            thread,
+            observed: None,
+            reader: None,
+        }
+    }
+
     fn revision(&self) -> Revision<'_> {
         Revision {
             path: &self.path,
             size: self.size,
             mtime: self.mtime,
             compressed: self.compressed,
+            sha256: &self.sha256,
+            identity: &self.identity,
         }
+    }
+
+    fn resolve(
+        &mut self,
+        snapshot: Option<&FileSnapshot>,
+        verified: bool,
+        checked_in_vector: bool,
+        generation: u64,
+    ) -> io::Result<()> {
+        let Some(snapshot) = snapshot else {
+            self.observed = None;
+            self.reader = None;
+            return Ok(());
+        };
+        // Without a strong identity a prior batch's verification is not reusable.
+        let stable = snapshot.identity.is_some() || checked_in_vector;
+        if self.observed.as_ref() == Some(snapshot) && stable {
+            match &self.reader {
+                None => return Ok(()), // A stable negative digest result.
+                Some(reader) if FileSnapshot::for_file(reader.file()?)? == *snapshot => {
+                    return Ok(());
+                }
+                Some(_) => (),
+            }
+        }
+        self.reader = self.revision().open(snapshot, verified, generation)?;
+        self.observed = Some(snapshot.clone());
+        Ok(())
     }
 }
 
@@ -482,6 +664,8 @@ fn range_signature(extra: Option<DataType>, result: DataType) -> Vec<ArrowFuncti
         DataType::Int64,
         DataType::Int64,
         DataType::Int64,
+        DataType::Utf8,
+        DataType::Utf8,
     ];
     parameters.extend(extra);
     vec![ArrowFunctionSignature::exact(parameters, result)]
@@ -523,7 +707,7 @@ impl VArrowScalar for Preview {
     }
 
     fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
-        let cap = column::<Int64Array>(&input, 7)?;
+        let cap = column::<Int64Array>(&input, 9)?;
         for cap in cap.iter().flatten() {
             if !(1..=MAX_PREVIEW_CHARS).contains(&cap) {
                 return Err("Reference preview length is out of range.".into());
@@ -549,7 +733,7 @@ impl VArrowScalar for Contains {
     }
 
     fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
-        let terms = column::<StringArray>(&input, 7)?;
+        let terms = column::<StringArray>(&input, 9)?;
         let mut previous = None;
         let mut compiled = None;
         let mut result = BooleanBuilder::new();
@@ -612,7 +796,7 @@ impl VArrowScalar for NormalizedDigest {
     }
 
     fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
-        let options = column::<StringArray>(&input, 7)?;
+        let options = column::<StringArray>(&input, 9)?;
         let mut previous = None;
         let mut parser = None;
         text_records(state, &input, |reader, range, row, generation| {
@@ -666,23 +850,34 @@ fn visit_records<T>(
     let offsets = column::<Int64Array>(input, 4)?;
     let lengths = column::<Int64Array>(input, 5)?;
     let caps = column::<Int64Array>(input, 6)?;
+    let digests = column::<StringArray>(input, 7)?;
+    let identities = column::<StringArray>(input, 8)?;
     let mut cache = state
         .lock()
         .map_err(|_| io::Error::other("source reader cache was poisoned"))?;
     let mut previous = None;
     let mut checked_files = Vec::new();
+    let mut used_files = Vec::new();
     let thread_id = thread::current().id();
     for row in 0..input.num_rows() {
         check_interrupted(generation)?;
-        if input.columns().iter().any(|column| column.is_null(row)) || sizes.value(row) < 0 {
+        if input
+            .columns()
+            .iter()
+            .enumerate()
+            .any(|(index, column)| index != 3 && column.is_null(row))
+            || sizes.value(row) < 0
+        {
             visit(None)?;
             continue;
         }
         let rev = Revision {
             path: paths.value(row),
             size: sizes.value(row) as u64,
-            mtime: modified.value(row),
+            mtime: (!modified.is_null(row)).then(|| modified.value(row)),
             compressed: compressed.value(row),
+            sha256: digests.value(row),
+            identity: identities.value(row),
         };
         let offset = offsets.value(row);
         let length = lengths.value(row);
@@ -692,31 +887,46 @@ fn visit_records<T>(
         }
         if previous != Some(rev) {
             let owner = rev.compressed.then_some(thread_id);
+            let position = checked_files
+                .iter()
+                .position(|(revision, _)| *revision == rev);
+            let snapshot = match position {
+                Some(index) => &checked_files[index].1,
+                None => {
+                    let candidate = FileSnapshot::at_path(Path::new(rev.path))
+                        .ok()
+                        .filter(|snapshot| snapshot.size == rev.size);
+                    checked_files.push((rev, candidate));
+                    &checked_files.last().expect("checked source recorded").1
+                }
+            };
             let mut entry = cache
                 .iter()
                 .position(|entry| entry.revision() == rev && entry.thread == owner)
                 .and_then(|i| cache.remove(i))
-                .unwrap_or_else(|| CacheEntry {
-                    path: rev.path.to_owned(),
-                    size: rev.size,
-                    mtime: rev.mtime,
-                    compressed: rev.compressed,
-                    thread: owner,
-                    reader: None,
-                });
-            let valid = checked_files
-                .iter()
-                .find(|(revision, _)| *revision == rev)
-                .map(|(_, value)| *value)
-                .unwrap_or_else(|| {
-                    let valid = rev.on_disk();
-                    checked_files.push((rev, valid));
-                    valid
-                });
-            if !valid {
-                entry.reader = None;
-            } else if entry.reader.is_none() {
-                entry.reader = rev.open();
+                .unwrap_or_else(|| CacheEntry::new(rev, owner));
+            // Gzip has independent reader positions per worker. Another reader
+            // already authenticated the same strong file generation and hash.
+            let verified = snapshot.as_ref().is_some_and(|observed| {
+                observed.identity.is_some()
+                    && cache.iter().any(|entry| {
+                        entry.revision() == rev
+                            && entry.observed.as_ref() == Some(observed)
+                            && entry.reader.is_some()
+                    })
+            });
+            match entry.resolve(snapshot.as_ref(), verified, position.is_some(), generation) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    return Err(error.into());
+                }
+                Err(_) => {
+                    entry.reader = None;
+                    entry.observed = None;
+                }
+            }
+            if entry.reader.is_some() && !used_files.contains(&rev) {
+                used_files.push(rev);
             }
             if cache.len() >= MAX_READERS {
                 cache.pop_back();
@@ -733,12 +943,22 @@ fn visit_records<T>(
             Some(Ok(value)) => visit(Some(value))?,
             Some(Err(error)) => {
                 entry.reader = None;
+                entry.observed = None;
                 if error.kind() == io::ErrorKind::Interrupted {
                     return Err(error.into());
                 }
                 visit(None)?;
             }
             None => visit(None)?,
+        }
+    }
+    for (revision, snapshot) in checked_files {
+        if used_files.contains(&revision)
+            && FileSnapshot::at_path(Path::new(revision.path)).ok() != snapshot
+        {
+            return Err(
+                "Original source changed during the query. Retry against a stable source.".into(),
+            );
         }
     }
     Ok(())
@@ -874,30 +1094,55 @@ mod tests {
         let conn = Connection::open_with_flags(&database, config)?;
         register(&conn)?;
         let source = folder.path().join("evidence.log");
-        fs::write(&source, b"first\r\nsecond\nthird\n")?;
+        let original = b"first\r\nsecond\nthird\n";
+        fs::write(&source, original)?;
         let source = source.canonicalize()?;
         let path = source.to_str().context("source path is UTF-8")?;
-        let metadata = source.metadata()?;
+        let file = File::open(&source)?;
+        let metadata = file.metadata()?;
+        let identity = file_identity(&file)?.unwrap_or_default();
         let mtime = modified_unix_ns(&metadata).context("source modification time")?;
         let size = metadata.len() as i64;
-        let sql = "SELECT lia_reference_raw(?, ?, false, ?, ?, ?, 1024::BIGINT)";
+        let digest = format!("{:x}", Sha256::digest(original));
+        let sql = "SELECT lia_reference_raw(?, ?, false, ?, ?, ?, 1024::BIGINT, ?, ?)";
         let reader = conn.try_clone()?;
-        let first: Option<String> =
-            reader.query_row(sql, params![path, size, mtime, 0_i64, 7_i64], |r| r.get(0))?;
-        assert_eq!(first.as_deref(), Some("first"));
-        let second: Option<String> =
-            reader.query_row(sql, params![path, size, mtime, 7_i64, 7_i64], |r| r.get(0))?;
-        assert_eq!(second.as_deref(), Some("second"));
-        let mismatch: Option<String> =
-            reader.query_row(sql, params![path, size, mtime - 1, 0_i64, 7_i64], |r| {
-                r.get(0)
-            })?;
-        assert_eq!(mismatch, None);
+        let lookup = |offset: i64, identity: &str| -> Result<Option<String>> {
+            Ok(reader.query_row(
+                sql,
+                params![path, size, mtime, offset, 7_i64, digest, identity],
+                |r| r.get(0),
+            )?)
+        };
+        assert_eq!(lookup(0, &identity)?.as_deref(), Some("first"));
+        assert_eq!(lookup(7, &identity)?.as_deref(), Some("second"));
+        assert_eq!(lookup(7, "")?.as_deref(), Some("second"));
+
+        let touched = metadata.modified()? + std::time::Duration::from_secs(2);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&source)?
+            .set_times(fs::FileTimes::new().set_modified(touched))?;
+        assert_eq!(lookup(0, &identity)?.as_deref(), Some("first"));
+        assert_eq!(lookup(7, &identity)?.as_deref(), Some("second"));
+
+        // A replacement can preserve byte length and mtime, e.g. a log copy
+        // restored by a backup tool. Cached offsets must still be fenced
+        // by the verified file generation.
+        let replacement_path = folder.path().join("replacement.log");
+        fs::write(&replacement_path, b"other\r\nsecond\nthird\n")?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement_path)?
+            .set_times(fs::FileTimes::new().set_modified(metadata.modified()?))?;
+        fs::rename(&replacement_path, &source)?;
+        assert_eq!(metadata.modified()?, source.metadata()?.modified()?);
+        assert_eq!(metadata.len(), source.metadata()?.len());
+        assert_eq!(lookup(0, &identity)?, None);
+        assert_eq!(lookup(7, &identity)?, None);
+        assert_eq!(lookup(0, "")?, None);
 
         fs::remove_file(&source)?;
-        let missing: Option<String> =
-            reader.query_row(sql, params![path, size, mtime, 0_i64, 7_i64], |r| r.get(0))?;
-        assert_eq!(missing, None);
+        assert_eq!(lookup(0, &identity)?, None);
         Ok(())
     }
 
@@ -911,25 +1156,29 @@ mod tests {
         fs::write(&source, &raw)?;
         let source = source.canonicalize()?;
         let path = source.to_str().context("source path is UTF-8")?;
-        let metadata = source.metadata()?;
+        let file = File::open(&source)?;
+        let metadata = file.metadata()?;
+        let identity = file_identity(&file)?.unwrap_or_default();
+        let digest = format!("{:x}", Sha256::digest(&raw));
         let mtime = modified_unix_ns(&metadata).context("source modification time")?;
         let size = metadata.len() as i64;
 
         let conn = Connection::open_in_memory()?;
         register(&conn)?;
         let preview: String = conn.query_row(
-            "SELECT lia_reference_preview(?, ?, false, ?, 0, ?, ?, 3)",
-            params![path, size, mtime, size, size],
+            "SELECT lia_reference_preview(?, ?, false, ?, 0, ?, ?, ?, ?, 3)",
+            params![path, size, mtime, size, size, digest, identity],
             |row| row.get(0),
         )?;
         assert_eq!(preview, "🪵xx");
 
-        let sql = "SELECT lia_reference_contains(?, ?, false, ?, 0, ?, ?, ?)";
+        let sql = "SELECT lia_reference_contains(?, ?, false, ?, 0, ?, ?, ?, ?, ?)";
         for needle in ["XikEnd", "\r", "\n", "xikendx"] {
-            let matched: bool =
-                conn.query_row(sql, params![path, size, mtime, size, size, needle], |row| {
-                    row.get(0)
-                })?;
+            let matched: bool = conn.query_row(
+                sql,
+                params![path, size, mtime, size, size, digest, identity, needle],
+                |row| row.get(0),
+            )?;
             let duckdb: bool = conn.query_row(
                 "SELECT contains(lower(?), lower(?))",
                 params![decode_message(&raw, false).as_ref(), needle],
@@ -939,22 +1188,49 @@ mod tests {
         }
         let capped: bool = conn.query_row(
             sql,
-            params![path, size, mtime, size, READ_CHUNK as i64, "ikend"],
+            params![
+                path,
+                size,
+                mtime,
+                size,
+                READ_CHUNK as i64,
+                digest,
+                identity,
+                "ikend"
+            ],
             |row| row.get(0),
         )?;
         assert!(!capped);
 
         let message = decode_message(&raw, false);
         let digest_matches: bool = conn.query_row(
-            "SELECT lia_reference_exact_sha256(?, ?, false, ?, 0, ?, ?) = sha256(?)",
-            params![path, size, mtime, size, size, message.as_ref()],
+            "SELECT lia_reference_exact_sha256(?, ?, false, ?, 0, ?, ?, ?, ?) = sha256(?)",
+            params![
+                path,
+                size,
+                mtime,
+                size,
+                size,
+                digest,
+                identity,
+                message.as_ref()
+            ],
             |row| row.get(0),
         )?;
         assert!(digest_matches);
         let digest_matches: bool = conn.query_row(
-            "SELECT lia_reference_normalized_sha256(?, ?, false, ?, 0, ?, ?, '{}')
+            "SELECT lia_reference_normalized_sha256(?, ?, false, ?, 0, ?, ?, ?, ?, '{}')
                 = sha256(lia_reference_normalize(?, '{}'))",
-            params![path, size, mtime, size, size, message.as_ref()],
+            params![
+                path,
+                size,
+                mtime,
+                size,
+                size,
+                digest,
+                identity,
+                message.as_ref()
+            ],
             |row| row.get(0),
         )?;
         assert!(digest_matches);

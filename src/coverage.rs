@@ -160,6 +160,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_scope_replay_stays_unavailable_when_the_original_is_missing() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let source = workspace.path().join("sample.log");
+        std::fs::write(&source, "sample event\n")?;
+        let mut logs = Connection::open_in_memory()?;
+        crate::ingest::init(&logs)?;
+        crate::reference::register(&logs)?;
+        crate::ingest::import_with_cancel(
+            &mut logs,
+            std::slice::from_ref(&source),
+            &crate::ingest::ImportOptions::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )?;
+        let state_path = workspace.path().join("investigation.sqlite");
+        let state = State::open(&state_path)?;
+        let id = state.record_classification(
+            &json!({"text":"sample"}),
+            1,
+            1,
+            "benign",
+            "Original was present when reviewed",
+            &[1],
+            "analyst",
+            &[(1, 1)],
+        )?;
+        rusqlite::Connection::open(&state_path)?.execute(
+            "UPDATE classifications SET membership_id = NULL WHERE id = ?1",
+            [id],
+        )?;
+        assert_eq!(summary(&logs, &state)?["reviewed"], 1);
+        std::fs::remove_file(&source)?;
+        let coverage = summary(&logs, &state)?;
+        assert_eq!(coverage["available"], false);
+        assert!(
+            coverage["reason"]
+                .as_str()
+                .unwrap()
+                .contains("missing or changed")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn ignores_archived_gaps_and_respects_newer_membership() {
         let spans = [(1, 3), (10, 20)];
         let mut intervals = [

@@ -1,4 +1,7 @@
-use crate::reference::modified_unix_ns;
+use crate::{
+    inventory::{inventory_present, observe_indexed_revision},
+    reference::{file_identity, modified_unix_ns},
+};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use duckdb::types::{TimeUnit, Value as DatabaseValue};
@@ -209,7 +212,7 @@ pub fn init(conn: &Connection) -> Result<()> {
             materialized BOOLEAN NOT NULL DEFAULT FALSE, modified_unix_ns BIGINT, headers VARCHAR,
             cached_records BIGINT NOT NULL DEFAULT 0,
             active BOOLEAN NOT NULL DEFAULT TRUE, archived BOOLEAN NOT NULL DEFAULT FALSE,
-            indexed_lines BIGINT
+            indexed_lines BIGINT, file_identity VARCHAR
         );
         CREATE TABLE IF NOT EXISTS records (
             id BIGINT NOT NULL, source_id BIGINT NOT NULL, byte_offset BIGINT NOT NULL,
@@ -231,6 +234,12 @@ pub fn init(conn: &Connection) -> Result<()> {
     if !has_column(conn, "records", "parse_failed")? {
         conn.execute(
             "ALTER TABLE records ADD COLUMN IF NOT EXISTS parse_failed BOOLEAN",
+            [],
+        )?;
+    }
+    if !has_column(conn, "sources", "file_identity")? {
+        conn.execute(
+            "ALTER TABLE sources ADD COLUMN IF NOT EXISTS file_identity VARCHAR",
             [],
         )?;
     }
@@ -263,7 +272,8 @@ pub fn needs_migration(conn: &Connection) -> Result<bool> {
     );
     Ok(!has_column(conn, "records", "normalized_sha256")?
         || !has_table(conn, "source_revisions")?
-        || !has_column(conn, "records", "parse_failed")?)
+        || !has_column(conn, "records", "parse_failed")?
+        || !has_column(conn, "sources", "file_identity")?)
 }
 
 fn has_table(conn: &Connection, table: &str) -> Result<bool> {
@@ -436,6 +446,7 @@ pub fn import_with_cancel(
     let paths = discover(paths, options, cancelled)?;
     let option_key = serde_json::to_string(options)?;
     let tx = conn.transaction()?;
+    let update_inventory = inventory_present(&tx)?;
     let batch_id = tx.query_row(
         "SELECT coalesce(max(id), 0) + 1 FROM import_batches",
         [],
@@ -463,12 +474,18 @@ pub fn import_with_cancel(
         let byte_size = file.metadata()?.len();
         let mut preflight = None;
         if let Some(previous) = same_scope.filter(|source| source.byte_size == byte_size) {
-            let (hash, modified_ns) = hash_file(&mut file, cancelled)?;
-            if previous.sha256 == hash {
-                if previous.modified_ns != modified_ns {
+            let fingerprint = hash_file(&mut file, cancelled)?;
+            if previous.sha256 == fingerprint.sha256 {
+                if previous.modified_ns != fingerprint.modified_ns
+                    || previous.file_identity != fingerprint.file_identity
+                {
                     tx.execute(
-                        "UPDATE sources SET modified_unix_ns = ? WHERE id = ?",
-                        params![modified_ns, previous.id],
+                        "UPDATE sources SET modified_unix_ns = ?, file_identity = ? WHERE id = ?",
+                        params![
+                            fingerprint.modified_ns,
+                            fingerprint.file_identity,
+                            previous.id
+                        ],
                     )?;
                     summary.refreshed_sources += 1;
                 }
@@ -476,14 +493,30 @@ pub fn import_with_cancel(
                     summary.archived_sources.push(previous.id);
                 }
                 if options.group_index {
-                    summary.backfilled_group_keys +=
-                        backfill_group_index(&tx, previous.id, &path, &parser, &hash, cancelled)?;
+                    summary.backfilled_group_keys += backfill_group_index(
+                        &tx,
+                        previous.id,
+                        &path,
+                        &parser,
+                        &fingerprint.sha256,
+                        cancelled,
+                    )?;
+                }
+                if update_inventory {
+                    observe_indexed_revision(
+                        &tx,
+                        path_str,
+                        i64::try_from(fingerprint.byte_size)?,
+                        fingerprint.modified_ns,
+                        &fingerprint.sha256,
+                        fingerprint.file_identity.as_deref(),
+                    )?;
                 }
                 summary.skipped_sources += 1;
                 continue;
             }
             file.rewind()?;
-            preflight = Some(hash);
+            preflight = Some(fingerprint.sha256);
         }
         let (mut source, appended) = prepare_source(file, &path, &parser, same_scope, cancelled)
             .with_context(|| format!("Reading {path_str}"))?;
@@ -550,17 +583,17 @@ pub fn import_with_cancel(
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        let (sha256, modified_ns) = source.frames.reader.finish()?;
+        let fingerprint = source.frames.reader.finish()?;
         if let Some(preflight) = preflight {
             ensure!(
-                preflight == sha256,
+                preflight == fingerprint.sha256,
                 "Source changed while importing {path_str}"
             );
         }
-        let byte_size = i64::try_from(source.byte_size)?;
+        let byte_size = i64::try_from(fingerprint.byte_size)?;
         if appended {
             tx.execute(
-                "UPDATE sources SET sha256 = ?, byte_size = ?, batch_id = ?, modified_unix_ns = ?,
+                "UPDATE sources SET sha256 = ?, byte_size = ?, batch_id = ?, modified_unix_ns = ?, file_identity = ?,
                     indexed_lines = ?, records = records + ?, filtered = filtered + ?,
                     parse_failures = parse_failures + ?, unknown_timestamps = unknown_timestamps + ?,
                     oversized_records = oversized_records + ?,
@@ -568,15 +601,22 @@ pub fn import_with_cancel(
                     materialized = materialized AND ? = 0
                  WHERE id = ?",
                 params![
-                    sha256, byte_size, batch_id, modified_ns, indexed_lines, counts.records,
+                    fingerprint.sha256, byte_size, batch_id, fingerprint.modified_ns, fingerprint.file_identity,
+                    indexed_lines, counts.records,
                     counts.filtered, counts.parse_failures, counts.unknown_timestamps,
                     counts.oversized_records, counts.records, target_id,
                 ],
             )?;
             summary.appended_sources += 1;
             if options.group_index {
-                summary.backfilled_group_keys +=
-                    backfill_group_index(&tx, target_id, &path, &parser, &sha256, cancelled)?;
+                summary.backfilled_group_keys += backfill_group_index(
+                    &tx,
+                    target_id,
+                    &path,
+                    &parser,
+                    &fingerprint.sha256,
+                    cancelled,
+                )?;
             }
         } else {
             if previous.is_some() {
@@ -590,12 +630,13 @@ pub fn import_with_cancel(
                 "INSERT INTO sources (
                         id, path, sha256, format, compressed, byte_size, batch_id, options, records,
                         filtered, parse_failures, unknown_timestamps, oversized_records, materialized,
-                        modified_unix_ns, headers, cached_records, active, archived, indexed_lines
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, 0, TRUE, FALSE, ?)",
+                        modified_unix_ns, headers, cached_records, active, archived, indexed_lines, file_identity
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, 0, TRUE, FALSE, ?, ?)",
                 params![
-                    target_id, path_str, sha256, format.name(), source.compressed, byte_size,
+                    target_id, path_str, fingerprint.sha256, format.name(), source.compressed, byte_size,
                     batch_id, option_key, counts.records, counts.filtered, counts.parse_failures,
-                    counts.unknown_timestamps, counts.oversized_records, modified_ns, headers, indexed_lines,
+                    counts.unknown_timestamps, counts.oversized_records, fingerprint.modified_ns, headers,
+                    indexed_lines, fingerprint.file_identity,
                 ],
             )?;
             source_id += 1;
@@ -605,6 +646,16 @@ pub fn import_with_cancel(
              SELECT id, batch_id, sha256, byte_size, modified_unix_ns, records FROM sources WHERE id = ?",
             [target_id],
         )?;
+        if update_inventory {
+            observe_indexed_revision(
+                &tx,
+                path_str,
+                byte_size,
+                fingerprint.modified_ns,
+                &fingerprint.sha256,
+                fingerprint.file_identity.as_deref(),
+            )?;
+        }
         summary.sources += 1;
         summary.records += counts.records;
         summary.filtered += counts.filtered;
@@ -630,9 +681,7 @@ pub fn import_with_cancel(
         )?;
         summary.batch_id = Some(batch_id);
     }
-    if summary.sources > 0 || summary.refreshed_sources > 0 || summary.backfilled_group_keys > 0 {
-        tx.commit()?;
-    }
+    tx.commit()?;
     Ok(summary)
 }
 
@@ -723,6 +772,7 @@ struct IndexedSource {
     sha256: String,
     byte_size: u64,
     modified_ns: Option<i64>,
+    file_identity: Option<String>,
     format: String,
     compressed: bool,
     options: String,
@@ -733,7 +783,7 @@ struct IndexedSource {
 
 fn latest_source(conn: &Connection, path: &str) -> Result<Option<IndexedSource>> {
     Ok(conn.query_row(
-        "SELECT id, sha256, byte_size, modified_unix_ns, format, compressed, options, active, indexed_lines, archived
+        "SELECT id, sha256, byte_size, modified_unix_ns, format, compressed, options, active, indexed_lines, archived, file_identity
          FROM sources WHERE path = ? ORDER BY id DESC LIMIT 1",
         [path],
         |row| Ok(IndexedSource {
@@ -747,6 +797,7 @@ fn latest_source(conn: &Connection, path: &str) -> Result<Option<IndexedSource>>
             active: row.get(7)?,
             indexed_lines: row.get(8)?,
             archived: row.get(9)?,
+            file_identity: row.get(10)?,
         }),
     ).optional()?)
 }
@@ -784,7 +835,6 @@ fn prepare_source(
                     frames,
                     headers: None,
                     compressed: false,
-                    byte_size,
                 },
                 true,
             ));
@@ -836,12 +886,11 @@ struct ParsedSource {
     frames: Frames,
     headers: Option<Vec<String>>,
     compressed: bool,
-    byte_size: u64,
 }
 
 impl ParsedSource {
     fn open(file: File, path: &Path, parser: &Parser, cancelled: &AtomicBool) -> Result<Self> {
-        let (mut frames, compressed, byte_size) =
+        let (mut frames, compressed, _) =
             open_frames(file, path, &parser.options, parser.record_start.clone())?;
         let headers = read_headers(&mut frames, &mut Frame::default(), cancelled)
             .context("Reading delimited header")?;
@@ -849,7 +898,6 @@ impl ParsedSource {
             frames,
             headers,
             compressed,
-            byte_size,
         })
     }
 
@@ -887,13 +935,24 @@ impl ParsedSource {
 pub(crate) fn visit_payloads(
     path: &Path,
     options_json: &str,
-    expected_sha256: &str,
     cancelled: &AtomicBool,
     visit: impl FnMut(i64, i64, &str) -> Result<()>,
-) -> Result<()> {
+) -> Result<SourceFingerprint> {
     let options = serde_json::from_str(options_json).context("Reading stored import options")?;
     let parser = Parser::new(&options)?;
-    visit_verified_payloads(path, &parser, expected_sha256, cancelled, visit)
+    stream_payloads(path, &parser, cancelled, visit)
+}
+
+pub(crate) fn indexed_revision_batch(
+    conn: &Connection,
+    source_id: i64,
+    fingerprint: &SourceFingerprint,
+) -> Result<Option<i64>> {
+    Ok(conn.query_row(
+        "SELECT max(batch_id) FROM source_revisions WHERE source_id = ? AND byte_size = ? AND sha256 = ?",
+        params![source_id, i64::try_from(fingerprint.byte_size)?, fingerprint.sha256],
+        |row| row.get(0),
+    )?)
 }
 
 fn visit_verified_payloads(
@@ -901,8 +960,22 @@ fn visit_verified_payloads(
     parser: &Parser,
     expected_sha256: &str,
     cancelled: &AtomicBool,
-    mut visit: impl FnMut(i64, i64, &str) -> Result<()>,
+    visit: impl FnMut(i64, i64, &str) -> Result<()>,
 ) -> Result<()> {
+    let fingerprint = stream_payloads(path, parser, cancelled, visit)?;
+    ensure!(
+        fingerprint.sha256 == expected_sha256,
+        "Original source hash has changed"
+    );
+    Ok(())
+}
+
+fn stream_payloads(
+    path: &Path,
+    parser: &Parser,
+    cancelled: &AtomicBool,
+    mut visit: impl FnMut(i64, i64, &str) -> Result<()>,
+) -> Result<SourceFingerprint> {
     ensure!(
         path.canonicalize()? == path && path.is_file(),
         "Original source has changed"
@@ -911,13 +984,9 @@ fn visit_verified_payloads(
     source.visit(parser, cancelled, |frame, message, _| {
         visit(frame.byte_offset, frame.byte_length, message)
     })?;
-    let (sha256, _) = source.frames.reader.finish()?;
-    ensure!(
-        sha256 == expected_sha256,
-        "Original source hash has changed"
-    );
+    let fingerprint = source.frames.reader.finish()?;
     check_cancelled(cancelled)?;
-    Ok(())
+    Ok(fingerprint)
 }
 
 #[cfg(test)]
@@ -975,6 +1044,7 @@ impl EvidenceSpan {
 struct EvidenceRead {
     evidence: Evidence,
     original_size: i64,
+    batch_id: i64,
     span: Option<EvidenceSpan>,
 }
 
@@ -1005,7 +1075,7 @@ pub fn read_evidence_many(
             !cancelled.load(Ordering::Relaxed),
             "Evidence verification cancelled"
         );
-        verify_evidence_source(&mut records, cancelled);
+        verify_evidence_source(conn, &mut records, cancelled);
     }
     ensure!(
         !cancelled.load(Ordering::Relaxed),
@@ -1043,7 +1113,7 @@ fn load_evidence_records(
         "SELECT r.id, r.source_id, s.path, s.sha256, s.compressed, r.byte_offset,
                 r.byte_length, r.start_line, r.end_line, r.raw_message, r.truncated,
                 s.byte_size, s.options, coalesce(rev.sha256, s.sha256),
-                coalesce(rev.byte_size, s.byte_size)
+                coalesce(rev.byte_size, s.byte_size), r.batch_id
          FROM records r JOIN sources s ON s.id = r.source_id
          LEFT JOIN source_revisions rev ON rev.source_id = r.source_id AND rev.batch_id = r.batch_id
          WHERE r.id IN ({parameters})",
@@ -1099,6 +1169,7 @@ fn load_evidence_records(
             EvidenceRead {
                 evidence,
                 original_size: row.get(11)?,
+                batch_id: row.get(15)?,
                 span,
             },
         );
@@ -1131,9 +1202,25 @@ fn open_evidence_source(path: &Path) -> Result<File, &'static str> {
     })
 }
 
-fn verify_evidence_source(records: &mut [&mut EvidenceRead], cancelled: &AtomicBool) {
+struct OriginalSpans {
+    size: i64,
+    sha256: String,
+    revision_batch: Option<i64>,
+    messages: BTreeMap<i64, String>,
+}
+
+fn verify_evidence_source(
+    conn: &Connection,
+    records: &mut [&mut EvidenceRead],
+    cancelled: &AtomicBool,
+) {
     records.sort_by_key(|record| record.span.map(|span| span.offset));
-    let (sha256, size, mut messages) = match read_original_spans(records, cancelled) {
+    let OriginalSpans {
+        size,
+        sha256,
+        revision_batch,
+        mut messages,
+    } = match read_original_spans(conn, records, cancelled) {
         Ok(verified) => verified,
         Err(status) => {
             for record in records {
@@ -1146,7 +1233,9 @@ fn verify_evidence_source(records: &mut [&mut EvidenceRead], cancelled: &AtomicB
         let evidence = &mut record.evidence;
         let status = if size == record.original_size && sha256 == evidence.current_sha256 {
             "verified"
-        } else if size == evidence.indexed_byte_size && sha256 == evidence.indexed_sha256 {
+        } else if (size == evidence.indexed_byte_size && sha256 == evidence.indexed_sha256)
+            || revision_batch.is_some_and(|batch| record.batch_id <= batch)
+        {
             "verified_indexed"
         } else {
             evidence.original_status = "changed";
@@ -1177,15 +1266,30 @@ fn evidence_fits(evidence: &Evidence, size: i64) -> bool {
 }
 
 fn read_original_spans(
+    conn: &Connection,
     records: &[&mut EvidenceRead],
     cancelled: &AtomicBool,
-) -> Result<(String, i64, BTreeMap<i64, String>), &'static str> {
+) -> Result<OriginalSpans, &'static str> {
     let first = &records[0].evidence;
     let file = open_evidence_source(Path::new(&first.path))?;
     let hash = HashReader::new(file).map_err(|_| "unavailable")?;
     let size = i64::try_from(hash.metadata.len()).map_err(|_| "unavailable")?;
+    // An older exact size can identify a possible restored prefix. It may
+    // contain records from earlier append batches as well as its own.
+    let possible_batch: Option<i64> = if size == records[0].original_size {
+        None
+    } else {
+        conn.query_row(
+            "SELECT max(batch_id) FROM source_revisions WHERE source_id = ? AND byte_size = ?",
+            params![first.source_id, size],
+            |row| row.get(0),
+        )
+        .map_err(|_| "unavailable")?
+    };
     let applicable = |record: &&mut EvidenceRead| {
-        size == record.original_size || size == record.evidence.indexed_byte_size
+        size == record.original_size
+            || size == record.evidence.indexed_byte_size
+            || possible_batch.is_some_and(|batch| record.batch_id <= batch)
     };
     if !records.iter().any(applicable) {
         return Err("changed");
@@ -1197,14 +1301,26 @@ fn read_original_spans(
                 .then_some((record.evidence.record_id, record.span?))
         })
         .collect::<Vec<_>>();
-    let (sha256, captured) = read_evidence_spans(
+    let (fingerprint, messages) = read_evidence_spans(
         hash,
         first.offset_space == "decompressed",
         &spans,
         cancelled,
     )
     .map_err(|_| "unavailable")?;
-    Ok((sha256, size, captured))
+    let revision_batch = if size == records[0].original_size
+        && fingerprint.sha256 == first.current_sha256
+    {
+        None
+    } else {
+        indexed_revision_batch(conn, first.source_id, &fingerprint).map_err(|_| "unavailable")?
+    };
+    Ok(OriginalSpans {
+        size,
+        sha256: fingerprint.sha256,
+        revision_batch,
+        messages,
+    })
 }
 
 fn read_evidence_spans(
@@ -1212,7 +1328,7 @@ fn read_evidence_spans(
     compressed: bool,
     spans: &[(i64, EvidenceSpan)],
     cancelled: &AtomicBool,
-) -> Result<(String, BTreeMap<i64, String>)> {
+) -> Result<(SourceFingerprint, BTreeMap<i64, String>)> {
     let mut buffer = vec![0; INPUT_BUFFER];
     let captured = if compressed && !spans.is_empty() {
         let mut decoded = MultiGzDecoder::new(hash);
@@ -1228,8 +1344,7 @@ fn read_evidence_spans(
             break;
         }
     }
-    let (digest, _) = hash.finish()?;
-    Ok((digest, captured))
+    Ok((hash.finish()?, captured))
 }
 
 fn capture_spans(
@@ -1330,26 +1445,38 @@ struct HashReader {
     hasher: Sha256,
     bytes_read: u64,
     metadata: fs::Metadata,
+    file_identity: Option<String>,
+}
+
+pub(crate) struct SourceFingerprint {
+    pub(crate) sha256: String,
+    pub(crate) byte_size: u64,
+    modified_ns: Option<i64>,
+    file_identity: Option<String>,
 }
 
 impl HashReader {
     fn new(file: File) -> Result<Self> {
         let metadata = file.metadata()?;
         ensure!(metadata.is_file(), "Source is not a regular file");
+        let file_identity = file_identity(&file)?;
         Ok(Self {
             file,
             hasher: Sha256::new(),
             bytes_read: 0,
             metadata,
+            file_identity,
         })
     }
 
-    fn finish(self) -> Result<(String, Option<i64>)> {
-        verify_metadata(&self.file, &self.metadata, self.bytes_read)?;
-        Ok((
-            format!("{:x}", self.hasher.finalize()),
-            modified_unix_ns(&self.metadata),
-        ))
+    fn finish(self) -> Result<SourceFingerprint> {
+        finish_fingerprint(
+            &self.file,
+            &self.metadata,
+            self.bytes_read,
+            self.file_identity,
+            self.hasher,
+        )
     }
 }
 
@@ -1362,9 +1489,10 @@ impl Read for HashReader {
     }
 }
 
-fn hash_file(file: &mut File, cancelled: &AtomicBool) -> Result<(String, Option<i64>)> {
+fn hash_file(file: &mut File, cancelled: &AtomicBool) -> Result<SourceFingerprint> {
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "Source is not a regular file");
+    let identity = file_identity(file)?;
     let mut bytes_read = 0;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; INPUT_BUFFER];
@@ -1377,24 +1505,17 @@ fn hash_file(file: &mut File, cancelled: &AtomicBool) -> Result<(String, Option<
         hasher.update(&buffer[..read]);
         bytes_read += read as u64;
     }
-    verify_metadata(file, &metadata, bytes_read)?;
-    Ok((
-        format!("{:x}", hasher.finalize()),
-        modified_unix_ns(&metadata),
-    ))
+    finish_fingerprint(file, &metadata, bytes_read, identity, hasher)
 }
 
 pub(crate) fn verify_reference_source(
     path: &Path,
     expected_size: i64,
-    expected_mtime: Option<i64>,
     expected_sha256: &str,
     cancelled: &AtomicBool,
 ) -> Result<()> {
     ensure!(
-        expected_mtime.is_some()
-            && path.canonicalize()? == path
-            && path.symlink_metadata()?.is_file(),
+        path.canonicalize()? == path && path.symlink_metadata()?.is_file(),
         "Indexed original cannot be reopened; refresh the source before removing cached records"
     );
     let mut file = File::open(path)?;
@@ -1402,23 +1523,36 @@ pub(crate) fn verify_reference_source(
         file.metadata()?.len() == u64::try_from(expected_size)?,
         "Original source size has changed"
     );
-    let (sha256, modified_ns) = hash_file(&mut file, cancelled)?;
+    let fingerprint = hash_file(&mut file, cancelled)?;
     ensure!(
-        sha256 == expected_sha256 && modified_ns == expected_mtime,
+        fingerprint.sha256 == expected_sha256
+            && fingerprint.byte_size == u64::try_from(expected_size)?,
         "Original source has changed; refresh the source before removing cached records"
     );
     Ok(())
 }
 
-fn verify_metadata(file: &File, before: &fs::Metadata, bytes_read: u64) -> Result<()> {
+fn finish_fingerprint(
+    file: &File,
+    before: &fs::Metadata,
+    bytes_read: u64,
+    identity: Option<String>,
+    hasher: Sha256,
+) -> Result<SourceFingerprint> {
     let after = file.metadata()?;
     ensure!(
         bytes_read == before.len()
             && before.len() == after.len()
-            && before.modified().ok() == after.modified().ok(),
+            && before.modified().ok() == after.modified().ok()
+            && identity == file_identity(file)?,
         "Source changed while reading",
     );
-    Ok(())
+    Ok(SourceFingerprint {
+        sha256: format!("{:x}", hasher.finalize()),
+        byte_size: bytes_read,
+        modified_ns: modified_unix_ns(before),
+        file_identity: identity,
+    })
 }
 
 enum SourceStream {
@@ -1427,7 +1561,7 @@ enum SourceStream {
 }
 
 impl SourceStream {
-    fn finish(self) -> Result<(String, Option<i64>)> {
+    fn finish(self) -> Result<SourceFingerprint> {
         match self {
             Self::Plain(reader) => reader.into_inner().finish(),
             Self::Gzip(reader) => reader.into_inner().into_inner().finish(),
@@ -1450,18 +1584,18 @@ impl SourceStream {
 }
 
 fn open_frames(
-    mut file: File,
+    file: File,
     path: &Path,
     options: &ImportOptions,
     record_start: Option<regex::bytes::Regex>,
 ) -> Result<(Frames, bool, u64)> {
+    let mut hash = HashReader::new(file)?;
     let mut magic = [0, 0];
-    let read = file.read(&mut magic)?;
-    file.rewind()?;
+    let read = hash.file.read(&mut magic)?;
+    hash.file.rewind()?;
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
     let gzip_extension = extension.eq_ignore_ascii_case("gz");
     let compressed = gzip_extension || (read == 2 && magic == [0x1f, 0x8b]);
-    let hash = HashReader::new(file)?;
     let byte_size = hash.metadata.len();
     let mut reader = if compressed {
         SourceStream::Gzip(BufReader::with_capacity(
@@ -2230,6 +2364,46 @@ mod tests {
         let missing = read_evidence(&conn, 1)?;
         assert_eq!(missing.original_status, "missing");
         assert!(!missing.payload_available);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identical_copy_refreshes_file_identity_even_when_mtime_matches() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.log");
+        let replacement = dir.path().join("identical-copy");
+        let paths = std::slice::from_ref(&path);
+        fs::write(&path, "routine event\n")?;
+        let options = ImportOptions::default();
+        let mut conn = database()?;
+        import(&mut conn, paths, &options)?;
+        let original = File::open(&path)?;
+        let expected_mtime = original.metadata()?.modified()?;
+        let before: Option<String> = conn.query_row(
+            "SELECT file_identity FROM sources WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        fs::copy(&path, &replacement)?;
+        File::open(&replacement)?
+            .set_times(std::fs::FileTimes::new().set_modified(expected_mtime))?;
+        fs::rename(replacement, &path)?;
+        let expected_identity = file_identity(&File::open(&path)?)?;
+
+        let refreshed = import(&mut conn, paths, &options)?;
+        assert_eq!(refreshed.batch_id, None);
+        assert_eq!(refreshed.skipped_sources, 1);
+        assert_eq!(
+            refreshed.refreshed_sources,
+            i64::from(before != expected_identity)
+        );
+        let persisted: Option<String> = conn.query_row(
+            "SELECT file_identity FROM sources WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(persisted, expected_identity);
         Ok(())
     }
 

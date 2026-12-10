@@ -165,16 +165,10 @@ fn references_resolve_originals_and_materialize_without_moving_evidence_ids() ->
     let coverage = invoke(&case, &["coverage"])?;
     assert_eq!(coverage["available"], true);
     assert_eq!(coverage["suspicious"], 1);
-    let unavailable_search = Command::new(env!("CARGO_BIN_EXE_lia"))
-        .arg("-w")
-        .arg(&case)
-        .args(["query", "--text", "login failed"])
-        .output()?;
-    assert!(!unavailable_search.status.success());
-    assert!(
-        String::from_utf8_lossy(&unavailable_search.stderr)
-            .contains("Original source content is unavailable")
-    );
+    let unavailable_search = invoke(&case, &["query", "--text", "login failed"])?;
+    assert_eq!(unavailable_search["items"], serde_json::json!([]));
+    assert_eq!(unavailable_search["complete"], false);
+    assert_eq!(unavailable_search["omitted"]["unavailable_records"], 2);
 
     fs::rename(&unavailable, &source)?;
     invoke(&case, &["materialize", "1", "--day", "2026-10-01"])?;
@@ -313,5 +307,84 @@ fn truncated_records_never_make_an_exact_bucket_or_a_complete_negative_search() 
             0
         );
     }
+    Ok(())
+}
+
+#[test]
+fn search_distinguishes_missing_files_and_unresolved_dates_from_negative_results() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let case = dir.path().join("case");
+    let logs = dir.path().join("logs");
+    fs::create_dir(&logs)?;
+    let available = logs.join("a.log");
+    let missing = logs.join("b.log");
+    fs::write(
+        &available,
+        "2026-10-01T04:00:00Z routine event\nerror with no timestamp\n",
+    )?;
+    fs::write(&missing, "2026-10-01T04:00:01Z other event\n")?;
+    let logs = logs.to_str().context("UTF-8 log directory")?;
+    invoke(&case, &["scan", logs])?;
+    invoke(&case, &["index-source", "1"])?;
+    fs::remove_file(&missing)?;
+    invoke(&case, &["scan", logs])?;
+
+    let result = invoke(&case, &["query", "--text", "routine"])?;
+    assert_eq!(result["items"][0]["id"], 1);
+    assert_eq!(result["inventory_scope"]["missing"], 1);
+    assert_eq!(result["complete"], false);
+
+    let result = invoke(
+        &case,
+        &[
+            "query",
+            "--source",
+            "1",
+            "--text",
+            "error",
+            "--from",
+            "2026-10-01T00:00:00Z",
+            "--to",
+            "2026-10-02T00:00:00Z",
+        ],
+    )?;
+    assert_eq!(result["items"], serde_json::json!([]));
+    assert_eq!(result["complete"], false);
+    Ok(())
+}
+
+#[test]
+fn a_replaced_original_cannot_supply_text_under_an_old_record_id() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let case = dir.path().join("case");
+    let replaced = dir.path().join("a.log");
+    let available = dir.path().join("b.log");
+    fs::write(&replaced, "2026-10-01T01:00:00Z original event\n")?;
+    fs::write(&available, "2026-10-01T01:00:01Z modified event\n")?;
+    invoke(
+        &case,
+        &[
+            "import",
+            replaced.to_str().context("UTF-8 log path")?,
+            available.to_str().context("UTF-8 log path")?,
+        ],
+    )?;
+    let modified = replaced.metadata()?.modified()?;
+    fs::write(&replaced, "2026-11-01T01:00:00Z modified event\n")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&replaced)?
+        .set_times(fs::FileTimes::new().set_modified(modified))?;
+
+    let page = invoke(&case, &["query", "--text", "modified event"])?;
+    let matches = page["items"]
+        .as_array()
+        .context("matches in readable originals")?;
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["id"], 2);
+    assert_eq!(page["complete"], false);
+    assert_eq!(page["omitted"]["unavailable_records"], 1);
+    let evidence = invoke(&case, &["read", "1"])?;
+    assert_eq!(evidence["original_status"], "changed");
     Ok(())
 }

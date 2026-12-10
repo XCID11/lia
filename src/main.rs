@@ -618,7 +618,10 @@ async fn main() -> Result<()> {
                 &conn,
                 page.limit,
                 page.offset,
-                &inventory::ReviewScope { session, objective },
+                &inventory::ReviewScope {
+                    session,
+                    objective_sha256: &agent::objective_sha256(objective),
+                },
             )?,
             None => inventory::list(&conn, page.limit, page.offset)?,
         },
@@ -767,12 +770,17 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
-            let question = objective.as_deref().or(pending.as_deref()).unwrap_or(
+            let question = objective.as_deref().or(pending.as_ref().map(|pending| pending.prompt.as_str())).unwrap_or(
                 "Triage the inventoried log sources. Inspect small sources in full and index only selected sources when needed. Record findings as they are supported and identify unexamined scope."
             );
+            let resume_sha256 = pending
+                .as_ref()
+                .map(|pending| pending.objective_sha256.as_str());
+            let objective_sha256 =
+                resume_sha256.map_or_else(|| agent::objective_sha256(question), str::to_owned);
             let scope = agent.as_ref().map(|_| inventory::ReviewScope {
                 session: &model.session,
-                objective: question,
+                objective_sha256: &objective_sha256,
             });
             let dashboard = if web {
                 let cancelled = cancelled.clone();
@@ -784,7 +792,7 @@ async fn main() -> Result<()> {
                 });
                 let review = scope
                     .as_ref()
-                    .map(|scope| (scope.session.to_owned(), scope.objective.to_owned()));
+                    .map(|scope| (scope.session.to_owned(), scope.objective_sha256.to_owned()));
                 Some(
                     Dashboard::start(&workspace, port, conn.try_clone()?, Some(cancel), review)
                         .await?,
@@ -794,21 +802,28 @@ async fn main() -> Result<()> {
             };
             let triage = async {
                 let options = input.options(Some(workspace.root.clone()))?;
-                let discovered = audited(&state, "inventory", &json!({"paths": input.paths}), || {
+                let discovery = audited(&state, "inventory", &json!({"paths": input.paths, "options": options}), || {
                     inventory::refresh(&conn, &input.paths, &options, &cancelled)
-                })?;
-                let mut status = "completed";
+                });
+                let (discovered, inventory_error) = match discovery {
+                    Ok(result) => (Some(result), None),
+                    Err(error) if cancelled.load(Ordering::Relaxed) => {
+                        (None, Some(terminal_text(&format!("{error:#}"))))
+                    }
+                    Err(error) => return Err(error),
+                };
+                let mut status = if cancelled.load(Ordering::Relaxed) { "cancelled" } else { "completed" };
                 let mut answer = None;
                 let mut model_error = None;
-                if let Some(agent) = &agent {
-                    match model_turn(agent, &state_path, &model.session, &catalog, question, &conn, &state, &cancelled).await {
+                if status == "completed" && let Some(agent) = &agent {
+                    match model_turn(agent, &state_path, &model.session, &catalog, question, resume_sha256, &conn, &state, &cancelled).await {
                         Ok(response) => answer = Some(response),
                         Err(error) => {
                             status = if cancelled.load(Ordering::Relaxed) { "cancelled" } else { "partial" };
                             model_error = Some(terminal_text(&format!("{error:#}")));
                         }
                     }
-                } else if let Some(objective) = objective.as_deref() {
+                } else if status == "completed" && let Some(objective) = objective.as_deref() {
                     state.record_todo("Investigation objective", objective, None)?;
                 }
                 let inventory = match &scope {
@@ -822,15 +837,20 @@ async fn main() -> Result<()> {
                     report.push_str("\n## Model-assisted investigation\n\n");
                     report.push_str(&answer);
                 }
-                if let Some(error) = &model_error {
+                if let Some(error) = &inventory_error {
+                    eprintln!("Inventory stopped: {error}");
+                    report.push_str("\n## Partial result\n\nFile discovery was interrupted. Counts and findings reflect the last committed workspace state.\n");
+                } else if let Some(error) = &model_error {
                     eprintln!("Model step paused: {error}");
                     report.push_str("\n## Partial result\n\nThe model step ended before a final answer. The workspace contains saved findings and diagnostic traces.\n");
+                } else if status == "cancelled" {
+                    report.push_str("\n## Partial result\n\nThe scan stopped after updating the file inventory. The workspace contains its committed state.\n");
                 }
                 let report_id = state.record_report("Log triage", &report)?;
                 Ok::<Value, anyhow::Error>(json!({
                     "status": status, "discovered": discovered, "inventory": inventory,
                     "overview": overview, "progress": progress, "report_id": report_id,
-                    "model_error": model_error
+                    "inventory_error": inventory_error, "model_error": model_error
                 }))
             }.await;
             if let Some(dashboard) = dashboard {
@@ -1010,11 +1030,15 @@ fn record_node(
 
 fn triage_report(inventory: &Value, overview: &Value, progress: &Value) -> String {
     let mut report = format!(
-        "# Log triage\n\nDiscovered {} present files. {} are indexed, {} are not indexed,
-and {} have a recorded no-finding review. The current index holds {} records across {} sources.\n",
+        "# Log triage\n\nThe inventory records {} present files. {} are indexed and {} need indexing,
+including {} with a stale index. It records {} missing files and {} archive exclusions.
+{} files have a recorded no-finding review. The current index holds {} records across {} sources.\n",
         inventory["present"],
         inventory["indexed"],
         inventory["unindexed"],
+        inventory["stale"],
+        inventory["missing"],
+        inventory["archived_excluded"],
         inventory["reviewed_no_finding"],
         overview["records"],
         overview["sources"],
