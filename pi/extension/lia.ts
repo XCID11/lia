@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
@@ -23,7 +24,9 @@ interface Operation {
 const OPERATION_ENTRY = "lia.operation";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[48][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_MODEL_RESULT_BYTES = 24 * 1024;
-const MAX_SKILL_BYTES = 16 * 1024;
+// The LIA launcher supplies the Rust document limit. Preserve the default for direct Pi tooling.
+const MAX_SKILL_BYTES = Number(process.env.LIA_SKILL_MAX_BYTES ?? 256 * 1024);
+const MAX_SKILL_PAGE_BYTES = 16 * 1024;
 // The Core bounds the inner tool result at 256 KiB. Allow the receipt envelope as well.
 const MAX_CORE_REPLY_BYTES = 320 * 1024;
 const MAX_TRACE_EVENTS = 240;
@@ -40,8 +43,8 @@ function object(value: unknown): value is ObjectValue {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function sha256(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
+function sha256(value: string | Buffer): string {
+  return createHash("sha256").update(value).digest("hex");
 }
 
 class Credentials {
@@ -395,8 +398,8 @@ function inside(base: string, path: string): boolean {
 function skillOrigin(skill: Skill): string {
   const userSkills = process.env.LIA_USER_SKILLS_DIR;
   const builtins = process.env.LIA_BUILTIN_SKILLS_DIR;
-  if (userSkills && inside(resolve(userSkills), skill.filePath)) return "user";
-  if (builtins && inside(resolve(builtins), skill.filePath)) return "bundled";
+  if (userSkills && inside(filesystemPath(userSkills), filesystemPath(skill.filePath))) return "user";
+  if (builtins && inside(filesystemPath(builtins), filesystemPath(skill.filePath))) return "bundled";
   return "explicit";
 }
 
@@ -404,12 +407,23 @@ function skillDescription(skill: Skill) {
   return { name: skill.name, description: skill.description, origin: skillOrigin(skill) };
 }
 
-async function skillText(skill: Skill): Promise<string> {
-  if (await realpath(skill.filePath) !== skill.filePath) throw new Error("Skill location changed after discovery.");
+function filesystemPath(path: string): string {
+  const absolute = resolve(path);
+  return process.platform === "win32"
+    ? absolute.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "") : absolute;
+}
+
+async function skillBytes(skill: Skill): Promise<Buffer> {
+  if (!Number.isSafeInteger(MAX_SKILL_BYTES) || MAX_SKILL_BYTES < 1) throw new Error("Invalid skill document limit.");
+  if (filesystemPath(await realpath(skill.filePath)) !== filesystemPath(skill.filePath)) {
+    throw new Error("Skill location changed after discovery.");
+  }
   const file = await open(skill.filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   try {
-    const metadata = await file.stat();
-    if (!metadata.isFile() || metadata.size > MAX_SKILL_BYTES) throw new Error("Skill must be a small Markdown file.");
+    const before = await file.stat();
+    if (!before.isFile() || before.nlink > 1 || before.size > MAX_SKILL_BYTES) {
+      throw new Error("Skill must be a regular Markdown file within the document size limit.");
+    }
     const buffer = Buffer.alloc(MAX_SKILL_BYTES + 1);
     let length = 0;
     while (length < buffer.length) {
@@ -418,9 +432,33 @@ async function skillText(skill: Skill): Promise<string> {
       length += bytesRead;
     }
     if (length > MAX_SKILL_BYTES) throw new Error("Skill changed beyond its size limit.");
-    return new TextDecoder("utf8", { fatal: true }).decode(buffer.subarray(0, length));
+    const after = await file.stat();
+    if (length !== before.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs || before.size !== after.size) {
+      throw new Error("Skill changed while being read.");
+    }
+    const document = buffer.subarray(0, length);
+    if (!isUtf8(document)) throw new Error("Skill is not valid UTF-8 Markdown.");
+    return document;
   } finally {
     await file.close();
+  }
+}
+
+function skillPage(document: Buffer, metadata: ObjectValue, offset: number) {
+  const continuation = (index: number) => index < document.length && (document[index] & 0xc0) === 0x80;
+  if (offset > document.length || continuation(offset)) {
+    return modelResult({ error: "Use the byte offset returned by the previous skill page." }, true);
+  }
+  let end = Math.min(document.length, offset + MAX_SKILL_PAGE_BYTES);
+  for (;;) {
+    while (continuation(end)) end -= 1;
+    const page = {
+      ...metadata, offset, next_offset: end < document.length ? end : null,
+      total_bytes: document.length, markdown: document.toString("utf8", offset, end),
+    };
+    if (Buffer.byteLength(JSON.stringify(page)) <= MAX_MODEL_RESULT_BYTES) return modelResult(page);
+    if (end - offset <= 4) return modelResult({ error: "Skill metadata exceeds the page limit." }, true);
+    end = offset + Math.floor((end - offset) / 2);
   }
 }
 
@@ -573,7 +611,7 @@ export default async function lia(pi: ExtensionAPI) {
       "Use lia_operation to check an interrupted mutation before attempting it again.",
     ].join("\n");
     if (skills.size > 0) {
-      options.sections.lia_skills = "Use lia_skill with the exact name to read an appropriate approved Markdown skill.\n"
+      options.sections.lia_skills = "Use lia_skill with the exact name to read an appropriate approved Markdown skill. If it returns next_offset, pass that offset and the returned sha256 to continue the same document.\n"
         + JSON.stringify([...skills.values()].map(skillDescription));
     }
     if (trace) await finishTrace("cancelled");
@@ -742,19 +780,31 @@ export default async function lia(pi: ExtensionAPI) {
   pi.registerTool({
     name: "lia_skill",
     label: "LIA skill",
-    description: "Read one approved Markdown skill named in the LIA skill catalog.",
-    parameters: Type.Object({ name: Type.String({ minLength: 1, maxLength: 64 }) }, { additionalProperties: false }),
+    description: "Read an approved Markdown skill. To continue, pass the returned next_offset (UTF-8 byte offset) and sha256.",
+    parameters: Type.Object({
+      name: Type.String({ minLength: 1, maxLength: 64 }),
+      offset: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_SKILL_BYTES })),
+      sha256: Type.Optional(Type.String({ pattern: "^[0-9a-f]{64}$" })),
+    }, { additionalProperties: false }),
     annotations: { readOnlyHint: true },
-    async execute(_id, { name }) {
+    async execute(_id, { name, offset = 0, sha256: expected }) {
       const skill = skills.get(name);
       if (!skill) return modelResult({ error: "Unknown or user-only LIA skill." }, true);
+      if (offset > 0 && expected === undefined) {
+        return modelResult({ error: "A skill continuation requires the previous page's sha256." }, true);
+      }
       try {
-        const markdown = await skillText(skill);
-        const metadata = { ...skillDescription(skill), sha256: sha256(markdown) };
-        traceEvent("skill.read", metadata);
-        return modelResult({ ...metadata, markdown });
+        const document = await skillBytes(skill);
+        const digest = sha256(document);
+        if (expected !== undefined && expected !== digest) {
+          return modelResult({ code: "skill_changed", error: "Skill content changed. Read it again from the beginning." }, true);
+        }
+        const metadata = { ...skillDescription(skill), sha256: digest };
+        const page = skillPage(document, metadata, offset);
+        if (!page.isError) traceEvent("skill.read", { ...metadata, offset, total_bytes: document.length });
+        return page;
       } catch {
-        return modelResult({ error: "The approved skill could not be read securely within its size limit." }, true);
+        return modelResult({ error: "The approved skill could not be read as UTF-8 Markdown within its document size limit." }, true);
       }
     },
   });

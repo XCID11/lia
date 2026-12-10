@@ -254,7 +254,7 @@ export function renderGraph(parent, snapshot, { showEvidence }) {
       element("p", "lia-graph-detail-kind", readable(node.kind)),
       element("h3", "lia-graph-detail-title", node.title || `Node #${node.id}`),
     );
-    if (node.group === "findings" && node.provenance && node.review_status) {
+    if (node.provenance && node.review_status) {
       detail.append(element("p", "lia-graph-detail-kind", readable(node.provenance) + " · " + readable(node.review_status)));
     }
     if (node.body) detail.append(element("p", "lia-graph-body", node.body));
@@ -276,7 +276,8 @@ export function renderGraph(parent, snapshot, { showEvidence }) {
       const name = other?.title || `Node #${otherId}`;
       const direction = outgoing ? "Outgoing" : "Incoming";
       const basis = edge.basis ? ` · ${readable(edge.basis)}` : "";
-      item.append(element("span", "lia-graph-relation-label", `${direction} · ${readable(edge.kind)}${basis}`));
+      const provenance = edge.provenance ? ` · ${readable(edge.provenance)}` : "";
+      item.append(element("span", "lia-graph-relation-label", `${direction} · ${readable(edge.kind)}${basis}${provenance}`));
       item.append(other
         ? button("lia-graph-link", name, () => openNode(otherId))
         : element("span", "lia-graph-not-loaded", `${name} is outside this snapshot`));

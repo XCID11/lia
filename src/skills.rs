@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 const SYSTEM_PATH: &str = "prompts/SYSTEM.md";
 const SYSTEM: &str = include_str!("../prompts/SYSTEM.md");
-const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 const MAX_FRONTMATTER_BYTES: usize = 16 * 1024;
 
 const SKILLS: &[(&str, &str)] = &[
@@ -119,9 +119,10 @@ impl SkillCatalog {
                         continue;
                     }
                     let file = entry.path().join("SKILL.md");
-                    if !file_exists(&file)? {
+                    let Some(file_metadata) = regular_file_metadata(&file)? else {
                         continue;
-                    }
+                    };
+                    validate_size(&file, file_metadata.len())?;
                     let name = entry.file_name().into_string().map_err(|_| {
                         anyhow::anyhow!("skill name in {} must be UTF-8", file.display())
                     })?;
@@ -187,15 +188,15 @@ impl SkillCatalog {
 
     #[cfg(test)]
     pub fn system(&self) -> Result<MarkdownDocument> {
-        let (content, origin) = if let Some(root) = &self.config_dir {
-            let file = root.join(SYSTEM_PATH);
-            if directory_exists(&root.join("prompts"))? && file_exists(&file)? {
-                (read_document(&file)?, "local")
-            } else {
-                (SYSTEM.to_owned(), "embedded")
-            }
-        } else {
-            (SYSTEM.to_owned(), "embedded")
+        let configured = self
+            .config_dir
+            .as_deref()
+            .map(configured_system_prompt)
+            .transpose()?
+            .flatten();
+        let (content, origin) = match configured {
+            Some(file) => (read_document(&file)?, "local"),
+            None => (SYSTEM.to_owned(), "embedded"),
         };
         ensure!(!content.trim().is_empty(), "system prompt is empty");
         Ok(MarkdownDocument {
@@ -204,6 +205,23 @@ impl SkillCatalog {
             source: format!("{origin}:{SYSTEM_PATH}"),
         })
     }
+}
+
+pub(crate) fn configured_system_prompt(root: &Path) -> Result<Option<PathBuf>> {
+    let path = root.join(SYSTEM_PATH);
+    if !directory_exists(&root.join("prompts"))? {
+        return Ok(None);
+    }
+    let Some(metadata) = regular_file_metadata(&path)? else {
+        return Ok(None);
+    };
+    validate_size(&path, metadata.len())?;
+    ensure!(
+        !read_document(&path)?.trim().is_empty(),
+        "System prompt {} is empty",
+        path.display()
+    );
+    Ok(Some(path))
 }
 
 /// Write missing defaults into a user-selected directory.
@@ -268,12 +286,17 @@ fn read_document(path: &Path) -> Result<String> {
         .take((MAX_DOCUMENT_BYTES + 1) as u64)
         .read_to_string(&mut content)
         .with_context(|| format!("read UTF-8 Markdown in {}", path.display()))?;
+    validate_size(path, content.len() as u64)?;
+    Ok(content)
+}
+
+fn validate_size(path: &Path, bytes: u64) -> Result<()> {
     ensure!(
-        content.len() <= MAX_DOCUMENT_BYTES,
+        bytes <= MAX_DOCUMENT_BYTES as u64,
         "Markdown document {} exceeds {MAX_DOCUMENT_BYTES} bytes",
         path.display()
     );
-    Ok(content)
+    Ok(())
 }
 
 fn metadata(name: &str, reader: impl Read, origin: &str) -> Result<(SkillMetadata, usize)> {
@@ -342,6 +365,10 @@ fn read_frontmatter(reader: impl Read) -> Result<(Frontmatter, usize)> {
 }
 
 fn file_exists(path: &Path) -> Result<bool> {
+    Ok(regular_file_metadata(path)?.is_some())
+}
+
+fn regular_file_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             ensure!(
@@ -349,9 +376,18 @@ fn file_exists(path: &Path) -> Result<bool> {
                 "{} must be a regular file",
                 path.display()
             );
-            Ok(true)
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                ensure!(
+                    metadata.nlink() == 1,
+                    "{} must not be a hard link",
+                    path.display()
+                );
+            }
+            Ok(Some(metadata))
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
     }
 }
@@ -421,6 +457,27 @@ mod tests {
                 .any(|skill| skill.name == "custom-review")
         );
         assert!(catalog.load("custom-review").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_accepts_the_complete_document_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(skill_path("fixture"));
+        fs::create_dir_all(path.parent().unwrap())?;
+        let header = "\u{feff}---\nname: fixture\ndescription: A large skill fixture\n---\n";
+        let mut content = header.as_bytes().to_vec();
+        content.resize(MAX_DOCUMENT_BYTES, b'x');
+        fs::write(&path, &content)?;
+        let catalog = SkillCatalog::new(Some(dir.path()))?;
+        let skill = catalog.load("fixture")?;
+        assert_eq!(skill.content.len(), content.len() - header.len());
+        assert_eq!(skill.sha256, format!("{:x}", Sha256::digest(&content)));
+
+        content.push(b'y');
+        fs::write(&path, content)?;
+        assert!(catalog.load("fixture").is_err());
+        assert!(SkillCatalog::new(Some(dir.path())).is_err());
         Ok(())
     }
 

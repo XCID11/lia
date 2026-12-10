@@ -1,4 +1,4 @@
-use crate::skills::SkillCatalog;
+use crate::skills::{MAX_DOCUMENT_BYTES, SkillCatalog, configured_system_prompt};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
@@ -14,7 +14,6 @@ use tokio::process::Command;
 const PI_PACKAGE: &str = "@earendil-works/pi-coding-agent";
 const PI_VERSION: &str = "1.9.0";
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
-const MAX_SKILL_BYTES: u64 = 256 * 1024;
 const MODEL_KEY_PREFIX: &str = "LIA_PI_KEY_";
 
 pub struct Launch {
@@ -26,6 +25,7 @@ pub struct Launch {
     cloud_config: PathBuf,
     user_skills: PathBuf,
     skill_paths: Vec<PathBuf>,
+    system_prompt: PathBuf,
     core_url: String,
     core_token: String,
 }
@@ -96,6 +96,11 @@ impl Launch {
             .unwrap_or_else(|| profile.clone());
         let user_skills = skill_config.join("skills");
         let skill_paths = skill_paths(&skill_config, &bundle.skills)?;
+        let system_prompt = system_prompt_path(&skill_config, &profile, &bundle.prompt)?;
+        ensure!(
+            !system_prompt.starts_with(&work),
+            "The system prompt must be outside the case work directory"
+        );
         Ok(Self {
             bundle,
             profile,
@@ -105,6 +110,7 @@ impl Launch {
             cloud_config,
             user_skills,
             skill_paths,
+            system_prompt,
             core_url: core_url.to_owned(),
             core_token: token.to_owned(),
         })
@@ -145,7 +151,7 @@ impl Launch {
             .arg("--extension")
             .arg(&self.bundle.extension)
             .arg("--system-prompt")
-            .arg(&self.bundle.prompt)
+            .arg(&self.system_prompt)
             .args([
                 "--append-system-prompt",
                 "Use the LIA investigation tools available in this case.",
@@ -171,6 +177,7 @@ impl Launch {
             .env("LIA_CORE_TOKEN", &self.core_token)
             .env("LIA_USER_SKILLS_DIR", &self.user_skills)
             .env("LIA_BUILTIN_SKILLS_DIR", &self.bundle.skills)
+            .env("LIA_SKILL_MAX_BYTES", MAX_DOCUMENT_BYTES.to_string())
             .env("TMPDIR", &self.temporary)
             .env("TMP", &self.temporary)
             .env("TEMP", &self.temporary)
@@ -457,13 +464,23 @@ fn skill_paths(profile: &Path, builtins: &Path) -> Result<Vec<PathBuf>> {
             );
             let file = directory.join("SKILL.md");
             ensure!(
-                ensure_regular_file(&file)?.len() <= MAX_SKILL_BYTES,
-                "Skill exceeds {MAX_SKILL_BYTES} bytes: {}",
+                ensure_regular_file(&file)?.len() <= MAX_DOCUMENT_BYTES as u64,
+                "Skill exceeds {MAX_DOCUMENT_BYTES} bytes: {}",
                 file.display()
             );
             Ok(file)
         })
         .collect()
+}
+
+fn system_prompt_path(config: &Path, profile: &Path, bundled: &Path) -> Result<PathBuf> {
+    let mut custom = configured_system_prompt(config)?;
+    if custom.is_none() && config != profile {
+        custom = configured_system_prompt(profile)?;
+    }
+    let path = custom.unwrap_or_else(|| bundled.to_path_buf());
+    ensure_regular_file(&path)?;
+    Ok(path)
 }
 
 fn inherit_env(key: &str) -> bool {
@@ -547,6 +564,7 @@ mod tests {
         );
         assert!(launch.sessions_dir().starts_with(working.canonicalize()?));
         assert!(launch.profile_dir().starts_with(profile.canonicalize()?));
+        assert!(args.contains(&bundle_root.join("prompts/SYSTEM.md").as_os_str()));
         assert!(inherit_env("HOME"));
         assert!(inherit_env("LIA_PI_KEY_POLYSTRATA"));
         #[cfg(windows)]
@@ -564,6 +582,39 @@ mod tests {
         }
         assert!(prepare_profile(&working.join("store"), &working.canonicalize()?).is_err());
         assert!(!working.join("store").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn system_prompt_prefers_explicit_then_dedicated_configuration() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let bundled = root.path().join("bundle.md");
+        fs::write(&bundled, "Bundled system prompt")?;
+        let explicit = root.path().join("selected");
+        let profile = root.path().join("profile");
+        fs::create_dir_all(explicit.join("prompts"))?;
+        fs::create_dir_all(profile.join("prompts"))?;
+        assert_eq!(system_prompt_path(&explicit, &profile, &bundled)?, bundled);
+
+        let profile_prompt = profile.join("prompts/SYSTEM.md");
+        fs::write(&profile_prompt, "Dedicated system prompt")?;
+        assert_eq!(
+            system_prompt_path(&explicit, &profile, &bundled)?,
+            profile_prompt
+        );
+
+        let selected = explicit.join("prompts/SYSTEM.md");
+        fs::write(&selected, "Explicit system prompt")?;
+        assert_eq!(system_prompt_path(&explicit, &profile, &bundled)?, selected);
+        fs::write(&selected, "\n ")?;
+        assert!(system_prompt_path(&explicit, &profile, &bundled).is_err());
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&selected)?;
+            std::os::unix::fs::symlink(&profile_prompt, &selected)?;
+            assert!(system_prompt_path(&explicit, &profile, &bundled).is_err());
+        }
         Ok(())
     }
 

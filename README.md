@@ -81,13 +81,19 @@ For Qwen4 via Polystrata, use the endpoint and exact served model ID from your d
 
 The chosen model receives the bounded investigation context and excerpts that it requests through LIA tools. Keep sensitive cases on an appropriate endpoint. Live Polystrata compatibility depends on the deployment's streaming and tool-call configuration.
 
+Use `investigate` to run one prompt through Pi in print mode. This continues the case's most recent conversation and checks that Pi saved a new report. `--web` keeps the authenticated dashboard open after the run. Use `scan` for model-free discovery and indexing.
+
+```sh
+lia -w ./case investigate ./logs --prompt "Investigate unusual authentication events" --web
+```
+
 ### Investigate from Pi
 
 Ask Pi to list inputs, sample specific files and try parser settings before indexing. The evidence IDs in search and group results lead to verified original text and nearby records. To select a group again, use the returned `key_sha256` and `group_scope` together. The count tool reports the number of indexed matches with coverage information. Ask Pi to save supported findings and next steps, and to group and classify the relevant records with a reason. Updating a finding preserves its original citations and past decisions. The case tools distinguish unindexed inputs, excluded and unparsed records, omitted timestamps and unavailable originals.
 
 For repeated searches of a short interval, ask Pi to use `lia_materialize` on an indexed source and a UTC day or RFC3339 range. `lia_unmaterialize` frees the cached text for that window once the original passes verification. Both report record counts and byte totals.
 
-Use `lia chat --report-dir DIRECTORY` to select an existing export directory. By default reports are written under `reports/` in the case. Ask Pi to write the report in Markdown with Finding and evidence IDs. The Core saves the report and records its case, scope, and mechanically checked citations. The record export tool writes bounded JSONL pages under `work/` and retains record IDs, indexed SHA-256, original positions, and excerpt availability. Work files can also be read, created, and updated from Pi. Edits require the file's current hash, and exports and reports use new filenames. See the selected skill provenance with `/lia-skills`.
+Use `lia chat --report-dir DIRECTORY` to select an existing export directory. By default reports are written under `reports/` in the case. Write Finding citations as `[F12]` and evidence citations as `[E42]` in the Markdown body. The Core checks those IDs against the selected Findings, their linked records, and the direct evidence supplied to the report tool. The dashboard opens those records and Findings from the report. When reporting a checked scope without findings or cited records, pass `no_findings: true` and describe the checked scope and its limitations. Citation checks establish record identity and availability. Saved reports can still contain unverified interpretations. The record export tool writes bounded JSONL pages under `work/` and retains record IDs, indexed SHA-256, original positions, and excerpt availability. Work files can also be read, created, and updated from Pi. Edits require the file's current hash, and exports and reports use new filenames. See the selected skill provenance with `/lia-skills`.
 
 ## Diagnostics and recovery
 
@@ -103,6 +109,8 @@ lia -w ./case trace export 1 > trace-1.jsonl
 ## Extend log parsing and investigation skills
 
 Place a user Skill at `skills/<name>/SKILL.md` under the dedicated Pi profile. A user Skill with the same name takes precedence over the bundled one. `lia init ./lia-config` exports editable copies. `lia --skill-dir ./lia-config chat` explicitly selects that Skill configuration instead of the profile's own Skills. `log-discovery`, `log-parsing`, `log-investigation`, `log-classification`, and `reporting` define the investigation workflow and report structure. Add or change trusted Markdown Skills to adapt the workflow.
+
+Skills can be up to 256 KiB. `lia_skill` returns bounded UTF-8 pages. Continue with `next_offset` and the returned `sha256` so all pages come from the same version. To customize the system prompt, add `prompts/SYSTEM.md` outside the case work directory. LIA checks the explicit `--skill-dir` first, then the dedicated profile, then the bundled prompt. The case tool restrictions continue to apply.
 
 For unknown log formats, `--parser parser.json` accepts a declarative definition. For example:
 

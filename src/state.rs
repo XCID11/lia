@@ -12,7 +12,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const MAX_EVIDENCE: usize = 100;
 const MAX_SNAPSHOT_ITEMS: i64 = 100;
 const MAX_DASHBOARD_ACTIVITY: i64 = 20;
@@ -134,6 +134,17 @@ CREATE TABLE case_operations (
 );
 ";
 
+const ADD_RECORD_PROVENANCE: &str = "
+ALTER TABLE relations ADD COLUMN provenance TEXT NOT NULL DEFAULT 'legacy'
+    CHECK (provenance IN ('analyst','model','legacy'));
+ALTER TABLE relations ADD COLUMN model_session TEXT
+    CHECK ((provenance = 'model') = (model_session IS NOT NULL));
+ALTER TABLE todos ADD COLUMN provenance TEXT NOT NULL DEFAULT 'legacy'
+    CHECK (provenance IN ('analyst','model','legacy'));
+ALTER TABLE todos ADD COLUMN model_session TEXT
+    CHECK ((provenance = 'model') = (model_session IS NOT NULL));
+";
+
 const EFFECTIVE_REVIEW_STATUS: &str = "coalesce((
     SELECT CASE action WHEN 'confirm' THEN 'reviewed' WHEN 'dismiss' THEN 'dismissed'
                        WHEN 'reopen' THEN 'unreviewed' END
@@ -144,6 +155,7 @@ const REVIEW_COLUMNS: &str = "id,finding_id,action,actor,reason,created_at";
 const CLASSIFICATION_COLUMNS: &str = "id, scope, max_batch_id, record_count, status, reason, evidence, actor, created_at, revoked_at, revoked_by, replaces_id";
 const TODO_COLUMNS: &str =
     "id,title,description,status,finding_id,completion_reason,created_at,updated_at";
+const RELATION_COLUMNS: &str = "id,from_id,to_id,kind,basis,note,evidence,created_at";
 const ACTIVITY_COLUMNS: &str =
     "id,tool,arguments,started_at,duration_ms,result_count,record_refs,truncated,error";
 const ACTIVITY_OPERATIONS_JOIN: &str = "LEFT JOIN (
@@ -308,6 +320,12 @@ impl State {
         }
         if version < 4 {
             transaction.execute_batch(ADD_CASE_OPERATIONS)?;
+        }
+        if version < 5 {
+            transaction.execute_batch(ADD_RECORD_PROVENANCE)?;
+            if version == 4 {
+                backfill_model_creators(&transaction)?;
+            }
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         transaction.execute_batch(&format!(
@@ -606,7 +624,6 @@ impl State {
         evidence: &[i64],
         session: &str,
     ) -> Result<i64> {
-        required(session, "Model session", 256)?;
         self.record_finding_with_session(kind, title, body, evidence, Some(session))
     }
 
@@ -639,6 +656,28 @@ impl State {
         body: &str,
         evidence: &[i64],
     ) -> Result<i64> {
+        self.record_entity_with_session(kind, title, body, evidence, None)
+    }
+
+    pub fn record_model_entity(
+        &self,
+        kind: &str,
+        title: &str,
+        body: &str,
+        evidence: &[i64],
+        session: &str,
+    ) -> Result<i64> {
+        self.record_entity_with_session(kind, title, body, evidence, Some(session))
+    }
+
+    fn record_entity_with_session(
+        &self,
+        kind: &str,
+        title: &str,
+        body: &str,
+        evidence: &[i64],
+        session: Option<&str>,
+    ) -> Result<i64> {
         required(kind, "Entity kind", 64)?;
         self.record_node(
             "entity",
@@ -646,7 +685,7 @@ impl State {
             title,
             body,
             evidence_json(evidence, false)?,
-            None,
+            session,
         )
     }
 
@@ -661,10 +700,11 @@ impl State {
     ) -> Result<i64> {
         required(title, "Title", 512)?;
         bounded(body, "Details", 8192)?;
-        let (provenance, review_status) = if session.is_some() {
-            ("model", "unreviewed")
+        let provenance = creator_provenance(session)?;
+        let review_status = if session.is_some() {
+            "unreviewed"
         } else {
-            ("analyst", "reviewed")
+            "reviewed"
         };
         self.db.execute(
             "INSERT INTO nodes(category,kind,title,body,evidence,provenance,review_status,model_session)
@@ -797,8 +837,9 @@ impl State {
             "relations" => collect(
                 &self.db,
                 &format!(
-                    "SELECT id,from_id,to_id,kind,basis,note,evidence,created_at FROM relations
-                 WHERE true {filter} ORDER BY id DESC LIMIT ?2"
+                    "SELECT {RELATION_COLUMNS}, {} FROM relations
+                 WHERE true {filter} ORDER BY id DESC LIMIT ?2",
+                    creator_columns(&self.db)?
                 ),
                 params,
                 relation_row,
@@ -1041,6 +1082,42 @@ impl State {
         note: &str,
         evidence: &[i64],
     ) -> Result<i64> {
+        self.record_relation_with_session(from_id, to_id, kind, basis, note, evidence, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_model_relation(
+        &self,
+        from_id: i64,
+        to_id: i64,
+        kind: &str,
+        basis: &str,
+        note: &str,
+        evidence: &[i64],
+        session: &str,
+    ) -> Result<i64> {
+        self.record_relation_with_session(
+            from_id,
+            to_id,
+            kind,
+            basis,
+            note,
+            evidence,
+            Some(session),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_relation_with_session(
+        &self,
+        from_id: i64,
+        to_id: i64,
+        kind: &str,
+        basis: &str,
+        note: &str,
+        evidence: &[i64],
+        session: Option<&str>,
+    ) -> Result<i64> {
         ensure!(from_id != to_id, "A relation requires two different nodes");
         ensure!(
             matches!(
@@ -1055,9 +1132,11 @@ impl State {
         );
         bounded(note, "Relation note", 8192)?;
         let evidence = evidence_json(evidence, basis == "observed")?;
+        let provenance = creator_provenance(session)?;
         self.db.execute(
-            "INSERT INTO relations(from_id,to_id,kind,basis,note,evidence) VALUES (?1,?2,?3,?4,?5,?6)",
-            params![from_id, to_id, kind, basis, note, evidence],
+            "INSERT INTO relations(from_id,to_id,kind,basis,note,evidence,provenance,model_session)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![from_id, to_id, kind, basis, note, evidence, provenance, session],
         )
         .context("Save relation between existing graph nodes")?;
         Ok(self.db.last_insert_rowid())
@@ -1106,6 +1185,26 @@ impl State {
         description: &str,
         finding_id: Option<i64>,
     ) -> Result<i64> {
+        self.record_todo_with_session(title, description, finding_id, None)
+    }
+
+    pub fn record_model_todo(
+        &self,
+        title: &str,
+        description: &str,
+        finding_id: Option<i64>,
+        session: &str,
+    ) -> Result<i64> {
+        self.record_todo_with_session(title, description, finding_id, Some(session))
+    }
+
+    fn record_todo_with_session(
+        &self,
+        title: &str,
+        description: &str,
+        finding_id: Option<i64>,
+        session: Option<&str>,
+    ) -> Result<i64> {
         required(title, "Title", 512)?;
         bounded(description, "Description", 8192)?;
         if let Some(id) = finding_id {
@@ -1119,9 +1218,10 @@ impl State {
                 .optional()?;
             ensure!(found.is_some(), "Finding {id} does not exist");
         }
+        let provenance = creator_provenance(session)?;
         self.db.execute(
-            "INSERT INTO todos(title,description,finding_id) VALUES (?1,?2,?3)",
-            params![title, description, finding_id],
+            "INSERT INTO todos(title,description,finding_id,provenance,model_session) VALUES (?1,?2,?3,?4,?5)",
+            params![title, description, finding_id, provenance, session],
         )?;
         Ok(self.db.last_insert_rowid())
     }
@@ -1429,12 +1529,67 @@ fn graph_data(db: &Connection) -> Result<Value> {
     let entities = nodes(db, "entity")?;
     let relations = collect(
         db,
-        "SELECT id,from_id,to_id,kind,basis,note,evidence,created_at FROM relations
-         ORDER BY id DESC LIMIT ?1",
+        &format!(
+            "SELECT {RELATION_COLUMNS}, {} FROM relations ORDER BY id DESC LIMIT ?1",
+            creator_columns(db)?
+        ),
         [MAX_SNAPSHOT_ITEMS],
         relation_row,
     )?;
     Ok(json!({"findings":findings,"entities":entities,"relations":relations}))
+}
+
+fn creator_provenance(session: Option<&str>) -> Result<&'static str> {
+    if let Some(session) = session {
+        required(session, "Model session", 256)?;
+        Ok("model")
+    } else {
+        Ok("analyst")
+    }
+}
+
+fn creator_columns(db: &Connection) -> Result<&'static str> {
+    Ok(if schema_version(db)? >= 5 {
+        "provenance,model_session"
+    } else {
+        "'legacy',NULL"
+    })
+}
+
+fn backfill_model_creators(db: &Connection) -> Result<()> {
+    for (tool, table, target, update) in [
+        (
+            "entity",
+            "nodes",
+            "AND nodes.category='entity' AND nodes.provenance<>'model' AND nodes.model_session IS NULL",
+            ",review_status='unreviewed'",
+        ),
+        ("relate", "relations", "", ""),
+        ("todo", "todos", "", ""),
+    ] {
+        // Only a successful creation receipt links the creator to this durable ID.
+        // A To-do status change or edit can return the same ID later.
+        db.execute(
+            &format!("WITH calls AS (
+                SELECT json_extract(o.result,'$.id') AS id,
+                    CASE WHEN json_type(a.arguments,'$.input._lia_session')='text'
+                            AND length(json_extract(a.arguments,'$.input._lia_session')) BETWEEN 1 AND 256
+                         THEN json_extract(a.arguments,'$.input._lia_session') END AS session
+                FROM case_operations o JOIN activity a ON a.id=o.activity_id AND a.tool=o.tool
+                WHERE o.tool=?1 AND o.status='completed'
+                    AND json_type(o.result,'$.id')='integer'
+                    AND json_extract(a.arguments,'$.operation_id')=o.operation_id
+                    AND (?1<>'todo' OR json_extract(a.arguments,'$.input.action')='add')
+            ), origins AS (
+                SELECT id, CASE WHEN count(*)=1 THEN min(session) END AS session FROM calls GROUP BY id
+            )
+            UPDATE {table} SET provenance=CASE WHEN origins.session IS NULL THEN 'legacy' ELSE 'model' END,
+                   model_session=origins.session {update}
+            FROM origins WHERE {table}.id=origins.id {target}"),
+            [tool],
+        )?;
+    }
+    Ok(())
 }
 
 pub fn validate_operation_id(id: &str) -> Result<()> {
@@ -1593,10 +1748,11 @@ fn todo_rows(
         }
     };
     let cursor = if before.is_some() { "AND id<?1" } else { "" };
+    let creator = creator_columns(db)?;
     collect(
         db,
         &format!(
-            "SELECT {TODO_COLUMNS} FROM todos WHERE true {cursor} {filter} ORDER BY id DESC LIMIT ?3"
+            "SELECT {TODO_COLUMNS}, {creator} FROM todos WHERE true {cursor} {filter} ORDER BY id DESC LIMIT ?3"
         ),
         params![before, status, i64::try_from(limit)?],
         todo_row,
@@ -1606,7 +1762,10 @@ fn todo_rows(
 fn todo_by_id(db: &Connection, id: i64) -> Result<Value> {
     ensure!(id > 0, "To-do ID must be positive");
     db.query_row(
-        &format!("SELECT {TODO_COLUMNS} FROM todos WHERE id=?1"),
+        &format!(
+            "SELECT {TODO_COLUMNS}, {} FROM todos WHERE id=?1",
+            creator_columns(db)?
+        ),
         [id],
         todo_row,
     )
@@ -1624,6 +1783,8 @@ fn todo_row(row: &Row<'_>) -> rusqlite::Result<Value> {
         "completion_reason": row.get::<_, Option<String>>(5)?,
         "created_at": row.get::<_, String>(6)?,
         "updated_at": row.get::<_, String>(7)?,
+        "provenance": row.get::<_, String>(8)?,
+        "model_session": row.get::<_, Option<String>>(9)?,
     }))
 }
 
@@ -1991,6 +2152,8 @@ fn relation_row(row: &Row<'_>) -> rusqlite::Result<Value> {
         "note": row.get::<_, String>(5)?,
         "evidence": read_json::<Vec<i64>>(row, 6)?,
         "created_at": row.get::<_, String>(7)?,
+        "provenance": row.get::<_, String>(8)?,
+        "model_session": row.get::<_, Option<String>>(9)?,
     }))
 }
 
@@ -2193,6 +2356,7 @@ mod tests {
         db.execute_batch(ADD_MEMBERSHIPS_AND_PROVENANCE)?;
         db.execute_batch(ADD_FINDING_REVIEWS)?;
         db.execute_batch(ADD_CASE_OPERATIONS)?;
+        db.execute_batch(ADD_RECORD_PROVENANCE)?;
         db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(State { db })
     }
@@ -2973,6 +3137,199 @@ mod tests {
         assert_eq!(tail["truncated"], false);
         assert_eq!(tail["items"][0]["id"], confirmed["id"]);
         assert_eq!(tail["items"][0]["reason"], "Both records agree");
+        Ok(())
+    }
+
+    #[test]
+    fn model_entities_relations_and_tasks_retain_creator_after_analyst_edits() -> Result<()> {
+        let state = in_memory()?;
+        let analyst = state.record_entity("host", "Analyst account", "", &[1])?;
+        let finding =
+            state.record_model_finding("fact", "Observed log", "", &[1], "current-chat")?;
+        let entity =
+            state.record_model_entity("account", "Seen in log", "", &[1], "current-chat")?;
+        let relation = state.record_model_relation(
+            finding,
+            entity,
+            "related_to",
+            "observed",
+            "",
+            &[1],
+            "current-chat",
+        )?;
+        let todo = state.record_model_todo("Validate login", "", Some(finding), "current-chat")?;
+        state.edit_node(
+            entity,
+            "entity",
+            None,
+            Some("Extended explanation"),
+            &[],
+            "analyst",
+        )?;
+        state.edit_relation(relation, Some("Other interpretation"), &[], "analyst")?;
+        state.set_todo_status(todo, "in_progress", None)?;
+        assert!(
+            state
+                .record_model_entity("account", "No model session", "", &[], " ")
+                .is_err()
+        );
+
+        let old = state.graph_page("entities", Some(analyst), 1, None)?;
+        assert_eq!(old["items"][0]["provenance"], "analyst");
+        assert_eq!(old["items"][0]["review_status"], "reviewed");
+        let graph = state.dashboard_graph()?;
+        for item in [
+            &graph["entities"][0],
+            &graph["relations"][0],
+            &state.todo_page(Some(todo), None, 1, None)?["items"][0],
+        ] {
+            assert_eq!(item["provenance"], "model");
+            assert_eq!(item["model_session"], "current-chat");
+        }
+        assert_eq!(graph["entities"][0]["review_status"], "unreviewed");
+        assert_eq!(graph["findings"][0]["review_status"], "unreviewed");
+        assert!(graph["relations"][0].get("review_status").is_none());
+        let human_relation =
+            state.record_relation(analyst, entity, "related_to", "inferred", "", &[])?;
+        let human_todo = state.record_todo("Check separate event", "", None)?;
+        assert_eq!(
+            state.graph_page("relations", Some(human_relation), 1, None)?["items"][0]["provenance"],
+            "analyst"
+        );
+        assert_eq!(
+            state.todo_page(Some(human_todo), None, 1, None)?["items"][0]["provenance"],
+            "analyst"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn creator_migration_uses_completed_creation_receipts_and_keeps_unrelated_analyst_labels()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("investigation.sqlite");
+        let db = Connection::open(&path)?;
+        db.execute_batch(SCHEMA)?;
+        db.execute_batch(ADD_MEMBERSHIPS_AND_PROVENANCE)?;
+        db.execute_batch(ADD_FINDING_REVIEWS)?;
+        db.execute_batch(ADD_CASE_OPERATIONS)?;
+        db.pragma_update(None, "user_version", 4)?;
+        db.execute_batch("INSERT INTO nodes(id,category,kind,title,body,evidence,provenance,review_status,model_session) VALUES
+              (1,'entity','host','Known analyst','','[]','analyst','reviewed',NULL),
+              (2,'entity','host','Proven model','','[]','analyst','reviewed',NULL),
+              (3,'entity','host','Creation session unavailable','','[]','analyst','reviewed',NULL),
+              (4,'entity','host','Conflicting creation receipts','','[]','analyst','reviewed',NULL),
+              (5,'finding','fact','Reviewed finding','','[1]','model','unreviewed','finding-chat');
+            INSERT INTO finding_reviews(finding_id,action,actor,reason) VALUES (5,'confirm','analyst','Original review');
+            INSERT INTO relations(id,from_id,to_id,kind,basis,note,evidence) VALUES
+              (1,1,2,'related_to','inferred','Proven model','[]'),
+              (2,2,3,'related_to','inferred','Legacy creator','[]');
+            INSERT INTO todos(id,title,description) VALUES (1,'Model created',''),(2,'Only model edit observed','');")?;
+        let prior = State { db };
+        let completed = |key, tool, row_id, input| {
+            prior.run_operation(key, tool, &input, OperationKind::Sqlite, || {
+                Ok(json!({"id":row_id}))
+            })
+        };
+        completed(
+            "case.entity.2",
+            "entity",
+            2,
+            json!({"_lia_session":"entity-chat"}),
+        )?;
+        completed(
+            "case.entity.3",
+            "entity",
+            3,
+            json!({"title":"No retained session"}),
+        )?;
+        completed(
+            "case.entity.4a",
+            "entity",
+            4,
+            json!({"_lia_session":"older-chat"}),
+        )?;
+        completed(
+            "case.entity.4b",
+            "entity",
+            4,
+            json!({"_lia_session":"other-chat"}),
+        )?;
+        completed(
+            "case.relate.1",
+            "relate",
+            1,
+            json!({"_lia_session":"relation-chat"}),
+        )?;
+        completed(
+            "case.todo.1a",
+            "todo",
+            1,
+            json!({"action":"add","_lia_session":"author-chat"}),
+        )?;
+        completed(
+            "case.todo.1b",
+            "todo",
+            1,
+            json!({"action":"set","_lia_session":"editor-chat"}),
+        )?;
+        completed(
+            "case.todo.2",
+            "todo",
+            2,
+            json!({"action":"edit","_lia_session":"editor-chat"}),
+        )?;
+        drop(prior);
+        let read = State::open_read_only(&path)?;
+        assert_eq!(
+            read.graph_page("relations", Some(1), 1, None)?["items"][0]["provenance"],
+            "legacy"
+        );
+        assert_eq!(
+            read.todo_page(Some(1), None, 1, None)?["items"][0]["provenance"],
+            "legacy"
+        );
+        drop(read);
+
+        let after = State::open(&path)?;
+        assert_eq!(schema_version(&after.db)?, 5);
+        let read_entity = |id| {
+            Ok::<_, anyhow::Error>(
+                after.graph_page("entities", Some(id), 1, None)?["items"][0].clone(),
+            )
+        };
+        let analyst = read_entity(1)?;
+        assert_eq!(analyst["provenance"], "analyst");
+        assert_eq!(analyst["review_status"], "reviewed");
+        let proven = read_entity(2)?;
+        assert_eq!(proven["provenance"], "model");
+        assert_eq!(proven["review_status"], "unreviewed");
+        assert_eq!(proven["model_session"], "entity-chat");
+        for id in [3, 4] {
+            let unknown = read_entity(id)?;
+            assert_eq!(unknown["provenance"], "legacy");
+            assert_eq!(unknown["review_status"], "unreviewed");
+            assert!(unknown["model_session"].is_null());
+        }
+        let finding = after.finding_page_by_id(5)?;
+        assert_eq!(finding["items"][0]["review_status"], "reviewed");
+        assert_eq!(finding["items"][0]["model_session"], "finding-chat");
+        assert_eq!(
+            after.graph_page("relations", Some(1), 1, None)?["items"][0]["model_session"],
+            "relation-chat"
+        );
+        assert_eq!(
+            after.graph_page("relations", Some(2), 1, None)?["items"][0]["provenance"],
+            "legacy"
+        );
+        assert_eq!(
+            after.todo_page(Some(1), None, 1, None)?["items"][0]["model_session"],
+            "author-chat"
+        );
+        assert_eq!(
+            after.todo_page(Some(2), None, 1, None)?["items"][0]["provenance"],
+            "legacy"
+        );
         Ok(())
     }
 

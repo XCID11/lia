@@ -3,6 +3,7 @@ use crate::{
     ingest::{self, ImportOptions, LogFormat, ParserDefinition, ParserRule},
     inventory, materialize,
     query::{self, GroupMode, GroupScope, Search},
+    report::{Citations, FOOTER_PREFIX, FOOTER_SUFFIX, FOOTER_VERSION},
     runtime::{
         EvidencePageError, EvidencePager, evidence_page, finding_scope, utc_day_window,
         with_inventory_coverage,
@@ -208,14 +209,19 @@ impl Context<'_> {
             args.finding_ids.len() <= 20 && args.evidence.len() <= 20,
             "A report accepts up to 20 Finding and 20 direct evidence IDs"
         );
+        let markdown = args.markdown.trim_end();
+        let citations = Citations::parse(markdown)?;
+        let finding_ids = args.finding_ids.into_iter().collect::<BTreeSet<_>>();
+        let direct_evidence = args.evidence.into_iter().collect::<BTreeSet<_>>();
+        citations.validate_selection(&finding_ids, &direct_evidence, args.no_findings)?;
         let search = args
             .scope
             .map(QueryArgs::unpaged_selector)
             .transpose()?
             .unwrap_or_default();
-        let mut ids: BTreeSet<i64> = args.evidence.iter().copied().collect();
+        let mut ids = direct_evidence.clone();
         let mut findings = Vec::new();
-        for id in args.finding_ids.into_iter().collect::<BTreeSet<_>>() {
+        for id in finding_ids {
             let page = self.state.finding_page_by_id(id)?;
             let found = page["items"]
                 .as_array()
@@ -225,6 +231,7 @@ impl Context<'_> {
             ids.extend(evidence.iter().copied());
             findings.push(json!({"finding_id":id, "title":found["title"], "review_status":found["review_status"], "evidence":evidence}));
         }
+        citations.validate_evidence(&ids)?;
         let mut evidence = Vec::new();
         let mut verified = 0;
         let mut verified_sources = BTreeSet::new();
@@ -258,14 +265,14 @@ impl Context<'_> {
             .and_then(|name| name.to_str())
             .unwrap_or("case");
         let details = json!({
-            "version":1, "case":case_name, "case_id":self.case_id, "recorded_at":Utc::now(), "scope":search,
+            "version":FOOTER_VERSION, "case":case_name, "case_id":self.case_id, "recorded_at":Utc::now(), "scope":search,
             "source_scope":query::source_scope(self.conn,&search)?,
             "inventory_scope":inventory::coverage(self.conn,search.source)?,
-            "direct_evidence":args.evidence,"findings":findings,"evidence":evidence,
+            "no_findings":args.no_findings,"citations":citations.ids,
+            "direct_evidence":direct_evidence,"findings":findings,"evidence":evidence,
         });
         let full_report = format!(
-            "{}\n\n## LIA case and evidence references\n\n```json\n{}\n```\n",
-            args.markdown.trim_end(),
+            "{markdown}{FOOTER_PREFIX}{}{FOOTER_SUFFIX}",
             serde_json::to_string_pretty(&details)?
         );
         let mut receipt = self
@@ -279,6 +286,7 @@ impl Context<'_> {
         receipt["evidence_count"] = json!(evidence.len());
         receipt["verified_originals"] = json!(verified_sources.len());
         receipt["verified_evidence"] = json!(verified);
+        receipt["no_findings"] = json!(args.no_findings);
         Ok(receipt)
     }
 }
@@ -455,11 +463,12 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!(["path"])),
         ("materialize", "Cache indexed log text for a selected window of one source. Evidence IDs remain stable. Returns counts and byte totals.", cache_write, json!(["source_id"])),
         ("unmaterialize", "Evict cached log text for a selected window after verifying the original. Returns counts and byte totals.", cache_window, json!(["source_id"])),
-        ("save_report", "Save authored Markdown plus traceable case, scope, Finding and evidence metadata. An existing report file is never overwritten.", json!({
+        ("save_report", "Save authored Markdown with [F12] Finding and [E42] evidence citations matched to the case. An existing report file is never overwritten.", json!({
             "title":{"type":"string"}, "path":{"type":"string","description":"Relative .md path within the configured report directory."},
-            "markdown":{"type":"string"}, "scope":selector,
-            "finding_ids":{"type":"array","maxItems":20,"items":{"type":"integer","minimum":1}},
-            "evidence":evidence_ids
+            "markdown":{"type":"string","description":"Cite Findings as [F12] and records as [E42] in visible prose."}, "scope":selector,
+            "finding_ids":{"type":"array","maxItems":20,"items":{"type":"integer","minimum":1},"description":"Exactly the Findings cited in the body."},
+            "evidence":{"type":"array","maxItems":20,"items":{"type":"integer","minimum":1},"description":"Direct records cited in the body. Each [E] citation may also come from the cited Findings."},
+            "no_findings":{"type":"boolean","description":"Set true to explicitly report no Findings. A report with neither Findings nor records requires this flag."}
         }), json!(["title","path","markdown"])),
     ].into_iter().map(|(name, description, properties, required)| Tool {
         name: name.into(), description: description.into(),
@@ -828,6 +837,8 @@ struct ReportArgs {
     finding_ids: Vec<i64>,
     #[serde(default)]
     evidence: Vec<i64>,
+    #[serde(default)]
+    no_findings: bool,
 }
 
 #[derive(Deserialize)]
@@ -1227,16 +1238,28 @@ fn execute(
         "entity" => {
             let input: EntityArgs = serde_json::from_value(args.clone())?;
             validate_evidence(conn, &input.evidence)?;
-            Ok(
-                json!({"id":state.record_entity(&input.kind, &input.title, &input.body, &input.evidence)?}),
-            )
+            let id = state.record_model_entity(
+                &input.kind,
+                &input.title,
+                &input.body,
+                &input.evidence,
+                scope.session,
+            )?;
+            Ok(json!({"id":id,"provenance":"model","review_status":"unreviewed"}))
         }
         "relate" => {
             let input: RelationArgs = serde_json::from_value(args.clone())?;
             validate_evidence(conn, &input.evidence)?;
-            Ok(
-                json!({"id":state.record_relation(input.from_id, input.to_id, &input.kind, &input.basis, &input.note, &input.evidence)?}),
-            )
+            let id = state.record_model_relation(
+                input.from_id,
+                input.to_id,
+                &input.kind,
+                &input.basis,
+                &input.note,
+                &input.evidence,
+                scope.session,
+            )?;
+            Ok(json!({"id":id,"provenance":"model"}))
         }
         "edit_node" => {
             let input: EditNodeArgs = serde_json::from_value(args.clone())?;
@@ -1276,7 +1299,11 @@ fn execute(
                     title,
                     description,
                     finding_id,
-                } => Ok(json!({"id":state.record_todo(&title, &description, finding_id)?})),
+                } => {
+                    let id =
+                        state.record_model_todo(&title, &description, finding_id, scope.session)?;
+                    Ok(json!({"id":id,"provenance":"model"}))
+                }
                 TodoArgs::Set { id, status, reason } => {
                     state.set_todo_status(id, &status, reason.as_deref())?;
                     Ok(json!({"id":id, "status":status}))
@@ -1626,6 +1653,11 @@ mod tests {
             "entity",
             &json!({"kind":"user","title":"Fixture user","evidence":[1]}),
         )?;
+        let saved_entity =
+            context.execute("graph", &json!({"category":"entities","id":entity["id"]}))?;
+        assert_eq!(saved_entity["items"][0]["provenance"], "model");
+        assert_eq!(saved_entity["items"][0]["review_status"], "unreviewed");
+        assert_eq!(saved_entity["items"][0]["model_session"], scope.session);
         let relation = context.execute(
             "relate",
             &json!({"from_id":entity["id"],"to_id":findings["id"],
@@ -1644,6 +1676,8 @@ mod tests {
             "The fixture shows the relationship."
         );
         assert_eq!(revised["items"][0]["evidence"], json!([1]));
+        assert_eq!(revised["items"][0]["provenance"], "model");
+        assert_eq!(revised["items"][0]["model_session"], scope.session);
         let task = context.execute(
             "todo",
             &json!({"action":"add","title":"Follow fixture","finding_id":findings["id"]}),
@@ -1652,10 +1686,33 @@ mod tests {
             context.execute("overview", &json!({}))?["case"]["open_todos"][0]["id"],
             task["id"]
         );
+        let saved_task = context.execute("case_state", &json!({"todo_id":task["id"]}))?;
+        assert_eq!(saved_task["todo"]["provenance"], "model");
+        assert_eq!(saved_task["todo"]["model_session"], scope.session);
         let evidence = context.execute("read", &json!({"id":1,"context":1}))?;
         assert_eq!(evidence["original_status"], "verified");
         assert_eq!(evidence["start_line"], 1);
-        let report = context.execute("save_report", &json!({"title":"Fixture report","path":"fixture.md","markdown":"# Synthetic report", "finding_ids":[findings["id"]]}))?;
+        let finding_id = findings["id"].as_i64().unwrap();
+        let rejected = context
+            .execute(
+                "save_report",
+                &json!({
+                    "title":"Unknown evidence","path":"rejected.md",
+                    "markdown":format!("Finding [F{finding_id}] cites [E99]."),
+                    "finding_ids":[finding_id],
+                }),
+            )
+            .unwrap_err();
+        assert!(rejected.to_string().contains("[E99]"));
+        assert!(!root.join("reports/rejected.md").exists());
+        let report = context.execute(
+            "save_report",
+            &json!({
+                "title":"Fixture report","path":"fixture.md",
+                "markdown":format!("# Synthetic report\n\nFinding [F{finding_id}] cites [E1]."),
+                "finding_ids":[finding_id],
+            }),
+        )?;
         assert_eq!(report["evidence_count"], 1);
         assert_eq!(report["verified_originals"], 1);
         let written = fs::read_to_string(root.join("reports/fixture.md"))?;
@@ -1665,6 +1722,17 @@ mod tests {
         );
         assert!(written.contains("\"case_id\": \"fixture-id\""));
         assert!(written.contains(evidence["sha256"].as_str().unwrap()));
+        assert_eq!(crate::report::view_links(&written).len(), 2);
+        let empty_report = context.execute(
+            "save_report",
+            &json!({
+                "title":"No finding in this filter","path":"no-findings.md",
+                "markdown":"# No finding\n\nThe selected interval contained no matching records.",
+                "no_findings":true,
+            }),
+        )?;
+        assert_eq!(empty_report["no_findings"], true);
+        assert_eq!(empty_report["evidence_count"], 0);
         assert_eq!(fs::read_to_string(&source)?, original);
 
         let external = CaseFiles::new(&root, Some(&inputs))?;
@@ -1673,7 +1741,7 @@ mod tests {
             context
                 .execute(
                     "save_report",
-                    &json!({"title":"Under originals","path":"blocked.md","markdown":"# No"})
+                    &json!({"title":"Under originals","path":"blocked.md","markdown":"# No", "no_findings":true})
                 )
                 .is_err()
         );

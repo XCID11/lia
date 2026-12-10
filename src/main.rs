@@ -8,6 +8,7 @@ mod materialize;
 mod pi_runtime;
 mod query;
 mod reference;
+mod report;
 mod runtime;
 mod skills;
 mod state;
@@ -207,15 +208,17 @@ enum Command {
         port: u16,
     },
     /// Open an investigation with the bundled Pi terminal interface.
-    Chat {
-        /// Files or directories to inventory before opening the session.
-        paths: Vec<PathBuf>,
-        /// Existing directory for Markdown reports. Defaults to reports within the case.
+    Chat(PiInput),
+    /// Run a prompt through bundled Pi and save an investigation report.
+    Investigate {
+        #[command(flatten)]
+        input: PiInput,
+        /// Investigation objective for Pi.
         #[arg(long)]
-        report_dir: Option<PathBuf>,
-        /// Local dashboard port. Zero selects an available port.
-        #[arg(long, default_value_t = 0)]
-        port: u16,
+        prompt: String,
+        /// Offer the dashboard during investigation and keep it open afterward.
+        #[arg(long)]
+        web: bool,
     },
     /// Serve the workspace dashboard on localhost.
     View {
@@ -228,6 +231,18 @@ enum Command {
     Skill { name: Option<String> },
     /// Export the built-in Markdown prompts and skills without overwriting files.
     Init { directory: PathBuf },
+}
+
+#[derive(Args)]
+struct PiInput {
+    /// Files or directories to inventory before opening the session.
+    paths: Vec<PathBuf>,
+    /// Existing directory for Markdown reports. Defaults to reports within the case.
+    #[arg(long)]
+    report_dir: Option<PathBuf>,
+    /// Local dashboard port. Zero selects an available port.
+    #[arg(long, default_value_t = 0)]
+    port: u16,
 }
 
 #[derive(Subcommand)]
@@ -666,7 +681,7 @@ async fn main() -> Result<()> {
     }
     let create = matches!(
         command,
-        Command::Import(_) | Command::Scan { .. } | Command::Chat { .. }
+        Command::Import(_) | Command::Scan { .. } | Command::Chat(_) | Command::Investigate { .. }
     );
     let workspace = Arc::new(
         Workspace::acquire(&workspace, create)?
@@ -689,6 +704,79 @@ async fn main() -> Result<()> {
         interrupt.interrupt();
         signal_event.notify_waiters();
     })?;
+
+    let pi = match &command {
+        Command::Chat(input) => Some((input, None, false)),
+        Command::Investigate { input, prompt, web } => {
+            ensure!(!prompt.trim().is_empty(), "Investigation prompt is empty");
+            Some((input, Some(prompt.as_str()), *web))
+        }
+        _ => None,
+    };
+    if let Some((input, prompt, keep_web)) = pi {
+        if !input.paths.is_empty() {
+            let options = ImportOptions {
+                excluded_directory: Some(workspace.root.clone()),
+                ..Default::default()
+            };
+            let discovered = audited(&state, "inventory", &json!({"paths": input.paths}), || {
+                inventory::refresh(&conn, &input.paths, &options, &cancelled)
+            })?;
+            eprintln!("{}", terminal_text(&discovered.to_string()));
+        }
+        let previous_report = if prompt.is_some() {
+            state.report_page(1, None)?["items"][0]["id"].as_i64()
+        } else {
+            None
+        };
+        let api = case_api(
+            workspace.clone(),
+            conn.try_clone()?,
+            input.report_dir.as_deref(),
+        )?;
+        let dashboard = Dashboard::start(
+            workspace.clone(),
+            input.port,
+            conn.try_clone()?,
+            None,
+            Some(api.clone()),
+        )
+        .await?;
+        if prompt.is_none() || keep_web {
+            dashboard.print_link();
+        }
+        if prompt.is_some() {
+            dashboard.set_status("investigating")?;
+        }
+        let result = launch_pi(
+            &workspace,
+            &dashboard,
+            &api,
+            skill_dir.as_deref(),
+            &stopping,
+            &shutdown,
+            prompt,
+        )
+        .await;
+        api.close().await;
+        let result = result.and_then(|()| {
+            if prompt.is_some() && !shutdown.load(Ordering::Relaxed) {
+                let saved = state.report_page(1, None)?["items"][0]["id"].as_i64()
+                    .filter(|id| Some(*id) != previous_report)
+                    .context("Pi finished without saving a new report. Committed investigation state is available in the case.")?;
+                eprintln!("Saved report #{saved}");
+            }
+            Ok(())
+        });
+        if keep_web && !shutdown.load(Ordering::Relaxed) {
+            dashboard.set_status(if result.is_ok() { "ready" } else { "partial" })?;
+            if let Err(error) = &result {
+                eprintln!("{}", terminal_text(&format!("{error:#}")));
+            }
+            dashboard.wait(&stopping, &shutdown).await?;
+        }
+        return result;
+    }
     let result = match command {
         Command::Import(input) => {
             let options = input.options(Some(workspace.root.clone()))?;
@@ -903,16 +991,16 @@ async fn main() -> Result<()> {
                     reference::interrupt();
                     interrupt.interrupt();
                 });
-                Some(
-                    Dashboard::start(
-                        workspace.clone(),
-                        port,
-                        conn.try_clone()?,
-                        Some(cancel),
-                        None,
-                    )
-                    .await?,
+                let dashboard = Dashboard::start(
+                    workspace.clone(),
+                    port,
+                    conn.try_clone()?,
+                    Some(cancel),
+                    None,
                 )
+                .await?;
+                dashboard.print_link();
+                Some(dashboard)
             } else {
                 None
             };
@@ -963,43 +1051,6 @@ async fn main() -> Result<()> {
                 anyhow::bail!("{error}");
             }
             result
-        }
-        Command::Chat {
-            paths,
-            report_dir,
-            port,
-        } => {
-            if !paths.is_empty() {
-                let options = ImportOptions {
-                    excluded_directory: Some(workspace.root.clone()),
-                    ..Default::default()
-                };
-                let discovered = audited(&state, "inventory", &json!({"paths": paths}), || {
-                    inventory::refresh(&conn, &paths, &options, &cancelled)
-                })?;
-                eprintln!("{}", terminal_text(&discovered.to_string()));
-            }
-            let api = case_api(workspace.clone(), conn.try_clone()?, report_dir.as_deref())?;
-            let dashboard = Dashboard::start(
-                workspace.clone(),
-                port,
-                conn.try_clone()?,
-                None,
-                Some(api.clone()),
-            )
-            .await?;
-            let result = launch_pi(
-                &workspace,
-                &dashboard,
-                &api,
-                skill_dir.as_deref(),
-                &stopping,
-                &shutdown,
-            )
-            .await;
-            api.close().await;
-            drop(dashboard);
-            return result;
         }
         _ => unreachable!("workspace-independent commands were handled above"),
     };
@@ -1414,6 +1465,7 @@ async fn launch_pi(
     skill_dir: Option<&Path>,
     stopping: &tokio::sync::Notify,
     shutdown: &AtomicBool,
+    prompt: Option<&str>,
 ) -> Result<()> {
     let launch = pi_runtime::Launch::new(
         &workspace.root,
@@ -1428,8 +1480,16 @@ async fn launch_pi(
         return Ok(());
     }
     eprintln!("Pi profile {}", launch.profile_dir().display());
-    let mut child = launch
-        .command()
+    let mut command = launch.command();
+    if let Some(prompt) = prompt {
+        command.arg("--print").arg(format!(
+            "Investigate the user's objective below. Save a new Markdown report using lia_save_report before finishing. \
+             Cite records as [E42] and findings as [F12] using their actual IDs. Record an explicit no-findings result when appropriate. \
+             Include remaining scope and limitations.\n\nInvestigation objective\n{prompt}"
+        ));
+        command.stdin(std::process::Stdio::null());
+    }
+    let mut child = command
         .kill_on_drop(true)
         .spawn()
         .context("Start bundled Pi")?;
@@ -1537,7 +1597,6 @@ impl Dashboard {
             tokio::spawn(
                 async move { web::serve(root, listener, reader, cancel, core, access).await },
             );
-        eprintln!("Dashboard {}", address.entry());
         let dashboard = Self {
             active,
             address,
@@ -1550,6 +1609,10 @@ impl Dashboard {
         };
         dashboard.set_status(initial_status)?;
         Ok(dashboard)
+    }
+
+    fn print_link(&self) {
+        eprintln!("Dashboard {}", self.address.entry());
     }
 
     fn switch_to_read_only(
@@ -1628,6 +1691,7 @@ async fn view(path: &Path, port: u16, memory: &str, threads: i64) -> Result<()> 
         let connection = workspace.connect(true, memory, threads)?;
         State::open_read_only(&workspace.state_path())?;
         let dashboard = Dashboard::start(Arc::new(workspace), port, connection, None, None).await?;
+        dashboard.print_link();
         let stopping = Arc::new(tokio::sync::Notify::new());
         let cancelled = Arc::new(AtomicBool::new(false));
         let notified = stopping.clone();

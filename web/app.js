@@ -240,10 +240,11 @@ async function refreshState() {
       cancelButton.textContent = operation ? "Cancel operation" : "Cancel scan";
       const status = operation ? ["busy", cancelButton.disabled ? "Cancelling operation" : label(operation.tool)] : {
         scanning: ["busy", cancellationRequested ? "Cancelling scan" : "Scanning"],
+        investigating: ["busy", "Investigating"],
         ready: ["ready", "Workspace online"],
         failed: ["offline", "Scan failed"],
         cancelled: ["idle", "Scan cancelled"],
-        partial: ["busy", "Partial scan saved"],
+        partial: ["idle", "Partial progress saved"],
       }[next.runtime_status] ?? ["ready", "Workspace online"];
       connect(...status);
       return changed;
@@ -508,7 +509,7 @@ function listPanel(items, renderItem, emptyText) {
 function todos(items, selected = false) {
   return listPanel(items, (todo) => [
     element("div", "item-title", selected ? todo.title : link(todo.title, "todos/" + todo.id)),
-    element("div", "item-meta", pill(todo.status), todo.updated_at),
+    element("div", "item-meta", pill(todo.status), selected && todo.provenance ? pill(todo.provenance) : null, todo.updated_at),
     selected && todo.description ? element("p", "item-body", todo.description) : null,
     selected && todo.completion_reason ? element("p", "item-body", todo.completion_reason) : null,
     selected && todo.finding_id ? link("Finding #" + todo.finding_id, "findings/" + todo.finding_id) : null,
@@ -578,31 +579,61 @@ function activity(items, compact = false) {
   }, "No activity has been recorded.");
 }
 
-function reportView(markdown) {
+function reportLine(line, start, citations) {
+  const content = [];
+  for (const citation of citations) {
+    const label = (citation.kind === "evidence" ? "[E" : "[F") + citation.id + "]";
+    if (citation.start < start || !line.startsWith(label, citation.start)) continue;
+    content.push(line.slice(start, citation.start));
+    const target = citation.kind === "evidence"
+      ? button(label, () => void showEvidence(citation.id), "link-button")
+      : link(label, "findings/" + citation.id);
+    target.setAttribute("aria-label", `${label} ${citation.kind === "evidence" ? "Open evidence" : "Open finding"}`);
+    content.push(target);
+    start = citation.start + label.length;
+  }
+  content.push(line.slice(start));
+  return content;
+}
+
+function reportView(markdown, citations) {
   const article = element("article", "report-content");
+  const byLine = new Map();
+  for (const citation of list(citations)) {
+    if (!byLine.has(citation.line)) byLine.set(citation.line, []);
+    byLine.get(citation.line).push(citation);
+  }
   let code = null;
+  let fence = null;
   let bullets = null;
-  for (const line of String(markdown ?? "").split("\n")) {
-    if (line.startsWith("```")) {
-      if (code) {
+  for (const [lineNumber, line] of String(markdown ?? "").split("\n").entries()) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (code) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
         article.append(element("pre", "", code.join("\n")));
         code = null;
-      } else code = [];
+      } else code.push(line);
+      continue;
+    }
+    if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
+      fence = marker[1];
+      code = [];
       bullets = null;
-    } else if (code) {
-      code.push(line);
-    } else if (/^#{1,6}\s/.test(line)) {
-      const [hashes, ...heading] = line.trim().split(/\s+/);
-      article.append(element("h" + Math.min(6, hashes.length + 1), "", heading.join(" ")));
+      continue;
+    }
+    const refs = byLine.get(lineNumber) ?? [];
+    const heading = /^(#{1,6})[ \t]+/.exec(line);
+    if (heading) {
+      article.append(element("h" + Math.min(6, heading[1].length + 1), "", reportLine(line, heading[0].length, refs)));
       bullets = null;
     } else if (/^[-*]\s/.test(line)) {
       if (!bullets) {
         bullets = element("ul");
         article.append(bullets);
       }
-      bullets.append(element("li", "", line.slice(2)));
+      bullets.append(element("li", "", reportLine(line, 2, refs)));
     } else {
-      if (line.trim()) article.append(element("p", "", line));
+      if (line.trim()) article.append(element("p", "", reportLine(line, 0, refs)));
       bullets = null;
     }
   }
@@ -622,7 +653,7 @@ async function caseView(view, id) {
   const params = { limit: pageSize, before };
   if (view === "reports" && id != null) {
     const report = await fetchJson("/api/case/reports", { id });
-    return panel(report.title, [element("p", "item-meta", report.created_at), reportView(report.markdown)], "reports");
+    return panel(report.title, [element("p", "item-meta", report.created_at), reportView(report.markdown, report.citations)], "reports");
   }
   if (view === "todos" && id != null) {
     const [task, history] = await Promise.all([

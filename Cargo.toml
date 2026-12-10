@@ -20,6 +20,7 @@ duckdb = { version = "=1.10506.1", default-features = false, features = ["json",
 flate2 = "1"
 fs2 = "0.4"
 getrandom = "0.3"
+pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled"] }

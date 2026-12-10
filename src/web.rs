@@ -401,7 +401,16 @@ async fn case_page(
         match (resource.as_str(), query.id) {
             ("todos", id) => state.todo_page(id, query.status.as_deref(), limit, query.before),
             ("todo-history", Some(id)) => state.todo_history(id, limit, query.before),
-            ("reports", Some(id)) => state.report_by_id(id),
+            ("reports", Some(id)) => {
+                let mut report = state.report_by_id(id)?;
+                report["citations"] = json!(
+                    report["markdown"]
+                        .as_str()
+                        .map(crate::report::view_links)
+                        .unwrap_or_default()
+                );
+                Ok(report)
+            }
             ("reports", None) => state.report_page(limit, query.before),
             ("activity", None) => state.activity_page(limit, query.before),
             ("graph", None) => state.dashboard_graph(),
@@ -426,6 +435,7 @@ fn runtime_status(workspace: &std::path::Path) -> Option<&'static str> {
         .ok()?;
     match status.trim() {
         "scanning" => Some("scanning"),
+        "investigating" => Some("investigating"),
         "ready" => Some("ready"),
         "failed" => Some("failed"),
         "cancelled" => Some("cancelled"),
