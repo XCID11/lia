@@ -1209,6 +1209,18 @@ pub fn groups(
     limit: usize,
     offset: usize,
 ) -> Result<Value> {
+    let rows = ranked_groups(conn, search, mode, limit, offset)?;
+    let coverage = group_coverage(conn, search, mode)?;
+    group_page(conn, mode, rows, limit, offset, coverage)
+}
+
+pub(crate) fn ranked_groups(
+    conn: &Connection,
+    search: &Search,
+    mode: &GroupMode,
+    limit: usize,
+    offset: usize,
+) -> Result<Vec<Value>> {
     check_page(limit, offset)?;
     let mut params = Vec::new();
     let (key, output_key, order) = match mode {
@@ -1245,7 +1257,7 @@ pub fn groups(
          FROM grouped ORDER BY {order} LIMIT {} OFFSET {offset}",
         limit + 1
     ))?;
-    let mut rows = statement
+    let rows = statement
         .query_map(params_from_iter(params), |row| {
             Ok(json!({
                 "key_sha256": row.get::<_, String>(0)?,
@@ -1259,7 +1271,17 @@ pub fn groups(
             }))
         })?
         .collect::<duckdb::Result<Vec<_>>>()?;
+    Ok(rows)
+}
 
+pub(crate) fn group_page(
+    conn: &Connection,
+    mode: &GroupMode,
+    mut rows: Vec<Value>,
+    limit: usize,
+    offset: usize,
+    mut coverage: Value,
+) -> Result<Value> {
     // Aggregate compact keys first and resolve labels for just the returned buckets.
     let representatives: Vec<i64> = rows
         .iter()
@@ -1290,7 +1312,22 @@ pub fn groups(
             row["bucket_end"] = json!(end);
         }
     }
+    let Value::Object(pagination) = page(&mut rows, limit, offset) else {
+        unreachable!("group pagination is a JSON object");
+    };
+    coverage
+        .as_object_mut()
+        .expect("group coverage is a JSON object")
+        .extend(pagination);
+    coverage["preview_coverage"] = preview_coverage(&rows, "key_available");
+    Ok(coverage)
+}
 
+pub(crate) fn group_coverage(
+    conn: &Connection,
+    search: &Search,
+    mode: &GroupMode,
+) -> Result<Value> {
     let truncated = if search.uses_content() || mode.uses_payload() {
         search.truncated_candidates(conn, false)?
     } else {
@@ -1305,7 +1342,7 @@ pub fn groups(
     let mut result = with_completeness(
         conn,
         search,
-        page(&mut rows, limit, offset),
+        json!({}),
         Omissions {
             truncated,
             unparsed,
@@ -1315,7 +1352,6 @@ pub fn groups(
             imprecise_timestamps: search.imprecise_timestamp_candidates(conn, from, to)?,
         },
     )?;
-    result["preview_coverage"] = preview_coverage(&rows, "key_available");
     result["grouping"] = serde_json::to_value(mode)?;
     // Replaying a key also requires the source, text, and dates used to form it.
     // A nested group additionally requires the existing group predicate.

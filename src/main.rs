@@ -1442,7 +1442,13 @@ fn case_api(
     let files = case_files::CaseFiles::new(&workspace.root, report_dir)?;
     let case_id = workspace.case_id()?;
     let interrupt = conn.interrupt_handle();
-    let worker = Mutex::new((conn, state, runtime::EvidencePager::default(), files));
+    let worker = Mutex::new((
+        conn,
+        state,
+        runtime::EvidencePager::default(),
+        core_tools::GroupPager::default(),
+        files,
+    ));
     Ok(Arc::new(core::Api::new(
         case_id.clone(),
         workspace.root.join(trace::FILE_NAME),
@@ -1452,7 +1458,7 @@ fn case_api(
             let mut worker = worker
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Core database lock poisoned"))?;
-            let (conn, state, evidence, files) = &mut *worker;
+            let (conn, state, evidence, groups, files) = &mut *worker;
             let objective = inventory::objective_sha256(&format!("pi session {}", request.session));
             let scope = inventory::ReviewScope {
                 session: &request.session,
@@ -1464,6 +1470,7 @@ fn case_api(
                 scope: &scope,
                 cancelled,
                 evidence,
+                groups,
                 files,
                 case_id: &case_id,
             };

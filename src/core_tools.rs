@@ -19,10 +19,14 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 const EXPORT_MAX_RECORDS: usize = 100;
 const EXPORT_MAX_BYTES: usize = 512 * 1024;
+const GROUP_PAGE_SIZE: usize = 10;
+const GROUP_CAPTURE_ROWS: usize = 40;
+const GROUP_CAPTURE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Serialize)]
 pub(crate) struct Tool {
@@ -38,12 +42,19 @@ pub(crate) struct Context<'a> {
     pub(crate) scope: &'a inventory::ReviewScope<'a>,
     pub(crate) cancelled: &'a AtomicBool,
     pub(crate) evidence: &'a mut EvidencePager,
+    pub(crate) groups: &'a mut GroupPager,
     pub(crate) files: &'a CaseFiles,
     pub(crate) case_id: &'a str,
 }
 
 impl Context<'_> {
     pub(crate) fn execute(&mut self, name: &str, args: &Value) -> Result<Value> {
+        if matches!(
+            name,
+            "inspect_source" | "index_source" | "materialize" | "unmaterialize"
+        ) {
+            self.groups.capture = None;
+        }
         let protected =
             |path: &Path, include_roots| inventory::protected_path(self.conn, path, include_roots);
         match name {
@@ -87,6 +98,7 @@ impl Context<'_> {
             "export_records" => {
                 return self.export_records(serde_json::from_value(args.clone())?, &protected);
             }
+            "group" => return self.group(args),
             _ => {}
         }
         let mut result = execute(
@@ -102,6 +114,59 @@ impl Context<'_> {
             result["case_id"] = json!(self.case_id);
         }
         Ok(result)
+    }
+
+    fn group(&mut self, args: &Value) -> Result<Value> {
+        let group: GroupArgs = serde_json::from_value(args.clone())?;
+        let offset = group.offset.unwrap_or_default();
+        if let Some(token) = group.snapshot {
+            ensure!(
+                args.as_object().is_some_and(|args| args
+                    .keys()
+                    .all(|name| matches!(name.as_str(), "snapshot" | "offset"))),
+                "Continue a group capture with only snapshot and next_offset as offset"
+            );
+            return self
+                .groups
+                .page(self.conn, self.scope.session, &token, offset);
+        }
+        let mut replay = args.clone();
+        replay
+            .as_object_mut()
+            .context("Group arguments must be an object")?
+            .retain(|name, value| {
+                !matches!(name.as_str(), "offset" | "capture" | "snapshot") && !value.is_null()
+            });
+        let capture = group.capture.unwrap_or_default();
+        let (search, mode) = group.selector()?;
+        if !capture {
+            let result = query::groups(self.conn, &search, &mode, GROUP_PAGE_SIZE, offset)?;
+            return Ok(model_group_page(
+                with_inventory_coverage(self.conn, &search, result)?,
+                replay,
+            ));
+        }
+
+        let rows = query::ranked_groups(self.conn, &search, &mode, GROUP_CAPTURE_ROWS, offset)?;
+        let coverage = with_inventory_coverage(
+            self.conn,
+            &search,
+            query::group_coverage(self.conn, &search, &mode)?,
+        )?;
+        let capture = GroupCapture {
+            token: crate::core::secret()?,
+            session: self.scope.session.to_owned(),
+            captured_at: Utc::now(),
+            expires_at: Instant::now() + GROUP_CAPTURE_TTL,
+            start: offset,
+            mode,
+            rows,
+            coverage,
+            replay,
+        };
+        let first = capture.page(self.conn, offset)?;
+        self.groups.capture = first["snapshot"].is_string().then_some(capture);
+        Ok(first)
     }
 
     fn export_records(
@@ -291,6 +356,94 @@ impl Context<'_> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct GroupPager {
+    capture: Option<GroupCapture>,
+}
+
+impl GroupPager {
+    fn page(
+        &mut self,
+        conn: &Connection,
+        session: &str,
+        token: &str,
+        offset: usize,
+    ) -> Result<Value> {
+        if self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| Instant::now() >= capture.expires_at)
+        {
+            self.capture = None;
+        }
+        self.capture.as_ref()
+            .filter(|capture| capture.token == token && capture.session == session)
+            .context("Group capture is unavailable. Repeat the group request with its selectors to start again.")?
+            .page(conn, offset)
+    }
+}
+
+struct GroupCapture {
+    token: String,
+    session: String,
+    captured_at: DateTime<Utc>,
+    expires_at: Instant,
+    start: usize,
+    mode: GroupMode,
+    rows: Vec<Value>,
+    coverage: Value,
+    replay: Value,
+}
+
+impl GroupCapture {
+    fn page(&self, conn: &Connection, offset: usize) -> Result<Value> {
+        let captured = self.rows.len().min(GROUP_CAPTURE_ROWS);
+        let relative = offset
+            .checked_sub(self.start)
+            .filter(|&relative| {
+                relative.is_multiple_of(GROUP_PAGE_SIZE) && (relative == 0 || relative < captured)
+            })
+            .context("Group offset is outside this capture. Use its returned next_offset.")?;
+        let end = self.rows.len().min(relative + GROUP_PAGE_SIZE + 1);
+        let rows = self.rows[relative..end].to_vec();
+        let data = query::group_page(
+            conn,
+            &self.mode,
+            rows,
+            GROUP_PAGE_SIZE,
+            offset,
+            self.coverage.clone(),
+        )?;
+        let mut data = model_group_page(data, self.replay.clone());
+        data["captured_at"] = json!(self.captured_at);
+        data["captured_buckets"] = json!(captured);
+        if data["next_offset"]
+            .as_u64()
+            .is_some_and(|next| next < (self.start + captured) as u64)
+        {
+            data["snapshot"] = json!(self.token);
+        }
+        Ok(data)
+    }
+}
+
+fn model_group_page(mut data: Value, replay: Value) -> Value {
+    if let Some(items) = data["items"].as_array_mut() {
+        for item in items {
+            shorten(item, "key", "key_truncated", 128);
+            if let Some(fields) = item["key_fields"].as_array_mut() {
+                for field in fields {
+                    shorten(field, "label", "truncated", 128);
+                }
+            }
+        }
+    }
+    let result = data.as_object_mut().expect("group result is a JSON object");
+    result.remove("scope");
+    result.insert("group_scope".into(), replay);
+    data
+}
+
 pub(crate) fn tools() -> Vec<Tool> {
     let evidence_ids = json!({"type":"array","maxItems":20,"items":{"type":"integer","minimum":1}});
     let compound = json!({
@@ -329,7 +482,10 @@ pub(crate) fn tools() -> Vec<Tool> {
         "exact":{"type":"boolean","description":"Set true to group by exact message text."}
     });
     let mut group_properties = group_filters.clone();
-    group_properties["offset"] = json!({"type":"integer","minimum":0});
+    group_properties["offset"] =
+        json!({"type":"integer","minimum":0,"description":"Use the previous page's next_offset."});
+    group_properties["capture"] = json!({"type":"boolean","description":"Keep the next 40 ranked buckets in Core for efficient paging. Ranked counts and coverage are measured as of captured_at. Representative labels are read on each page and can become unavailable."});
+    group_properties["snapshot"] = json!({"type":"string","description":"Opaque token from this session's group capture. Send it with offset only. At the end of a captured window, reuse the original selectors and next_offset to continue."});
     let options = json!({
         "type":"object","additionalProperties":false,"description":"Complete import options. Omit to use the registered defaults.","properties":{
             "format":{"type":"string","enum":["text","csv","tsv","jsonl","json"]},
@@ -423,7 +579,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         ("count", "Count records matching a selector without loading excerpts. Inspect completeness and omissions before treating a result as exact for the original inputs.", json!({
             "selector":selector
         }), json!([])),
-        ("group", "Group imported records by message, fields, regex match or UTC interval. Use within to regroup a previous bucket.", group_properties, json!([])),
+        ("group", "Group imported records by message, fields, regex match or UTC interval. Use within to regroup a previous bucket. Set capture for multiple pages without rerunning the aggregate.", group_properties, json!([])),
         ("read", "Verify and read evidence. For one record, continue long capture with snapshot and next_offset, or request adjacent records with context.", json!({
             "id":{"type":"integer"},"ids":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"integer"}},
             "offset":{"type":"integer","minimum":0,"description":"Character offset for a single record; starts at zero."},
@@ -941,7 +1097,9 @@ impl QueryArgs {
                     && self.id.is_none()
                     && self.from.is_none()
                     && self.to.is_none()
-                    && scope.offset.is_none(),
+                    && scope.offset.is_none()
+                    && scope.capture.is_none()
+                    && scope.snapshot.is_none(),
                 "Use group_scope for the original mode and filters. Set only the group key and pagination alongside it."
             );
             scope.selector()?
@@ -992,6 +1150,8 @@ struct GroupArgs {
     pattern: Option<String>,
     exact: Option<bool>,
     offset: Option<usize>,
+    capture: Option<bool>,
+    snapshot: Option<String>,
 }
 
 impl GroupArgs {
@@ -1227,34 +1387,6 @@ fn execute(
                 .transpose()?
                 .unwrap_or_default();
             with_inventory_coverage(conn, &search, query::count_records(conn, &search)?)
-        }
-        "group" => {
-            let group: GroupArgs = serde_json::from_value(args.clone())?;
-            let offset = group.offset.unwrap_or_default();
-            let (search, mode) = group.selector()?;
-            let mut result = query::groups(conn, &search, &mode, 10, offset)?;
-            if let Some(items) = result["items"].as_array_mut() {
-                for item in items {
-                    shorten(item, "key", "key_truncated", 128);
-                    if let Some(fields) = item["key_fields"].as_array_mut() {
-                        for field in fields {
-                            shorten(field, "label", "truncated", 128);
-                        }
-                    }
-                }
-            }
-            // All buckets share one replay scope, independent of the group page.
-            let mut replay = args.clone();
-            replay
-                .as_object_mut()
-                .context("Group arguments must be an object")?
-                .retain(|name, value| name != "offset" && !value.is_null());
-            let data = result
-                .as_object_mut()
-                .context("Group result must be an object")?;
-            data.remove("scope");
-            data.insert("group_scope".into(), replay);
-            with_inventory_coverage(conn, &search, result)
         }
         "read" => {
             let input: ReadArgs = serde_json::from_value(args.clone())?;
@@ -1617,6 +1749,116 @@ mod tests {
     };
 
     #[test]
+    fn group_capture_pages_reuse_ranks_and_disclose_live_preview_loss() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("case");
+        fs::create_dir(&root)?;
+        let source = fixture.path().join("events.jsonl");
+        let content = (0..45)
+            .map(|index| format!("{{\"action\":\"event-{index}\"}}\n"))
+            .collect::<String>();
+        fs::write(&source, &content)?;
+        let inputs = std::slice::from_ref(&source);
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        crate::reference::register(&conn)?;
+        let cancelled = AtomicBool::new(false);
+        inventory::refresh(&conn, inputs, &ImportOptions::default(), &cancelled)?;
+        ingest::import_with_cancel(&mut conn, inputs, &ImportOptions::default(), &cancelled)?;
+        let state = State::open(&root.join("investigation.sqlite"))?;
+        let files = CaseFiles::new(&root, None)?;
+        let mut evidence = EvidencePager::default();
+        let mut groups = GroupPager::default();
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &scope,
+            cancelled: &cancelled,
+            evidence: &mut evidence,
+            groups: &mut groups,
+            files: &files,
+            case_id: "fixture",
+        };
+        let first = context.execute(
+            "group",
+            &json!({"field":"action","source":1,"capture":true}),
+        )?;
+        let token = first["snapshot"].as_str().context("first capture token")?;
+        assert_eq!(first["captured_buckets"], 40);
+        assert_eq!(first["next_offset"], 10);
+        assert_eq!(first["group_scope"], json!({"field":"action","source":1}));
+        assert_eq!(first["complete"], true);
+        assert!(
+            context
+                .groups
+                .page(&conn, "different-session", token, 10)
+                .is_err()
+        );
+        assert!(
+            context
+                .execute("group", &json!({"snapshot":token,"offset":10,"source":1}))
+                .is_err()
+        );
+        assert!(
+            context
+                .execute("group", &json!({"snapshot":token,"offset":40}))
+                .is_err()
+        );
+
+        fs::remove_file(&source)?;
+        let next = context.execute(
+            "group",
+            &json!({"snapshot":token,"offset":first["next_offset"]}),
+        )?;
+        assert_eq!(next["captured_at"], first["captured_at"]);
+        assert_eq!(next["inventory_scope"], first["inventory_scope"]);
+        assert_eq!(next["bucket_scope"], first["bucket_scope"]);
+        assert_eq!(next["items"][0]["representative_id"], 11);
+        assert_eq!(next["items"][0]["count"], 1);
+        assert_eq!(next["items"][0]["key_available"], false);
+        assert_eq!(next["preview_coverage"]["available"], 0);
+        let live = context.execute("group", &json!({"field":"action","source":1,"offset":10}))?;
+        assert_eq!(live["items"], json!([]));
+        assert_eq!(live["complete"], false);
+        let last = context.execute("group", &json!({"snapshot":token,"offset":30}))?;
+        assert_eq!(last["items"].as_array().unwrap().len(), 10);
+        assert_eq!(last["next_offset"], 40);
+        assert!(last.get("snapshot").is_none());
+
+        fs::write(&source, &content)?;
+        context.execute("index_source", &json!({"id":1}))?;
+        assert!(
+            context
+                .execute("group", &json!({"snapshot":token,"offset":10}))
+                .is_err()
+        );
+        let tail = context.execute(
+            "group",
+            &json!({"field":"action","source":1,"capture":true,"offset":40}),
+        )?;
+        assert_eq!(tail["items"].as_array().unwrap().len(), 5);
+        assert!(tail["next_offset"].is_null());
+        let first = context.execute("group", &json!({"field":"action","capture":true}))?;
+        context
+            .groups
+            .capture
+            .as_mut()
+            .context("expected capture")?
+            .expires_at = Instant::now();
+        assert!(
+            context
+                .execute("group", &json!({"snapshot":first["snapshot"],"offset":10}))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn core_tools_preview_import_classify_and_export_verified_citations() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path().join("case");
@@ -1645,6 +1887,7 @@ mod tests {
         let state = State::open(&root.join("investigation.sqlite"))?;
         let files = CaseFiles::new(&root, None)?;
         let mut pager = EvidencePager::default();
+        let mut groups = GroupPager::default();
         let scope = inventory::ReviewScope {
             session: "fixture",
             objective_sha256: "fixture",
@@ -1655,6 +1898,7 @@ mod tests {
             scope: &scope,
             cancelled: &cancelled,
             evidence: &mut pager,
+            groups: &mut groups,
             files: &files,
             case_id: "fixture-id",
         };
@@ -1882,6 +2126,7 @@ mod tests {
         let state = State::open(&case.join("investigation.sqlite"))?;
         let files = CaseFiles::new(&case, None)?;
         let mut pager = EvidencePager::default();
+        let mut groups = GroupPager::default();
         let scope = inventory::ReviewScope {
             session: "fixture",
             objective_sha256: "fixture",
@@ -1892,6 +2137,7 @@ mod tests {
             scope: &scope,
             cancelled: &cancelled,
             evidence: &mut pager,
+            groups: &mut groups,
             files: &files,
             case_id: "fixture-id",
         };
@@ -1974,6 +2220,7 @@ mod tests {
         let state = State::open(&case.join("investigation.sqlite"))?;
         let files = CaseFiles::new(&case, None)?;
         let mut pager = EvidencePager::default();
+        let mut groups = GroupPager::default();
         let scope = inventory::ReviewScope {
             session: "fixture",
             objective_sha256: "fixture",
@@ -1984,6 +2231,7 @@ mod tests {
             scope: &scope,
             cancelled: &cancelled,
             evidence: &mut pager,
+            groups: &mut groups,
             files: &files,
             case_id: "fixture-id",
         };
@@ -2119,6 +2367,7 @@ mod tests {
         let state = State::open(&root.join("investigation.sqlite"))?;
         let files = CaseFiles::new(&root, None)?;
         let mut evidence = EvidencePager::default();
+        let mut groups = GroupPager::default();
         let scope = inventory::ReviewScope {
             session: "fixture",
             objective_sha256: "fixture",
@@ -2129,6 +2378,7 @@ mod tests {
             scope: &scope,
             cancelled: &cancelled,
             evidence: &mut evidence,
+            groups: &mut groups,
             files: &files,
             case_id: "fixture-id",
         };
