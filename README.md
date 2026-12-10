@@ -75,11 +75,11 @@ lia trace export 1 > .lia/trace-1.jsonl
 
 The JSON Lines export starts with a `lia.trace` record containing the format version and run settings. Each event has a sequence number, UTC timestamp, elapsed time, and event kind. Match `model.request` to `model.response` by round, then use the call ID to pair `tool.start` and `tool.finish`. The response records HTTP status, timings, and whether the body was truncated. In an SSE response, `stream_done` records the protocol end marker and `body_complete` records whether the HTTP body reached EOF. Model usage appears when the server reports it.
 
-`run.context` captures the system and user prompts, advertised skill catalog, log index counts, and tool schemas. A loaded skill's body and hash appear in the result of the `skill` call. The `context` events identify which earlier turns fit in the next request. Responses and tool results retain their captured contents and distinguish parse errors, rejected tool calls, and results shortened for the next model request. An event body carries its SHA-256, byte count, format, and content as UTF-8 or hex for non-UTF-8 bytes.
+`run.context` captures the system and user prompts, advertised skill catalog, log index counts, and tool schemas. A loaded skill's body and hash appear in the result of the `skill` call. The `context` events identify which earlier turns fit in the next request. Responses and tool results retain their captured contents and distinguish parse errors, rejected tool calls, and results shortened for the next model request. An event body includes its byte count, format, and content as UTF-8 or hex for non-UTF-8 bytes. Version 2 associates the body with its run ID and event sequence. Earlier runs retain their version 1 export.
 
 Traces are local and can include selected evidence and model output. Treat an export as part of the investigation data when sharing it. The trace omits authentication headers and redacts known model API key strings from captured fields. An interrupted process can leave an unfinished run whose prior committed events are still available.
 
-Trace payloads are deduplicated by SHA-256 and stored compressed when that saves space. The DB also contains indexes and record metadata. The expanded JSON Lines export can be larger than the database.
+For new runs, SQLite stores each captured body as part of its event. Bodies of at least 1 KiB use gzip when compression saves space. Smaller bodies are stored directly. The expanded JSON Lines export can be larger than the database.
 
 ## Extend log parsing and investigation skills
 
