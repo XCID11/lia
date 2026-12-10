@@ -30,7 +30,7 @@ use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -987,30 +987,31 @@ async fn main() -> Result<()> {
                     "inventory_error": inventory_error, "model_error": model_error
                 }))
             }.await;
-            if let Some(dashboard) = dashboard {
-                match triage {
+            if let Some(mut dashboard) = dashboard {
+                let status = match &triage {
                     Ok(result) => {
-                        let status = match result["status"].as_str() {
+                        output(result)?;
+                        match result["status"].as_str() {
                             Some("cancelled") => "cancelled",
                             Some("partial") => "partial",
                             _ => "ready",
-                        };
-                        dashboard.set_status(status)?;
-                        output(&result)?;
+                        }
                     }
                     Err(error) => {
-                        let status = if cancelled.load(Ordering::Relaxed) {
+                        eprintln!("Scan stopped: {}", terminal_text(&format!("{error:#}")));
+                        if cancelled.load(Ordering::Relaxed) {
                             "cancelled"
                         } else {
                             "failed"
-                        };
-                        dashboard.set_status(status)?;
-                        eprintln!("Scan stopped: {}", terminal_text(&format!("{error:#}")));
-                        dashboard.wait(&stopping, &shutdown).await?;
-                        return Err(error);
+                        }
                     }
+                };
+                if !shutdown.load(Ordering::Relaxed) {
+                    dashboard.switch_to_read_only(conn, &workspace, &memory, threads)?;
+                    dashboard.set_status(status)?;
+                    dashboard.wait(&stopping, &shutdown).await?;
                 }
-                return dashboard.wait(&stopping, &shutdown).await;
+                return triage.map(|_| ());
             }
             triage?
         }
@@ -1071,6 +1072,8 @@ fn command_uses_read_only_logs(command: &Command) -> bool {
             | Command::Inventory { .. }
             | Command::Sources(_)
             | Command::Read { .. }
+            | Command::Query { .. }
+            | Command::Group { .. }
     )
 }
 
@@ -1233,6 +1236,9 @@ struct Dashboard {
     status: PathBuf,
     cancelled: Arc<AtomicBool>,
     interrupt: Arc<duckdb::InterruptHandle>,
+    logs: Arc<RwLock<Option<web::LogReader>>>,
+    pager: Arc<Mutex<runtime::EvidencePager>>,
+    review: Option<(String, String)>,
 }
 
 impl Dashboard {
@@ -1268,8 +1274,24 @@ impl Dashboard {
         let state_path = workspace.state_path();
         let cancelled = Arc::new(AtomicBool::new(false));
         let interrupt = conn.interrupt_handle();
-        let reader =
-            runtime::web_reader(conn, evidence_conn, state_path, cancelled.clone(), review);
+        let pager = Arc::new(Mutex::new(runtime::EvidencePager::default()));
+        let logs = Arc::new(RwLock::new(Some(runtime::web_reader(
+            conn,
+            evidence_conn,
+            pager.clone(),
+            state_path,
+            cancelled.clone(),
+            review.clone(),
+        ))));
+        let log_reader = logs.clone();
+        let reader: web::LogReader = Arc::new(move |resource, input| {
+            let reader = log_reader
+                .read()
+                .map_err(|_| anyhow::anyhow!("dashboard reader lock poisoned"))?;
+            reader
+                .as_ref()
+                .context("dashboard log reader is unavailable")?(resource, input)
+        });
         let task = tokio::spawn(async move { web::serve(root, listener, reader, cancel).await });
         eprintln!("Dashboard: http://{addr}");
         let dashboard = Self {
@@ -1278,9 +1300,44 @@ impl Dashboard {
             status: workspace.root.join(".lia-web-status"),
             cancelled,
             interrupt,
+            logs,
+            pager,
+            review,
         };
         dashboard.set_status(initial_status)?;
         Ok(dashboard)
+    }
+
+    fn switch_to_read_only(
+        &mut self,
+        writer: duckdb::Connection,
+        workspace: &Workspace,
+        memory: &str,
+        threads: i64,
+    ) -> Result<()> {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.interrupt.interrupt();
+        reference::interrupt();
+        let mut logs = self
+            .logs
+            .write()
+            .map_err(|_| anyhow::anyhow!("dashboard reader lock poisoned"))?;
+        // DuckDB permits independent read-only processes once every writer is closed.
+        drop(logs.take());
+        drop(writer);
+        let conn = workspace.connect(true, memory, threads)?;
+        let evidence_conn = conn.try_clone()?;
+        self.interrupt = conn.interrupt_handle();
+        self.cancelled = Arc::new(AtomicBool::new(false));
+        *logs = Some(runtime::web_reader(
+            conn,
+            evidence_conn,
+            self.pager.clone(),
+            workspace.state_path(),
+            self.cancelled.clone(),
+            self.review.clone(),
+        ));
+        Ok(())
     }
 
     fn set_status(&self, status: &str) -> Result<()> {

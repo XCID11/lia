@@ -1363,6 +1363,7 @@ struct EvidenceRead {
     evidence: Evidence,
     original_size: i64,
     batch_id: i64,
+    file_identity: Option<String>,
     span: Option<EvidenceSpan>,
 }
 
@@ -1462,7 +1463,7 @@ fn load_evidence_records(
                 CASE WHEN r.id <> ? THEN LEFT(r.raw_message, {cached_preview_chars}) ELSE r.raw_message END,
                 r.truncated,
                 s.byte_size, s.options, coalesce(rev.sha256, s.sha256),
-                coalesce(rev.byte_size, s.byte_size), r.batch_id
+                coalesce(rev.byte_size, s.byte_size), r.batch_id, s.file_identity
          FROM records r JOIN sources s ON s.id = r.source_id
          LEFT JOIN source_revisions rev ON rev.source_id = r.source_id AND rev.batch_id = r.batch_id
          WHERE r.id IN ({parameters})",
@@ -1530,6 +1531,7 @@ fn load_evidence_records(
                 evidence,
                 original_size: row.get(11)?,
                 batch_id: row.get(15)?,
+                file_identity: row.get(16)?,
                 span,
             },
         );
@@ -1566,6 +1568,7 @@ struct OriginalSpans {
     size: i64,
     sha256: String,
     revision_batch: Option<i64>,
+    prefix: bool,
     messages: BTreeMap<i64, String>,
 }
 
@@ -1579,6 +1582,7 @@ fn verify_evidence_source(
         size,
         sha256,
         revision_batch,
+        prefix,
         mut messages,
     } = match read_original_spans(conn, records, cancelled) {
         Ok(verified) => verified,
@@ -1591,16 +1595,13 @@ fn verify_evidence_source(
     };
     for record in records {
         let evidence = &mut record.evidence;
-        let status = if size == record.original_size && sha256 == evidence.current_sha256 {
-            "verified"
-        } else if (size == evidence.indexed_byte_size && sha256 == evidence.indexed_sha256)
-            || revision_batch.is_some_and(|batch| record.batch_id <= batch)
-        {
-            "verified_indexed"
-        } else {
+        let current = size == record.original_size && sha256 == evidence.current_sha256;
+        let indexed = (size == evidence.indexed_byte_size && sha256 == evidence.indexed_sha256)
+            || revision_batch.is_some_and(|batch| record.batch_id <= batch);
+        if !current && !indexed {
             evidence.original_status = "changed";
             continue;
-        };
+        }
         if evidence_fits(evidence, size) {
             if let Some(message) = messages.remove(&evidence.record_id) {
                 evidence.raw_message = message;
@@ -1609,7 +1610,11 @@ fn verify_evidence_source(
             if evidence.payload_available {
                 evidence.sha256.clone_from(&sha256);
                 evidence.verified_byte_size = Some(size);
-                evidence.original_status = status;
+                evidence.original_status = match (prefix, current) {
+                    (true, _) => "verified_prefix",
+                    (false, true) => "verified",
+                    (false, false) => "verified_indexed",
+                };
             }
         }
     }
@@ -1630,22 +1635,55 @@ fn read_original_spans(
     records: &[&mut EvidenceRead],
     cancelled: &AtomicBool,
 ) -> Result<OriginalSpans, &'static str> {
-    let first = &records[0].evidence;
-    let file = open_evidence_source(Path::new(&first.path))?;
+    let first = &records[0];
+    let evidence = &first.evidence;
+    let path = Path::new(&evidence.path);
+    let file = open_evidence_source(path)?;
     let hash = HashReader::new(file).map_err(|_| "unavailable")?;
-    let size = i64::try_from(hash.metadata.len()).map_err(|_| "unavailable")?;
+    let live_size = i64::try_from(hash.metadata.len()).map_err(|_| "unavailable")?;
+    let compressed = evidence.offset_space == "decompressed";
     // An older exact size can identify a possible restored prefix. It may
     // contain records from earlier append batches as well as its own.
-    let possible_batch: Option<i64> = if size == records[0].original_size {
+    let possible_batch: Option<i64> = if live_size == first.original_size {
         None
     } else {
         conn.query_row(
             "SELECT max(batch_id) FROM source_revisions WHERE source_id = ? AND byte_size = ?",
-            params![first.source_id, size],
+            params![evidence.source_id, live_size],
             |row| row.get(0),
         )
         .map_err(|_| "unavailable")?
     };
+    let (size, possible_batch) = if live_size == first.original_size
+        || possible_batch.is_some()
+        || records
+            .iter()
+            .any(|record| live_size == record.evidence.indexed_byte_size)
+    {
+        (live_size, possible_batch)
+    } else if !compressed
+        && same_native_file(
+            first.file_identity.as_deref(),
+            hash.file_identity.as_deref(),
+        )
+    {
+        if live_size > first.original_size {
+            (first.original_size, None)
+        } else {
+            conn.query_row(
+                "SELECT byte_size, batch_id FROM source_revisions
+                 WHERE source_id=? AND byte_size<? ORDER BY byte_size DESC, batch_id DESC LIMIT 1",
+                params![evidence.source_id, live_size],
+                |row| Ok((row.get(0)?, Some(row.get(1)?))),
+            )
+            .optional()
+            .map_err(|_| "unavailable")?
+            .ok_or("changed")?
+        }
+    } else {
+        return Err("changed");
+    };
+    let prefix = size < live_size;
     let applicable = |record: &&mut EvidenceRead| {
         size == record.original_size
             || size == record.evidence.indexed_byte_size
@@ -1663,48 +1701,56 @@ fn read_original_spans(
         .collect::<Vec<_>>();
     let (fingerprint, messages) = read_evidence_spans(
         hash,
-        first.offset_space == "decompressed",
+        u64::try_from(size).map_err(|_| "unavailable")?,
+        compressed,
         &spans,
         cancelled,
     )
     .map_err(|_| "unavailable")?;
-    let revision_batch = if size == records[0].original_size
-        && fingerprint.sha256 == first.current_sha256
+    if prefix
+        && file_identity(&open_evidence_source(path)?).map_err(|_| "unavailable")?
+            != fingerprint.file_identity
+    {
+        return Err("changed");
+    }
+    let revision_batch = if size == first.original_size
+        && fingerprint.sha256 == evidence.current_sha256
     {
         None
     } else {
-        indexed_revision_batch(conn, first.source_id, &fingerprint).map_err(|_| "unavailable")?
+        indexed_revision_batch(conn, evidence.source_id, &fingerprint).map_err(|_| "unavailable")?
     };
     Ok(OriginalSpans {
         size,
         sha256: fingerprint.sha256,
         revision_batch,
+        prefix,
         messages,
     })
 }
 
 fn read_evidence_spans(
     mut hash: HashReader,
+    extent: u64,
     compressed: bool,
     spans: &[(i64, EvidenceSpan)],
     cancelled: &AtomicBool,
 ) -> Result<(SourceFingerprint, BTreeMap<i64, String>)> {
     let mut buffer = vec![0; INPUT_BUFFER];
+    let mut input = (&mut hash).take(extent);
     let captured = if compressed && !spans.is_empty() {
-        let mut decoded = MultiGzDecoder::new(hash);
-        let captured = capture_spans(&mut decoded, spans, &mut buffer, cancelled);
-        hash = decoded.into_inner();
-        captured
+        let mut decoded = MultiGzDecoder::new(&mut input);
+        capture_spans(&mut decoded, spans, &mut buffer, cancelled)
     } else {
-        capture_spans(&mut hash, spans, &mut buffer, cancelled)
+        capture_spans(&mut input, spans, &mut buffer, cancelled)
     };
     loop {
         check_cancelled(cancelled)?;
-        if hash.read(&mut buffer)? == 0 {
+        if input.read(&mut buffer)? == 0 {
             break;
         }
     }
-    Ok((hash.finish()?, captured))
+    Ok((hash.finish_extent(extent)?, captured))
 }
 
 fn capture_spans(
@@ -1840,6 +1886,15 @@ impl HashReader {
     }
 
     fn finish(self) -> Result<SourceFingerprint> {
+        let extent = self.metadata.len();
+        self.finish_extent(extent)
+    }
+
+    fn finish_extent(self, extent: u64) -> Result<SourceFingerprint> {
+        ensure!(
+            self.bytes_read == extent && extent <= self.metadata.len(),
+            "Source changed while reading"
+        );
         finish_fingerprint(
             &self.file,
             &self.metadata,
@@ -1875,6 +1930,7 @@ fn hash_file(file: &mut File, cancelled: &AtomicBool) -> Result<SourceFingerprin
         hasher.update(&buffer[..read]);
         bytes_read += read as u64;
     }
+    ensure!(bytes_read == metadata.len(), "Source changed while reading");
     finish_fingerprint(file, &metadata, bytes_read, identity, hasher)
 }
 
@@ -1911,8 +1967,7 @@ fn finish_fingerprint(
 ) -> Result<SourceFingerprint> {
     let after = file.metadata()?;
     ensure!(
-        bytes_read == before.len()
-            && before.len() == after.len()
+        before.len() == after.len()
             && before.modified().ok() == after.modified().ok()
             && identity == file_identity(file)?,
         "Source changed while reading",

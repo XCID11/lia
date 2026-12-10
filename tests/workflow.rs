@@ -75,7 +75,13 @@ fn offline_workspace_preserves_evidence_across_decisions_and_source_changes() ->
     )?;
     let evidence = invoke(&case, &["read", "1", "--context", "1"])?;
     assert_eq!(evidence["neighbors"][0]["id"], 2);
-    assert_eq!(evidence["original_status"], "changed");
+    if cfg!(unix) {
+        assert_eq!(evidence["original_status"], "verified_prefix");
+        assert_eq!(evidence["verified_byte_size"], original.len());
+        assert_eq!(evidence["sha256"], evidence["indexed_sha256"]);
+    } else {
+        assert_eq!(evidence["original_status"], "changed");
+    }
     assert_eq!(evidence["byte_offset"], 0);
     assert!(
         evidence["raw_message"]
@@ -386,6 +392,33 @@ fn a_replaced_original_cannot_supply_text_under_an_old_record_id() -> Result<()>
     assert_eq!(page["omitted"]["unavailable_records"], 1);
     let evidence = invoke(&case, &["read", "1"])?;
     assert_eq!(evidence["original_status"], "changed");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn evidence_verifies_a_growing_original_only_if_the_indexed_prefix_matches() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let case = dir.path().join("case");
+    let path = dir.path().join("events.log");
+    let original = "original event\n";
+    fs::write(&path, original)?;
+    invoke(&case, &["import", path.to_str().context("UTF-8 log path")?])?;
+    fs::write(&path, format!("{original}unindexed event\n"))?;
+
+    let verified = invoke(&case, &["read", "1"])?;
+    assert_eq!(verified["original_status"], "verified_prefix");
+    assert_eq!(verified["raw_message"], "original event");
+    assert_eq!(verified["verified_byte_size"], original.len());
+    assert_eq!(verified["sha256"], verified["indexed_sha256"]);
+    let query = invoke(&case, &["query", "--text", "unindexed event"])?;
+    assert_eq!(query["items"], serde_json::json!([]));
+    assert_eq!(query["complete"], false);
+
+    fs::write(&path, "modified event\nunindexed event\n")?;
+    let changed = invoke(&case, &["read", "1"])?;
+    assert_eq!(changed["original_status"], "changed");
+    assert_eq!(changed["payload_available"], false);
     Ok(())
 }
 

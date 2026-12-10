@@ -210,7 +210,10 @@ impl EvidencePager {
 
 fn verification_time(evidence: &ingest::Evidence) -> Option<DateTime<Utc>> {
     (evidence.payload_available
-        && matches!(evidence.original_status, "verified" | "verified_indexed"))
+        && matches!(
+            evidence.original_status,
+            "verified" | "verified_indexed" | "verified_prefix"
+        ))
     .then(Utc::now)
 }
 
@@ -458,28 +461,31 @@ pub fn with_inventory_coverage(
 pub fn web_reader(
     connection: Connection,
     evidence_connection: Connection,
+    pager: Arc<Mutex<EvidencePager>>,
     state_path: PathBuf,
     cancelled: Arc<AtomicBool>,
     review: Option<(String, String)>,
 ) -> web::LogReader {
     let connection = Mutex::new(connection);
-    let evidence = Mutex::new((evidence_connection, EvidencePager::default()));
+    let evidence = Mutex::new(evidence_connection);
     Arc::new(move |resource, input| {
         ensure!(!cancelled.load(Ordering::Relaxed), "dashboard is stopping");
         if resource == "evidence" {
             let id = input.id.context("evidence requires a record ID")?;
-            let mut evidence = evidence
+            let conn = evidence
                 .lock()
                 .map_err(|_| anyhow!("evidence reader lock poisoned"))?;
-            let (conn, pager) = &mut *evidence;
-            let mut data = pager.page(
-                conn,
-                id,
-                input.offset,
-                16_384,
-                input.snapshot.as_deref(),
-                &cancelled,
-            )?;
+            let mut data = pager
+                .lock()
+                .map_err(|_| anyhow!("evidence pager lock poisoned"))?
+                .page(
+                    &conn,
+                    id,
+                    input.offset,
+                    16_384,
+                    input.snapshot.as_deref(),
+                    &cancelled,
+                )?;
             let fields = data.as_object_mut().expect("evidence page is an object");
             for (from, to) in [
                 ("record_id", "id"),
@@ -518,8 +524,8 @@ pub fn web_reader(
             });
         match resource {
             "overview" => {
-                if let Ok(mut evidence) = evidence.try_lock() {
-                    evidence.1.expire();
+                if let Ok(mut pager) = pager.try_lock() {
+                    pager.expire();
                 }
                 let mut data = query::overview(&conn)?;
                 data["inventory"] = match &scope {

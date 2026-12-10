@@ -100,7 +100,7 @@ function label(value) {
 function pill(value) {
   const key = String(value ?? "").toLowerCase().replaceAll(" ", "_");
   const palette = {
-    benign: "good", done: "good", complete: "good", verified: "good", verified_indexed: "good", completed: "good",
+    benign: "good", done: "good", complete: "good", verified: "good", verified_indexed: "good", verified_prefix: "good", completed: "good",
     suspicious: "danger", missing: "danger", changed: "danger", revoked: "danger", unavailable: "danger",
     dismissed: "danger",
     undetermined: "warning", in_progress: "warning", blocked: "warning",
@@ -811,6 +811,9 @@ async function showEvidence(id, offset = 0, previousOffsets = [], snapshotToken 
     }
     if (data.status === "verified_indexed") {
       rows.push(["Expected current SHA-256", data.current_sha256], ["Verified file size", data.verified_byte_size]);
+    }
+    if (data.status === "verified_prefix") {
+      rows.push(["Verified prefix size", data.verified_byte_size]);
     }
     const meta = element("dl", "evidence-meta");
     for (const [name, value] of rows) {
