@@ -2,7 +2,7 @@ use crate::{
     agent::{self, Agent, Tool},
     ingest, inventory, output,
     query::{self, GroupMode, GroupScope, Search},
-    runtime::{audited, finding_scope},
+    runtime::{audited, finding_scope, with_inventory_coverage},
     skills::SkillCatalog,
     state::State,
 };
@@ -161,11 +161,15 @@ pub async fn model_turn(
         document.content,
         serde_json::to_string(&skills)?
     );
+    let scope = inventory::ReviewScope {
+        session,
+        objective: prompt,
+    };
     let trace_context = json!({
         "system_document": document,
         "skill_catalog": skills,
         "log_index": query::overview(conn)?,
-        "inventory": inventory::stats(conn)?,
+        "inventory": inventory::scoped_stats(conn, &scope)?,
     });
     let tools = tools();
     let result = agent
@@ -179,7 +183,7 @@ pub async fn model_turn(
             cancelled,
             |tool, args| {
                 audited(state, tool, &args, || {
-                    model_tool(conn, state, catalog, session, tool, &args, cancelled)
+                    model_tool(conn, state, catalog, &scope, tool, &args, cancelled)
                 })
             },
             |chunk| {
@@ -204,9 +208,9 @@ fn tools() -> Vec<Tool> {
         ("index_source", "Index or refresh one selected registered file, addressed by inventory ID. Use only where needed.", json!({
             "id":{"type":"integer"}
         }), json!(["id"])),
-        ("source_no_finding", "Record that an entirely inspected tiny source had no relevant finding for this investigation. Include a reason.", json!({
-            "id":{"type":"integer"},"note":{"type":"string"}
-        }), json!(["id","note"])),
+        ("source_no_finding", "Record no relevant finding for this objective. Supply the exact SHA-256 returned by this investigation's complete inspect_source call and a reason.", json!({
+            "id":{"type":"integer"},"sha256":{"type":"string"},"note":{"type":"string"}
+        }), json!(["id","sha256","note"])),
         ("sources", "List indexed source revisions and parser counters, paginated.", json!({
             "offset":{"type":"integer","minimum":0}
         }), json!([])),
@@ -302,6 +306,7 @@ struct ScopeArgs {
 #[serde(deny_unknown_fields)]
 struct SourceReviewArgs {
     id: i64,
+    sha256: String,
     note: String,
 }
 
@@ -309,7 +314,7 @@ fn model_tool(
     conn: &Connection,
     state: &State,
     catalog: &SkillCatalog,
-    session: &str,
+    scope: &inventory::ReviewScope<'_>,
     tool: &str,
     args: &Value,
     cancelled: &AtomicBool,
@@ -317,14 +322,14 @@ fn model_tool(
     match tool {
         "overview" => {
             let mut data = query::overview(conn)?;
-            data["inventory"] = inventory::stats(conn)?;
+            data["inventory"] = inventory::scoped_stats(conn, scope)?;
             Ok(data)
         }
         "inventory" | "sources" => {
             let input: OffsetArgs = serde_json::from_value(args.clone())?;
             let offset = input.offset.unwrap_or_default();
             if tool == "inventory" {
-                inventory::list(conn, 20, offset)
+                inventory::scoped_list(conn, 20, offset, scope)
             } else {
                 query::sources(conn, 20, offset)
             }
@@ -332,14 +337,14 @@ fn model_tool(
         "inspect_source" | "index_source" => {
             let input: RecordArgs = serde_json::from_value(args.clone())?;
             if tool == "inspect_source" {
-                inventory::inspect_small(conn, input.id)
+                inventory::inspect_scoped(conn, input.id, scope)
             } else {
                 inventory::index(conn, input.id, cancelled)
             }
         }
         "source_no_finding" => {
             let input: SourceReviewArgs = serde_json::from_value(args.clone())?;
-            inventory::no_finding(conn, input.id, &input.note)
+            inventory::no_finding(conn, input.id, scope, &input.sha256, &input.note)
         }
         "case_state" => {
             let input: ScopeArgs = serde_json::from_value(args.clone())?;
@@ -373,8 +378,7 @@ fn model_tool(
                     }
                 }
             }
-            result["unindexed_inventory_files"] = inventory::stats(conn)?["unindexed"].clone();
-            Ok(result)
+            with_inventory_coverage(conn, &search, result)
         }
         "group" => {
             let group: GroupArgs = serde_json::from_value(args.clone())?;
@@ -383,12 +387,16 @@ fn model_tool(
                 source: group.source,
                 ..Default::default()
             };
-            query::groups(
+            with_inventory_coverage(
                 conn,
                 &search,
-                &GroupMode::Normalized,
-                10,
-                group.offset.unwrap_or_default(),
+                query::groups(
+                    conn,
+                    &search,
+                    &GroupMode::Normalized,
+                    10,
+                    group.offset.unwrap_or_default(),
+                )?,
             )
         }
         "read" => {
@@ -431,7 +439,7 @@ fn model_tool(
                 &input.title,
                 &input.body,
                 &input.evidence,
-                session,
+                scope.session,
             )?;
             Ok(json!({"id": id, "review_status": "unreviewed"}))
         }

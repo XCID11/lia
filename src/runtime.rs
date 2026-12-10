@@ -27,7 +27,7 @@ pub(crate) fn utc_day_window(day: NaiveDate) -> Result<(DateTime<Utc>, DateTime<
 
 pub struct Workspace {
     pub root: PathBuf,
-    _lock: File,
+    lock: Option<File>,
 }
 
 impl Workspace {
@@ -36,10 +36,7 @@ impl Workspace {
             fs::create_dir_all(path)
                 .with_context(|| format!("Create workspace {}", path.display()))?;
         }
-        let root = path
-            .canonicalize()
-            .with_context(|| format!("Open workspace {}", path.display()))?;
-        ensure!(root.is_dir(), "workspace must be a directory");
+        let root = Self::existing_root(path)?;
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -47,18 +44,35 @@ impl Workspace {
             .write(true)
             .open(root.join(".lia.lock"))?;
         match fs2::FileExt::try_lock_exclusive(&lock) {
-            Ok(()) => Ok(Some(Self { root, _lock: lock })),
+            Ok(()) => Ok(Some(Self {
+                root,
+                lock: Some(lock),
+            })),
             Err(error) if error.kind() == fs2::lock_contended_error().kind() => Ok(None),
             Err(error) => Err(error).context("Lock workspace"),
         }
     }
 
-    pub fn require(path: &Path, create: bool) -> Result<Self> {
-        Self::acquire(path, create)?
-            .ok_or_else(|| anyhow!("workspace is busy; use lia view to access a running dashboard"))
+    pub fn state_reader(path: &Path) -> Result<Self> {
+        Ok(Self {
+            root: Self::existing_root(path)?,
+            lock: None,
+        })
+    }
+
+    fn existing_root(path: &Path) -> Result<PathBuf> {
+        let root = path
+            .canonicalize()
+            .with_context(|| format!("Open workspace {}", path.display()))?;
+        ensure!(root.is_dir(), "workspace must be a directory");
+        Ok(root)
     }
 
     pub fn connect(&self, read_only: bool, memory: &str, threads: i64) -> Result<Connection> {
+        ensure!(
+            read_only || self.lock.is_some(),
+            "Log writes require the workspace lock"
+        );
         ensure!((1..=64).contains(&threads), "threads must be 1–64");
         let access = if read_only {
             AccessMode::ReadOnly
@@ -78,8 +92,11 @@ impl Workspace {
         };
         let mut connection = open(access)?;
         if read_only && ingest::needs_migration(&connection)? {
+            ensure!(
+                self.lock.is_some(),
+                "Close the dashboard before migrating the log store"
+            );
             drop(connection);
-            // The caller holds the same exclusive workspace lock used during import.
             ingest::init(&open(AccessMode::ReadWrite)?)?;
             connection = open(AccessMode::ReadOnly)?;
         } else if !read_only {
@@ -166,10 +183,27 @@ pub fn finding_scope(
     Ok(Some(matched))
 }
 
+pub fn with_inventory_coverage(
+    conn: &Connection,
+    search: &query::Search,
+    mut result: Value,
+) -> Result<Value> {
+    if search.source.is_none() && search.id.is_none() {
+        let inventory = inventory::stats(conn)?;
+        let unindexed = inventory["unindexed"].as_i64().unwrap_or_default();
+        result["unindexed_inventory_files"] = json!(unindexed);
+        if unindexed > 0 {
+            result["complete"] = json!(false);
+        }
+    }
+    Ok(result)
+}
+
 pub fn web_reader(
     connection: Connection,
     state_path: PathBuf,
     cancelled: Arc<AtomicBool>,
+    review: Option<(String, String)>,
 ) -> web::LogReader {
     let connection = Mutex::new(connection);
     Arc::new(move |resource, input| {
@@ -190,28 +224,45 @@ pub fn web_reader(
             }),
         };
         let limit = input.limit.clamp(1, 100);
+        let scope = review
+            .as_ref()
+            .map(|(session, objective)| inventory::ReviewScope { session, objective });
         match resource {
             "overview" => {
                 let mut data = query::overview(&conn)?;
-                data["inventory"] = inventory::stats(&conn)?;
+                data["inventory"] = match &scope {
+                    Some(scope) => inventory::scoped_stats(&conn, scope)?,
+                    None => inventory::stats(&conn)?,
+                };
                 Ok(data)
             }
-            "inventory" => inventory::list(&conn, limit, input.offset),
+            "inventory" => match &scope {
+                Some(scope) => inventory::scoped_list(&conn, limit, input.offset, scope),
+                None => inventory::list(&conn, limit, input.offset),
+            },
             "coverage" => coverage::summary(&conn, &State::open_read_only(&state_path)?),
             "sources" => query::sources(&conn, limit, input.offset),
-            "records" => query::records(
+            "records" => with_inventory_coverage(
                 &conn,
                 &search,
-                limit,
-                input.offset,
-                input.timeline.unwrap_or(false),
+                query::records(
+                    &conn,
+                    &search,
+                    limit,
+                    input.offset,
+                    input.timeline.unwrap_or(false),
+                )?,
             ),
-            "groups" => query::groups(
+            "groups" => with_inventory_coverage(
                 &conn,
                 &search,
-                &query::GroupMode::Normalized,
-                limit,
-                input.offset,
+                query::groups(
+                    &conn,
+                    &search,
+                    &query::GroupMode::Normalized,
+                    limit,
+                    input.offset,
+                )?,
             ),
             "evidence" => {
                 let id = input.id.context("evidence requires a record ID")?;
@@ -224,6 +275,7 @@ pub fn web_reader(
                 Ok(json!({
                     "id": record.record_id, "source_id": record.source_id, "path": record.path,
                     "sha256": record.sha256, "indexed_sha256": record.indexed_sha256,
+                    "current_sha256": record.current_sha256, "verified_byte_size": record.verified_byte_size,
                     "offset_space": record.offset_space,
                     "byte_offset": record.byte_offset, "byte_length": record.byte_length,
                     "start_line": record.start_line, "end_line": record.end_line,

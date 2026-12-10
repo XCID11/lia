@@ -33,6 +33,7 @@ let cleanupGraph;
 let activeView = "overview";
 let pageOffset = 0;
 let overviewCounts;
+let overviewError;
 let coverage;
 let coverageTime;
 let coverageError;
@@ -83,12 +84,13 @@ function label(value) {
 function pill(value) {
   const key = String(value ?? "").toLowerCase().replaceAll(" ", "_");
   const palette = {
-    benign: "good", done: "good", complete: "good", verified: "good", completed: "good",
+    benign: "good", done: "good", complete: "good", verified: "good", verified_indexed: "good", completed: "good",
     suspicious: "danger", missing: "danger", changed: "danger", revoked: "danger",
     undetermined: "warning", in_progress: "warning", blocked: "warning",
     unreviewed: "warning", unindexed: "warning", reviewed: "good", indexed: "good", active: "good",
   };
-  return element("span", "pill " + (palette[key] || ""), label(value));
+  const text = key === "verified_indexed" ? "Verified indexed revision" : label(value);
+  return element("span", "pill " + (palette[key] || ""), text);
 }
 
 function panel(title, body, view, flush = false) {
@@ -213,19 +215,18 @@ const groupColumns = [
   ["Event pattern"], ["Records", "cell-number"], ["First seen", "cell-nowrap"],
   ["Last seen", "cell-nowrap"], ["Evidence"],
 ];
-function groupTable(groups, compact = false, complete = true) {
-  const columns = compact ? [groupColumns[0], groupColumns[1], groupColumns[4]] : groupColumns;
-  return table(columns, groups, (group) => {
+function groupTable(groups, complete = true) {
+  return table(groupColumns, groups, (group) => {
     const pattern = typeof group.key === "string"
       ? element("code", "", group.key + (group.key_truncated ? "…" : ""))
       : element("span", "hint", "Pattern preview unavailable");
-    const first = [[pattern, group.key_sha256
-      ? element("div", "hint", timelineLink("Browse group", { group: group.key_sha256 }))
-      : null], count(group.count)];
-    if (!compact) first.push(blank(group.first_seen), blank(group.last_seen));
     const id = group.representative_id;
-    first.push(id == null ? "—" : button("Record " + id, () => showEvidence(id)));
-    return first;
+    return [
+      [pattern, group.key_sha256
+        ? element("div", "hint", timelineLink("Browse group", { group: group.key_sha256 })) : null],
+      count(group.count), blank(group.first_seen), blank(group.last_seen),
+      id == null ? "—" : button("Record " + id, () => showEvidence(id)),
+    ];
   }, complete ? "No event groups are available." : "No groups in the evaluated records.");
 }
 
@@ -287,9 +288,24 @@ function incompleteNotice(data) {
     reasons.push(count(omitted.truncated_candidates)
       + (singular ? " truncated candidate" : " truncated candidates") + " could not be fully evaluated.");
   }
+  if (omitted.unparsed_candidates > 0) {
+    reasons.push(count(omitted.unparsed_candidates) + (omitted.unparsed_candidates === 1
+      ? " candidate without a confirmed parse" : " candidates without a confirmed parse")
+      + " could not be evaluated.");
+  }
   if (omitted.unavailable_records > 0) {
     reasons.push(count(omitted.unavailable_records) + (omitted.unavailable_records === 1
       ? " unavailable record was omitted." : " unavailable records were omitted."));
+  }
+  const filtered = data.source_scope?.filtered_records;
+  if (filtered > 0) {
+    reasons.push(count(filtered) + (filtered === 1 ? " record was" : " records were")
+      + " filtered out during indexing.");
+  }
+  const unindexed = data.unindexed_inventory_files;
+  if (unindexed > 0) {
+    reasons.push(count(unindexed) + (unindexed === 1 ? " inventory file is" : " inventory files are")
+      + " outside the current index.");
   }
   return element("aside", "query-notice",
     element("strong", "", "Incomplete results"),
@@ -514,8 +530,8 @@ function inventoryPanel(stats) {
     ["Indexed", stats.indexed],
     ["Unindexed", stats.unindexed],
     ["Read end to end", stats.fully_read],
-    ["Reviewed, no finding", stats.reviewed_no_finding],
   ];
+  if (stats.review_scope) values.push(["Reviewed, no finding", stats.reviewed_no_finding]);
   const totals = element("dl", "inventory-stats", values.map(([name, total]) =>
     element("div", "", element("dt", "", name), element("dd", "", count(total)))
   ));
@@ -570,13 +586,11 @@ function coveragePanel() {
   return panel("Classification coverage", [body, coverageError ? empty(coverageError, true) : null]);
 }
 
-function updateOverview(maybeGroups) {
-  const existingGroups = content.querySelector("#overview-groups");
-  const groupPanel = existingGroups && maybeGroups === undefined
-    ? existingGroups
-    : panel("Event groups", maybeGroups || empty("Loading event groups…"), "groups", true);
-  groupPanel.id = "overview-groups";
-
+function updateOverview() {
+  const openGroups = link("Open event groups", "groups");
+  openGroups.className = "quiet-button";
+  const groupPanel = panel("Event groups", element("div", "coverage-header",
+    element("p", "hint", "Explore recurring patterns and representative records."), openGroups));
   const open = list(snapshot.todos).filter((todo) => ["pending", "in_progress"].includes(todo.status)).slice(0, 5);
   const history = panel("Recent activity", activity(list(snapshot.activity).slice(0, 4), true), "activity", true);
   history.classList.add("wide");
@@ -585,6 +599,7 @@ function updateOverview(maybeGroups) {
   content.replaceChildren(overviewMetrics(), element("div", "overview-grid", groupPanel,
     panel("Open tasks", todos(open, true), "todos", true),
     overviewCounts?.inventory ? inventoryPanel(overviewCounts.inventory) : null, coverage, history));
+  if (overviewError) content.prepend(element("p", "empty error state-message", overviewError));
   if (stateError) content.prepend(element("p", "empty error state-message", stateError));
 }
 
@@ -595,17 +610,14 @@ async function render() {
   refreshButton.disabled = true;
   try {
     if (activeView === "overview") {
-      updateOverview(empty("Loading event groups…"));
+      overviewError = null;
+      updateOverview();
       await refreshState();
       if (token !== generation) return;
       updateOverview();
       const logs = await readLogs("overview");
       if (token !== generation) return;
       overviewCounts = logs;
-      updateOverview();
-      const groups = await readLogs("groups", { limit: 6 });
-      if (token !== generation) return;
-      updateOverview(element("div", "", incompleteNotice(groups), groupTable(list(groups.items), true, groups.complete)));
       return;
     }
     if (["inventory", "sources", "groups", "timeline"].includes(activeView)) {
@@ -623,7 +635,7 @@ async function render() {
         const output = {
           inventory: inventoryTable,
           sources: sourcesTable,
-          groups: (rows) => groupTable(rows, false, data.complete),
+          groups: (rows) => groupTable(rows, data.complete),
           timeline: (rows) => recordsTable(rows, data.complete),
         }[current](items);
         body.replaceChildren(element("div", "", filters, incompleteNotice(data), output,
@@ -636,7 +648,10 @@ async function render() {
       if (token === generation) stateData();
     }
   } catch (error) {
-    if (token === generation) updateOverview(empty(error.message, true));
+    if (token === generation) {
+      if (activeView === "overview") overviewError = error.message;
+      else content.replaceChildren(empty(error.message, true));
+    }
   } finally {
     if (token === generation) {
       refreshButton.disabled = false;
@@ -657,6 +672,9 @@ async function showEvidence(id) {
       ["End line", data.end_line], ["Byte offset", data.byte_offset], ["Byte length", data.byte_length],
       ["Position space", data.offset_space], ["SHA-256", data.sha256], ["Source status", data.status],
     ];
+    if (data.status === "verified_indexed") {
+      rows.push(["Expected current SHA-256", data.current_sha256], ["Verified file size", data.verified_byte_size]);
+    }
     const meta = element("dl", "evidence-meta");
     for (const [name, value] of rows) {
       if (value == null) continue;

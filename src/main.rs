@@ -75,7 +75,14 @@ enum Command {
     /// Evict cached text for a window with a verified original.
     Unmaterialize(MaterializeArgs),
     /// List discovered files without reading or indexing their content.
-    Inventory(Page),
+    Inventory {
+        #[command(flatten)]
+        page: Page,
+        #[arg(long, requires = "objective")]
+        session: Option<String>,
+        #[arg(long, requires = "session")]
+        objective: Option<String>,
+    },
     /// Read and fingerprint a small file selected by inventory ID.
     InspectSource { inventory_id: i64 },
     /// Index a selected inventoried file or refresh its revision.
@@ -543,8 +550,14 @@ async fn main() -> Result<()> {
         command,
         Command::Import(_) | Command::Scan { .. } | Command::Chat { .. }
     );
-    let workspace = Workspace::require(&workspace, create)?;
-    let mut conn = workspace.connect(false, &memory, threads)?;
+    let (workspace, read_only_logs) = match Workspace::acquire(&workspace, create)? {
+        Some(workspace) => (workspace, false),
+        None if command_uses_read_only_logs(&command) => {
+            (Workspace::state_reader(&workspace)?, true)
+        }
+        None => anyhow::bail!("workspace is busy; use lia view to access a running dashboard"),
+    };
+    let mut conn = workspace.connect(read_only_logs, &memory, threads)?;
     let state_path = workspace.state_path();
     let state = State::open(&state_path)?;
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -596,7 +609,19 @@ async fn main() -> Result<()> {
                 || materialize::unmaterialize(&mut conn, window.source_id, from, to, &cancelled),
             )?
         }
-        Command::Inventory(page) => inventory::list(&conn, page.limit, page.offset)?,
+        Command::Inventory {
+            page,
+            session,
+            objective,
+        } => match session.as_deref().zip(objective.as_deref()) {
+            Some((session, objective)) => inventory::scoped_list(
+                &conn,
+                page.limit,
+                page.offset,
+                &inventory::ReviewScope { session, objective },
+            )?,
+            None => inventory::list(&conn, page.limit, page.offset)?,
+        },
         Command::InspectSource { inventory_id } => audited(
             &state,
             "inspect_source",
@@ -638,7 +663,13 @@ async fn main() -> Result<()> {
                 &state,
                 "query",
                 &json!({"scope": search, "limit": page.limit, "offset": page.offset, "timeline": timeline}),
-                || query::records(&conn, &search, page.limit, page.offset, timeline),
+                || {
+                    runtime::with_inventory_coverage(
+                        &conn,
+                        &search,
+                        query::records(&conn, &search, page.limit, page.offset, timeline)?,
+                    )
+                },
             )?
         }
         Command::Group { search, page } => {
@@ -651,7 +682,13 @@ async fn main() -> Result<()> {
                 &state,
                 "group",
                 &json!({"scope": search, "grouping": mode, "limit": page.limit, "offset": page.offset}),
-                || query::groups(&conn, &search, &mode, page.limit, page.offset),
+                || {
+                    runtime::with_inventory_coverage(
+                        &conn,
+                        &search,
+                        query::groups(&conn, &search, &mode, page.limit, page.offset)?,
+                    )
+                },
             )?
         }
         Command::Sources(page) => query::sources(&conn, page.limit, page.offset)?,
@@ -725,6 +762,18 @@ async fn main() -> Result<()> {
         } => {
             let catalog = SkillCatalog::new(skill_dir.as_deref())?;
             let agent = model.connect()?;
+            let pending = if agent.is_some() && objective.is_none() {
+                agent::pending_prompt(&state_path, &model.session)?
+            } else {
+                None
+            };
+            let question = objective.as_deref().or(pending.as_deref()).unwrap_or(
+                "Triage the inventoried log sources. Inspect small sources in full and index only selected sources when needed. Record findings as they are supported and identify unexamined scope."
+            );
+            let scope = agent.as_ref().map(|_| inventory::ReviewScope {
+                session: &model.session,
+                objective: question,
+            });
             let dashboard = if web {
                 let cancelled = cancelled.clone();
                 let interrupt = conn.interrupt_handle();
@@ -733,7 +782,13 @@ async fn main() -> Result<()> {
                     reference::interrupt();
                     interrupt.interrupt();
                 });
-                Some(Dashboard::start(&workspace, port, conn.try_clone()?, Some(cancel)).await?)
+                let review = scope
+                    .as_ref()
+                    .map(|scope| (scope.session.to_owned(), scope.objective.to_owned()));
+                Some(
+                    Dashboard::start(&workspace, port, conn.try_clone()?, Some(cancel), review)
+                        .await?,
+                )
             } else {
                 None
             };
@@ -746,14 +801,6 @@ async fn main() -> Result<()> {
                 let mut answer = None;
                 let mut model_error = None;
                 if let Some(agent) = &agent {
-                    let pending = if objective.is_none() {
-                        agent::pending_prompt(&state_path, &model.session)?
-                    } else {
-                        None
-                    };
-                    let question = objective.as_deref().or(pending.as_deref()).unwrap_or(
-                        "Triage the inventoried log sources. Inspect small sources in full and index only selected sources when needed. Record findings as they are supported and identify unexamined scope."
-                    );
                     match model_turn(agent, &state_path, &model.session, &catalog, question, &conn, &state, &cancelled).await {
                         Ok(response) => answer = Some(response),
                         Err(error) => {
@@ -764,7 +811,10 @@ async fn main() -> Result<()> {
                 } else if let Some(objective) = objective.as_deref() {
                     state.record_todo("Investigation objective", objective, None)?;
                 }
-                let inventory = inventory::stats(&conn)?;
+                let inventory = match &scope {
+                    Some(scope) => inventory::scoped_stats(&conn, scope)?,
+                    None => inventory::stats(&conn)?,
+                };
                 let overview = query::overview(&conn)?;
                 let progress = state.shortlist(None)?;
                 let mut report = triage_report(&inventory, &overview, &progress);
@@ -838,6 +888,24 @@ async fn main() -> Result<()> {
         _ => unreachable!("workspace-independent commands were handled above"),
     };
     output(&result)
+}
+
+fn command_uses_read_only_logs(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Finding(_)
+            | Command::Findings { .. }
+            | Command::Entity(_)
+            | Command::Relate { .. }
+            | Command::Todo { .. }
+            | Command::Classify { .. }
+            | Command::State
+            | Command::Coverage
+            | Command::Report { .. }
+            | Command::ExportReport { .. }
+            | Command::Inventory { .. }
+            | Command::Sources(_)
+    )
 }
 
 fn import_logs(
@@ -979,6 +1047,7 @@ impl Dashboard {
         port: u16,
         conn: duckdb::Connection,
         cancel: Option<web::CancelScan>,
+        review: Option<(String, String)>,
     ) -> Result<Self> {
         let initial_status = if cancel.is_some() {
             "scanning"
@@ -1004,7 +1073,7 @@ impl Dashboard {
         let state_path = workspace.state_path();
         let cancelled = Arc::new(AtomicBool::new(false));
         let interrupt = conn.interrupt_handle();
-        let reader = runtime::web_reader(conn, state_path, cancelled.clone());
+        let reader = runtime::web_reader(conn, state_path, cancelled.clone(), review);
         let task = tokio::spawn(async move { web::serve(root, listener, reader, cancel).await });
         eprintln!("Dashboard: http://{addr}");
         let dashboard = Self {
@@ -1061,7 +1130,7 @@ async fn view(path: &Path, port: u16, memory: &str, threads: i64) -> Result<()> 
     if let Some(workspace) = Workspace::acquire(path, false)? {
         let connection = workspace.connect(true, memory, threads)?;
         State::open_read_only(&workspace.state_path())?;
-        let dashboard = Dashboard::start(&workspace, port, connection, None).await?;
+        let dashboard = Dashboard::start(&workspace, port, connection, None, None).await?;
         let stopping = tokio::sync::Notify::new();
         let cancelled = AtomicBool::new(false);
         tokio::select! {

@@ -12,6 +12,7 @@ const MAX_PAGE: usize = 200;
 const MAX_OFFSET: usize = 1_000_000;
 const MAX_MEMBERSHIP_RANGES: usize = 1_000_000;
 const FIELD_PREVIEW_BYTES: usize = 8192;
+const KNOWN_UNPARSED: &str = "(records.malformed OR records.parse_failed IS TRUE)";
 pub(crate) const CURRENT_SOURCE: &str = "sources.active AND NOT sources.archived";
 pub(crate) const RECORDS_FROM: &str = "records JOIN sources ON sources.id = records.source_id";
 pub(crate) const CONTENT_UNAVAILABLE: &str =
@@ -57,7 +58,7 @@ pub(crate) fn referenced_fields(raw: &str) -> String {
 
 fn fields(required: bool) -> String {
     format!(
-        "coalesce(records.parsed_fields, {})",
+        "CASE WHEN NOT {KNOWN_UNPARSED} THEN coalesce(records.parsed_fields, {}) END",
         referenced_fields(&raw(required))
     )
 }
@@ -188,6 +189,12 @@ impl Search {
         self.text.is_some() || self.group.is_some()
     }
 
+    fn uses_fields(&self) -> bool {
+        self.group
+            .as_ref()
+            .is_some_and(|scope| matches!(scope.mode, GroupMode::Field { .. }))
+    }
+
     fn metadata_predicate(&self, params: &mut Vec<Param>, timeline: bool) -> Result<String> {
         let mut parts = vec!["TRUE".to_owned()];
         if self.source.is_none() && self.id.is_none() {
@@ -268,6 +275,35 @@ impl Search {
             |row| row.get(0),
         )?)
     }
+
+    fn unparsed_candidates(
+        &self,
+        conn: &Connection,
+        timeline: bool,
+        batch: Option<i64>,
+    ) -> Result<i64> {
+        let mut params = Vec::new();
+        let metadata = self.metadata_predicate(&mut params, timeline)?;
+        let batch_filter = if let Some(batch) = batch {
+            params.push(Param::BigInt(batch));
+            " AND records.batch_id <= ?"
+        } else {
+            ""
+        };
+        // A legacy NULL marker predates per-record parse-status indexing. The
+        // source counter can clear an entire clean legacy source. Otherwise,
+        // successful field values remain usable without proving completeness.
+        Ok(conn.query_row(
+            &format!(
+                "SELECT count(*) FROM {RECORDS_FROM} WHERE ({metadata}) {batch_filter}
+                 AND NOT records.truncated
+                 AND (records.malformed OR records.parse_failed IS TRUE
+                      OR (records.parse_failed IS NULL AND sources.parse_failures > 0))"
+            ),
+            params_from_iter(params),
+            |row| row.get(0),
+        )?)
+    }
 }
 
 pub(crate) fn timestamp_bound(timestamp: DateTime<Utc>) -> Param {
@@ -313,9 +349,9 @@ pub fn records(
     } else {
         let preview_fields = referenced_fields(&preview(FIELD_PREVIEW_BYTES));
         (
-            format!("coalesce(records.parsed_fields,
-                   CASE WHEN records.byte_length <= {FIELD_PREVIEW_BYTES} THEN {preview_fields} END)"),
-            format!("records.parsed_fields IS NULL AND records.byte_length > {FIELD_PREVIEW_BYTES}"),
+            format!("CASE WHEN NOT {KNOWN_UNPARSED} THEN coalesce(records.parsed_fields,
+                   CASE WHEN records.byte_length <= {FIELD_PREVIEW_BYTES} THEN {preview_fields} END) END"),
+            format!("NOT {KNOWN_UNPARSED} AND records.parsed_fields IS NULL AND records.byte_length > {FIELD_PREVIEW_BYTES}"),
         )
     };
     let mut statement = conn.prepare(&format!(
@@ -327,7 +363,7 @@ pub fn records(
          SELECT records.id, source_id, path, start_line, end_line,
                 strftime(normalized_timestamp, '%Y-%m-%dT%H:%M:%S.%fZ'),
                 original_timestamp, {raw}, truncated, records.batch_id,
-                LEFT({fields}, 4097), {fields_deferred}
+                LEFT({fields}, 4097), {fields_deferred}, records.parse_failed, records.malformed
          FROM {RECORDS_FROM} SEMI JOIN selected ON selected.id = records.id
          ORDER BY {order}",
         limit + 1
@@ -335,6 +371,8 @@ pub fn records(
     let mut rows = statement.query_map(params_from_iter(params), |row| {
         let (raw, excerpt_truncated) = bounded(row.get(7)?, 2048);
         let (fields, fields_truncated) = bounded(row.get(10)?, 4096);
+        let parse_failed: Option<bool> = row.get(12)?;
+        let malformed: bool = row.get(13)?;
         Ok(json!({
             "id": row.get::<_, i64>(0)?,
             "source_id": row.get::<_, i64>(1)?,
@@ -350,6 +388,7 @@ pub fn records(
             "parsed_fields": fields.filter(|_| !fields_truncated).and_then(|text| serde_json::from_str::<Value>(&text).ok()),
             "parsed_fields_truncated": fields_truncated,
             "parsed_fields_deferred": row.get::<_, bool>(11)?,
+            "parse_failed": if malformed { Some(true) } else { parse_failed },
         }))
     })?.collect::<duckdb::Result<Vec<_>>>()?;
     let truncated = if search.uses_content() {
@@ -357,11 +396,19 @@ pub fn records(
     } else {
         0
     };
-    Ok(with_completeness(
+    let unparsed = if search.uses_fields() {
+        search.unparsed_candidates(conn, timeline, None)?
+    } else {
+        0
+    };
+    with_completeness(
+        conn,
+        search,
         page(&mut rows, limit, offset),
         truncated,
+        unparsed,
         0,
-    ))
+    )
 }
 
 pub fn groups(
@@ -436,11 +483,19 @@ pub fn groups(
     }
 
     let truncated = search.truncated_candidates(conn, false)?;
+    let unparsed = if search.uses_fields() || matches!(mode, GroupMode::Field { .. }) {
+        search.unparsed_candidates(conn, false, None)?
+    } else {
+        0
+    };
     let mut result = with_completeness(
+        conn,
+        search,
         page(&mut rows, limit, offset),
         truncated,
+        unparsed,
         omitted_unavailable,
-    );
+    )?;
     result["grouping"] = serde_json::to_value(mode)?;
     Ok(result)
 }
@@ -482,13 +537,62 @@ fn bounded(text: Option<String>, max_chars: usize) -> (Option<String>, bool) {
     (Some(text), false)
 }
 
-fn with_completeness(mut response: Value, truncated: i64, unavailable: i64) -> Value {
-    response["complete"] = json!(truncated == 0 && unavailable == 0);
+fn with_completeness(
+    conn: &Connection,
+    search: &Search,
+    mut response: Value,
+    truncated: i64,
+    unparsed: i64,
+    unavailable: i64,
+) -> Result<Value> {
+    let source_scope = source_scope(conn, search)?;
+    let indexed_scope_complete = truncated == 0 && unparsed == 0 && unavailable == 0;
+    response["indexed_scope_complete"] = json!(indexed_scope_complete);
+    response["complete"] =
+        json!(indexed_scope_complete && (search.id.is_some() || source_scope["complete"] == true));
+    response["source_scope"] = source_scope;
     response["omitted"] = json!({
         "truncated_candidates": truncated,
+        "unparsed_candidates": unparsed,
         "unavailable_records": unavailable,
     });
-    response
+    Ok(response)
+}
+
+/// Describe the portions of the relevant source revisions that were excluded
+/// during ingestion. Time and content filters cannot recover those records.
+pub(crate) fn source_scope(conn: &Connection, search: &Search) -> Result<Value> {
+    let mut params = Vec::new();
+    let mut filters = Vec::new();
+    if search.id.is_none() && search.source.is_none() {
+        filters.push(CURRENT_SOURCE);
+    }
+    if let Some(source) = search.source {
+        filters.push("sources.id = ?");
+        params.push(source);
+    }
+    if let Some(record) = search.id {
+        filters
+            .push("EXISTS (SELECT 1 FROM records WHERE source_id = sources.id AND records.id = ?)");
+        params.push(record);
+    }
+    let filter = filters.join(" AND ");
+    Ok(conn.query_row(
+        &format!(
+            "SELECT count(*), count(*) FILTER (WHERE filtered > 0), coalesce(sum(filtered), 0)::BIGINT
+             FROM sources WHERE {filter}"
+        ),
+        params_from_iter(params),
+        |row| {
+            let filtered_records: i64 = row.get(2)?;
+            Ok(json!({
+                "complete": filtered_records == 0,
+                "sources": row.get::<_, i64>(0)?,
+                "filtered_sources": row.get::<_, i64>(1)?,
+                "filtered_records": filtered_records,
+            }))
+        },
+    )?)
 }
 
 pub fn sources(conn: &Connection, limit: usize, offset: usize) -> Result<Value> {
@@ -529,13 +633,10 @@ pub fn sources(conn: &Connection, limit: usize, offset: usize) -> Result<Value> 
 
 pub fn overview(conn: &Connection) -> Result<Value> {
     Ok(conn.query_row(
-        &format!("WITH current_batches AS (
-            SELECT batch_id FROM sources WHERE {CURRENT_SOURCE}
-            UNION
-            SELECT records.batch_id FROM {RECORDS_FROM} WHERE {CURRENT_SOURCE}
-         )
-         SELECT coalesce(sum(records), 0)::BIGINT, count(*),
-                (SELECT count(*) FROM current_batches),
+        &format!("SELECT coalesce(sum(records), 0)::BIGINT, count(*),
+                (SELECT count(DISTINCT revision.batch_id)
+                 FROM source_revisions revision JOIN sources ON sources.id = revision.source_id
+                 WHERE {CURRENT_SOURCE}),
                 coalesce(sum(filtered), 0)::BIGINT, coalesce(sum(parse_failures), 0)::BIGINT,
                 coalesce(sum(unknown_timestamps), 0)::BIGINT, coalesce(sum(oversized_records), 0)::BIGINT
          FROM sources WHERE {CURRENT_SOURCE}"),
@@ -570,6 +671,12 @@ pub fn classification_scope(
             "Content-based classification cannot establish membership for truncated records; narrow the scope or select explicit record IDs"
         );
     }
+    if search.uses_fields() {
+        ensure!(
+            search.unparsed_candidates(conn, false, None)? == 0,
+            "Field-based classification cannot establish membership for unparsed records; narrow the scope or select explicit record IDs"
+        );
+    }
     let batch = conn.query_row(
         "SELECT coalesce(max(id), 0) FROM import_batches",
         [],
@@ -578,6 +685,10 @@ pub fn classification_scope(
     let (count, members) = matching_members(conn, search, batch)?;
     ensure!(count > 0, "classification scope matches no records");
     Ok((batch, count, members))
+}
+
+pub(crate) fn has_unparsed_members(conn: &Connection, search: &Search, batch: i64) -> Result<bool> {
+    Ok(search.uses_fields() && search.unparsed_candidates(conn, false, Some(batch))? != 0)
 }
 
 pub(crate) fn matching_members(
@@ -651,4 +762,101 @@ pub fn validate_evidence(conn: &Connection, ids: &[i64]) -> Result<()> {
         ensure!(count == 1, "evidence record {id} does not exist");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ingest, reference};
+    use std::{fs, path::Path, sync::atomic::AtomicBool};
+
+    fn import(path: &Path, options: ingest::ImportOptions) -> Result<Connection> {
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        reference::register(&conn)?;
+        ingest::import_with_cancel(
+            &mut conn,
+            &[path.to_path_buf()],
+            &options,
+            &AtomicBool::new(false),
+        )?;
+        Ok(conn)
+    }
+
+    #[test]
+    fn filtered_index_reports_partial_source_scope_even_on_zero_hits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("events.log");
+        fs::write(&source, "alpha event\nbeta event\n")?;
+        let conn = import(
+            &source,
+            ingest::ImportOptions {
+                contains: Some("alpha".into()),
+                ..Default::default()
+            },
+        )?;
+
+        let search = Search {
+            text: Some("beta".into()),
+            ..Default::default()
+        };
+        let result = records(&conn, &search, 10, 0, false)?;
+        assert_eq!(result["items"], json!([]));
+        assert_eq!(result["complete"], false);
+        assert_eq!(result["indexed_scope_complete"], true);
+        assert_eq!(result["source_scope"]["filtered_sources"], 1);
+        assert_eq!(result["source_scope"]["filtered_records"], 1);
+
+        let explicit = Search {
+            id: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(records(&conn, &explicit, 10, 0, false)?["complete"], true);
+        assert_eq!(overview(&conn)?["batches"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn field_candidates_distinguish_missing_keys_from_failed_parses() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("events.jsonl");
+        fs::write(
+            &source,
+            "{\"actor\":\"apple\"}\n{\"actor\":\"banana\"\n{}\n",
+        )?;
+        let conn = import(&source, ingest::ImportOptions::default())?;
+
+        let mode = GroupMode::Field {
+            field: "actor".into(),
+        };
+        let result = groups(&conn, &Search::default(), &mode, 10, 0)?;
+        assert_eq!(result["items"][0]["key"], "apple");
+        assert_eq!(result["complete"], false);
+        assert_eq!(result["indexed_scope_complete"], false);
+        assert_eq!(result["omitted"]["unparsed_candidates"], 1);
+
+        let key = result["items"][0]["key_sha256"].as_str().unwrap();
+        let scope = Search {
+            group: Some(GroupScope {
+                mode,
+                key_sha256: key.into(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            records(&conn, &scope, 10, 0, false)?["omitted"]["unparsed_candidates"],
+            1
+        );
+        assert!(classification_scope(&conn, &scope, false).is_err());
+
+        let body = Search {
+            text: Some("banana".into()),
+            ..Default::default()
+        };
+        let result = records(&conn, &body, 10, 0, false)?;
+        assert_eq!(result["complete"], true);
+        assert_eq!(result["items"][0]["parse_failed"], true);
+        assert_eq!(result["items"][0]["parsed_fields"], Value::Null);
+        Ok(())
+    }
 }

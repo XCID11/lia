@@ -249,7 +249,9 @@ fn inventory_only_indexes_explicit_sources_and_replacement_keeps_scoped_history(
     assert_eq!(replacement["records"], 1);
     assert_eq!(replacement["source_id"], 2);
     let page = invoke(&case, &["query", "--text", "check"])?;
-    assert_eq!(page["complete"], true);
+    assert_eq!(page["indexed_scope_complete"], true);
+    assert_eq!(page["complete"], false);
+    assert_eq!(page["unindexed_inventory_files"], 1);
     assert_eq!(page["items"].as_array().context("active matches")?.len(), 1);
     assert_eq!(page["items"][0]["source_id"], 2);
     assert_eq!(

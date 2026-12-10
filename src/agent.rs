@@ -362,25 +362,31 @@ impl Agent {
         execute: &mut impl FnMut(&str, Value) -> Result<Value>,
     ) -> Result<()> {
         let round = turn.checkpoint.round;
-        let fingerprint =
-            digest(&json!([call.name, audit.redact.value(&call.arguments)]).to_string());
-        let uncertain = turn.checkpoint.in_flight.as_deref() == Some(&fingerprint);
-        ensure!(
-            uncertain || turn.checkpoint.in_flight.is_none(),
-            "model checkpoint has an unmatched pending mutation"
-        );
-        let previous = turn.checkpoint.mutations.get(&fingerprint);
-        let (content, reused, execution) = if uncertain {
+        let invocation = ToolInvocation {
+            turn_id: turn.id,
+            round,
+            call_id: audit.redact.text(&call.id).into_owned(),
+        };
+        let (content, resumed, execution) = if let Some(pending) = &turn.checkpoint.in_flight {
+            let matches = match pending {
+                InFlightMutation::Invocation(saved) => saved == &invocation,
+                InFlightMutation::LegacyDigest(saved) => {
+                    let args = audit.redact.value(&call.arguments);
+                    saved == &digest(&json!([call.name, args]).to_string())
+                }
+            };
+            ensure!(
+                matches,
+                "model checkpoint has an unmatched pending mutation"
+            );
             let result = json!({
                 "error": "The previous tool execution was interrupted. Its outcome is unknown; inspect the workspace before attempting it again.",
                 "outcome": "unknown",
             });
             (result.to_string(), Some("uncertain"), None)
-        } else if let Some(previous) = previous {
-            (previous.clone(), Some("recorded"), None)
         } else if let Some(mutating) = allowed.get(call.name.as_str()) {
             if *mutating {
-                turn.checkpoint.in_flight = Some(fingerprint.clone());
+                turn.checkpoint.in_flight = Some(InFlightMutation::Invocation(invocation));
                 history.save(turn, audit, "running", None)?;
             }
             let execution = self.execute_tool(audit, round, execute, &call)?;
@@ -390,11 +396,8 @@ impl Agent {
             (result.to_string(), Some("unavailable"), None)
         };
 
-        if turn.checkpoint.in_flight.take().is_some() {
-            turn.checkpoint
-                .mutations
-                .insert(fingerprint, audit.redact.text(&content).into_owned());
-        }
+        // Keep the result and the cleared marker in the same durable checkpoint.
+        turn.checkpoint.in_flight = None;
         turn.messages
             .push(json!({"role": "tool", "tool_call_id": call.id, "content": content}));
         history.save(turn, audit, "running", None)?;
@@ -407,7 +410,7 @@ impl Agent {
                 Some(&call.id),
                 &json!({
                     "name": call.name,
-                    "outcome": reused,
+                    "outcome": resumed,
                 }),
             )?;
         }
@@ -918,8 +921,22 @@ struct Checkpoint {
     trace_id: i64,
     round: usize,
     prior_turn_ids: Vec<i64>,
-    in_flight: Option<String>,
-    mutations: BTreeMap<String, String>,
+    in_flight: Option<InFlightMutation>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum InFlightMutation {
+    Invocation(ToolInvocation),
+    // Earlier checkpoints journaled the argument digest of the pending call.
+    LegacyDigest(String),
+}
+
+#[derive(Deserialize, PartialEq, Serialize)]
+struct ToolInvocation {
+    turn_id: i64,
+    round: usize,
+    call_id: String,
 }
 
 struct PendingTurn {
@@ -1119,7 +1136,6 @@ impl History {
             round: 0,
             prior_turn_ids,
             in_flight: None,
-            mutations: BTreeMap::new(),
         };
         let transaction = self.0.unchecked_transaction()?;
         let id = self.start(session, system, &messages)?;
@@ -1923,6 +1939,15 @@ mod tests {
 
     #[tokio::test]
     async fn ambiguous_mutation_is_reported_without_redispatching_it() {
+        assert_ambiguous_mutation_is_not_redispatched(false).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_mutation_checkpoint_is_reported_without_redispatching_it() {
+        assert_ambiguous_mutation_is_not_redispatched(true).await;
+    }
+
+    async fn assert_ambiguous_mutation_is_not_redispatched(legacy: bool) {
         use axum::{Json, Router, routing::post};
 
         async fn reply(Json(request): Json<Value>) -> Json<Value> {
@@ -1978,9 +2003,29 @@ mod tests {
             "tool_calls": [fixture_call("first")]
         }));
         interrupted.checkpoint.round = 1;
-        interrupted.checkpoint.in_flight =
-            Some(digest(&json!(["finding", {"note":"first"}]).to_string()));
+        interrupted.checkpoint.in_flight = Some(if legacy {
+            InFlightMutation::LegacyDigest(digest(
+                &json!(["finding", {"note":"first"}]).to_string(),
+            ))
+        } else {
+            InFlightMutation::Invocation(ToolInvocation {
+                turn_id: interrupted.id,
+                round: 1,
+                call_id: "first".to_owned(),
+            })
+        });
         history.save(&interrupted, &audit, "running", None).unwrap();
+        if legacy {
+            let mut old_state = serde_json::to_value(&interrupted.checkpoint).unwrap();
+            old_state["mutations"] = json!({"prior-digest":"{\"id\":12}"});
+            history
+                .0
+                .execute(
+                    "UPDATE agent_checkpoints SET checkpoint = ? WHERE turn_id = ?",
+                    params![old_state.to_string(), interrupted.id],
+                )
+                .unwrap();
+        }
         drop(audit);
         drop(history);
 
@@ -2005,6 +2050,119 @@ mod tests {
         assert_eq!(
             event(&trace_events_for(&database, 2), "tool.resumed")["data"]["outcome"],
             "uncertain"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_index_request_with_the_same_arguments_can_run_after_resume() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        async fn reply(
+            State(requests): State<Arc<Mutex<Vec<Value>>>>,
+            Json(request): Json<Value>,
+        ) -> Json<Value> {
+            let mut requests = requests.lock().unwrap();
+            requests.push(request);
+            if requests.len() <= 3 {
+                Json(json!({"choices":[{
+                    "message":{"tool_calls":[{
+                        "id":"index", "type":"function",
+                        "function":{"name":"index_source","arguments":"{\"id\":1}"}
+                    }]},
+                    "finish_reason":"tool_calls"
+                }]}))
+            } else {
+                Json(json!({"choices":[{
+                    "message":{"content":"Indexed the latest revision."},
+                    "finish_reason":"stop"
+                }]}))
+            }
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let router = Router::new()
+            .route("/v1/chat/completions", post(reply))
+            .with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let agent = Agent::new(AgentConfig {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            model: "fixture".into(),
+            api_key_env: None,
+            allow_external: false,
+            temperature: None,
+            limits: Limits {
+                max_rounds: 1,
+                ..Limits::default()
+            },
+        })
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("investigation.sqlite");
+        let tools = [Tool {
+            name: "index_source".into(),
+            description: "Index a source".into(),
+            parameters: json!({"type":"object"}),
+            mutating: true,
+        }];
+        let mut invocations = 0;
+        let mut execute = |name: &str, args: Value| {
+            assert_eq!(name, "index_source");
+            assert_eq!(args, json!({"id":1}));
+            invocations += 1;
+            match invocations {
+                1 => Ok(json!({"source_id": 10})),
+                2 => bail!("fixture temporarily unavailable"),
+                3 => Ok(json!({"source_id": 20})),
+                _ => panic!("unexpected fixture request"),
+            }
+        };
+        for attempt in 1..=4 {
+            let result = agent
+                .run(
+                    &database,
+                    "fixture",
+                    "System",
+                    &Value::Null,
+                    "Objective",
+                    &tools,
+                    &AtomicBool::new(false),
+                    &mut execute,
+                    |_| {},
+                )
+                .await;
+            if attempt < 4 {
+                assert_eq!(exit_status(&result.unwrap_err()), "limited");
+                let trace = trace_events_for(&database, attempt);
+                assert_eq!(event(&trace, "tool.start")["round"], attempt);
+                assert_eq!(
+                    event(&trace, "tool.finish")["data"]["status"],
+                    if attempt == 2 { "failed" } else { "completed" }
+                );
+            } else {
+                assert_eq!(result.unwrap(), "Indexed the latest revision.");
+            }
+        }
+        server.abort();
+        assert_eq!(invocations, 3);
+        let requests = requests.lock().unwrap();
+        let outputs: Vec<_> = requests.last().unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(event_json_content)
+            .collect();
+        assert_eq!(
+            outputs,
+            [
+                json!({"source_id":10}),
+                json!({"error":"fixture temporarily unavailable"}),
+                json!({"source_id":20}),
+            ]
         );
     }
 

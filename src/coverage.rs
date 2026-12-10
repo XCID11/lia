@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 
 use crate::{
     query::{
-        CONTENT_UNAVAILABLE, CURRENT_SOURCE, Membership, RECORDS_FROM, Search, matching_members,
+        CONTENT_UNAVAILABLE, CURRENT_SOURCE, Membership, RECORDS_FROM, Search,
+        has_unparsed_members, matching_members,
     },
     state::State,
 };
@@ -30,6 +31,12 @@ pub fn summary(conn: &Connection, state: &State) -> Result<Value> {
                 legacy_classifications += 1;
                 let selector: Search = serde_json::from_value(rule.scope.clone())
                     .with_context(|| format!("Read legacy classification {}", rule.id))?;
+                if has_unparsed_members(conn, &selector, rule.max_batch_id)? {
+                    return Ok(unavailable(
+                        active.len(),
+                        "A legacy classification cannot be replayed completely because some candidate records lack confirmed parsed fields.",
+                    ));
+                }
                 match matching_members(conn, &selector, rule.max_batch_id) {
                     Ok((count, members)) if count == rule.count => members,
                     Ok(_) => {
