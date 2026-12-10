@@ -950,6 +950,12 @@ fn import_selected(
                 if previous.is_some() {
                     retire_current_sources(&tx, path_str)?;
                 }
+                location_order = relocation.move_matching_history(
+                    &tx,
+                    path_str,
+                    &fingerprint,
+                    location_order,
+                )?;
                 tx.execute(
                     "UPDATE sources SET path = ?, modified_unix_ns = ?, file_identity = ?,
                         active = NOT archived AND ?, location_order = ? WHERE id = ?",
@@ -1158,6 +1164,12 @@ fn import_selected(
                 if previous.is_some() {
                     retire_current_sources(&tx, path_str)?;
                 }
+                location_order = relocation.move_matching_history(
+                    &tx,
+                    path_str,
+                    &fingerprint,
+                    location_order,
+                )?;
                 if update_inventory {
                     relocation.move_inventory(&tx, origin, path_str)?;
                 }
@@ -1508,6 +1520,45 @@ struct SourceRelocation {
 }
 
 impl SourceRelocation {
+    fn move_matching_history(
+        &self,
+        conn: &Connection,
+        path: &str,
+        fingerprint: &SourceFingerprint,
+        first_order: i64,
+    ) -> Result<i64> {
+        let native_prefix = fingerprint
+            .file_identity
+            .as_deref()
+            .and_then(stable_identity_prefix)
+            .context("Verified relocation has no native identity")?;
+        // The current relocation already authenticated this extent, including
+        // the prior prefix when it indexed only an appended suffix.
+        let moved = conn.execute(
+            "UPDATE sources AS history SET path=?1, modified_unix_ns=?2, file_identity=?3,
+                   location_order=?4 + (ranked.arrival - 1)
+             FROM (
+                 SELECT id, row_number() OVER (ORDER BY coalesce(location_order, id), id) AS arrival
+                 FROM sources WHERE path=?5 AND NOT active AND coalesce(location_order, id)<?6
+                     AND starts_with(file_identity, ?7) AND byte_size=?8 AND sha256=?9
+             ) ranked WHERE history.id=ranked.id",
+            params![
+                path,
+                fingerprint.modified_ns,
+                fingerprint.file_identity,
+                first_order,
+                self.old_path,
+                self.source.location_order,
+                native_prefix,
+                i64::try_from(self.source.byte_size)?,
+                self.source.sha256,
+            ],
+        )?;
+        first_order
+            .checked_add(i64::try_from(moved)?)
+            .context("Source path revision limit reached")
+    }
+
     fn move_inventory(
         &self,
         conn: &Connection,
@@ -1816,7 +1867,7 @@ fn stream_payloads(
     let known_prefix = known_prefix.filter(|prefix| {
         prefix.byte_size > 0
             && prefix.byte_size <= prefix.indexed_size
-            && hash.metadata.len() > prefix.indexed_size
+            && hash.metadata.len() > prefix.byte_size
             && same_native_file(Some(prefix.file_identity), hash.file_identity.as_deref())
     });
     if let Some(prefix) = &known_prefix {
@@ -4361,6 +4412,150 @@ mod tests {
         let repeated = import(&mut conn, &paths, &options)?;
         assert_eq!(repeated.skipped_sources, 3);
         assert_eq!(repeated.records, 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_verified_relocation_keeps_older_parse_scopes_at_the_new_path() -> Result<()> {
+        for (append, archived) in [(false, false), (true, false), (false, true), (true, true)] {
+            let directory = tempfile::tempdir()?;
+            let origin = directory.path().join("app.log");
+            let destination = directory.path().join("app.log.1");
+            let paths = std::slice::from_ref(&origin);
+            let default = ImportOptions::default();
+            let filtered = ImportOptions {
+                contains: Some("keep".into()),
+                ..ImportOptions::default()
+            };
+            let mut conn = database()?;
+            fs::write(&destination, "previous destination\n")?;
+            fs::write(&origin, "keep first\nomit second\n")?;
+            if file_identity(&File::open(&origin)?)?.is_none()
+                || file_identity(&File::open(&destination)?)?.is_none()
+            {
+                continue;
+            }
+            import(&mut conn, std::slice::from_ref(&destination), &default)?;
+            import(&mut conn, paths, &default)?;
+            import(&mut conn, paths, &filtered)?;
+            archive_source(&conn, 2)?;
+            if archived {
+                archive_source(&conn, 3)?;
+            }
+            fs::rename(&origin, &destination)?;
+            if append {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&destination)?
+                    .write_all(b"keep newest\n")?;
+            }
+
+            let moved = import(&mut conn, std::slice::from_ref(&destination), &filtered)?;
+            assert_eq!(moved.relocated_sources, 1);
+            assert_eq!(moved.appended_sources, i64::from(append));
+            assert_eq!(
+                moved.archived_sources,
+                if archived { vec![3] } else { vec![] }
+            );
+            let ordered = conn.prepare(
+                "SELECT id, active, archived, location_order FROM sources WHERE path=? ORDER BY location_order",
+            )?.query_map([destination.canonicalize()?.to_str().unwrap()], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?, row.get::<_, i64>(3)?))
+            })?.collect::<duckdb::Result<Vec<_>>>()?;
+            assert_eq!(
+                ordered,
+                [
+                    (1, false, false, 1),
+                    (2, false, true, 2),
+                    (3, !archived, archived, 3)
+                ]
+            );
+            assert!(restore_source(&conn, 2).is_err());
+            let evidence = read_evidence_many(&conn, &[3, 4], &AtomicBool::new(false))?;
+            assert_eq!(
+                (evidence[0].source_id, evidence[0].raw_message.as_str()),
+                (2, "omit second")
+            );
+            assert_eq!(
+                (evidence[1].source_id, evidence[1].raw_message.as_str()),
+                (3, "keep first")
+            );
+            for item in &evidence {
+                assert_eq!(item.path, destination.canonicalize()?.to_string_lossy());
+            }
+            assert_eq!(
+                evidence[0].original_status,
+                if append {
+                    "verified_prefix"
+                } else {
+                    "verified"
+                }
+            );
+            assert_eq!(evidence[1].original_status, "verified");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_incompatible_historical_digest_cannot_follow_a_current_relocation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let origin = directory.path().join("app.log");
+        let destination = directory.path().join("app.log.1");
+        let paths = std::slice::from_ref(&origin);
+        let mut conn = database()?;
+        fs::write(&origin, "old scope\n")?;
+        if file_identity(&File::open(&origin)?)?.is_none() {
+            return Ok(());
+        }
+        import(&mut conn, paths, &ImportOptions::default())?;
+        fs::write(&origin, "new scope\n")?;
+        let filtered = ImportOptions {
+            contains: Some("new".into()),
+            ..ImportOptions::default()
+        };
+        import(&mut conn, paths, &filtered)?;
+        fs::rename(&origin, &destination)?;
+
+        let moved = import(&mut conn, std::slice::from_ref(&destination), &filtered)?;
+        assert_eq!(moved.relocated_sources, 1);
+        let current = read_evidence(&conn, 2)?;
+        assert_eq!(current.original_status, "verified");
+        assert_eq!(current.raw_message, "new scope");
+        let historical = read_evidence(&conn, 1)?;
+        assert_eq!(historical.original_status, "missing");
+        assert!(!historical.payload_available);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_distinct_copy_does_not_supply_old_parser_scopes_after_rename() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let origin = directory.path().join("app.log");
+        let moved = directory.path().join("unselected.log");
+        let copy = directory.path().join("copy.log");
+        let paths = std::slice::from_ref(&origin);
+        let mut conn = database()?;
+        fs::write(&origin, "same event\n")?;
+        import(&mut conn, paths, &ImportOptions::default())?;
+        let filtered = ImportOptions {
+            contains: Some("same".into()),
+            ..ImportOptions::default()
+        };
+        import(&mut conn, paths, &filtered)?;
+        fs::rename(&origin, &moved)?;
+        fs::copy(&moved, &copy)?;
+
+        let outcome = import(&mut conn, &[copy], &filtered)?;
+        assert_eq!(outcome.relocated_sources, 0);
+        assert_eq!(outcome.records, 1);
+        for id in [1, 2] {
+            let evidence = read_evidence(&conn, id)?;
+            assert_eq!(evidence.original_status, "missing");
+            assert!(!evidence.payload_available);
+        }
         Ok(())
     }
 

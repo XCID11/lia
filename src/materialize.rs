@@ -12,6 +12,9 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+pub(crate) const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
 struct Source {
     path: String,
     options: String,
@@ -127,14 +130,20 @@ pub fn materialize(
     let indexed_size = u64::try_from(source.byte_size).context("Invalid indexed source size")?;
     let prefix = if !source.compressed
         && source.file_identity.is_some()
-        && fs::metadata(path).is_ok_and(|metadata| metadata.len() > indexed_size)
+        && let Ok(metadata) = fs::metadata(path)
     {
         // Use the first indexed revision containing every missing range.
         // Newer bytes outside the window are unnecessary for this proof.
         tx.query_row(
             "SELECT byte_size, sha256 FROM source_revisions WHERE source_id = ? AND batch_id >= ?
+               AND byte_size <= ? AND byte_size < ?
              ORDER BY batch_id LIMIT 1",
-            params![source_id, latest_missing_batch],
+            params![
+                source_id,
+                latest_missing_batch,
+                source.byte_size,
+                i64::try_from(metadata.len())?
+            ],
             |row| Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?)),
         )
         .optional()?
@@ -621,6 +630,38 @@ mod tests {
         assert!(records[0].materialized);
         assert!(!records[1].payload_available);
         assert_eq!(workspace_cached_payload_bytes(&db)?, bytes);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn window_cache_can_use_an_older_prefix_when_later_bytes_change_or_shrink() -> Result<()> {
+        let first = "2026-12-01T01:00:00Z first event\n";
+        let second = "2026-12-02T01:00:00Z second event\n";
+        let start = "2026-12-01T00:00:00Z".parse()?;
+        let stop = "2026-12-02T00:00:00Z".parse()?;
+        let cancelled = AtomicBool::new(false);
+        for suffix in [second.replace("second", "edited"), "shortened\n".to_owned()] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("events.log");
+            let paths = std::slice::from_ref(&path);
+            let mut db = Connection::open_in_memory()?;
+            ingest::init(&db)?;
+            let options = ImportOptions::default();
+            fs::write(&path, first)?;
+            if crate::reference::file_identity(&fs::File::open(&path)?)?.is_none() {
+                return Ok(());
+            }
+            ingest::import(&mut db, paths, &options)?;
+            fs::write(&path, format!("{first}{second}"))?;
+            ingest::import(&mut db, paths, &options)?;
+            fs::write(&path, format!("{first}{suffix}"))?;
+            let cached = materialize(&mut db, 1, start, stop, 1024, 1024, &cancelled)?;
+            assert_eq!(cached["cached_now"], 1);
+            assert_eq!(cached["verified_revision"]["batch_id"], 1);
+            assert_eq!(cached["verified_revision"]["byte_size"], first.len());
+            assert!(unmaterialize(&mut db, 1, start, stop, &cancelled).is_err());
+        }
         Ok(())
     }
 

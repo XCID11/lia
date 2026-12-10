@@ -1,15 +1,16 @@
 use crate::{
     case_files::CaseFiles,
     ingest::{self, ImportOptions, LogFormat, ParserDefinition, ParserRule},
-    inventory,
+    inventory, materialize,
     query::{self, GroupMode, GroupScope, Search},
     runtime::{
-        EvidencePageError, EvidencePager, evidence_page, finding_scope, with_inventory_coverage,
+        EvidencePageError, EvidencePager, evidence_page, finding_scope, utc_day_window,
+        with_inventory_coverage,
     },
     state::{CaseStateQuery, MAX_REPORT_BYTES, OperationUncertain, State},
 };
 use anyhow::{Context as _, Result, bail, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use duckdb::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -329,6 +330,17 @@ pub(crate) fn tools() -> Vec<Tool> {
     });
     let selector =
         json!({"type":"object","additionalProperties":false,"properties":query_properties});
+    let cache_window = json!({
+        "source_id":{"type":"integer","minimum":1,"description":"Indexed source ID."},
+        "day":{"type":"string","description":"Select one UTC calendar day in YYYY-MM-DD, or use from and to."},
+        "from":{"type":"string","description":"Inclusive RFC3339 start."},
+        "to":{"type":"string","description":"Exclusive RFC3339 end."},
+    });
+    let mut cache_write = cache_window.clone();
+    cache_write["max_bytes"] = json!({"type":"integer","minimum":0,"maximum":materialize::DEFAULT_MAX_BYTES,
+        "description":"Optional lower cache allowance for this operation."});
+    cache_write["max_total_bytes"] = json!({"type":"integer","minimum":0,"maximum":materialize::DEFAULT_MAX_TOTAL_BYTES,
+        "description":"Optional lower total case cache allowance."});
     query_properties["offset"] = json!({"type":"integer","minimum":0});
     query_properties["timeline"] = json!({"type":"boolean","description":"Order by normalized timestamps, with omitted timestamps disclosed."});
     query_properties["after_id"] = json!({"type":"integer","minimum":1,"description":"Use the previous result's next_after_id with the same scope and ordering."});
@@ -441,6 +453,8 @@ pub(crate) fn tools() -> Vec<Tool> {
             "after_id":{"type":"integer","minimum":1},"timeline":{"type":"boolean"},
             "limit":{"type":"integer","minimum":1,"maximum":EXPORT_MAX_RECORDS}
         }), json!(["path"])),
+        ("materialize", "Cache indexed log text for a selected window of one source. Evidence IDs remain stable. Returns counts and byte totals.", cache_write, json!(["source_id"])),
+        ("unmaterialize", "Evict cached log text for a selected window after verifying the original. Returns counts and byte totals.", cache_window, json!(["source_id"])),
         ("save_report", "Save authored Markdown plus traceable case, scope, Finding and evidence metadata. An existing report file is never overwritten.", json!({
             "title":{"type":"string"}, "path":{"type":"string","description":"Relative .md path within the configured report directory."},
             "markdown":{"type":"string"}, "scope":selector,
@@ -449,7 +463,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!(["title","path","markdown"])),
     ].into_iter().map(|(name, description, properties, required)| Tool {
         name: name.into(), description: description.into(),
-        mutating: matches!(name, "inspect_source" | "index_source" | "source_no_finding" | "work_write" | "save_report" | "export_records") || sqlite_mutation(name),
+        mutating: matches!(name, "inspect_source" | "index_source" | "source_no_finding" | "work_write" | "save_report" | "export_records" | "materialize" | "unmaterialize") || sqlite_mutation(name),
         parameters: json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}),
     }).collect()
 }
@@ -737,6 +751,30 @@ struct ExportArgs {
     limit: Option<usize>,
     after_id: Option<i64>,
     timeline: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheWindowArgs {
+    source_id: i64,
+    day: Option<NaiveDate>,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    max_bytes: Option<u64>,
+    max_total_bytes: Option<u64>,
+}
+
+impl CacheWindowArgs {
+    fn window(&self) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+        match (self.day, self.from, self.to) {
+            (Some(day), None, None) => utc_day_window(day),
+            (None, Some(from), Some(to)) => {
+                ensure!(from < to, "Cache window start must precede its end");
+                Ok((from, to))
+            }
+            _ => bail!("Choose one UTC day or provide both from and to"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1260,6 +1298,12 @@ fn execute(
             serde_json::from_value::<EmptyArgs>(args.clone())?;
             crate::coverage::summary(conn, state)
         }
+        "materialize" | "unmaterialize" => cache_window(
+            conn,
+            serde_json::from_value(args.clone())?,
+            tool == "unmaterialize",
+            cancelled,
+        ),
         "activity" => activity(state, serde_json::from_value(args.clone())?),
         _ => bail!("tool is unavailable"),
     }
@@ -1346,6 +1390,48 @@ fn pi_actor(context: &inventory::ReviewScope<'_>) -> String {
     } else {
         format!("pi:{}", context.session)
     }
+}
+
+fn cache_window(
+    conn: &Connection,
+    args: CacheWindowArgs,
+    evict: bool,
+    cancelled: &AtomicBool,
+) -> Result<Value> {
+    let (from, to) = args.window()?;
+    if evict {
+        ensure!(
+            args.max_bytes.is_none() && args.max_total_bytes.is_none(),
+            "Cache byte budgets apply to materialize"
+        );
+        return materialize::unmaterialize(
+            &mut conn.try_clone()?,
+            args.source_id,
+            from,
+            to,
+            cancelled,
+        );
+    }
+    let max_bytes = args.max_bytes.unwrap_or(materialize::DEFAULT_MAX_BYTES);
+    let max_total_bytes = args
+        .max_total_bytes
+        .unwrap_or(materialize::DEFAULT_MAX_TOTAL_BYTES);
+    ensure!(
+        max_bytes <= materialize::DEFAULT_MAX_BYTES
+            && max_total_bytes <= materialize::DEFAULT_MAX_TOTAL_BYTES,
+        "Pi cache ceilings are {} bytes per operation and {} bytes for the case",
+        materialize::DEFAULT_MAX_BYTES,
+        materialize::DEFAULT_MAX_TOTAL_BYTES
+    );
+    materialize::materialize(
+        &mut conn.try_clone()?,
+        args.source_id,
+        from,
+        to,
+        max_bytes,
+        max_total_bytes,
+        cancelled,
+    )
 }
 
 fn export_positions(conn: &Connection, ids: &[i64]) -> Result<BTreeMap<i64, (Value, bool)>> {
@@ -1703,6 +1789,134 @@ mod tests {
         assert_eq!(excerpt["evidence"]["indexed_sha256"], sha256);
         assert_eq!(excerpt["capture_status"], "unavailable");
         assert_eq!(excerpt["raw"], Value::Null);
+        Ok(())
+    }
+
+    #[test]
+    fn materialization_tools_cache_verified_windows_and_keep_evidence_on_failed_eviction()
+    -> Result<()> {
+        use crate::state::{OperationKind, OperationStatus};
+
+        let fixture = tempfile::tempdir()?;
+        let case = fixture.path().join("case");
+        fs::create_dir(&case)?;
+        let source = fixture.path().join("case.log");
+        let original = concat!(
+            "2026-10-01T00:00:00Z first event\n",
+            "2026-10-01T00:00:01.000000001Z second event\n",
+            "2026-10-02T00:00:00Z next day\n",
+        );
+        fs::write(&source, original)?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        crate::reference::register(&conn)?;
+        let cancelled = AtomicBool::new(false);
+        ingest::import_with_cancel(
+            &mut conn,
+            std::slice::from_ref(&source),
+            &ImportOptions::default(),
+            &cancelled,
+        )?;
+        let state = State::open(&case.join("investigation.sqlite"))?;
+        let files = CaseFiles::new(&case, None)?;
+        let mut pager = EvidencePager::default();
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &scope,
+            cancelled: &cancelled,
+            evidence: &mut pager,
+            files: &files,
+            case_id: "fixture-id",
+        };
+        let tools = tools();
+        for name in ["materialize", "unmaterialize"] {
+            assert!(tools.iter().any(|tool| tool.name == name && tool.mutating));
+            assert!(!sqlite_mutation(name));
+        }
+        assert!(
+            context
+                .execute(
+                    "materialize",
+                    &json!({"source_id":1,"day":"2026-10-01","from":"2026-10-01T00:00:00Z"})
+                )
+                .is_err()
+        );
+        assert!(
+            context
+                .execute(
+                    "materialize",
+                    &json!({"source_id":1,"day":"2026-10-01","max_bytes":1})
+                )
+                .is_err()
+        );
+        assert_eq!(
+            context.execute("read", &json!({"id":1}))?["materialized"],
+            false
+        );
+
+        let args = json!({"source_id":1,"day":"2026-10-01"});
+        let cached = state.run_operation(
+            "cache-utc-day",
+            "materialize",
+            &args,
+            OperationKind::External,
+            || context.execute("materialize", &args),
+        )?;
+        assert_eq!(cached.status, OperationStatus::Completed);
+        let cached = cached.result.unwrap();
+        assert_eq!(cached["cached_now"], 2);
+        assert!(cached["verified_revision"]["sha256"].is_string());
+        assert!(cached.get("raw_message").is_none());
+        let replay = state.run_operation(
+            "cache-utc-day",
+            "materialize",
+            &args,
+            OperationKind::External,
+            || panic!("A repeated operation ID must not execute another cache write"),
+        )?;
+        assert!(replay.replayed);
+        assert_eq!(replay.result.unwrap()["cached_now"], 2);
+        assert_eq!(
+            context.execute("read", &json!({"id":3}))?["materialized"],
+            false
+        );
+
+        fs::remove_file(&source)?;
+        let failed = state.run_operation(
+            "evict-missing-original",
+            "unmaterialize",
+            &args,
+            OperationKind::External,
+            || context.execute("unmaterialize", &args),
+        )?;
+        assert_eq!(failed.status, OperationStatus::Failed);
+        let retained = context.execute("read", &json!({"id":1}))?;
+        assert_eq!(retained["materialized"], true);
+        assert_eq!(retained["payload_available"], true);
+
+        fs::write(&source, original)?;
+        let evicted = context.execute(
+            "unmaterialize",
+            &json!({
+                "source_id":1,"from":"2026-10-01T09:00:00+09:00","to":"2026-10-01T09:00:01+09:00"
+            }),
+        )?;
+        assert_eq!(evicted["evicted_now"], 1);
+        assert_eq!(evicted["source_cached_records"], 1);
+        let first = context.execute("read", &json!({"id":1}))?;
+        assert_eq!(first["record_id"], 1);
+        assert_eq!(first["materialized"], false);
+        assert_eq!(first["original_status"], "verified");
+        assert_eq!(
+            context.execute("read", &json!({"id":2}))?["materialized"],
+            true
+        );
+        assert_eq!(fs::read_to_string(&source)?, original);
         Ok(())
     }
 

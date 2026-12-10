@@ -83,6 +83,8 @@ The chosen model receives the bounded investigation context and excerpts that it
 
 Ask Pi to list inputs, sample specific files and try parser settings before indexing. The evidence IDs in search and group results lead to verified original text and nearby records. To select a group again, use the returned `key_sha256` and `group_scope` together. The count tool reports the number of indexed matches with coverage information. Ask Pi to save supported findings and next steps, and to group and classify the relevant records with a reason. Updating a finding preserves its original citations and past decisions. The case tools distinguish unindexed inputs, excluded and unparsed records, omitted timestamps and unavailable originals.
 
+For repeated searches of a short interval, ask Pi to use `lia_materialize` on an indexed source and a UTC day or RFC3339 range. `lia_unmaterialize` frees the cached text for that window once the original passes verification. Both report record counts and byte totals.
+
 Use `lia chat --report-dir DIRECTORY` to select an existing export directory. By default reports are written under `reports/` in the case. Ask Pi to write the report in Markdown with Finding and evidence IDs. The Core saves the report and records its case, scope, and mechanically checked citations. The record export tool writes bounded JSONL pages under `work/` and retains record IDs, indexed SHA-256, original positions, and excerpt availability. Work files can also be read, created, and updated from Pi. Edits require the file's current hash, and exports and reports use new filenames. See the selected skill provenance with `/lia-skills`.
 
 ## Diagnostics and recovery

@@ -66,10 +66,10 @@ enum Command {
         #[command(flatten)]
         window: MaterializeArgs,
         /// Maximum new cached text bytes for this operation.
-        #[arg(long, default_value_t = 268_435_456)]
+        #[arg(long, default_value_t = materialize::DEFAULT_MAX_BYTES)]
         max_bytes: u64,
         /// Maximum total cached text bytes in this workspace.
-        #[arg(long, default_value_t = 1_073_741_824)]
+        #[arg(long, default_value_t = materialize::DEFAULT_MAX_TOTAL_BYTES)]
         max_total_bytes: u64,
     },
     /// Evict cached text for a window with a verified original.
