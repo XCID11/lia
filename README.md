@@ -39,11 +39,15 @@ lia -w ./case classify set suspicious --text "authentication failed" \
   --reason "Failures require account verification" --evidence 42
 lia -w ./case finding hypothesis "Unusual login activity" --evidence 42
 lia -w ./case findings --source 1
+lia -w ./case review-finding 1 confirm --reason "Independent record supports the finding"
+lia -w ./case finding-reviews 1
 lia -w ./case coverage
 lia -w ./case state
 ```
 
 Classifications retain a frozen set of matched record IDs, the selector, evidence, and actor. New classifications also record `selection_coverage` with exclusions such as filtered records or unknown timestamps. A stale or missing active original must be resolved before classifying its current source scope. An explicit record ID or a historical revision can still be used for decisions on indexed evidence. The newest applicable classification wins on overlapping records. Use `classify revise` or `classify undo` to change a decision with history intact. Earlier classifications may lack frozen membership and are identified as such.
+
+Use `review-finding` to confirm, dismiss, or reopen a saved finding. The review records the actor, reason, and time alongside the finding's original provenance and evidence. `finding-reviews` lists the history with the newest decision first.
 
 Run `scan --web` or `view` to use the local dashboard. It shows discovered and indexed sources, current results, and partial progress. `export-report ID` writes a saved Markdown report to stdout.
 
@@ -61,7 +65,7 @@ lia -w ./case scan ./logs --session triage --objective "Review authentication fa
 
 A loopback endpoint can run without credentials. When the server requires authentication, set the key in an environment variable and pass its **name** with `--key-env` or `LIA_MODEL_KEY_ENV`. Non-loopback endpoints must use HTTPS and require `--allow-external`, which permits sending selected evidence excerpts and investigation context to that server. The model can query local records, load trusted skills, and save evidence-linked findings using structured tools. Model transcripts and tool results stay in the workspace for resuming named sessions. Use a local workspace and endpoint for sensitive logs.
 
-LIA accepts streamed content and tool-call fragments and exposes tool-call and output-token limits. Ctrl-C or dashboard cancellation preserves findings, the completed tool results, and a partial report from the committed workspace state. Resume a scan with the same session and omit `--objective` to pick up its unfinished objective. Providing the same objective also resumes it. Enter `/resume` in chat to continue an unfinished turn in that session. If the latest tool exchange cannot fit, increase `--max-context-bytes` and resume to continue from its saved result. A model can use `case_state` to search earlier findings by title or body, retrieve an exact finding with its citations, or page open tasks. It can read long records by supplying the evidence tool's `next_offset` and `snapshot` to read the next part of the same verified capture. Its findings are saved immediately with model provenance and a pending-review status. Live Polystrata interoperability depends on the deployment's chat and tool-call configuration.
+LIA accepts streamed content and tool-call fragments and exposes tool-call and output-token limits. Ctrl-C or dashboard cancellation preserves findings, the completed tool results, and a partial report from the committed workspace state. Resume a scan with the same session and omit `--objective` to pick up its unfinished objective. Providing the same objective also resumes it. Legacy checkpoints can recover the original objective identity from the first trace for that turn. Enter `/resume` in chat to continue an unfinished turn in that session. If the latest tool exchange cannot fit, increase `--max-context-bytes` and resume to continue from its saved result. A model can use `case_state` to search earlier findings by title or body, retrieve an exact finding with its citations, or page open tasks. It can read long records by supplying the evidence tool's `next_offset` and `snapshot` to read the next part of the same verified capture. Its findings are saved immediately with model provenance and a pending-review status. Live Polystrata interoperability depends on the deployment's chat and tool-call configuration.
 
 The model's `group` tool supports `field`, `pattern`, or `exact` and accepts `from` and `to` alongside `source` and `text`. To inspect a bucket, pass its `key_sha256` as `group` to `query` and copy the returned `group_scope` to preserve the grouping mode and filters. A `group` digest alone still selects a normalized group.
 

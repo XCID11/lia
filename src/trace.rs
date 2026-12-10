@@ -238,6 +238,85 @@ pub fn latest_id(path: &Path) -> Result<Option<i64>> {
     Ok(db.query_row("SELECT max(id) FROM trace_runs", [], |row| row.get(0))?)
 }
 
+/// Recover the original scan scope for a legacy checkpoint that retained only
+/// the redacted prompt. Resume events may carry the already altered scope.
+pub(crate) fn original_inventory_objective_sha256(
+    path: &Path,
+    run_id: i64,
+    safe_session: &str,
+) -> Result<Option<String>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let db = open_reader(path)?;
+    if schema_version(&db)? != VERSION {
+        return Ok(None);
+    }
+    let tx = db.unchecked_transaction()?;
+    let mut origin = run_id;
+    loop {
+        let version: Option<i64> = tx
+            .query_row(
+                "SELECT format_version FROM trace_runs WHERE id=?1 AND session=?2",
+                params![origin, safe_session],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if version != Some(VERSION) {
+            return Ok(None);
+        }
+        let predecessor: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT json_extract(data,'$.previous_trace_id') FROM trace_events
+                 WHERE run_id=?1 AND kind='run.resume' ORDER BY sequence LIMIT 1",
+                [origin],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match predecessor {
+            Some(Some(previous)) if previous > 0 && previous < origin => origin = previous,
+            Some(_) => return Ok(None),
+            None => break,
+        }
+    }
+
+    let body = tx
+        .query_row(
+            "SELECT b.format,b.byte_count,b.encoding,b.bytes FROM trace_events e
+             JOIN trace_event_bodies b ON b.run_id=e.run_id AND b.sequence=e.sequence
+             WHERE e.run_id=?1 AND e.kind='run.context' ORDER BY e.sequence LIMIT 1",
+            [origin],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((format, bytes, encoding, stored)) = body else {
+        return Ok(None);
+    };
+    let body = export_body(format, bytes, encoding, stored, None)?;
+    if body.format != "application/json" || body.encoding != "utf-8" {
+        return Ok(None);
+    }
+    let context: Value = serde_json::from_str(&body.content)?;
+    let scope = &context["context"]["inventory"]["review_scope"];
+    Ok(scope["objective_sha256"]
+        .as_str()
+        .filter(|digest| {
+            scope["session"] == safe_session
+                && digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .map(str::to_owned))
+}
+
 /// Write a versioned trace and its events as individually parseable JSON lines.
 ///
 /// The connection uses a read transaction so the header and events reflect the
@@ -539,6 +618,66 @@ mod tests {
             .lines()
             .map(serde_json::from_str)
             .collect::<serde_json::Result<_>>()?)
+    }
+
+    #[test]
+    fn original_objective_proof_follows_resume_history_only_within_the_session() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("traces.sqlite");
+        let original_digest = "a".repeat(64);
+        let masked_digest = "b".repeat(64);
+        let record_scope = |run: &TraceRun, digest: &str| {
+            let body = serde_json::to_vec(&json!({
+                "context": {"inventory": {"review_scope": {
+                    "session": "investigation", "objective_sha256": digest,
+                }}}
+            }))?;
+            run.record_with_body(
+                "run.context",
+                None,
+                None,
+                &Value::Null,
+                &body,
+                "application/json",
+            )
+        };
+
+        let original = TraceRun::start(&path, "investigation", &Value::Null)?;
+        record_scope(&original, &original_digest)?;
+        original.finish("partial")?;
+        let resumed = TraceRun::start(&path, "investigation", &Value::Null)?;
+        record_scope(&resumed, &masked_digest)?;
+        resumed.record(
+            "run.resume",
+            None,
+            None,
+            &json!({"previous_trace_id":original.id()}),
+        )?;
+        resumed.finish("partial")?;
+        assert_eq!(
+            original_inventory_objective_sha256(&path, resumed.id(), "investigation")?,
+            Some(original_digest),
+        );
+        assert_eq!(
+            original_inventory_objective_sha256(&path, resumed.id(), "other")?,
+            None
+        );
+        assert_eq!(
+            original_inventory_objective_sha256(&path, i64::MAX, "investigation")?,
+            None
+        );
+        let invalid_link = TraceRun::start(&path, "other", &Value::Null)?;
+        invalid_link.record(
+            "run.resume",
+            None,
+            None,
+            &json!({"previous_trace_id":original.id()}),
+        )?;
+        assert_eq!(
+            original_inventory_objective_sha256(&path, invalid_link.id(), "other")?,
+            None
+        );
+        Ok(())
     }
 
     #[test]

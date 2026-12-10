@@ -43,6 +43,7 @@ let overviewCounts;
 let overviewError;
 let renderedMetadataRevision;
 let renderedFindingsCount;
+let renderedFindingReviews;
 let coverage;
 let coverageTime;
 let coverageError;
@@ -101,6 +102,7 @@ function pill(value) {
   const palette = {
     benign: "good", done: "good", complete: "good", verified: "good", verified_indexed: "good", completed: "good",
     suspicious: "danger", missing: "danger", changed: "danger", revoked: "danger", unavailable: "danger",
+    dismissed: "danger",
     undetermined: "warning", in_progress: "warning", blocked: "warning",
     unreviewed: "warning", unindexed: "warning", stale: "warning", reviewed: "good", indexed: "good", active: "good",
   };
@@ -581,7 +583,7 @@ function overviewMetrics() {
   return element("div", "metrics", [
     ["Imported records", overviewCounts?.records],
     ["Source files", overviewCounts?.sources],
-    ["Findings", counts.findings],
+    ["Recorded findings", counts.findings],
     ["Active classifications", counts.active_classifications],
   ].map(([name, total]) => element("div", "metric",
     element("span", "metric-label", name),
@@ -709,6 +711,7 @@ async function render(background = false) {
       try {
         const revision = metadataRevision();
         const findingsCount = snapshot.counts?.findings;
+        const findingReviews = snapshot.counts?.finding_reviews;
         const resource = current === "timeline" ? "records" : current;
         const params = { offset: pageOffset, limit: pageSize };
         if (current === "timeline") {
@@ -723,7 +726,7 @@ async function render(background = false) {
         const data = current === "findings"
           ? await fetchJson("/api/findings", { ...params, id: selectedFinding })
           : await readLogs(resource, params);
-        if (token !== generation) return;
+        if (token !== generation || (background && selectedFinding && drawer.open)) return;
         const items = list(data.items);
         const output = {
           inventory: inventoryTable,
@@ -734,9 +737,22 @@ async function render(background = false) {
         }[current](items);
         body.replaceChildren(element("div", "", filters, incompleteNotice(data), output,
           selectedFinding ? null : pager(items.length, data, current === "timeline")));
-        if (background) content.replaceChildren(section);
+        if (background) {
+          const focused = selectedFinding && content.contains(document.activeElement)
+            ? document.activeElement : null;
+          content.replaceChildren(section);
+          if (focused) {
+            const replacement = Array.from(section.querySelectorAll("a,button")).find((control) =>
+              control.tagName === focused.tagName && control.textContent === focused.textContent
+            );
+            replacement?.focus({ preventScroll: true });
+          }
+        }
         if (metadataViews.has(current)) renderedMetadataRevision = revision;
-        if (current === "findings") renderedFindingsCount = findingsCount;
+        if (current === "findings") {
+          renderedFindingsCount = findingsCount;
+          renderedFindingReviews = findingReviews;
+        }
       } catch (error) {
         if (token === generation && !background) {
           body.replaceChildren(filters || document.createDocumentFragment(), empty(error.message, true));
@@ -841,6 +857,7 @@ function navigate() {
   resetPagination();
   renderedMetadataRevision = undefined;
   renderedFindingsCount = undefined;
+  renderedFindingReviews = undefined;
   const [title, subtitle] = views[activeView];
   document.querySelector("#title").textContent = title;
   document.querySelector("#breadcrumb").textContent = title;
@@ -866,9 +883,11 @@ window.setInterval(async () => {
   if (token !== generation || refreshButton.disabled || drawer.open) return;
   const readingDetails = content.contains(document.activeElement) || content.querySelector("details[open]");
   const metadataChanged = metadataViews.has(activeView) && metadataRevision() !== renderedMetadataRevision;
-  const findingsChanged = activeView === "findings" && findingId == null && pageOffset === 0
-    && snapshot.counts?.findings !== renderedFindingsCount;
-  if ((metadataChanged || findingsChanged) && !stateError && !readingDetails && !coverageLoading) {
+  const newFindings = findingId == null && pageOffset === 0 && snapshot.counts?.findings !== renderedFindingsCount;
+  const findingReviewsChanged = snapshot.counts?.finding_reviews !== renderedFindingReviews;
+  const findingsChanged = activeView === "findings"
+    && (newFindings || findingReviewsChanged) && (!readingDetails || findingId != null);
+  if (((metadataChanged && !readingDetails) || findingsChanged) && !stateError && !coverageLoading) {
     void render(true);
     return;
   }

@@ -3,11 +3,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::types::Type;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const MAX_EVIDENCE: usize = 100;
 const MAX_SNAPSHOT_ITEMS: i64 = 100;
 const MAX_SNAPSHOT_REPORTS: i64 = 10;
@@ -97,6 +99,25 @@ ALTER TABLE nodes ADD COLUMN review_status TEXT NOT NULL DEFAULT 'unreviewed'
 ALTER TABLE nodes ADD COLUMN model_session TEXT;
 ";
 
+const ADD_FINDING_REVIEWS: &str = "
+CREATE TABLE finding_reviews (
+    id INTEGER PRIMARY KEY,
+    finding_id INTEGER NOT NULL REFERENCES nodes(id),
+    action TEXT NOT NULL CHECK (action IN ('confirm','dismiss','reopen')),
+    actor TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX finding_reviews_history ON finding_reviews(finding_id, id);
+";
+
+const EFFECTIVE_REVIEW_STATUS: &str = "coalesce((
+    SELECT CASE action WHEN 'confirm' THEN 'reviewed' WHEN 'dismiss' THEN 'dismissed'
+                       WHEN 'reopen' THEN 'unreviewed' END
+    FROM finding_reviews WHERE finding_id=nodes.id ORDER BY finding_reviews.id DESC LIMIT 1
+), nodes.review_status)";
+
+const REVIEW_COLUMNS: &str = "id,finding_id,action,actor,reason,created_at";
 const CLASSIFICATION_COLUMNS: &str = "id, scope, max_batch_id, record_count, status, reason, evidence, actor, created_at, revoked_at, revoked_by, replaces_id";
 
 #[derive(Debug, Serialize)]
@@ -160,15 +181,18 @@ impl State {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         db.pragma_update(None, "journal_mode", "WAL")?;
-        let transaction = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version = schema_version(&transaction)?;
         match version {
             0 => transaction.execute_batch(SCHEMA)?,
-            1 | SCHEMA_VERSION => {}
+            1..=SCHEMA_VERSION => {}
             _ => bail!("Unsupported investigation schema version {version}"),
         }
-        if version < SCHEMA_VERSION {
+        if version < 2 {
             transaction.execute_batch(ADD_MEMBERSHIPS_AND_PROVENANCE)?;
+        }
+        if version < 3 {
+            transaction.execute_batch(ADD_FINDING_REVIEWS)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         transaction.commit()?;
@@ -181,7 +205,7 @@ impl State {
         db.busy_timeout(Duration::from_secs(5))?;
         let version = schema_version(&db)?;
         ensure!(
-            matches!(version, 1 | SCHEMA_VERSION),
+            (1..=SCHEMA_VERSION).contains(&version),
             "Unsupported investigation schema version {version}"
         );
         Ok(Self { db })
@@ -400,6 +424,83 @@ impl State {
         Ok(finding)
     }
 
+    pub fn review_finding(
+        &self,
+        id: i64,
+        action: &str,
+        actor: &str,
+        reason: &str,
+    ) -> Result<Value> {
+        ensure!(id > 0, "Finding ID must be positive");
+        required(actor, "Review actor", 128)?;
+        required(reason, "Review reason", 8192)?;
+        let status = match action {
+            "confirm" => "reviewed",
+            "dismiss" => "dismissed",
+            "reopen" => "unreviewed",
+            _ => bail!("Finding review action must be confirm, dismiss, or reopen"),
+        };
+        let db = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let previous: String = db
+            .query_row(
+                &format!(
+                    "SELECT {EFFECTIVE_REVIEW_STATUS} FROM nodes WHERE id=?1 AND category='finding'"
+                ),
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .with_context(|| format!("Finding {id} does not exist"))?;
+        ensure!(
+            action != "reopen" || previous != "unreviewed",
+            "Finding {id} is already open for review"
+        );
+        let mut review = db.query_row(
+            &format!(
+                "INSERT INTO finding_reviews(finding_id,action,actor,reason) VALUES (?1,?2,?3,?4)
+                 RETURNING {REVIEW_COLUMNS}"
+            ),
+            params![id, action, actor, reason],
+            review_row,
+        )?;
+        db.commit()?;
+        review["review_status"] = json!(status);
+        Ok(review)
+    }
+
+    pub fn finding_reviews(&self, id: i64, limit: usize, offset: usize) -> Result<Value> {
+        ensure!(id > 0, "Finding ID must be positive");
+        ensure!((1..=100).contains(&limit), "Review limit must be 1–100");
+        let db = self.db.unchecked_transaction()?;
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nodes WHERE id=?1 AND category='finding')",
+            [id],
+            |row| row.get(0),
+        )?;
+        ensure!(exists, "Finding {id} does not exist");
+        let mut items = if schema_version(&db)? >= 3 {
+            collect(
+                &db,
+                &format!(
+                    "SELECT {REVIEW_COLUMNS} FROM finding_reviews WHERE finding_id=?1
+                     ORDER BY id DESC LIMIT ?2 OFFSET ?3"
+                ),
+                params![id, i64::try_from(limit + 1)?, i64::try_from(offset)?],
+                review_row,
+            )?
+        } else {
+            Vec::new()
+        };
+        db.commit()?;
+        let truncated = items.len() > limit;
+        items.truncate(limit);
+        Ok(json!({
+            "items": items,
+            "truncated": truncated,
+            "next_offset": truncated.then(|| offset.saturating_add(limit)),
+        }))
+    }
+
     pub fn finding_evidence_ids(&self) -> Result<Vec<i64>> {
         collect(
             &self.db,
@@ -442,7 +543,7 @@ impl State {
             query.offset,
         )?;
         if let Some(items) = findings["items"].as_array_mut() {
-            for item in items {
+            for item in items.iter_mut() {
                 finding_body_page(item, query.body_offset, query.finding_id.is_some())?;
                 if query.finding_id.is_none()
                     && let Some(evidence) = item["evidence"].as_array_mut()
@@ -452,6 +553,20 @@ impl State {
                     evidence.truncate(10);
                     item["evidence_count"] = json!(count);
                 }
+            }
+            if let Some(id) = query.finding_id
+                && let Some(item) = items.first_mut()
+                && schema_version(&db)? >= 3
+                && let Some(mut review) = latest_finding_review(&db, id)?
+            {
+                let reason = review["reason"]
+                    .as_str()
+                    .context("Review reason is not text")?;
+                if reason.len() > FINDING_PREVIEW_BYTES {
+                    review["reason"] = json!(truncate(reason, FINDING_PREVIEW_BYTES));
+                    review["reason_truncated"] = json!(true);
+                }
+                item["latest_review"] = review;
             }
         }
         let mut open_todos = collect(
@@ -705,8 +820,14 @@ impl State {
                 }))
             },
         )?;
+        let review_count = if schema_version(&db)? >= 3 {
+            "(SELECT count(*) FROM finding_reviews)"
+        } else {
+            "0"
+        };
         let counts = db.query_row(
-            "SELECT
+            &format!(
+                "SELECT
              (SELECT count(*) FROM classifications),
              (SELECT count(*) FROM classifications WHERE revoked_at IS NULL),
              (SELECT count(*) FROM nodes WHERE category='finding'),
@@ -714,7 +835,9 @@ impl State {
              (SELECT count(*) FROM relations),
              (SELECT count(*) FROM todos),
              (SELECT count(*) FROM activity),
-             (SELECT count(*) FROM reports)",
+             (SELECT count(*) FROM reports),
+             {review_count}"
+            ),
             [],
             |row| {
                 Ok(json!({
@@ -726,6 +849,7 @@ impl State {
                     "todos": row.get::<_, i64>(5)?,
                     "activity": row.get::<_, i64>(6)?,
                     "reports": row.get::<_, i64>(7)?,
+                    "finding_reviews": row.get::<_, i64>(8)?,
                 }))
             },
         )?;
@@ -884,12 +1008,38 @@ fn nodes(db: &Connection, category: &str) -> Result<Vec<Value>> {
     )
 }
 
-fn node_columns(db: &Connection) -> Result<&'static str> {
-    Ok(if schema_version(db)? == 1 {
-        "id,kind,title,body,evidence,created_at,'legacy','unreviewed',NULL"
-    } else {
-        "id,kind,title,body,evidence,created_at,provenance,review_status,model_session"
+fn node_columns(db: &Connection) -> Result<String> {
+    Ok(match schema_version(db)? {
+        1 => "id,kind,title,body,evidence,created_at,'legacy','unreviewed',NULL".to_owned(),
+        2 => "id,kind,title,body,evidence,created_at,provenance,review_status,model_session"
+            .to_owned(),
+        _ => format!(
+            "id,kind,title,body,evidence,created_at,provenance,{EFFECTIVE_REVIEW_STATUS},model_session"
+        ),
     })
+}
+
+fn review_row(row: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": row.get::<_, i64>(0)?,
+        "finding_id": row.get::<_, i64>(1)?,
+        "action": row.get::<_, String>(2)?,
+        "actor": row.get::<_, String>(3)?,
+        "reason": row.get::<_, String>(4)?,
+        "created_at": row.get::<_, String>(5)?,
+    }))
+}
+
+fn latest_finding_review(db: &Connection, id: i64) -> Result<Option<Value>> {
+    Ok(db
+        .query_row(
+            &format!(
+                "SELECT {REVIEW_COLUMNS} FROM finding_reviews WHERE finding_id=?1 ORDER BY id DESC LIMIT 1"
+            ),
+            [id],
+            review_row,
+        )
+        .optional()?)
 }
 
 fn node_row(row: &Row<'_>) -> rusqlite::Result<Value> {
@@ -1042,6 +1192,7 @@ mod tests {
         db.pragma_update(None, "foreign_keys", "ON")?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch(ADD_MEMBERSHIPS_AND_PROVENANCE)?;
+        db.execute_batch(ADD_FINDING_REVIEWS)?;
         db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(State { db })
     }
@@ -1160,6 +1311,8 @@ mod tests {
         );
         assert_eq!(read.classification_members(1)?, None);
         assert!(!read.classifications()?[0].membership_frozen);
+        assert_eq!(read.snapshot()?["counts"]["finding_reviews"], 0);
+        assert_eq!(read.finding_reviews(1, 25, 0)?["items"], json!([]));
         assert_eq!(schema_version(&read.db)?, 1);
 
         let write = State::open(&path)?;
@@ -1171,6 +1324,118 @@ mod tests {
             "unreviewed"
         );
         assert_eq!(read.classification_members(revised)?, None);
+        write.review_finding(1, "confirm", "analyst", "Original citation verified")?;
+        assert_eq!(read.snapshot()?["findings"][0]["review_status"], "reviewed");
+        assert_eq!(read.snapshot()?["findings"][0]["provenance"], "legacy");
+        Ok(())
+    }
+
+    #[test]
+    fn review_schema_upgrade_preserves_existing_model_finding() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("investigation.sqlite");
+        let old = Connection::open(&path)?;
+        old.execute_batch(SCHEMA)?;
+        old.execute_batch(ADD_MEMBERSHIPS_AND_PROVENANCE)?;
+        old.pragma_update(None, "user_version", 2)?;
+        old.execute(
+            "INSERT INTO nodes(category,kind,title,body,evidence,provenance,model_session)
+             VALUES ('finding','hypothesis','Old model title','Original body','[7]','model','earlier')",
+            [],
+        )?;
+        drop(old);
+
+        let reader = State::open_read_only(&path)?;
+        let original = reader.finding_page_by_id(1)?;
+        assert_eq!(original["items"][0]["review_status"], "unreviewed");
+        assert_eq!(reader.finding_reviews(1, 25, 0)?["items"], json!([]));
+        assert_eq!(schema_version(&reader.db)?, 2);
+
+        let state = State::open(&path)?;
+        assert_eq!(schema_version(&state.db)?, SCHEMA_VERSION);
+        state.review_finding(
+            1,
+            "dismiss",
+            "analyst",
+            "Citation did not support the claim",
+        )?;
+        let mut expected = original;
+        expected["items"][0]["review_status"] = json!("dismissed");
+        assert_eq!(reader.finding_page_by_id(1)?, expected);
+        assert_eq!(reader.snapshot()?["counts"]["finding_reviews"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn finding_reviews_preserve_provenance_and_paginate_decisions() -> Result<()> {
+        let state = in_memory()?;
+        let manual = state.record_finding("fact", "Analyst observation", "", &[7])?;
+        let model =
+            state.record_model_finding("hypothesis", "Proposed finding", "", &[7, 9], "s1")?;
+        let entity = state.record_entity("host", "A host", "", &[9])?;
+        for (id, action, actor, reason) in [
+            (model, "reopen", "analyst", "Already open"),
+            (model, "confirm", "analyst", " "),
+            (model, "confirm", " ", "Verified"),
+            (model, "unknown", "analyst", "Verified"),
+            (entity, "confirm", "analyst", "Verified"),
+            (0, "confirm", "analyst", "Verified"),
+        ] {
+            assert!(state.review_finding(id, action, actor, reason).is_err());
+        }
+        assert_eq!(state.snapshot()?["counts"]["finding_reviews"], 0);
+        assert!(state.finding_reviews(entity, 25, 0).is_err());
+
+        let confirmed = state.review_finding(model, "confirm", "reviewer", "Both records agree")?;
+        assert_eq!(confirmed["review_status"], "reviewed");
+        assert!(confirmed["created_at"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(
+            state.findings(Some(&[9]), 25, 0)?["items"][0]["review_status"],
+            "reviewed"
+        );
+
+        let dismissal_reason = "あ".repeat(400);
+        let dismissed =
+            state.review_finding(model, "dismiss", "another analyst", &dismissal_reason)?;
+        assert_eq!(dismissed["review_status"], "dismissed");
+        assert_eq!(
+            state.snapshot()?["findings"][0]["review_status"],
+            "dismissed"
+        );
+        let exact = state.case_state(
+            Some(&[9]),
+            CaseStateQuery {
+                finding_id: Some(model),
+                ..Default::default()
+            },
+        )?;
+        let latest = &exact["findings"]["items"][0]["latest_review"];
+        assert_eq!(latest["action"], "dismiss");
+        assert_eq!(latest["reason"], "あ".repeat(341));
+        assert_eq!(latest["reason_truncated"], true);
+
+        state.review_finding(model, "reopen", "reviewer", "New context to evaluate")?;
+        state.review_finding(manual, "reopen", "reviewer", "Recheck the record")?;
+        let shortlist = state.shortlist(Some(&[9]))?;
+        let finding = &shortlist["findings"]["items"][0];
+        assert_eq!(finding["review_status"], "unreviewed");
+        assert_eq!(finding["provenance"], "model");
+        assert_eq!(finding["model_session"], "s1");
+        assert_eq!(finding["evidence"], json!([7, 9]));
+        assert!(finding.get("latest_review").is_none());
+        assert_eq!(state.snapshot()?["counts"]["finding_reviews"], 4);
+
+        let page = state.finding_reviews(model, 2, 0)?;
+        assert_eq!(page["truncated"], true);
+        assert_eq!(page["next_offset"], 2);
+        assert_eq!(page["items"][0]["action"], "reopen");
+        assert_eq!(page["items"][1]["action"], "dismiss");
+        assert_eq!(page["items"][1]["actor"], "another analyst");
+        assert_eq!(page["items"][1]["reason"], dismissal_reason);
+        let tail = state.finding_reviews(model, 2, 2)?;
+        assert_eq!(tail["truncated"], false);
+        assert_eq!(tail["items"][0]["id"], confirmed["id"]);
+        assert_eq!(tail["items"][0]["reason"], "Both records agree");
         Ok(())
     }
 

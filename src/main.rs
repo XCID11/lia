@@ -138,6 +138,22 @@ enum Command {
         #[command(flatten)]
         page: Page,
     },
+    /// Confirm, dismiss, or reopen a persisted finding with a recorded reason.
+    ReviewFinding {
+        finding_id: i64,
+        #[arg(value_enum)]
+        action: FindingReview,
+        #[arg(long)]
+        reason: String,
+        #[arg(long, default_value = "analyst")]
+        actor: String,
+    },
+    /// Read the review decisions for a finding, newest first.
+    FindingReviews {
+        finding_id: i64,
+        #[command(flatten)]
+        page: Page,
+    },
     /// Record an entity with supporting records.
     Entity(Node),
     /// Link two finding or entity nodes.
@@ -372,6 +388,23 @@ struct Page {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum FindingReview {
+    Confirm,
+    Dismiss,
+    Reopen,
+}
+
+impl FindingReview {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirm => "confirm",
+            Self::Dismiss => "dismiss",
+            Self::Reopen => "reopen",
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum Judgment {
     Benign,
     Suspicious,
@@ -547,6 +580,19 @@ async fn main() -> Result<()> {
         Command::Findings { source: None, page } => {
             let state = open_workspace_state(&workspace, true)?;
             return output(&state.findings(None, page.limit, page.offset)?);
+        }
+        Command::ReviewFinding {
+            finding_id,
+            action,
+            reason,
+            actor,
+        } => {
+            let state = open_workspace_state(&workspace, false)?;
+            return output(&state.review_finding(*finding_id, action.as_str(), actor, reason)?);
+        }
+        Command::FindingReviews { finding_id, page } => {
+            let state = open_workspace_state(&workspace, true)?;
+            return output(&state.finding_reviews(*finding_id, page.limit, page.offset)?);
         }
         Command::Classify {
             command: Classify::List,

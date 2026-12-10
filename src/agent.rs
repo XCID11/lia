@@ -155,8 +155,9 @@ impl Agent {
             }
             None => Cow::Owned(objective_sha256(prompt)),
         };
+        let trace_path = history_db.with_file_name(crate::trace::FILE_NAME);
         let run = TraceRun::start(
-            &history_db.with_file_name(crate::trace::FILE_NAME),
+            &trace_path,
             &safe_session,
             &redact.value(&json!({
                 "lia_version": env!("CARGO_PKG_VERSION"),
@@ -199,7 +200,8 @@ impl Agent {
             let key = key?;
             let allowed = validate_tools(tools)?;
             let history = History::open(history_db)?;
-            let (turn, mut prior, resume) = match history.pending(&safe_session, &objective)? {
+            let pending = history.pending_with_recovery(&safe_session, &objective, &trace_path)?;
+            let (turn, mut prior, resume) = match pending {
                 Some(mut turn) => {
                     let prior = history.selected(&safe_session, &turn.checkpoint.prior_turn_ids)?;
                     let previous = turn.checkpoint.trace_id;
@@ -1083,8 +1085,33 @@ pub fn pending_prompt(history_db: &Path, session: &str) -> Result<Option<Pending
     if !history_db.try_exists()? {
         return Ok(None);
     }
-    History::open(history_db)?.pending_prompt(session)
+    History::open(history_db)?
+        .pending_prompt(session, &history_db.with_file_name(crate::trace::FILE_NAME))
 }
+
+struct PendingObjectiveCandidate {
+    turn_id: i64,
+    prompt: String,
+    objective_sha256: String,
+    trace_id: Option<i64>,
+}
+
+impl PendingObjectiveCandidate {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            turn_id: row.get(0)?,
+            prompt: row.get(1)?,
+            objective_sha256: row.get(2)?,
+            trace_id: row.get(3)?,
+        })
+    }
+}
+
+const PENDING_OBJECTIVES_SQL: &str = "
+    SELECT t.id, json_extract(t.messages, '$[0].content'), c.objective_sha256,
+           CASE WHEN json_valid(c.checkpoint) THEN CAST(json_extract(c.checkpoint, '$.trace_id') AS INTEGER) END
+    FROM agent_turns t JOIN agent_checkpoints c ON c.turn_id = t.id
+    WHERE t.session = ?1 AND t.status <> 'complete'";
 
 #[derive(Deserialize, Serialize)]
 struct Checkpoint {
@@ -1261,23 +1288,99 @@ impl History {
         Ok(PriorHistory { completed, turns })
     }
 
-    fn pending_prompt(&self, session: &str) -> Result<Option<PendingObjective>> {
-        Ok(self
+    fn pending_prompt(&self, session: &str, trace_path: &Path) -> Result<Option<PendingObjective>> {
+        let sql = format!("{PENDING_OBJECTIVES_SQL} ORDER BY t.updated_at DESC, t.id DESC LIMIT 1");
+        let candidate = self
             .0
-            .query_row(
-                "SELECT json_extract(t.messages, '$[0].content'), c.objective_sha256
-             FROM agent_turns t JOIN agent_checkpoints c ON c.turn_id = t.id
-             WHERE t.session = ? AND t.status <> 'complete'
-             ORDER BY t.updated_at DESC, t.id DESC LIMIT 1",
-                [session],
-                |row| {
-                    Ok(PendingObjective {
-                        prompt: row.get(0)?,
-                        objective_sha256: row.get(1)?,
-                    })
-                },
-            )
-            .optional()?)
+            .query_row(&sql, [session], PendingObjectiveCandidate::from_row)
+            .optional()?;
+        let Some(candidate) = candidate else {
+            return Ok(None);
+        };
+        let recovered = self.recover_legacy_objective(session, trace_path, &candidate, None)?;
+        Ok(Some(PendingObjective {
+            prompt: candidate.prompt,
+            objective_sha256: recovered.unwrap_or(candidate.objective_sha256),
+        }))
+    }
+
+    fn pending_with_recovery(
+        &self,
+        session: &str,
+        objective_sha256: &str,
+        trace_path: &Path,
+    ) -> Result<Option<PendingTurn>> {
+        let exact = self.pending(session, objective_sha256)?;
+        if exact.is_some() {
+            return Ok(exact);
+        }
+
+        let candidates = {
+            let sql = format!(
+                "{PENDING_OBJECTIVES_SQL}
+                 AND instr(json_extract(t.messages, '$[0].content'), ?2) > 0 ORDER BY t.id DESC"
+            );
+            let mut statement = self.0.prepare(&sql)?;
+            statement
+                .query_map(
+                    params![session, REDACTED],
+                    PendingObjectiveCandidate::from_row,
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for candidate in candidates {
+            if self
+                .recover_legacy_objective(session, trace_path, &candidate, Some(objective_sha256))?
+                .is_some()
+            {
+                return self.pending(session, objective_sha256);
+            }
+        }
+        Ok(None)
+    }
+
+    fn recover_legacy_objective(
+        &self,
+        session: &str,
+        trace_path: &Path,
+        candidate: &PendingObjectiveCandidate,
+        requested: Option<&str>,
+    ) -> Result<Option<String>> {
+        if !candidate.prompt.contains(REDACTED)
+            || objective_sha256(&candidate.prompt) != candidate.objective_sha256
+        {
+            return Ok(None);
+        }
+        let Some(trace_id) = candidate.trace_id else {
+            return Ok(None);
+        };
+        let proof =
+            crate::trace::original_inventory_objective_sha256(trace_path, trace_id, session)
+                .ok()
+                .flatten();
+        let Some(proof) = proof.filter(|proof| {
+            proof != &candidate.objective_sha256 && requested.is_none_or(|digest| digest == proof)
+        }) else {
+            return Ok(None);
+        };
+        let changed = self.0.execute(
+            "UPDATE agent_checkpoints SET objective_sha256=?1
+             WHERE turn_id=?2 AND objective_sha256=?3 AND json_extract(checkpoint,'$.trace_id')=?5
+             AND EXISTS (SELECT 1 FROM agent_turns t
+                         WHERE t.id=?2 AND t.session=?4 AND t.status <> 'complete')
+             AND NOT EXISTS (
+                SELECT 1 FROM agent_turns t JOIN agent_checkpoints c ON t.id=c.turn_id
+                WHERE t.session=?4 AND t.status <> 'complete' AND c.objective_sha256=?1
+             )",
+            params![
+                proof,
+                candidate.turn_id,
+                candidate.objective_sha256,
+                session,
+                trace_id
+            ],
+        )?;
+        Ok((changed == 1).then_some(proof))
     }
 
     fn pending(&self, session: &str, objective_sha256: &str) -> Result<Option<PendingTurn>> {
@@ -2032,6 +2135,102 @@ mod tests {
         assert_eq!(recent.turns[0].messages, first);
         assert!(history.recent("session", 1).unwrap().turns.is_empty());
         assert!(history.recent("other", 1000).unwrap().turns.is_empty());
+    }
+
+    #[test]
+    fn legacy_recovery_preserves_the_original_pending_turn_for_both_resume_paths() -> Result<()> {
+        for implicit in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let database = directory.path().join("investigation.sqlite");
+            let trace_path = database.with_file_name(crate::trace::FILE_NAME);
+            let history = History::open(&database)?;
+            let original = objective_sha256("Inspect evidence for the configured endpoint.");
+            let prompt = "Inspect evidence for [REDACTED].";
+            let masked = objective_sha256(prompt);
+            let trace_id = fixture_objective_trace(&trace_path, "fixture", &original)?;
+            let turn = history.begin("fixture", "System", prompt, &masked, vec![], trace_id)?;
+            if implicit {
+                let pending = pending_prompt(&database, "fixture")?.unwrap();
+                assert_eq!(pending.prompt, prompt);
+                assert_eq!(pending.objective_sha256, original);
+            }
+            let recovered = history
+                .pending_with_recovery("fixture", &original, &trace_path)?
+                .unwrap();
+            assert_eq!(recovered.id, turn.id);
+            assert_eq!(recovered.checkpoint.trace_id, trace_id);
+            assert_eq!(recovered.messages[0]["content"], prompt);
+            assert!(history.pending("fixture", &masked)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_recovery_requires_trace_proof_for_the_same_explicit_objective() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("investigation.sqlite");
+        let trace_path = database.with_file_name(crate::trace::FILE_NAME);
+        let history = History::open(&database)?;
+        let prompt = "Inspect evidence for [REDACTED].";
+        let masked = objective_sha256(prompt);
+        let original = objective_sha256("Inspect evidence for the first endpoint.");
+        let alternate = objective_sha256("Inspect evidence for another endpoint.");
+        let turn = history.begin("fixture", "System", prompt, &masked, vec![], 1)?;
+
+        // A broken trace store is also equivalent to unavailable proof.
+        for _ in 0..2 {
+            assert!(
+                history
+                    .pending_with_recovery("fixture", &original, &trace_path)?
+                    .is_none()
+            );
+            let pending = pending_prompt(&database, "fixture")?.unwrap();
+            assert_eq!(pending.objective_sha256, masked);
+            std::fs::write(&trace_path, b"invalid trace fixture")?;
+        }
+        std::fs::remove_file(&trace_path)?;
+        assert_eq!(
+            fixture_objective_trace(&trace_path, "fixture", &original)?,
+            1
+        );
+        assert!(
+            history
+                .pending_with_recovery("fixture", &alternate, &trace_path)?
+                .is_none()
+        );
+        assert_eq!(history.pending("fixture", &masked)?.unwrap().id, turn.id);
+
+        let literal = history.begin("fixture-literal", "System", prompt, &masked, vec![], 2)?;
+        assert_eq!(
+            fixture_objective_trace(&trace_path, "fixture-literal", &masked)?,
+            2
+        );
+        let pending = pending_prompt(&database, "fixture-literal")?.unwrap();
+        assert_eq!(pending.objective_sha256, masked);
+        assert_eq!(
+            history.pending("fixture-literal", &masked)?.unwrap().id,
+            literal.id
+        );
+        Ok(())
+    }
+
+    fn fixture_objective_trace(path: &Path, session: &str, hash: &str) -> Result<i64> {
+        let trace = TraceRun::start(path, session, &Value::Null)?;
+        trace.record_with_body(
+            "run.context",
+            None,
+            None,
+            &Value::Null,
+            &serde_json::to_vec(&json!({
+                "context": {"inventory": {"review_scope": {
+                    "session": session,
+                    "objective_sha256": hash,
+                }}}
+            }))?,
+            "application/json",
+        )?;
+        trace.finish_with_data("partial", &Value::Null)?;
+        Ok(trace.id())
     }
 
     #[tokio::test]
