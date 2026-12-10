@@ -36,10 +36,13 @@ let generation = 0;
 let evidenceGeneration = 0;
 let cleanupGraph;
 let activeView = "overview";
+let findingId = null;
 let pageOffset = 0;
+const timelinePages = [null];
 let overviewCounts;
 let overviewError;
 let renderedMetadataRevision;
+let renderedFindingsCount;
 let coverage;
 let coverageTime;
 let coverageError;
@@ -68,6 +71,11 @@ function link(label, view) {
   const node = element("a", "", label);
   node.href = "#" + view;
   return node;
+}
+
+function resetPagination() {
+  pageOffset = 0;
+  timelinePages.length = 1;
 }
 
 function blank(value) {
@@ -250,7 +258,7 @@ function timelineLink(name, filter) {
   node.addEventListener("click", () => {
     recordFilter = { q: "", source: null, group: null, timeline: false, day: recordFilter.day, ...filter };
     if (activeView === "timeline") {
-      pageOffset = 0;
+      resetPagination();
       void render();
     }
   });
@@ -296,7 +304,7 @@ function inventoryTable(files) {
   ], inventoryFilter ? "No inventory files match this path filter." : "No files have been registered in the inventory.");
 }
 
-function incompleteNotice(data) {
+function incompleteNotice(data, title = "Incomplete results") {
   if (data.complete !== false) return null;
   const omitted = data.omitted ?? {};
   const reasons = [];
@@ -338,7 +346,7 @@ function incompleteNotice(data) {
     if (total > 0) reasons.push(count(total) + " " + (total === 1 ? singular : plural) + ".");
   }
   return element("aside", "query-notice",
-    element("strong", "", "Incomplete results"),
+    element("strong", "", title),
     element("p", "", reasons.join(" ") || "The query could not evaluate all records in scope."));
 }
 
@@ -388,21 +396,21 @@ function recordFilters() {
   if (recordFilter.source != null) {
     form.append(button("Clear source #" + recordFilter.source, () => {
       recordFilter.source = null;
-      pageOffset = 0;
+      resetPagination();
       void render();
     }));
   }
   if (recordFilter.group) {
     form.append(button("Clear group filter", () => {
       recordFilter.group = null;
-      pageOffset = 0;
+      resetPagination();
       void render();
     }));
   }
   if (recordFilter.day) {
     form.append(button("Clear UTC day", () => {
       recordFilter.day = "";
-      pageOffset = 0;
+      resetPagination();
       void render();
     }));
   }
@@ -411,7 +419,7 @@ function recordFilters() {
     recordFilter.q = text.value;
     recordFilter.day = day.value;
     recordFilter.timeline = order.value === "true";
-    pageOffset = 0;
+    resetPagination();
     void render();
   });
   return form;
@@ -427,31 +435,33 @@ function inventoryFilters() {
   if (inventoryFilter) {
     form.append(button("Clear path filter", () => {
       inventoryFilter = "";
-      pageOffset = 0;
+      resetPagination();
       void render();
     }));
   }
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     inventoryFilter = input.value;
-    pageOffset = 0;
+    resetPagination();
     void render();
   });
   return form;
 }
 
-function pager(size, truncated, nextOffset) {
+function pager(size, data, timeline = false) {
   const previous = button("Previous", () => {
     pageOffset = Math.max(0, pageOffset - pageSize);
     void render();
   });
   previous.disabled = pageOffset === 0;
-  nextOffset ??= pageOffset + pageSize;
+  const nextCursor = timeline ? data.next_after_id : null;
+  const nextOffset = nextCursor != null ? pageOffset + pageSize : data.next_offset ?? pageOffset + pageSize;
   const next = button("Next", () => {
     pageOffset = nextOffset;
+    if (timeline) timelinePages[Math.floor(pageOffset / pageSize)] = nextCursor ?? null;
     void render();
   });
-  next.disabled = !truncated || nextOffset >= 1_000_000;
+  next.disabled = !data.truncated || (nextCursor == null && nextOffset >= 1_000_000);
   const range = size ? count(pageOffset + 1) + "–" + count(pageOffset + size) : "0 results";
   return element("div", "pager", element("span", "hint", range), previous, next);
 }
@@ -468,18 +478,18 @@ function todos(items, compact = false) {
     element("div", "item-meta", pill(todo.status), todo.updated_at),
     !compact && todo.description ? element("p", "item-body", todo.description) : null,
     !compact && todo.completion_reason ? element("p", "item-body", todo.completion_reason) : null,
-    !compact && todo.finding_id ? link("Finding #" + todo.finding_id, "findings") : null,
+    !compact && todo.finding_id ? link("Finding #" + todo.finding_id, "findings/" + todo.finding_id) : null,
   ], compact ? "No open tasks." : "No tasks have been recorded.");
 }
 
-function findings(items) {
+function findings(items, selected = null) {
   return listPanel(items, (finding) => [
-    element("div", "item-title", finding.title),
+    element("div", "item-title", selected ? finding.title : link(finding.title, "findings/" + finding.id)),
     element("div", "item-meta", pill(finding.kind), finding.provenance && pill(finding.provenance),
       finding.review_status && pill(finding.review_status), finding.created_at),
     element("p", "item-body", finding.body),
     element("div", "item-tag-row", evidenceButtons(finding.evidence)),
-  ], "No findings have been recorded.");
+  ], selected ? "Finding #" + selected + " is unavailable." : "No findings have been recorded.");
 }
 
 function classifications(items) {
@@ -548,7 +558,7 @@ function reports(items) {
 
 function stateData() {
   const entries = list(snapshot[activeView]);
-  const renderers = { findings, classifications, todos, activity, reports };
+  const renderers = { classifications, todos, activity, reports };
   if (activeView === "graph") {
     const target = element("div");
     content.replaceChildren(target);
@@ -629,7 +639,8 @@ function coveragePanel() {
     ].map(([name, total]) => element("div", "", pill(name), element("strong", "", count(total)))));
     body = element("div", "coverage-body",
       element("div", "coverage-header",
-        element("strong", "", count(coverage.reviewed) + " of " + count(coverage.records) + " records reviewed"), control),
+        element("strong", "", count(coverage.reviewed) + " of " + count(coverage.records) + " indexed records reviewed"), control),
+      incompleteNotice(coverage, "Incomplete source coverage"),
       progress, distribution,
       element("p", "hint", "Calculated " + coverageTime.toLocaleString()),
     );
@@ -678,21 +689,38 @@ async function render(background = false) {
       renderedMetadataRevision = revision;
       return;
     }
-    if (["inventory", "sources", "groups", "timeline"].includes(activeView)) {
+    if (["inventory", "sources", "groups", "timeline", "findings"].includes(activeView)) {
       const current = activeView;
+      const selectedFinding = current === "findings" ? findingId : null;
       const filters = current === "timeline" ? recordFilters()
-        : current === "inventory" ? inventoryFilters() : null;
-      const title = { inventory: "Discovered files", sources: "Indexed files", groups: "Patterns", timeline: "Log records" }[current];
+        : current === "inventory" ? inventoryFilters()
+        : selectedFinding ? element("div", "filter-bar", link("All findings", "findings")) : null;
+      const title = {
+        inventory: "Discovered files", sources: "Indexed files", groups: "Patterns", timeline: "Log records",
+        findings: selectedFinding ? "Finding #" + selectedFinding : "Saved findings",
+      }[current];
       const body = element("div", "", filters, empty("Loading…"));
       const section = panel(title, body, null, true);
+      const filterButtons = filters?.querySelectorAll("button") ?? [];
+      for (const control of filterButtons) control.disabled = true;
       if (!background) content.replaceChildren(section);
       try {
         const revision = metadataRevision();
+        const findingsCount = snapshot.counts?.findings;
         const resource = current === "timeline" ? "records" : current;
         const params = { offset: pageOffset, limit: pageSize };
-        if (current === "timeline") Object.assign(params, recordFilter);
+        if (current === "timeline") {
+          Object.assign(params, recordFilter);
+          const afterId = timelinePages[Math.floor(pageOffset / pageSize)];
+          if (afterId != null) {
+            delete params.offset;
+            params.after_id = afterId;
+          }
+        }
         if (current === "inventory") params.q = inventoryFilter;
-        const data = await readLogs(resource, params);
+        const data = current === "findings"
+          ? await fetchJson("/api/findings", { ...params, id: selectedFinding })
+          : await readLogs(resource, params);
         if (token !== generation) return;
         const items = list(data.items);
         const output = {
@@ -700,15 +728,19 @@ async function render(background = false) {
           sources: sourcesTable,
           groups: (rows) => groupTable(rows, data.complete),
           timeline: (rows) => recordsTable(rows, data.complete),
+          findings: (rows) => findings(rows, selectedFinding),
         }[current](items);
         body.replaceChildren(element("div", "", filters, incompleteNotice(data), output,
-          pager(items.length, data.truncated, data.next_offset)));
+          selectedFinding ? null : pager(items.length, data, current === "timeline")));
         if (background) content.replaceChildren(section);
         if (metadataViews.has(current)) renderedMetadataRevision = revision;
+        if (current === "findings") renderedFindingsCount = findingsCount;
       } catch (error) {
         if (token === generation && !background) {
           body.replaceChildren(filters || document.createDocumentFragment(), empty(error.message, true));
         }
+      } finally {
+        for (const control of filterButtons) control.disabled = false;
       }
     } else {
       await refreshState();
@@ -785,9 +817,11 @@ async function showEvidence(id, offset = 0, previousOffsets = []) {
 function navigate() {
   const route = location.hash.slice(1);
   if (route === "main") return;
-  activeView = Object.hasOwn(views, route) ? route : "overview";
-  pageOffset = 0;
+  findingId = /^findings\/([1-9]\d*)$/.exec(route)?.[1] ?? null;
+  activeView = findingId ? "findings" : Object.hasOwn(views, route) ? route : "overview";
+  resetPagination();
   renderedMetadataRevision = undefined;
+  renderedFindingsCount = undefined;
   const [title, subtitle] = views[activeView];
   document.querySelector("#title").textContent = title;
   document.querySelector("#breadcrumb").textContent = title;
@@ -812,14 +846,16 @@ window.setInterval(async () => {
   const changed = await refreshState();
   if (token !== generation || refreshButton.disabled || drawer.open) return;
   const readingDetails = content.contains(document.activeElement) || content.querySelector("details[open]");
-  if (metadataViews.has(activeView) && !stateError && !readingDetails && !coverageLoading
-      && metadataRevision() !== renderedMetadataRevision) {
+  const metadataChanged = metadataViews.has(activeView) && metadataRevision() !== renderedMetadataRevision;
+  const findingsChanged = activeView === "findings" && findingId == null && pageOffset === 0
+    && snapshot.counts?.findings !== renderedFindingsCount;
+  if ((metadataChanged || findingsChanged) && !stateError && !readingDetails && !coverageLoading) {
     void render(true);
     return;
   }
   if (!changed) return;
   if (activeView === "overview") updateOverview();
-  if (["activity", "classifications", "findings", "todos", "reports"].includes(activeView) && !readingDetails) {
+  if (["activity", "classifications", "todos", "reports"].includes(activeView) && !readingDetails) {
     stateData();
   }
 }, 4000);

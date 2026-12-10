@@ -103,6 +103,9 @@ enum Command {
         page: Page,
         #[arg(long)]
         timeline: bool,
+        /// Continue with the returned record ID in the same sort order and filter scope.
+        #[arg(long)]
+        after_id: Option<i64>,
     },
     /// Aggregate matching records by message, field, or regex match.
     Group {
@@ -670,17 +673,25 @@ async fn main() -> Result<()> {
             search,
             page,
             timeline,
+            after_id,
         } => {
             let search = search.selector()?;
             audited(
                 &state,
                 "query",
-                &json!({"scope": search, "limit": page.limit, "offset": page.offset, "timeline": timeline}),
+                &json!({"scope": search, "limit": page.limit, "offset": page.offset, "timeline": timeline, "after_id": after_id}),
                 || {
                     runtime::with_inventory_coverage(
                         &conn,
                         &search,
-                        query::records(&conn, &search, page.limit, page.offset, timeline)?,
+                        query::records_page(
+                            &conn,
+                            &search,
+                            page.limit,
+                            page.offset,
+                            timeline,
+                            after_id,
+                        )?,
                     )
                 },
             )?
@@ -983,24 +994,30 @@ fn classify(conn: &duckdb::Connection, state: &State, command: Classify) -> Resu
         } => {
             query::validate_evidence(conn, &decision.evidence)?;
             let search = search.selector()?;
-            let scope = serde_json::to_value(&search)?;
+            let mut scope = serde_json::to_value(&search)?;
             audited(
                 state,
                 "classify",
                 &json!({"scope": scope, "status": decision.status.as_str(), "allow_all": all}),
                 || {
-                    let (batch, count, members) = query::classification_scope(conn, &search, all)?;
+                    let selection = query::classification_scope(conn, &search, all)?;
+                    scope["selection_coverage"] = selection.coverage.clone();
                     let id = state.record_classification(
                         &scope,
-                        batch,
-                        count,
+                        selection.max_batch_id,
+                        selection.records,
                         decision.status.as_str(),
                         &decision.reason,
                         &decision.evidence,
                         &decision.actor,
-                        &members,
+                        &selection.members,
                     )?;
-                    Ok(json!({"id": id, "max_batch_id": batch, "records": count}))
+                    Ok(json!({
+                        "id": id,
+                        "max_batch_id": selection.max_batch_id,
+                        "records": selection.records,
+                        "selection_coverage": selection.coverage,
+                    }))
                 },
             )
         }

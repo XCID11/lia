@@ -1674,17 +1674,27 @@ pub(crate) fn discover(
     options: &ImportOptions,
     cancelled: &AtomicBool,
 ) -> Result<Vec<PathBuf>> {
-    let excluded = options
-        .excluded_directory
-        .as_deref()
-        .map(|path| path.canonicalize().unwrap_or_else(|_| path.into()));
-    let mut stack = paths
+    let roots = paths
         .iter()
         .map(|path| {
+            check_cancelled(cancelled)?;
             path.canonicalize()
                 .with_context(|| format!("Opening {}", path.display()))
         })
         .collect::<Result<Vec<_>>>()?;
+    discover_canonical_paths(&roots, options, cancelled)
+}
+
+pub(crate) fn discover_canonical_paths(
+    roots: &[PathBuf],
+    options: &ImportOptions,
+    cancelled: &AtomicBool,
+) -> Result<Vec<PathBuf>> {
+    let excluded = options
+        .excluded_directory
+        .as_deref()
+        .map(|path| path.canonicalize().unwrap_or_else(|_| path.into()));
+    let mut stack = roots.to_vec();
     let mut files = BTreeSet::new();
     while let Some(path) = stack.pop() {
         check_cancelled(cancelled)?;

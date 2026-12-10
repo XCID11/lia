@@ -11,7 +11,7 @@ use std::{
     collections::HashSet,
     fs::{self, File, Metadata},
     io::{ErrorKind, Read},
-    path::{Path, PathBuf},
+    path::{Component, MAIN_SEPARATOR, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -95,17 +95,76 @@ fn original_metadata(path: &Path) -> std::io::Result<Option<Metadata>> {
     }
 }
 
+fn missing_input_path(input: &Path) -> Option<PathBuf> {
+    let absolute = std::path::absolute(input).ok()?;
+    for ancestor in absolute.ancestors().skip(1) {
+        match ancestor.canonicalize() {
+            Ok(parent) => {
+                let suffix = absolute.strip_prefix(ancestor).ok()?;
+                // Require an exact spelling below the existing canonical
+                // ancestor. Do not guess how an unavailable ".." resolves.
+                if suffix
+                    .components()
+                    .all(|component| matches!(component, Component::Normal(_)))
+                {
+                    return Some(parent.join(suffix));
+                }
+                return None;
+            }
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn known_workspace_input(conn: &Connection, path: &Path) -> Result<bool> {
+    let Some(path) = path.to_str() else {
+        return Ok(false);
+    };
+    let mut descendants = path.to_owned();
+    if !descendants.ends_with(MAIN_SEPARATOR) {
+        descendants.push(MAIN_SEPARATOR);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM inventory_files WHERE path = ?1 OR starts_with(path, ?2)
+            UNION ALL
+            SELECT 1 FROM sources WHERE path = ?1 OR starts_with(path, ?2)
+        )",
+        params![path, descendants],
+        |row| row.get(0),
+    )?)
+}
+
 pub fn refresh(
     conn: &Connection,
     inputs: &[PathBuf],
     options: &ImportOptions,
     cancelled: &AtomicBool,
 ) -> Result<Value> {
-    let files = ingest::discover(inputs, options, cancelled)?;
-    let roots = inputs
-        .iter()
-        .map(|path| path.canonicalize())
-        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut roots = Vec::new();
+    let mut skipped = Vec::new();
+    for input in inputs {
+        ensure!(!cancelled.load(Ordering::Relaxed), "Inventory cancelled");
+        match input.canonicalize() {
+            Ok(path) => roots.push(path),
+            Err(error) => {
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                    && let Some(path) = missing_input_path(input)
+                    && known_workspace_input(conn, &path)?
+                {
+                    if !skipped.contains(&path) {
+                        skipped.push(path);
+                    }
+                    continue;
+                }
+                return Err(error).with_context(|| format!("Opening {}", input.display()));
+            }
+        }
+    }
+    let files = ingest::discover_canonical_paths(&roots, options, cancelled)?;
     let observed: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
     let options_json = serde_json::to_string(options)?;
     let tx = conn.unchecked_transaction()?;
@@ -145,7 +204,10 @@ pub fn refresh(
         for (id, path) in previous {
             let path = Path::new(&path);
             if !observed.contains(path)
-                && roots.iter().any(|root| path.starts_with(root))
+                && roots
+                    .iter()
+                    .chain(&skipped)
+                    .any(|root| path.starts_with(root))
                 && original_metadata(path).is_ok_and(|metadata| metadata.is_none())
             {
                 remove.execute([id])?;
@@ -182,6 +244,12 @@ pub fn refresh(
     let mut result = stats(conn)?;
     result["seen"] = json!(files.len());
     result["newly_missing"] = json!(missing);
+    result["skipped_inputs"] = json!(
+        skipped
+            .iter()
+            .map(|path| { json!({"path": path, "reason": "known_missing_input"}) })
+            .collect::<Vec<_>>()
+    );
     Ok(result)
 }
 
@@ -554,6 +622,7 @@ pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
     let mut historical = false;
     let mut archived = false;
     let mut original_status = None;
+    let mut stale_or_unavailable_current_indexes = 0;
     while let Some(row) = rows.next()? {
         let source_active: bool = row.get(7)?;
         if !explicit && !source_active && row.get::<_, Option<i64>>(15)?.is_some() {
@@ -615,6 +684,16 @@ pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
                 Err(_) => (FileStatus::Unavailable, false),
             }
         };
+        if indexed.is_some()
+            && source_active
+            && !source_archived
+            && matches!(
+                status,
+                FileStatus::Stale | FileStatus::Missing | FileStatus::Unavailable
+            )
+        {
+            stale_or_unavailable_current_indexes += 1;
+        }
         if explicit {
             original_status = Some(status);
         }
@@ -633,6 +712,7 @@ pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
         "stale": tally.stale, "unindexed": tally.unindexed, "archived_excluded": tally.archived,
         "relocated_excluded": tally.relocated,
         "historical": historical, "archived": archived, "original_status": original_status,
+        "stale_or_unavailable_current_indexes": stale_or_unavailable_current_indexes,
         "complete": complete,
     }))
 }
@@ -1004,6 +1084,112 @@ mod tests {
     }
 
     #[test]
+    fn refresh_skips_known_missing_inputs_and_continues_with_available_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gone = dir.path().join("rotated.log");
+        let missing_dir = dir.path().join("previous");
+        let descendant = missing_dir.join("events.log");
+        let available = dir.path().join("available.log");
+        fs::create_dir(&missing_dir)?;
+        fs::write(&gone, "old single file\n")?;
+        fs::write(&descendant, "old nested file\n")?;
+        fs::write(&available, "current file\n")?;
+        let canonical_gone = gone.canonicalize()?;
+        let canonical_dir = missing_dir.canonicalize()?;
+        let conn = database()?;
+        let options = ImportOptions::default();
+        let cancelled = AtomicBool::new(false);
+        refresh(
+            &conn,
+            &[gone.clone(), missing_dir.clone()],
+            &options,
+            &cancelled,
+        )?;
+
+        fs::remove_file(&gone)?;
+        fs::remove_file(&descendant)?;
+        fs::remove_dir(&missing_dir)?;
+        let result = refresh(
+            &conn,
+            &[gone.clone(), available, missing_dir, gone.clone()],
+            &options,
+            &cancelled,
+        )?;
+        assert_eq!(result["seen"], 1);
+        assert_eq!(result["newly_missing"], 2);
+        assert_eq!(result["present"], 1);
+        assert_eq!(result["missing"], 2);
+        assert_eq!(
+            result["skipped_inputs"],
+            json!([
+                {"path": canonical_gone, "reason": "known_missing_input"},
+                {"path": canonical_dir, "reason": "known_missing_input"}
+            ])
+        );
+        let again = refresh(&conn, std::slice::from_ref(&gone), &options, &cancelled)?;
+        assert_eq!(again["seen"], 0);
+        assert_eq!(again["newly_missing"], 0);
+        assert_eq!(again["skipped_inputs"].as_array().unwrap().len(), 1);
+        assert!(
+            ingest::import_with_cancel(&mut conn.try_clone()?, &[gone], &options, &cancelled)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_rejects_unknown_missing_path_before_inventory_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old_folder = dir.path().join("known-folder");
+        let old_file = old_folder.join("old.log");
+        let available = dir.path().join("available.log");
+        fs::create_dir(&old_folder)?;
+        fs::write(&old_file, "prior source\n")?;
+        fs::write(&available, "new source\n")?;
+        let conn = database()?;
+        let options = ImportOptions::default();
+        let cancelled = AtomicBool::new(false);
+        refresh(&conn, &[old_file], &options, &cancelled)?;
+        // A filename prefix alone does not identify a registered subtree.
+        let unknown = dir.path().join("known");
+        let error =
+            refresh(&conn, &[available, unknown.clone()], &options, &cancelled).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(unknown.to_string_lossy().as_ref())
+        );
+        assert_eq!(stats(&conn)?["files"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_recognizes_an_original_previously_registered_by_import() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("imported.log");
+        fs::write(&path, "previous event\n")?;
+        let conn = database()?;
+        let options = ImportOptions::default();
+        let cancelled = AtomicBool::new(false);
+        ingest::import_with_cancel(
+            &mut conn.try_clone()?,
+            std::slice::from_ref(&path),
+            &options,
+            &cancelled,
+        )?;
+        fs::remove_file(&path)?;
+        let result = refresh(&conn, &[path], &options, &cancelled)?;
+        assert_eq!(result["seen"], 0);
+        assert_eq!(result["skipped_inputs"].as_array().unwrap().len(), 1);
+        assert_eq!(coverage(&conn, None)?["missing"], 1);
+        assert_eq!(
+            coverage(&conn, None)?["stale_or_unavailable_current_indexes"],
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
     fn searches_literal_paths_before_paginating_large_inventories() -> Result<()> {
         let conn = database()?;
         conn.execute_batch(
@@ -1361,14 +1547,17 @@ mod tests {
             assert_eq!(all[status], 1, "{status}: {all}");
         }
         assert_eq!(all["complete"], false);
+        assert_eq!(all["stale_or_unavailable_current_indexes"], 2);
         let missing = coverage(&conn, Some(missing_id))?;
         assert_eq!(missing["complete"], false);
         assert_eq!(missing["missing"], 1);
+        assert_eq!(missing["stale_or_unavailable_current_indexes"], 1);
         let archive = coverage(&conn, Some(archived_id))?;
         assert_eq!(archive["complete"], true);
         assert_eq!(archive["archived"], true);
         assert_eq!(archive["archived_excluded"], 0);
         assert_eq!(archive["missing"], 1);
+        assert_eq!(archive["stale_or_unavailable_current_indexes"], 0);
         refresh(&conn, input, &options, &cancelled)?;
         assert_eq!(stats(&conn)?["missing"], 1);
         assert_eq!(

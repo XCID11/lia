@@ -323,18 +323,6 @@ impl Agent {
                 }
                 rounds += 1;
                 remaining_tokens -= output_tokens.unwrap_or(max_tokens);
-                for call in &calls {
-                    if !allowed.contains_key(call.name.as_str()) {
-                        let reason = "model requested a tool outside the declared allowlist";
-                        audit.record(
-                            "tool.rejected",
-                            Some(round),
-                            Some(&call.id),
-                            &json!({"name": call.name, "reason": reason}),
-                        )?;
-                        bail!(reason);
-                    }
-                }
                 if calls.is_empty() {
                     ensure!(!answer.trim().is_empty(), "model returned an empty answer");
                 }
@@ -396,7 +384,7 @@ impl Agent {
             round,
             call_id: audit.redact.text(&call.id).into_owned(),
         };
-        let (content, resumed, execution) = if let Some(pending) = &turn.checkpoint.in_flight {
+        let (content, diagnostic, execution) = if let Some(pending) = &turn.checkpoint.in_flight {
             let matches = match pending {
                 InFlightMutation::Invocation(saved) => saved == &invocation,
                 InFlightMutation::LegacyDigest(saved) => {
@@ -412,7 +400,14 @@ impl Agent {
                 "error": "The previous tool execution was interrupted. Its outcome is unknown; inspect the workspace before attempting it again.",
                 "outcome": "unknown",
             });
-            (result.to_string(), Some("uncertain"), None)
+            (
+                result.to_string(),
+                Some((
+                    "tool.resumed",
+                    json!({"name":call.name,"outcome":"uncertain"}),
+                )),
+                None,
+            )
         } else if let Some(mutating) = allowed.get(call.name.as_str()) {
             if *mutating {
                 turn.checkpoint.in_flight = Some(InFlightMutation::Invocation(invocation));
@@ -421,8 +416,16 @@ impl Agent {
             let execution = self.execute_tool(audit, round, execute, &call)?;
             (execution.outbound.clone(), None, Some(execution))
         } else {
-            let result = json!({"error": "The pending tool is unavailable in this run."});
-            (result.to_string(), Some("unavailable"), None)
+            let result = json!({
+                "code": "tool_unavailable",
+                "error": "The requested tool is unavailable. Use a tool declared in this request.",
+            });
+            let reason = "model requested a tool outside the declared allowlist";
+            (
+                result.to_string(),
+                Some(("tool.rejected", json!({"name":call.name,"reason":reason}))),
+                None,
+            )
         };
 
         // Keep the result and the cleared marker in the same durable checkpoint.
@@ -432,16 +435,8 @@ impl Agent {
         history.save(turn, audit, "running", None)?;
         if let Some(execution) = execution {
             execution.record(audit, round, &call)?;
-        } else {
-            audit.record(
-                "tool.resumed",
-                Some(round),
-                Some(&call.id),
-                &json!({
-                    "name": call.name,
-                    "outcome": resumed,
-                }),
-            )?;
+        } else if let Some((kind, data)) = diagnostic {
+            audit.record(kind, Some(round), Some(&call.id), &data)?;
         }
         audit.record(
             "run.checkpoint",
@@ -1387,13 +1382,16 @@ impl Completion {
     }
 
     fn finish(self) -> Result<(Value, Vec<Call>, String)> {
-        if self.finish_reason.as_deref() == Some("length") {
-            return Err(RunStop::Limited("model reached its response token limit").into());
+        match self.finish_reason.as_deref() {
+            Some("stop" | "tool_calls") => {}
+            Some("length") => {
+                return Err(RunStop::Limited("model reached its response token limit").into());
+            }
+            Some("content_filter") => {
+                bail!("model provider filtered the response before completion")
+            }
+            _ => bail!("model did not complete its response"),
         }
-        ensure!(
-            matches!(self.finish_reason.as_deref(), Some("stop" | "tool_calls")),
-            "model did not complete its response"
-        );
         ensure!(
             self.finish_reason.as_deref() != Some("tool_calls") || !self.fragments.is_empty(),
             "model response declared tool calls but supplied none"
@@ -1750,6 +1748,81 @@ mod tests {
             event(&events, "model.completion")["data"]["output_tokens"],
             1258
         );
+    }
+
+    #[tokio::test]
+    async fn provider_stop_reasons_do_not_checkpoint_partial_streamed_calls() {
+        use axum::{Router, routing::post};
+
+        for (reason, status, error_text) in [
+            ("length", "limited", "response token limit"),
+            ("content_filter", "failed", "provider filtered the response"),
+        ] {
+            let mut call = fixture_call("blocked");
+            call["index"] = json!(0);
+            let prefix = json!({"choices":[{
+                "index":0,"delta":{"content":"Partial fixture.","tool_calls":[call]},
+                "finish_reason": null
+            }]});
+            let terminal = json!({"choices":[{
+                "index":0,"delta":{},"finish_reason":reason
+            }]});
+            let wire = format!("data: {prefix}\n\ndata: {terminal}\n\ndata: [DONE]\n\n");
+            let mock = Router::new().route(
+                "/v1/chat/completions",
+                post(move || {
+                    let wire = wire.clone();
+                    async move { ([("content-type", "text/event-stream")], wire) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let agent = Agent::new(AgentConfig {
+                endpoint: format!("http://{}", listener.local_addr().unwrap()),
+                model: "fixture".into(),
+                api_key_env: None,
+                allow_external: false,
+                temperature: None,
+                limits: Limits::default(),
+            })
+            .unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join("investigation.sqlite");
+            let mut displayed = String::new();
+            let error = agent
+                .run(
+                    &database,
+                    "fixture",
+                    "System",
+                    &Value::Null,
+                    "Review fixture",
+                    None,
+                    &[fixture_tool()],
+                    &AtomicBool::new(false),
+                    |_, _| {
+                        panic!("an incomplete provider response must not execute its buffered call")
+                    },
+                    |chunk| displayed.push_str(chunk),
+                )
+                .await
+                .unwrap_err();
+            server.abort();
+            assert!(error.to_string().contains(error_text));
+            assert_eq!(displayed, "Partial fixture.");
+            let events = trace_events(&database);
+            assert_eq!(events[0]["run"]["status"], status);
+            let response = event(&events, "model.response");
+            assert_eq!(response["data"]["stream_done"], true);
+            assert_eq!(response["data"]["status"], status);
+            assert_eq!(
+                event(&events, "model.completion")["data"]["finish_reason"],
+                reason
+            );
+            assert!(!events.iter().any(|event| event["kind"] == "run.checkpoint"));
+            assert!(pending_prompt(&database, "fixture").unwrap().is_some());
+        }
     }
 
     #[test]
@@ -2494,6 +2567,122 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 2);
         assert_eq!(writes, 1);
         assert!(pending_prompt(&database, "fixture").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn unsupported_call_returns_a_durable_error_without_dispatching() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        async fn reply(
+            State(requests): State<Arc<Mutex<Vec<Value>>>>,
+            Json(request): Json<Value>,
+        ) -> Json<Value> {
+            let mut requests = requests.lock().unwrap();
+            requests.push(request);
+            if requests.len() == 1 {
+                let mut unsupported = fixture_call("mistaken-tool");
+                unsupported["function"]["name"] = json!("summarize_case");
+                Json(json!({"choices":[{
+                    "message":{"tool_calls":[unsupported,fixture_call("supported-tool")]},
+                    "finish_reason":"tool_calls"
+                }]}))
+            } else {
+                let request = requests.last().unwrap();
+                let results: Vec<_> = request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| message["role"] == "tool")
+                    .collect();
+                assert_eq!(results.len(), 2);
+                assert_eq!(results[0]["tool_call_id"], "mistaken-tool");
+                assert_eq!(event_json_content(results[0])["code"], "tool_unavailable");
+                assert_eq!(results[1]["tool_call_id"], "supported-tool");
+                assert_eq!(event_json_content(results[1]), json!({"id":42}));
+                Json(json!({"choices":[{
+                    "message":{"content":"Recovered from the unavailable tool."},
+                    "finish_reason":"stop"
+                }]}))
+            }
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let router = Router::new()
+            .route("/v1/chat/completions", post(reply))
+            .with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let agent = Agent::new(AgentConfig {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            model: "fixture".into(),
+            api_key_env: None,
+            allow_external: false,
+            temperature: None,
+            limits: Limits {
+                max_rounds: 1,
+                ..Limits::default()
+            },
+        })
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("investigation.sqlite");
+        let tools = [fixture_tool()];
+        let mut executions = 0;
+        let mut execute = |name: &str, arguments: Value| {
+            assert_eq!(name, "finding");
+            assert_eq!(arguments, json!({"note":"supported-tool"}));
+            executions += 1;
+            Ok(json!({"id":42}))
+        };
+        let cancelled = AtomicBool::new(false);
+        let error = agent
+            .run(
+                &database,
+                "fixture",
+                "System",
+                &Value::Null,
+                "Review fixture",
+                None,
+                &tools,
+                &cancelled,
+                &mut execute,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(exit_status(&error), "limited");
+        let trace = trace_events(&database);
+        assert_eq!(event(&trace, "tool.rejected")["call_id"], "mistaken-tool");
+        let starts: Vec<_> = trace
+            .iter()
+            .filter(|event| event["kind"] == "tool.start")
+            .collect();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0]["call_id"], "supported-tool");
+
+        let pending = pending_prompt(&database, "fixture").unwrap().unwrap();
+        let answer = agent
+            .run(
+                &database,
+                "fixture",
+                "System",
+                &Value::Null,
+                &pending.prompt,
+                Some(&pending.objective_sha256),
+                &tools,
+                &cancelled,
+                &mut execute,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(answer, "Recovered from the unavailable tool.");
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(executions, 1);
     }
 
     fn fixture_tool() -> Tool {

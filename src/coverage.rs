@@ -4,9 +4,10 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 use crate::{
+    inventory,
     query::{
         CONTENT_UNAVAILABLE, CURRENT_SOURCE, Membership, RECORDS_FROM, Search,
-        has_unparsed_members, matching_members,
+        has_unparsed_members, matching_members, source_scope,
     },
     state::State,
 };
@@ -15,6 +16,21 @@ use crate::{
 const MAX_RANGES: usize = 2_000_000;
 
 pub fn summary(conn: &Connection, state: &State) -> Result<Value> {
+    let mut result = indexed_summary(conn, state)?;
+    let source_scope = source_scope(conn, &Search::default())?;
+    let inventory_scope = inventory::coverage(conn, None)?;
+    result["scope_basis"] = json!("indexed_records");
+    result["complete"] = json!(
+        result["available"] == true
+            && source_scope["complete"] == true
+            && inventory_scope["complete"] == true
+    );
+    result["source_scope"] = source_scope;
+    result["inventory_scope"] = inventory_scope;
+    Ok(result)
+}
+
+fn indexed_summary(conn: &Connection, state: &State) -> Result<Value> {
     let active = state.classifications()?;
     let mut boundaries = Vec::new();
     let mut legacy_classifications = 0;
@@ -29,7 +45,11 @@ pub fn summary(conn: &Connection, state: &State) -> Result<Value> {
             Some(members) => members,
             None => {
                 legacy_classifications += 1;
-                let selector: Search = serde_json::from_value(rule.scope.clone())
+                let mut scope = rule.scope.clone();
+                if let Some(scope) = scope.as_object_mut() {
+                    scope.remove("selection_coverage");
+                }
+                let selector: Search = serde_json::from_value(scope)
                     .with_context(|| format!("Read legacy classification {}", rule.id))?;
                 if selector.source.is_some() || selector.id.is_some() {
                     let contributes: bool = conn.query_row(
@@ -206,6 +226,16 @@ mod tests {
             "analyst",
             &[(1, 1)],
         )?;
+        let original = workspace.path().join("held.log");
+        assert_eq!(summary(&logs, &state)?["complete"], true);
+        std::fs::rename(&source, &original)?;
+        let coverage = summary(&logs, &state)?;
+        assert_eq!(coverage["available"], true);
+        assert_eq!(coverage["reviewed"], 1);
+        assert_eq!(coverage["complete"], false);
+        assert_eq!(coverage["scope_basis"], "indexed_records");
+        assert_eq!(coverage["inventory_scope"]["missing"], 1);
+        std::fs::rename(&original, &source)?;
         rusqlite::Connection::open(&state_path)?.execute(
             "UPDATE classifications SET membership_id = NULL WHERE id = ?1",
             [id],
@@ -253,8 +283,12 @@ mod tests {
     fn computes_effective_counts_across_overlapping_rules_and_later_batches() -> Result<()> {
         let logs = Connection::open_in_memory()?;
         logs.execute_batch(
-            "CREATE TABLE sources (id BIGINT, active BOOLEAN, archived BOOLEAN);
-             INSERT INTO sources VALUES (1, true, false), (2, false, true);
+            "CREATE TABLE sources (id BIGINT, active BOOLEAN, archived BOOLEAN, path VARCHAR,
+                   byte_size BIGINT, modified_unix_ns BIGINT, file_identity VARCHAR,
+                   sha256 VARCHAR, options VARCHAR, filtered BIGINT);
+             INSERT INTO sources (id, active, archived, path, filtered) VALUES
+                 (1, true, false, '/sample/current.log', 0),
+                 (2, false, true, '/sample/archived.log', 0);
              CREATE TABLE records (id BIGINT, batch_id BIGINT, source_id BIGINT, raw_message VARCHAR,
                    byte_offset BIGINT, byte_length BIGINT);
              INSERT INTO records VALUES

@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use duckdb::{
     Connection, params_from_iter,
@@ -320,6 +320,15 @@ impl Search {
         require_original: bool,
     ) -> Result<String> {
         let metadata = self.metadata_predicate(params, timeline)?;
+        self.with_content_predicate(params, metadata, require_original)
+    }
+
+    fn with_content_predicate(
+        &self,
+        params: &mut Vec<Param>,
+        metadata: String,
+        require_original: bool,
+    ) -> Result<String> {
         let mut content = Vec::new();
         if let Some(text) = &self.text {
             ensure!(
@@ -556,9 +565,43 @@ pub fn records(
     offset: usize,
     timeline: bool,
 ) -> Result<Value> {
+    records_page(conn, search, limit, offset, timeline, None)
+}
+
+pub fn records_page(
+    conn: &Connection,
+    search: &Search,
+    limit: usize,
+    offset: usize,
+    timeline: bool,
+    after_id: Option<i64>,
+) -> Result<Value> {
     check_page(limit, offset)?;
     let mut params = Vec::new();
-    let filter = search.predicate(&mut params, timeline, false)?;
+    let mut metadata = search.metadata_predicate(&mut params, timeline)?;
+    if let Some(id) = after_id {
+        ensure!(id > 0, "The continuation record ID must be positive");
+        ensure!(offset == 0, "Use an offset or a continuation record ID");
+        if timeline {
+            let (micros, nanos) = conn
+                .query_row(
+                    "SELECT epoch_us(normalized_timestamp), coalesce(normalized_submicro_ns, 0)
+                 FROM records WHERE id=? AND normalized_timestamp IS NOT NULL",
+                    [id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .with_context(|| {
+                    format!("Record {id} has no indexed timestamp for timeline pagination")
+                })?;
+            metadata.push_str(" AND row(normalized_timestamp, coalesce(normalized_submicro_ns, 0), records.id) > row(?, ?, ?)");
+            params.push(Param::Timestamp(TimeUnit::Microsecond, micros));
+            params.push(Param::BigInt(nanos));
+        } else {
+            metadata.push_str(" AND records.id > ?");
+        }
+        params.push(Param::BigInt(id));
+    }
+    let filter = search.with_content_predicate(&mut params, metadata, false)?;
     let order = if timeline {
         "normalized_timestamp, coalesce(normalized_submicro_ns, 0), records.id"
     } else {
@@ -625,10 +668,19 @@ pub fn records(
         0
     };
     let (from, to) = search.date_bounds()?;
+    let mut result = page(&mut rows, limit, offset);
+    if after_id.is_some() || offset + limit > MAX_OFFSET {
+        result["next_offset"] = Value::Null;
+    }
+    result["next_after_id"] = if result["truncated"] == true {
+        rows.last().map_or(Value::Null, |row| row["id"].clone())
+    } else {
+        Value::Null
+    };
     with_completeness(
         conn,
         search,
-        page(&mut rows, limit, offset),
+        result,
         Omissions {
             truncated,
             unparsed,
@@ -662,10 +714,14 @@ pub fn groups(
                       FILTER (WHERE normalized_timestamp IS NOT NULL) AS first_seen,
                   max(row(normalized_timestamp, coalesce(normalized_submicro_ns, 0)))
                       FILTER (WHERE normalized_timestamp IS NOT NULL) AS last_seen,
-                  count(DISTINCT source_id) AS source_count
+                  count(DISTINCT source_id) AS source_count,
+                  count(*) FILTER (WHERE normalized_timestamp IS NULL) AS undated,
+                  count(*) FILTER (WHERE normalized_timestamp IS NOT NULL
+                                   AND normalized_submicro_ns IS NULL) AS microsecond_only
            FROM members WHERE group_key IS NOT NULL GROUP BY group_key
          )
-         SELECT group_key, tally, sample, {first_label}, {last_label}, source_count
+         SELECT group_key, tally, sample, {first_label}, {last_label}, source_count,
+                undated, microsecond_only
          FROM grouped ORDER BY tally DESC, sample LIMIT {} OFFSET {offset}",
         limit + 1
     ))?;
@@ -678,6 +734,8 @@ pub fn groups(
                 "first_seen": row.get::<_, Option<String>>(3)?,
                 "last_seen": row.get::<_, Option<String>>(4)?,
                 "source_count": row.get::<_, i64>(5)?,
+                "undated_records": row.get::<_, i64>(6)?,
+                "microsecond_only_records": row.get::<_, i64>(7)?,
             }))
         })?
         .collect::<duckdb::Result<Vec<_>>>()?;
@@ -721,6 +779,10 @@ pub fn groups(
         },
     )?;
     result["grouping"] = serde_json::to_value(mode)?;
+    // Replaying a key also requires the source, text, and dates used to form it.
+    // A nested group additionally requires the existing group predicate.
+    result["scope"] = serde_json::to_value(search)?;
+    result["membership_replayable"] = json!(search.group.is_none());
     Ok(result)
 }
 
@@ -915,11 +977,19 @@ pub fn overview(conn: &Connection) -> Result<Value> {
 /// Inclusive, sorted, disjoint runs of record IDs.
 pub type Membership = Vec<(i64, i64)>;
 
+#[derive(Debug)]
+pub struct ClassificationSelection {
+    pub max_batch_id: i64,
+    pub records: i64,
+    pub members: Membership,
+    pub coverage: Value,
+}
+
 pub fn classification_scope(
     conn: &Connection,
     search: &Search,
     allow_all: bool,
-) -> Result<(i64, i64, Membership)> {
+) -> Result<ClassificationSelection> {
     ensure!(
         !search.is_empty() || allow_all,
         "specify a filter or explicitly choose --all"
@@ -941,14 +1011,48 @@ pub fn classification_scope(
         search.imprecise_timestamp_candidates(conn, from, to)? == 0,
         "Classification boundary crosses records with only microsecond precision; use a microsecond-aligned bound or explicit record IDs"
     );
-    let batch = conn.query_row(
+    let max_batch_id = conn.query_row(
         "SELECT coalesce(max(id), 0) FROM import_batches",
         [],
         |row| row.get(0),
     )?;
-    let (count, members) = matching_members(conn, search, batch)?;
-    ensure!(count > 0, "classification scope matches no records");
-    Ok((batch, count, members))
+    let (records, members) = matching_members(conn, search, max_batch_id)?;
+    let mut coverage = with_completeness(
+        conn,
+        search,
+        json!({}),
+        Omissions {
+            truncated: 0,
+            unparsed: 0,
+            unavailable: 0,
+            unknown_timestamps: search.unknown_timestamps(conn, false)?,
+            imprecise_timestamps: 0,
+        },
+    )?;
+    if search.id.is_none() {
+        let inventory_scope = crate::inventory::coverage(conn, search.source)?;
+        let stale_indexes = inventory_scope["stale_or_unavailable_current_indexes"]
+            .as_i64()
+            .context("Inventory coverage is missing its current-index status")?;
+        ensure!(
+            stale_indexes == 0,
+            "Classification scope contains {stale_indexes} current indexes with changed, missing, or unavailable originals; refresh their indexes or select explicit record IDs"
+        );
+        coverage["complete"] =
+            json!(coverage["complete"] == true && inventory_scope["complete"] == true);
+        coverage["inventory_scope"] = inventory_scope;
+    }
+    ensure!(
+        records > 0 || coverage["complete"] == true,
+        "No indexed records could be classified in this incomplete scope; use the same filters with query to see the omissions"
+    );
+    ensure!(records > 0, "classification scope matches no records");
+    Ok(ClassificationSelection {
+        max_batch_id,
+        records,
+        members,
+        coverage,
+    })
 }
 
 pub(crate) fn has_unparsed_members(conn: &Connection, search: &Search, batch: i64) -> Result<bool> {
@@ -1065,7 +1169,10 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(classification_scope(&conn, &typed, false)?.2, vec![(1, 1)]);
+        assert_eq!(
+            classification_scope(&conn, &typed, false)?.members,
+            vec![(1, 1)]
+        );
         Ok(())
     }
 
@@ -1091,7 +1198,10 @@ mod tests {
             page["items"][0]["timestamp"],
             "2026-12-10T03:00:00.000000500Z"
         );
-        assert_eq!(classification_scope(&conn, &query, false)?.2, vec![(2, 2)]);
+        assert_eq!(
+            classification_scope(&conn, &query, false)?.members,
+            vec![(2, 2)]
+        );
         let timeline = records(&conn, &Search::default(), 10, 0, true)?;
         assert_eq!(timeline["items"][0]["id"], 2);
         assert_eq!(timeline["items"][1]["id"], 1);
@@ -1223,6 +1333,120 @@ mod tests {
         let all = records(&conn, &Search::default(), 10, 0, false)?;
         assert_eq!(all["items"].as_array().unwrap().len(), 2);
         assert_eq!(all["complete"], true);
+
+        let selection = classification_scope(&conn, &query, false)?;
+        assert_eq!(selection.members, vec![(1, 1)]);
+        assert_eq!(selection.coverage["complete"], false);
+        assert_eq!(selection.coverage["indexed_scope_complete"], false);
+        assert_eq!(selection.coverage["omitted"]["unknown_timestamps"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn groups_report_their_scope_and_incomplete_timestamp_ranges() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("events.log");
+        fs::write(&source, "2026-12-10T03:00:00Z sample\nsample\n")?;
+        let conn = import(&source, ingest::ImportOptions::default())?;
+        let scope = Search {
+            source: Some(1),
+            text: Some("sample".into()),
+            ..Default::default()
+        };
+        let mode = GroupMode::Pattern {
+            pattern: "sample".into(),
+        };
+        let grouped = groups(&conn, &scope, &mode, 10, 0)?;
+        let bucket = &grouped["items"][0];
+        assert_eq!(bucket["count"], 2);
+        assert_eq!(bucket["undated_records"], 1);
+        assert_eq!(grouped["scope"], serde_json::to_value(&scope)?);
+        assert_eq!(grouped["membership_replayable"], true);
+
+        let nested = Search {
+            group: Some(GroupScope {
+                mode,
+                key_sha256: bucket["key_sha256"].as_str().unwrap().into(),
+            }),
+            ..serde_json::from_value(grouped["scope"].clone())?
+        };
+        let selection = classification_scope(&conn, &nested, false)?;
+        assert_eq!(selection.records, 2);
+        assert_eq!(selection.members, vec![(1, 2)]);
+        let grouped = groups(&conn, &nested, &GroupMode::Exact, 10, 0)?;
+        assert_eq!(grouped["scope"], serde_json::to_value(&nested)?);
+        assert_eq!(grouped["membership_replayable"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn classification_rejects_stale_current_indexes_but_preserves_historical_selection()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("events.log");
+        fs::write(&source, "sample event\n")?;
+        let mut conn = import(
+            &source,
+            ingest::ImportOptions {
+                group_index: true,
+                ..Default::default()
+            },
+        )?;
+        let healthy = dir.path().join("healthy.log");
+        fs::write(&healthy, "another healthy original\n")?;
+        ingest::import_with_cancel(
+            &mut conn,
+            &[healthy],
+            &ingest::ImportOptions::default(),
+            &AtomicBool::new(false),
+        )?;
+        let scope = Search {
+            source: Some(1),
+            ..Default::default()
+        };
+        let groups = groups(&conn, &scope, &GroupMode::Normalized, 10, 0)?;
+        let mut grouped = Search {
+            group: Some(GroupScope {
+                mode: GroupMode::Normalized,
+                key_sha256: groups["items"][0]["key_sha256"].as_str().unwrap().into(),
+            }),
+            ..scope.clone()
+        };
+
+        fs::write(&source, "sample event\nadditional event\n")?;
+        for selector in [&Search::default(), &scope, &grouped] {
+            let error = classification_scope(&conn, selector, true).unwrap_err();
+            assert!(error.to_string().contains("current indexes with changed"));
+        }
+        fs::remove_file(&source)?;
+        let error = classification_scope(&conn, &grouped, false).unwrap_err();
+        assert!(error.to_string().contains("current indexes with changed"));
+        let other = Search {
+            source: Some(2),
+            ..Default::default()
+        };
+        let selection = classification_scope(&conn, &other, false)?;
+        assert_eq!(selection.members, vec![(2, 2)]);
+        assert_eq!(selection.coverage["complete"], true);
+
+        let explicit = Search {
+            id: Some(1),
+            ..scope
+        };
+        let record = classification_scope(&conn, &explicit, false)?;
+        assert_eq!(record.members, vec![(1, 1)]);
+        assert_eq!(record.coverage["complete"], true);
+
+        ingest::archive_source(&conn, 1)?;
+        let history = classification_scope(&conn, &grouped, false)?;
+        assert_eq!(history.members, vec![(1, 1)]);
+        assert_eq!(history.coverage["inventory_scope"]["historical"], true);
+        assert_eq!(
+            history.coverage["inventory_scope"]["original_status"],
+            "missing"
+        );
+        grouped.source = None;
+        assert!(classification_scope(&conn, &grouped, false).is_err());
         Ok(())
     }
 
@@ -1249,6 +1473,14 @@ mod tests {
         assert_eq!(result["indexed_scope_complete"], true);
         assert_eq!(result["source_scope"]["filtered_sources"], 1);
         assert_eq!(result["source_scope"]["filtered_records"], 1);
+
+        let error = classification_scope(&conn, &search, false).unwrap_err();
+        assert!(error.to_string().contains("incomplete scope"));
+        let selection = classification_scope(&conn, &Search::default(), true)?;
+        assert_eq!(selection.records, 1);
+        assert_eq!(selection.coverage["complete"], false);
+        assert_eq!(selection.coverage["indexed_scope_complete"], true);
+        assert_eq!(selection.coverage["source_scope"]["filtered_records"], 1);
 
         let explicit = Search {
             id: Some(1),

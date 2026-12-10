@@ -4,7 +4,7 @@ use crate::{
     query::{self, GroupMode, GroupScope, Search},
     runtime::{audited, evidence_excerpt, finding_scope, with_inventory_coverage},
     skills::SkillCatalog,
-    state::State,
+    state::{CaseStateQuery, State},
 };
 use anyhow::{Context, Result, bail};
 use duckdb::Connection;
@@ -246,13 +246,20 @@ fn tools() -> Vec<Tool> {
         ("sources", "List indexed source revisions and parser counters, paginated.", json!({
             "offset":{"type":"integer","minimum":0}
         }), json!([])),
-        ("case_state", "Read saved findings, open tasks and active classification counts. An optional indexed source ID filters findings.", json!({
-            "source":{"type":"integer"}
+        ("case_state", "Read saved findings and open tasks. Use text to find earlier findings, or finding_id for a finding's body and citations.", json!({
+            "source":{"type":"integer","description":"Optional indexed source ID filtering findings."},
+            "finding_id":{"type":"integer","minimum":1},
+            "text":{"type":"string","description":"Literal search for findings by title and body."},
+            "offset":{"type":"integer","minimum":0,"description":"Finding list offset."},
+            "todo_offset":{"type":"integer","minimum":0,"description":"Open task list offset."},
+            "body_offset":{"type":"integer","minimum":0,"description":"For one finding, pass its body_next_offset to continue."},
+            "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
         ("query", "Search imported records with literal text and optional source, record ID or RFC3339 bounds. Returns at most 10 excerpts.", json!({
             "text":{"type":"string"}, "source":{"type":"integer"}, "id":{"type":"integer"},
             "from":{"type":"string"}, "to":{"type":"string"}, "group":{"type":"string"},
             "offset":{"type":"integer","minimum":0},
+            "after_id":{"type":"integer","minimum":1,"description":"Use the previous result's next_after_id to continue with the same filters."}
         }), json!([])),
         ("group", "Group imported records by normalized message. Optionally filter by source or literal text.", json!({
             "text":{"type":"string"}, "source":{"type":"integer"},
@@ -321,6 +328,7 @@ struct QueryArgs {
     to: Option<String>,
     group: Option<String>,
     offset: Option<usize>,
+    after_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -341,6 +349,12 @@ struct OffsetArgs {
 #[serde(deny_unknown_fields)]
 struct ScopeArgs {
     source: Option<i64>,
+    finding_id: Option<i64>,
+    text: Option<String>,
+    offset: Option<usize>,
+    todo_offset: Option<usize>,
+    body_offset: Option<usize>,
+    limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -395,7 +409,17 @@ fn model_tool(
         "case_state" => {
             let input: ScopeArgs = serde_json::from_value(args.clone())?;
             let evidence = finding_scope(conn, state, input.source)?;
-            state.shortlist(evidence.as_deref())
+            state.case_state(
+                evidence.as_deref(),
+                CaseStateQuery {
+                    finding_id: input.finding_id,
+                    text: input.text.as_deref(),
+                    offset: input.offset.unwrap_or_default(),
+                    todo_offset: input.todo_offset.unwrap_or_default(),
+                    body_offset: input.body_offset.unwrap_or_default(),
+                    limit: input.limit.unwrap_or(CaseStateQuery::default().limit),
+                },
+            )
         }
         "query" => {
             let query: QueryArgs = serde_json::from_value(args.clone())?;
@@ -410,8 +434,14 @@ fn model_tool(
                     key_sha256,
                 }),
             };
-            let mut result =
-                query::records(conn, &search, 10, query.offset.unwrap_or_default(), false)?;
+            let mut result = query::records_page(
+                conn,
+                &search,
+                10,
+                query.offset.unwrap_or_default(),
+                false,
+                query.after_id,
+            )?;
             if let Some(items) = result["items"].as_array_mut() {
                 for item in items {
                     shorten(item, "raw", "raw_truncated", 256);

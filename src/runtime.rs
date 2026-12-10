@@ -271,12 +271,13 @@ pub fn web_reader(
             "records" => with_inventory_coverage(
                 &conn,
                 &search,
-                query::records(
+                query::records_page(
                     &conn,
                     &search,
                     limit,
                     input.offset,
                     input.timeline.unwrap_or(false),
+                    input.after_id,
                 )?,
             ),
             "groups" => with_inventory_coverage(

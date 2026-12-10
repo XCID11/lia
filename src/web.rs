@@ -37,6 +37,7 @@ pub struct WebQuery {
     pub offset: usize,
     pub limit: usize,
     pub timeline: Option<bool>,
+    pub after_id: Option<i64>,
 }
 
 impl Default for WebQuery {
@@ -50,6 +51,7 @@ impl Default for WebQuery {
             offset: 0,
             limit: 40,
             timeline: None,
+            after_id: None,
         }
     }
 }
@@ -101,6 +103,7 @@ fn router(workspace: PathBuf, logs: LogReader, cancel: Option<CancelScan>) -> Ro
             get(|| async { asset("text/javascript; charset=utf-8", GRAPH_SCRIPT) }),
         )
         .route("/api/state", get(investigation_state))
+        .route("/api/findings", get(findings))
         .route("/api/logs/{resource}", get(log_data))
         .route("/api/scan/cancel", post(cancel_scan))
         .layer(middleware::from_fn(local_only))
@@ -163,6 +166,35 @@ async fn investigation_state(State(state): State<WebState>) -> Response {
             snapshot["can_cancel_scan"] = json!(status == "scanning" && state.cancel.is_some());
         }
         Ok(snapshot)
+    })
+    .await;
+    data_response(result)
+}
+
+#[derive(Deserialize)]
+struct FindingsQuery {
+    id: Option<i64>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn findings(State(state): State<WebState>, Query(query): Query<FindingsQuery>) -> Response {
+    let offset = query.offset.unwrap_or_default();
+    let limit = query.limit.unwrap_or(40);
+    if query.id.is_some_and(|id| id < 1 || offset > 0)
+        || offset > 1_000_000
+        || !(1..=100).contains(&limit)
+    {
+        return error(StatusCode::BAD_REQUEST, "Invalid finding filters.");
+    }
+    let result = spawn_blocking(move || {
+        let database = state.workspace.join("investigation.sqlite");
+        let state = crate::state::State::open_read_only(&database)?;
+        if let Some(id) = query.id {
+            state.finding_page_by_id(id)
+        } else {
+            state.findings(None, limit, offset)
+        }
     })
     .await;
     data_response(result)
@@ -242,6 +274,9 @@ async fn log_data(
     if query.q.as_ref().is_some_and(|q| q.len() > 512)
         || query.source.is_some_and(|id| id < 1)
         || query.id.is_some_and(|id| id < 1)
+        || query
+            .after_id
+            .is_some_and(|id| id < 1 || resource != "records" || query.offset != 0)
         || query.group.as_ref().is_some_and(|group| {
             group.len() != 64 || !group.bytes().all(|byte| byte.is_ascii_hexdigit())
         })

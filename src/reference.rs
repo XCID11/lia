@@ -354,6 +354,7 @@ impl SourceReader {
         if count == 0 {
             return Ok(visit(&[]));
         }
+        let mut window_start = offset;
         let start = offset
             .checked_sub(self.window_start)
             .filter(|start| *start <= self.window_len as u64);
@@ -372,10 +373,11 @@ impl SourceReader {
                 self.window_len = 0;
             }
         } else {
-            self.seek_to(offset, generation)?;
+            window_start = self.read_ahead_start(offset, count);
+            self.seek_to(window_start, generation)?;
             self.window_len = 0;
         }
-        self.window_start = offset;
+        self.window_start = window_start;
 
         if count > self.window.len() {
             let mut bytes = vec![0; count];
@@ -397,13 +399,31 @@ impl SourceReader {
         )?;
         self.window_len += n;
         self.offset += n as u64;
-        if count > self.window_len {
+        let start = (offset - window_start) as usize;
+        let end = start + count;
+        if end > self.window_len {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "short original record",
             ));
         }
-        Ok(visit(&self.window[..count]))
+        Ok(visit(&self.window[start..end]))
+    }
+
+    fn read_ahead_start(&self, offset: u64, count: usize) -> u64 {
+        if !matches!(self.stream, Stream::Gzip(_)) {
+            return offset;
+        }
+        // Align a fresh window so earlier records in the same block can reuse
+        // it. Keep forward reads streaming when alignment would rewind them.
+        let width = self.window.len() as u64;
+        let inside = offset % width;
+        let aligned = offset - inside;
+        if inside + count as u64 <= width && (offset < self.offset || aligned >= self.offset) {
+            aligned
+        } else {
+            offset
+        }
     }
 
     fn seek_to(&mut self, offset: u64, generation: u64) -> io::Result<()> {
@@ -1593,6 +1613,28 @@ mod tests {
             .read_record_at_generation(start as i64, 8, 8, stale)
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        Ok(())
+    }
+
+    #[test]
+    fn gzip_cached_window_serves_nearby_records_in_reverse_order() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let source = folder.path().join("reverse.log.gz");
+        let mut file = GzEncoder::new(File::create(&source)?, Compression::fast());
+        let earlier = READ_AHEAD * 3 + 128;
+        file.write_all(&vec![b'x'; earlier])?;
+        file.write_all(b"earlier\r\nlater\r\n")?;
+        file.write_all(&vec![b'x'; READ_AHEAD * 2])?;
+        file.finish()?;
+
+        let mut reader = SourceReader::open(&source.canonicalize()?, true)?;
+        assert_eq!(reader.read_record(earlier as i64 + 9, 7, 7)?, "later");
+        let decoded = reader.offset;
+        assert_eq!(reader.read_record(earlier as i64, 9, 9)?, "earlier");
+        assert_eq!(
+            reader.offset, decoded,
+            "the earlier record should be cached"
+        );
         Ok(())
     }
 }

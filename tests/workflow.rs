@@ -420,3 +420,42 @@ fn historical_context_reads_adjacent_records_from_the_same_verified_revision() -
     assert_eq!(neighbors[39]["raw_available"], false);
     Ok(())
 }
+
+#[test]
+fn record_continuations_follow_id_and_nanosecond_timeline_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let case = dir.path().join("case");
+    let path = dir.path().join("events.log");
+    fs::write(
+        &path,
+        concat!(
+            "2026-11-01T06:00:00.000000900Z initially indexed, latest in time\n",
+            "2026-11-01T06:00:00.000000100Z first event at earliest time\n",
+            "2026-11-01T06:00:00.000000100Z second event at earliest time\n",
+            "a record without a timestamp\n",
+        ),
+    )?;
+    invoke(&case, &["import", path.to_str().context("UTF-8 log path")?])?;
+    let first = invoke(&case, &["query", "--limit", "1"])?;
+    assert_eq!(first["next_after_id"], 1);
+    let rest = invoke(&case, &["query", "--after-id", "1", "--limit", "3"])?;
+    assert_eq!(rest["items"][0]["id"], 2);
+    assert_eq!(rest["items"][2]["id"], 4);
+    assert!(rest["next_after_id"].is_null());
+
+    let first = invoke(&case, &["query", "--timeline", "--limit", "1"])?;
+    assert_eq!(first["next_after_id"], 2);
+    let second = invoke(
+        &case,
+        &["query", "--timeline", "--after-id", "2", "--limit", "1"],
+    )?;
+    assert_eq!(second["next_after_id"], 3);
+    let last = invoke(
+        &case,
+        &["query", "--timeline", "--after-id", "3", "--limit", "1"],
+    )?;
+    assert_eq!(last["items"][0]["id"], 1);
+    assert!(last["next_after_id"].is_null());
+    assert_eq!(last["omitted"]["unknown_timestamps"], 1);
+    Ok(())
+}

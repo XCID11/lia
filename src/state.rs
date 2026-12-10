@@ -11,6 +11,8 @@ const SCHEMA_VERSION: i64 = 2;
 const MAX_EVIDENCE: usize = 100;
 const MAX_SNAPSHOT_ITEMS: i64 = 100;
 const MAX_SNAPSHOT_REPORTS: i64 = 10;
+const MAX_CASE_ITEMS: usize = 10;
+const FINDING_PREVIEW_BYTES: usize = 1024;
 
 const SCHEMA: &str = "
 CREATE TABLE classifications (
@@ -126,6 +128,28 @@ pub struct Activity<'a> {
 
 pub struct State {
     db: Connection,
+}
+
+pub struct CaseStateQuery<'a> {
+    pub finding_id: Option<i64>,
+    pub text: Option<&'a str>,
+    pub offset: usize,
+    pub todo_offset: usize,
+    pub body_offset: usize,
+    pub limit: usize,
+}
+
+impl Default for CaseStateQuery<'_> {
+    fn default() -> Self {
+        Self {
+            finding_id: None,
+            text: None,
+            offset: 0,
+            todo_offset: 0,
+            body_offset: 0,
+            limit: MAX_CASE_ITEMS,
+        }
+    }
 }
 
 impl State {
@@ -363,9 +387,16 @@ impl State {
         offset: usize,
     ) -> Result<Value> {
         let db = self.db.unchecked_transaction()?;
-        let findings = finding_page(&db, evidence_ids, limit, offset)?;
+        let findings = finding_page(&db, evidence_ids, None, None, limit, offset)?;
         db.commit()?;
         Ok(findings)
+    }
+
+    pub fn finding_page_by_id(&self, id: i64) -> Result<Value> {
+        let db = self.db.unchecked_transaction()?;
+        let finding = finding_page(&db, None, Some(id), None, 1, 0)?;
+        db.commit()?;
+        Ok(finding)
     }
 
     pub fn finding_evidence_ids(&self) -> Result<Vec<i64>> {
@@ -380,17 +411,40 @@ impl State {
     }
 
     pub fn shortlist(&self, evidence_ids: Option<&[i64]>) -> Result<Value> {
+        self.case_state(evidence_ids, CaseStateQuery::default())
+    }
+
+    pub fn case_state(
+        &self,
+        evidence_ids: Option<&[i64]>,
+        query: CaseStateQuery<'_>,
+    ) -> Result<Value> {
+        ensure!(
+            (1..=MAX_CASE_ITEMS).contains(&query.limit),
+            "Case state limit must be 1–{MAX_CASE_ITEMS}"
+        );
+        ensure!(
+            query.finding_id.is_some() || query.body_offset == 0,
+            "Body offset requires a finding ID"
+        );
+        ensure!(
+            query.finding_id.is_none() || query.offset == 0,
+            "Finding list offset does not apply to an exact finding ID"
+        );
         let db = self.db.unchecked_transaction()?;
-        let mut findings = finding_page(&db, evidence_ids, 10, 0)?;
+        let mut findings = finding_page(
+            &db,
+            evidence_ids,
+            query.finding_id,
+            query.text,
+            query.limit,
+            query.offset,
+        )?;
         if let Some(items) = findings["items"].as_array_mut() {
             for item in items {
-                if let Some(body) = item["body"].as_str()
-                    && body.len() > 1024
-                {
-                    item["body"] = json!(truncate(body, 1024));
-                    item["body_truncated"] = json!(true);
-                }
-                if let Some(evidence) = item["evidence"].as_array_mut()
+                finding_body_page(item, query.body_offset, query.finding_id.is_some())?;
+                if query.finding_id.is_none()
+                    && let Some(evidence) = item["evidence"].as_array_mut()
                     && evidence.len() > 10
                 {
                     let count = evidence.len();
@@ -399,11 +453,14 @@ impl State {
                 }
             }
         }
-        let open_todos = collect(
+        let mut open_todos = collect(
             &db,
             "SELECT id,title,status,finding_id FROM todos WHERE status IN ('pending','in_progress')
-             ORDER BY id DESC LIMIT 10",
-            [],
+             ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+            params![
+                i64::try_from(query.limit + 1)?,
+                i64::try_from(query.todo_offset)?
+            ],
             |row| {
                 Ok(json!({
                     "id": row.get::<_, i64>(0)?,
@@ -413,6 +470,9 @@ impl State {
                 }))
             },
         )?;
+        let todo_next_offset =
+            (open_todos.len() > query.limit).then(|| query.todo_offset.saturating_add(query.limit));
+        open_todos.truncate(query.limit);
         let active_classifications: i64 = db.query_row(
             "SELECT count(*) FROM classifications WHERE revoked_at IS NULL",
             [],
@@ -422,6 +482,7 @@ impl State {
         Ok(json!({
             "findings": findings,
             "open_todos": open_todos,
+            "open_todos_next_offset": todo_next_offset,
             "active_classifications": active_classifications,
         }))
     }
@@ -847,10 +908,16 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<Value> {
 fn finding_page(
     db: &Connection,
     evidence_ids: Option<&[i64]>,
+    id: Option<i64>,
+    text: Option<&str>,
     limit: usize,
     offset: usize,
 ) -> Result<Value> {
     ensure!((1..=100).contains(&limit), "Finding limit must be 1–100");
+    ensure!(id.is_none_or(|id| id > 0), "Finding ID must be positive");
+    if let Some(text) = text {
+        required(text, "Finding search text", 1024)?;
+    }
     if let Some(ids) = evidence_ids {
         ensure!(
             ids.iter().all(|id| *id > 0),
@@ -866,10 +933,17 @@ fn finding_page(
              (?1 IS NULL OR EXISTS(
                SELECT 1 FROM json_each(nodes.evidence) AS cited
                WHERE cited.value IN (SELECT value FROM json_each(?1))
-             ))
-             ORDER BY id DESC LIMIT ?2 OFFSET ?3"
+             )) AND (?2 IS NULL OR id=?2)
+             AND (?3 IS NULL OR instr(lower(title),lower(?3))>0 OR instr(lower(body),lower(?3))>0)
+             ORDER BY id DESC LIMIT ?4 OFFSET ?5"
         ),
-        params![filter, i64::try_from(limit + 1)?, i64::try_from(offset)?],
+        params![
+            filter,
+            id,
+            text,
+            i64::try_from(limit + 1)?,
+            i64::try_from(offset)?
+        ],
         node_row,
     )?;
     let truncated = items.len() > limit;
@@ -879,6 +953,28 @@ fn finding_page(
         "truncated": truncated,
         "next_offset": truncated.then(|| offset.saturating_add(limit)),
     }))
+}
+
+fn finding_body_page(item: &mut Value, offset: usize, exact: bool) -> Result<()> {
+    let body = item["body"].as_str().context("Finding body is not text")?;
+    ensure!(
+        body.is_char_boundary(offset),
+        "Finding body offset must be a UTF-8 boundary within the body"
+    );
+    let preview = truncate(&body[offset..], FINDING_PREVIEW_BYTES);
+    let end = offset + preview.len();
+    let truncated = end < body.len();
+    if offset != 0 || truncated {
+        item["body"] = json!(preview);
+    }
+    if truncated {
+        item["body_truncated"] = json!(true);
+    }
+    if exact {
+        item["body_offset"] = json!(offset);
+        item["body_next_offset"] = json!(truncated.then_some(end));
+    }
+    Ok(())
 }
 
 fn collect<T>(
@@ -1111,6 +1207,103 @@ mod tests {
         assert_eq!(relevant["findings"]["items"].as_array().unwrap().len(), 1);
         assert_eq!(relevant["findings"]["items"][0]["id"], model);
         assert_eq!(relevant["findings"]["items"][0]["body_truncated"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn case_state_recovers_older_findings_and_open_tasks_with_bounded_pages() -> Result<()> {
+        let state = in_memory()?;
+        let evidence: Vec<_> = (1..=30).collect();
+        let body = format!("{} Literal_%Case", "あ".repeat(400));
+        let earlier = state.record_finding("hypothesis", "Earlier evidence", &body, &evidence)?;
+        let first_todo = state.record_todo("Older open task", "", Some(earlier))?;
+        for index in 0..12 {
+            state.record_finding(
+                "fact",
+                &format!("Later evidence {index}"),
+                "literal-xxcase",
+                &[30],
+            )?;
+            state.record_todo(&format!("Later open task {index}"), "", None)?;
+        }
+
+        let recent = state.shortlist(None)?;
+        assert_eq!(recent["findings"]["items"].as_array().unwrap().len(), 10);
+        assert_eq!(recent["findings"]["next_offset"], 10);
+        assert_eq!(recent["open_todos_next_offset"], 10);
+        let earlier_page = state.case_state(
+            None,
+            CaseStateQuery {
+                offset: 10,
+                todo_offset: 10,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(earlier_page["findings"]["items"][2]["id"], earlier);
+        assert_eq!(earlier_page["open_todos"][2]["id"], first_todo);
+        assert_eq!(earlier_page["open_todos_next_offset"], Value::Null);
+
+        let literal = state.case_state(
+            Some(&[30]),
+            CaseStateQuery {
+                text: Some("LITERAL_%CASE"),
+                limit: 1,
+                ..Default::default()
+            },
+        )?;
+        let found = &literal["findings"]["items"][0];
+        assert_eq!(found["id"], earlier);
+        assert_eq!(found["body_truncated"], true);
+        assert_eq!(found["evidence_count"], 30);
+        assert_eq!(literal["findings"]["next_offset"], Value::Null);
+
+        let exact = state.case_state(
+            Some(&[30]),
+            CaseStateQuery {
+                finding_id: Some(earlier),
+                ..Default::default()
+            },
+        )?;
+        let first = &exact["findings"]["items"][0];
+        assert_eq!(first["evidence"], json!(evidence));
+        let detail = state.finding_page_by_id(earlier)?;
+        assert_eq!(detail["items"][0]["body"], body);
+        assert_eq!(detail["items"][0]["evidence"], json!(evidence));
+        let next = first["body_next_offset"].as_u64().unwrap() as usize;
+        assert_eq!(next, 1023);
+        let tail = state.case_state(
+            Some(&[30]),
+            CaseStateQuery {
+                finding_id: Some(earlier),
+                body_offset: next,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(tail["findings"]["items"][0]["body"], &body[next..]);
+        assert_eq!(
+            tail["findings"]["items"][0]["body_next_offset"],
+            Value::Null
+        );
+        let outside_scope = state.case_state(
+            Some(&[31]),
+            CaseStateQuery {
+                finding_id: Some(earlier),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(outside_scope["findings"]["items"], json!([]));
+        assert!(
+            state
+                .case_state(
+                    None,
+                    CaseStateQuery {
+                        finding_id: Some(earlier),
+                        body_offset: 1,
+                        ..Default::default()
+                    },
+                )
+                .is_err()
+        );
         Ok(())
     }
 
