@@ -1,19 +1,19 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs::{File, Metadata},
     io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, ThreadId},
     time::UNIX_EPOCH,
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use duckdb::{
-    Connection,
+    Config, Connection,
     arrow::{
         array::{
             Array, BooleanArray, BooleanBuilder, Int64Array, RecordBatch, StringArray,
@@ -35,6 +35,8 @@ const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PREVIEW_CHARS: i64 = 16 * 1024;
 const MAX_READERS: usize = 8;
 static READ_GENERATION: AtomicU64 = AtomicU64::new(0);
+static DUCKDB_LOWERCASE: OnceLock<Result<HashMap<char, char>, String>> = OnceLock::new();
+const PATTERN_DIGEST_DOMAIN: &[u8] = b"lia:pattern-rust:v1:";
 
 type ScalarResult = Result<Arc<dyn Array>, Box<dyn std::error::Error>>;
 type GzipDecoder = MultiGzDecoder<BufReader<File>>;
@@ -50,6 +52,16 @@ pub(crate) fn register(conn: &Connection) -> Result<()> {
         "lia_reference_normalized_sha256",
         &cache,
     )?;
+    conn.register_scalar_function_with_state::<PatternRecord<false>>(
+        "lia_reference_pattern_sha256",
+        &cache,
+    )?;
+    conn.register_scalar_function_with_state::<PatternRecord<true>>(
+        "lia_reference_pattern_preview",
+        &cache,
+    )?;
+    conn.register_scalar_function::<PatternText<false>>("lia_pattern_sha256")?;
+    conn.register_scalar_function::<PatternText<true>>("lia_pattern_preview")?;
     conn.register_scalar_function::<ParsedFields>("lia_reference_fields")?;
     conn.register_scalar_function::<Normalized>("lia_reference_normalize")?;
     Ok(())
@@ -655,7 +667,104 @@ impl AsciiNeedle {
     }
 }
 
-fn range_signature(extra: Option<DataType>, result: DataType) -> Vec<ArrowFunctionSignature> {
+fn unicode_lowercase() -> Result<&'static HashMap<char, char>> {
+    DUCKDB_LOWERCASE
+        .get_or_init(|| {
+            // Derive the non-ASCII simple lowercase mappings from the bundled
+            // DuckDB version. Rust's full lowercase and Unicode version can
+            // differ. Only changed code points are retained, and ASCII-only
+            // searches never initialize this table.
+            (|| -> Result<HashMap<char, char>> {
+                let conn = Connection::open_in_memory_with_flags(
+                    Config::default()
+                        .threads(1)?
+                        .enable_external_access(false)?,
+                )?;
+                let mut statement = conn.prepare(
+                    "WITH codepoints AS (
+                        SELECT range AS code FROM range(128, 55296)
+                        UNION ALL
+                        SELECT range AS code FROM range(57344, 1114112)
+                     ), folded AS (
+                        SELECT code, unicode(lower(chr(code::INTEGER))) AS lowercase
+                        FROM codepoints
+                     )
+                     SELECT code, lowercase FROM folded WHERE lowercase <> code",
+                )?;
+                let pairs = statement
+                    .query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, u32>(1)?)))?;
+                let mut mappings = HashMap::new();
+                for pair in pairs {
+                    let (code, lowercase) = pair?;
+                    let code = char::from_u32(code).ok_or_else(|| anyhow!("invalid codepoint"))?;
+                    let lowercase = char::from_u32(lowercase)
+                        .ok_or_else(|| anyhow!("invalid lowercase codepoint"))?;
+                    mappings.insert(code, lowercase);
+                }
+                Ok(mappings)
+            })()
+            .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| anyhow!("Failed to load DuckDB lowercase mappings: {error}"))
+}
+
+fn lowercase(text: &str, mapping: &HashMap<char, char>) -> String {
+    let mut lower = String::with_capacity(text.len());
+    lower.extend(text.chars().map(|value| {
+        if value.is_ascii() {
+            value.to_ascii_lowercase()
+        } else {
+            mapping.get(&value).copied().unwrap_or(value)
+        }
+    }));
+    lower
+}
+
+enum LiteralNeedle {
+    Ascii(AsciiNeedle),
+    Unicode {
+        lowercase: String,
+        mapping: &'static HashMap<char, char>,
+    },
+}
+
+impl LiteralNeedle {
+    fn new(needle: &str) -> Result<Self> {
+        if needle.is_ascii() {
+            return Ok(Self::Ascii(AsciiNeedle::new(needle)?));
+        }
+        let mapping = unicode_lowercase()?;
+        let lowercase = lowercase(needle, mapping);
+        if lowercase.is_ascii() {
+            return Ok(Self::Ascii(AsciiNeedle::new(&lowercase)?));
+        }
+        Ok(Self::Unicode { lowercase, mapping })
+    }
+
+    fn matches(
+        &self,
+        reader: &mut SourceReader,
+        range: RecordRange,
+        generation: u64,
+    ) -> io::Result<bool> {
+        match self {
+            Self::Ascii(needle) => reader.contains_ascii(range, needle, generation),
+            Self::Unicode {
+                lowercase: needle,
+                mapping,
+            } => reader.with_bytes(range.offset, range.captured, generation, |bytes| {
+                let message = decode_message(bytes, range.truncated);
+                !message.is_ascii() && lowercase(&message, mapping).contains(needle)
+            }),
+        }
+    }
+}
+
+fn range_signature(
+    extra: impl IntoIterator<Item = DataType>,
+    result: DataType,
+) -> Vec<ArrowFunctionSignature> {
     let mut parameters = vec![
         DataType::Utf8,
         DataType::Int64,
@@ -734,19 +843,18 @@ impl VArrowScalar for Contains {
 
     fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
         let terms = column::<StringArray>(&input, 9)?;
-        let mut previous = None;
-        let mut compiled = None;
+        let mut needles = HashMap::new();
+        for needle in terms.iter().flatten() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = needles.entry(needle) {
+                entry.insert(LiteralNeedle::new(needle)?);
+            }
+        }
         let mut result = BooleanBuilder::new();
         visit_records(
             state,
             &input,
             |reader, range, row, generation| {
-                let needle = terms.value(row);
-                if previous != Some(needle) {
-                    compiled = Some(AsciiNeedle::new(needle)?);
-                    previous = Some(needle);
-                }
-                reader.contains_ascii(range, compiled.as_ref().expect("needle loaded"), generation)
+                needles[terms.value(row)].matches(reader, range, generation)
             },
             |value| {
                 result.append_option(value);
@@ -814,15 +922,168 @@ impl VArrowScalar for NormalizedDigest {
     }
 }
 
+pub(crate) fn grouping_pattern(pattern: &str) -> Result<regex::Regex> {
+    ensure!(
+        !pattern.is_empty() && pattern.len() <= 512,
+        "pattern must be 1–512 bytes"
+    );
+    // RE2's Perl classes and word boundaries use ASCII by default. Explicit
+    // classes preserve those meanings without disabling Unicode for dots,
+    // character literals, or the rest of the pattern.
+    let mut compatible = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(character) = chars.next() {
+        if character != '\\' {
+            compatible.push(character);
+            continue;
+        }
+        let Some(escaped) = chars.next() else {
+            compatible.push(character);
+            break;
+        };
+        match escaped {
+            'd' => compatible.push_str(r"[0-9]"),
+            'D' => compatible.push_str(r"[^0-9]"),
+            'w' => compatible.push_str(r"[0-9A-Za-z_]"),
+            'W' => compatible.push_str(r"[^0-9A-Za-z_]"),
+            's' => compatible.push_str(r"[\t\n\f\r\x20]"),
+            'S' => compatible.push_str(r"[^\t\n\f\r\x20]"),
+            'b' => compatible.push_str(r"(?-u:\b)"),
+            'B' => compatible.push_str(r"(?-u:\B)"),
+            _ => {
+                compatible.push(character);
+                compatible.push(escaped);
+            }
+        }
+    }
+    Ok(regex::Regex::new(&compatible)?)
+}
+
+struct PatternArguments<'a> {
+    patterns: &'a StringArray,
+    compiled: HashMap<&'a str, regex::Regex>,
+    lengths: Option<&'a Int64Array>,
+}
+
+impl<'a> PatternArguments<'a> {
+    fn new(input: &'a RecordBatch, index: usize, preview: bool) -> Result<Self> {
+        let patterns = column::<StringArray>(input, index)?;
+        let mut compiled = HashMap::new();
+        for pattern in patterns.iter().flatten() {
+            if let std::collections::hash_map::Entry::Vacant(entry) = compiled.entry(pattern) {
+                entry.insert(grouping_pattern(pattern)?);
+            }
+        }
+        let lengths = preview
+            .then(|| column::<Int64Array>(input, index + 1))
+            .transpose()?;
+        if let Some(lengths) = lengths {
+            for length in lengths.iter().flatten() {
+                ensure!(
+                    (1..=MAX_PREVIEW_CHARS).contains(&length),
+                    "pattern preview length is out of range"
+                );
+            }
+        }
+        Ok(Self {
+            patterns,
+            compiled,
+            lengths,
+        })
+    }
+
+    fn evaluate(&self, row: usize, text: &str) -> Option<String> {
+        let matched = self.compiled[self.patterns.value(row)]
+            .find(text)
+            .map(|matched| matched.as_str())
+            .filter(|matched| !matched.is_empty());
+        if let Some(lengths) = self.lengths {
+            let length = lengths.value(row) as usize;
+            return matched.map(|matched| {
+                let end = matched
+                    .char_indices()
+                    .nth(length)
+                    .map_or(matched.len(), |(end, _)| end);
+                matched[..end].to_owned()
+            });
+        }
+        Some(matched.map_or_else(String::new, |matched| {
+            let mut hasher = Sha256::new();
+            hasher.update(PATTERN_DIGEST_DOMAIN);
+            hasher.update(matched.as_bytes());
+            format!("{:x}", hasher.finalize())
+        }))
+    }
+}
+
+struct PatternRecord<const PREVIEW: bool>;
+
+impl<const PREVIEW: bool> VArrowScalar for PatternRecord<PREVIEW> {
+    type State = ReaderCache;
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        let mut parameters = vec![DataType::Utf8];
+        parameters.extend(PREVIEW.then_some(DataType::Int64));
+        range_signature(parameters, DataType::Utf8)
+    }
+
+    fn volatile() -> bool {
+        true
+    }
+
+    fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
+        let pattern = PatternArguments::new(&input, 9, PREVIEW)?;
+        nullable_text_records(state, &input, |reader, range, row, generation| {
+            reader.with_bytes(range.offset, range.captured, generation, |bytes| {
+                let message = decode_message(bytes, range.truncated);
+                pattern.evaluate(row, &message)
+            })
+        })
+    }
+}
+
+struct PatternText<const PREVIEW: bool>;
+
+impl<const PREVIEW: bool> VArrowScalar for PatternText<PREVIEW> {
+    type State = ();
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        let mut parameters = vec![DataType::Utf8, DataType::Utf8];
+        parameters.extend(PREVIEW.then_some(DataType::Int64));
+        vec![ArrowFunctionSignature::exact(parameters, DataType::Utf8)]
+    }
+
+    fn invoke(_: &(), input: RecordBatch) -> ScalarResult {
+        let text = column::<StringArray>(&input, 0)?;
+        let pattern = PatternArguments::new(&input, 1, PREVIEW)?;
+        strings(input.num_rows(), |row| {
+            if input.columns().iter().any(|column| column.is_null(row)) {
+                return Ok(None);
+            }
+            Ok(pattern.evaluate(row, text.value(row)))
+        })
+    }
+}
+
 fn text_records(
     state: &ReaderCache,
     input: &RecordBatch,
-    read: impl FnMut(&mut SourceReader, RecordRange, usize, u64) -> io::Result<String>,
+    mut read: impl FnMut(&mut SourceReader, RecordRange, usize, u64) -> io::Result<String>,
+) -> ScalarResult {
+    nullable_text_records(state, input, |reader, range, row, generation| {
+        read(reader, range, row, generation).map(Some)
+    })
+}
+
+fn nullable_text_records(
+    state: &ReaderCache,
+    input: &RecordBatch,
+    read: impl FnMut(&mut SourceReader, RecordRange, usize, u64) -> io::Result<Option<String>>,
 ) -> ScalarResult {
     let mut total_bytes = 0;
     let mut result = StringBuilder::new();
     visit_records(state, input, read, |value| {
-        if let Some(raw) = value {
+        if let Some(raw) = value.flatten() {
             total_bytes += raw.len();
             if total_bytes > MAX_BATCH_BYTES {
                 return Err("Log excerpts exceeded the query batch byte budget; narrow the record or source range.".into());
@@ -1147,12 +1408,12 @@ mod tests {
     }
 
     #[test]
-    fn previews_and_ascii_literals_respect_unicode_and_record_boundaries() -> Result<()> {
+    fn previews_and_literals_preserve_duckdb_matching() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let source = folder.path().join("wide.log");
         let mut raw = "🪵".as_bytes().to_vec();
         raw.resize(READ_CHUNK - 1, b'x');
-        raw.extend_from_slice("İKeNd\r\n".as_bytes());
+        raw.extend_from_slice("İKeNd 認証İΣǅ𐐀\r\n".as_bytes());
         fs::write(&source, &raw)?;
         let source = source.canonicalize()?;
         let path = source.to_str().context("source path is UTF-8")?;
@@ -1173,7 +1434,15 @@ mod tests {
         assert_eq!(preview, "🪵xx");
 
         let sql = "SELECT lia_reference_contains(?, ?, false, ?, 0, ?, ?, ?, ?, ?)";
-        for needle in ["XikEnd", "\r", "\n", "xikendx"] {
+        for needle in [
+            "XikEnd",
+            "認証iσǆ𐐨",
+            "認証İς",
+            "END 認証",
+            "\r",
+            "\n",
+            "xikendx",
+        ] {
             let matched: bool = conn.query_row(
                 sql,
                 params![path, size, mtime, size, size, digest, identity, needle],
@@ -1234,6 +1503,73 @@ mod tests {
             |row| row.get(0),
         )?;
         assert!(digest_matches);
+        Ok(())
+    }
+
+    #[test]
+    fn pattern_matching_folds_reference_and_cache_into_the_same_versioned_group() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        register(&conn)?;
+        for (pattern, text) in [
+            (r"\w+", "認証User_1"),
+            (r"[\w]+", "認証User_1"),
+            (r"\d+", "٣４5"),
+            (r"[\D]+", "٣４5"),
+            (r"\s+", "\u{000B} "),
+            (r"\S+", " \u{000B}"),
+            (r"\bUser", "認証User_1"),
+            (r"\B認証", "認証User_1"),
+            (r"\b認証", "認証User_1"),
+            (r".+", "認証しました"),
+            (r"\\w+", r"\ww"),
+        ] {
+            let actual = grouping_pattern(pattern)?
+                .find(text)
+                .map(|matched| matched.as_str());
+            let native: String = conn.query_row(
+                "SELECT regexp_extract(?, ?, 0)",
+                params![text, pattern],
+                |row| row.get(0),
+            )?;
+            assert_eq!(actual.unwrap_or_default(), native, "pattern {pattern:?}");
+        }
+
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("text.log");
+        let text = "前置き 認証しました";
+        fs::write(&path, text)?;
+        let path = path.canonicalize()?;
+        let file = File::open(&path)?;
+        let metadata = file.metadata()?;
+        let path = path.to_str().context("source path is UTF-8")?;
+        let mtime = modified_unix_ns(&metadata).context("source modification time")?;
+        let size = metadata.len() as i64;
+        let identity = file_identity(&file)?.unwrap_or_default();
+        let digest = format!("{:x}", Sha256::digest(text));
+
+        let arguments = params![
+            path, size, mtime, size, size, digest, identity, "認証.*", text, "認証.*"
+        ];
+        let matched: bool = conn.query_row(
+            "SELECT lia_reference_pattern_sha256(?, ?, false, ?, 0, ?, ?, ?, ?, ?)
+                    = lia_pattern_sha256(?, ?)",
+            arguments,
+            |row| row.get(0),
+        )?;
+        assert!(matched);
+        let preview: Option<String> = conn.query_row(
+            "SELECT lia_reference_pattern_preview(?, ?, false, ?, 0, ?, ?, ?, ?, ?, 3)",
+            params![path, size, mtime, size, size, digest, identity, "認証.*"],
+            |row| row.get(0),
+        )?;
+        assert_eq!(preview.as_deref(), Some("認証し"));
+
+        let no_match: Option<String> = conn.query_row(
+            "SELECT lia_reference_pattern_sha256(?, ?, false, ?, 0, ?, ?, ?, ?, ?)",
+            params![path, size, mtime, size, size, digest, identity, "失敗"],
+            |row| row.get(0),
+        )?;
+        assert_eq!(no_match.as_deref(), Some(""));
         Ok(())
     }
 

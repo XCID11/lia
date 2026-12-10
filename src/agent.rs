@@ -497,19 +497,24 @@ impl Agent {
             if prior.pop().is_some() {
                 continue;
             }
-            // Keep the original objective and omit complete oldest assistant/tool groups.
+            // Omit older exchanges without hiding the result of the last tool call.
             let old = 1 + *skipped_messages;
             if old >= current.len() {
                 return Err(RunStop::Limited(
-                    "the system prompt, objective and tool declarations exceed the request byte limit",
+                    "the system prompt, objective and tool declarations exceed the request byte limit. Increase --max-context-bytes and resume",
                 )
                 .into());
             }
-            let next = current[old + 1..]
+            let Some(position) = current[old + 1..]
                 .iter()
                 .position(|message| message["role"] == "assistant")
-                .map_or(current.len(), |position| old + 1 + position);
-            *skipped_messages = next - 1;
+            else {
+                return Err(RunStop::Limited(
+                    "the latest tool exchange does not fit in the model context. Increase --max-context-bytes and resume",
+                )
+                .into());
+            };
+            *skipped_messages = old + position;
         }
     }
 
@@ -2371,6 +2376,124 @@ mod tests {
                 json!({"source_id":20}),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn tight_context_pauses_without_redispatching_the_latest_finding() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        async fn reply(
+            State(requests): State<Arc<Mutex<Vec<Value>>>>,
+            Json(request): Json<Value>,
+        ) -> Json<Value> {
+            let tool_result = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["role"] == "tool");
+            let choice = if let Some(result) = tool_result {
+                assert_eq!(result["tool_call_id"], "record");
+                assert_eq!(event_json_content(result), json!({"id": 42}));
+                json!({"message":{"content":"Recorded the finding."},"finish_reason":"stop"})
+            } else {
+                json!({"message":{"tool_calls":[fixture_call("record")]},"finish_reason":"tool_calls"})
+            };
+            requests.lock().unwrap().push(request);
+            Json(json!({"choices":[choice]}))
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let router = Router::new()
+            .route("/v1/chat/completions", post(reply))
+            .with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let mut config = AgentConfig {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            model: "fixture".into(),
+            api_key_env: None,
+            allow_external: false,
+            temperature: None,
+            limits: Limits::default(),
+        };
+        let agent = Agent::new(config.clone()).unwrap();
+        let tools = [fixture_tool()];
+        let objective = "Record the supported observation once.";
+        let system = "Cite record evidence in every finding. ".repeat(420);
+        let first_request = agent
+            .request(
+                &system,
+                &tools,
+                &mut Vec::new(),
+                &[json!({"role":"user","content":objective})],
+                agent.config.limits.max_tokens_per_response,
+                &mut 0,
+            )
+            .unwrap();
+        config.limits.max_request_bytes = first_request.len() + 32;
+        let capped = Agent::new(config).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("investigation.sqlite");
+        let mut writes = 0;
+        let mut execute = |name: &str, arguments: Value| {
+            assert_eq!(name, "finding");
+            assert_eq!(arguments, json!({"note":"record"}));
+            writes += 1;
+            Ok(json!({"id": 42}))
+        };
+        let cancelled = AtomicBool::new(false);
+        for trace_id in 1..=2 {
+            let error = capped
+                .run(
+                    &database,
+                    "fixture",
+                    &system,
+                    &Value::Null,
+                    objective,
+                    None,
+                    &tools,
+                    &cancelled,
+                    &mut execute,
+                    |_| {},
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(exit_status(&error), "limited");
+            assert!(error.to_string().contains("--max-context-bytes"));
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            let trace = trace_events_for(&database, trace_id);
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|event| event["kind"] == "tool.finish")
+                    .count(),
+                usize::from(trace_id == 1)
+            );
+        }
+        let pending = pending_prompt(&database, "fixture").unwrap().unwrap();
+        let answer = agent
+            .run(
+                &database,
+                "fixture",
+                &system,
+                &Value::Null,
+                &pending.prompt,
+                Some(&pending.objective_sha256),
+                &tools,
+                &cancelled,
+                &mut execute,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(answer, "Recorded the finding.");
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(writes, 1);
+        assert!(pending_prompt(&database, "fixture").unwrap().is_none());
     }
 
     fn fixture_tool() -> Tool {

@@ -25,6 +25,23 @@ pub(crate) fn utc_day_window(day: NaiveDate) -> Result<(DateTime<Utc>, DateTime<
     ))
 }
 
+pub fn evidence_excerpt(text: &str, offset: usize, limit: usize) -> Result<(&str, Option<usize>)> {
+    let start = if offset == 0 {
+        0
+    } else {
+        let (index, character) = text
+            .char_indices()
+            .nth(offset - 1)
+            .context("Offset exceeds the available evidence text")?;
+        index + character.len_utf8()
+    };
+    let remaining = &text[start..];
+    Ok(match remaining.char_indices().nth(limit) {
+        Some((end, _)) => (&remaining[..end], Some(offset + limit)),
+        None => (remaining, None),
+    })
+}
+
 pub struct Workspace {
     pub root: PathBuf,
     lock: Option<File>,
@@ -242,10 +259,13 @@ pub fn web_reader(
                 };
                 Ok(data)
             }
-            "inventory" => match &scope {
-                Some(scope) => inventory::scoped_list(&conn, limit, input.offset, scope),
-                None => inventory::list(&conn, limit, input.offset),
-            },
+            "inventory" => inventory::search(
+                &conn,
+                limit,
+                input.offset,
+                input.q.as_deref(),
+                scope.as_ref(),
+            ),
             "coverage" => coverage::summary(&conn, &State::open_read_only(&state_path)?),
             "sources" => query::sources(&conn, limit, input.offset),
             "records" => with_inventory_coverage(
@@ -273,11 +293,12 @@ pub fn web_reader(
             "evidence" => {
                 let id = input.id.context("evidence requires a record ID")?;
                 let record = ingest::read_evidence_with_cancel(&conn, id, &cancelled)?;
-                let mut raw: String = record.raw_message.chars().take(16_384).collect();
-                let truncated = record.truncated || raw.len() < record.raw_message.len();
-                if truncated {
-                    raw.push_str("\n[Excerpt truncated]");
-                }
+                let (raw, next_offset) = if record.payload_available {
+                    let (raw, next) = evidence_excerpt(&record.raw_message, input.offset, 16_384)?;
+                    (Some(raw), next)
+                } else {
+                    (None, None)
+                };
                 Ok(json!({
                     "id": record.record_id, "source_id": record.source_id, "path": record.path,
                     "sha256": record.sha256, "indexed_sha256": record.indexed_sha256,
@@ -285,9 +306,10 @@ pub fn web_reader(
                     "offset_space": record.offset_space,
                     "byte_offset": record.byte_offset, "byte_length": record.byte_length,
                     "start_line": record.start_line, "end_line": record.end_line,
-                    "raw": record.payload_available.then_some(raw),
+                    "raw": raw, "offset": input.offset, "next_offset": next_offset,
+                    "original_record_truncated": record.truncated,
                     "payload_available": record.payload_available,
-                    "status": record.original_status, "truncated": truncated,
+                    "status": record.original_status, "truncated": record.truncated || next_offset.is_some(),
                 }))
             }
             _ => bail!("unknown resource"),

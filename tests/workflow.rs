@@ -388,3 +388,35 @@ fn a_replaced_original_cannot_supply_text_under_an_old_record_id() -> Result<()>
     assert_eq!(evidence["original_status"], "changed");
     Ok(())
 }
+
+#[test]
+fn historical_context_reads_adjacent_records_from_the_same_verified_revision() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let case = dir.path().join("case");
+    let path = dir.path().join("events.log");
+    let source = path.to_str().context("UTF-8 log path")?;
+    let mut text = (1..=41)
+        .map(|id| format!("routine event {id}\n"))
+        .collect::<String>();
+    fs::write(&path, &text)?;
+    invoke(&case, &["import", source])?;
+    text.push_str("routine event 42\n");
+    fs::write(&path, &text)?;
+    invoke(&case, &["import", source])?;
+    fs::write(&path, format!("{text}routine event 43\n"))?;
+    invoke(&case, &["import", source])?;
+    fs::write(&path, text)?;
+
+    let evidence = invoke(&case, &["read", "23", "--context", "20"])?;
+    assert_eq!(evidence["original_status"], "verified_indexed");
+    let neighbors = evidence["neighbors"]
+        .as_array()
+        .context("context excerpt")?;
+    assert_eq!(neighbors.len(), 40);
+    assert_eq!(neighbors[0]["id"], 3);
+    assert_eq!(neighbors[38]["raw"], "routine event 42");
+    assert_eq!(neighbors[38]["sha256"], evidence["sha256"]);
+    assert_eq!(neighbors[39]["id"], 43);
+    assert_eq!(neighbors[39]["raw_available"], false);
+    Ok(())
+}

@@ -245,7 +245,12 @@ async fn log_data(
         || query.group.as_ref().is_some_and(|group| {
             group.len() != 64 || !group.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
-        || query.offset > 1_000_000
+        || query.offset
+            > if resource == "evidence" {
+                crate::ingest::MAX_RECORD_BYTES
+            } else {
+                1_000_000
+            }
         || (resource == "evidence" && query.id.is_none())
     {
         return error(StatusCode::BAD_REQUEST, "Invalid log filters.");

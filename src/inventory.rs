@@ -34,7 +34,8 @@ pub fn init(conn: &Connection) -> Result<()> {
             present BOOLEAN NOT NULL DEFAULT TRUE,
             inspected_sha256 VARCHAR,
             inspected_complete BOOLEAN NOT NULL DEFAULT FALSE,
-            file_identity VARCHAR
+            file_identity VARCHAR,
+            relocated_to BIGINT
          );
          CREATE TABLE IF NOT EXISTS inventory_scoped_reviews (
             inventory_id BIGINT NOT NULL,
@@ -45,9 +46,15 @@ pub fn init(conn: &Connection) -> Result<()> {
             PRIMARY KEY(inventory_id, sha256, session, objective_sha256)
          );",
     )?;
-    if !has_inventory_identity(conn)? {
+    if !has_inventory_column(conn, "file_identity")? {
         conn.execute(
             "ALTER TABLE inventory_files ADD COLUMN IF NOT EXISTS file_identity VARCHAR",
+            [],
+        )?;
+    }
+    if !has_inventory_column(conn, "relocated_to")? {
+        conn.execute(
+            "ALTER TABLE inventory_files ADD COLUMN IF NOT EXISTS relocated_to BIGINT",
             [],
         )?;
     }
@@ -68,12 +75,12 @@ pub(crate) fn inventory_present(conn: &Connection) -> Result<bool> {
     exists(conn, "inventory_files")
 }
 
-fn has_inventory_identity(conn: &Connection) -> Result<bool> {
+fn has_inventory_column(conn: &Connection, name: &str) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT count(*) > 0 FROM information_schema.columns
          WHERE table_catalog = current_database() AND table_schema = 'main'
-           AND table_name = 'inventory_files' AND column_name = 'file_identity'",
-        [],
+           AND table_name = 'inventory_files' AND column_name = ?",
+        [name],
         |row| row.get(0),
     )?)
 }
@@ -158,7 +165,7 @@ pub fn refresh(
                                  AND (i.file_identity IS NULL OR o.file_identity IS NULL
                                       OR i.file_identity = o.file_identity),
             byte_size = o.byte_size, modified_ns = o.modified_ns, file_identity = o.file_identity,
-            options = ?, present = TRUE
+            options = ?, present = TRUE, relocated_to = NULL
          FROM inventory_observed o WHERE i.path = o.path",
         [&options_json],
     )?;
@@ -186,6 +193,108 @@ pub fn scoped_stats(conn: &Connection, scope: &ReviewScope<'_>) -> Result<Value>
     inventory_stats(conn, Some(scope))
 }
 
+/// Refresh report counts against current index and review evidence without
+/// indexing or walking the contents of registered, uninspected files.
+pub fn live_stats(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<Value> {
+    let current = coverage(conn, None)?;
+    let reviews = live_reviews(conn, scope)?;
+    Ok(json!({
+        "files": current["files"], "present": current["present"], "indexed": current["indexed"],
+        "unindexed": current["unindexed"].as_i64().unwrap_or_default()
+            + current["stale"].as_i64().unwrap_or_default(),
+        "missing": current["missing"], "stale": current["stale"],
+        "unavailable": current["unavailable"], "archived_excluded": current["archived_excluded"],
+        "relocated_excluded": current["relocated_excluded"],
+        "complete": current["complete"], "fully_read": reviews.fully_read,
+        "reviewed_no_finding": reviews.reviewed, "stale_reviews": reviews.stale,
+        "review_scope": scope_json(scope),
+    }))
+}
+
+#[derive(Default)]
+struct ReviewCounts {
+    fully_read: i64,
+    reviewed: i64,
+    stale: i64,
+}
+
+fn live_reviews(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<ReviewCounts> {
+    let mut counts = ReviewCounts::default();
+    if !inventory_present(conn)? || (scope.is_some() && !exists(conn, "inventory_scoped_reviews")?)
+    {
+        return Ok(counts);
+    }
+    let identity = if has_inventory_column(conn, "file_identity")? {
+        "i.file_identity"
+    } else {
+        "NULL::VARCHAR"
+    };
+    let relocated = if has_inventory_column(conn, "relocated_to")? {
+        "i.relocated_to"
+    } else {
+        "NULL::BIGINT"
+    };
+    let (receipts, source, group, keys) = if let Some(scope) = scope {
+        (
+            "to_json(list(r.sha256))::VARCHAR,
+             coalesce(to_json(list(r.sha256) FILTER (WHERE r.review_note IS NOT NULL))::VARCHAR,'[]')",
+            "FROM inventory_files i JOIN inventory_scoped_reviews r ON r.inventory_id=i.id
+             WHERE r.session=? AND r.objective_sha256=?",
+            "GROUP BY ALL",
+            vec![scope.session, scope.objective_sha256],
+        )
+    } else {
+        (
+            "json_array(i.inspected_sha256)::VARCHAR, '[]'",
+            "FROM inventory_files i WHERE i.inspected_complete AND i.inspected_sha256 IS NOT NULL",
+            "",
+            Vec::new(),
+        )
+    };
+    let mut statement = conn.prepare(&format!(
+        "SELECT i.path, i.byte_size, i.modified_ns, {identity}, i.inspected_sha256, {receipts}
+         {source} AND {relocated} IS NULL {group}",
+    ))?;
+    let mut rows = statement.query(duckdb::params_from_iter(keys))?;
+    while let Some(row) = rows.next()? {
+        let path = PathBuf::from(row.get::<_, String>(0)?);
+        let inspected: Vec<String> = serde_json::from_str(&row.get::<_, String>(5)?)?;
+        let reviewed: Vec<String> = serde_json::from_str(&row.get::<_, String>(6)?)?;
+        let digest =
+            current_inspection_digest(&path, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
+        let currently_reviewed = digest
+            .as_ref()
+            .is_some_and(|digest| reviewed.contains(digest));
+        counts.fully_read += i64::from(digest.is_some_and(|digest| inspected.contains(&digest)));
+        counts.reviewed += i64::from(currently_reviewed);
+        counts.stale += i64::from(!currently_reviewed && !reviewed.is_empty());
+    }
+    Ok(counts)
+}
+
+fn current_inspection_digest(
+    path: &Path,
+    bytes: i64,
+    mtime: Option<i64>,
+    stored_identity: Option<String>,
+    observed_sha256: Option<String>,
+) -> Option<String> {
+    let metadata = original_metadata(path).ok()??;
+    if metadata.len() > SMALL_SOURCE_BYTES as u64 || path.canonicalize().ok()?.as_path() != path {
+        return None;
+    }
+    let identity = metadata_identity(&metadata);
+    if let Some(sha256) = observed_sha256
+        && identity.is_some()
+        && identity == stored_identity
+        && metadata_matches(&metadata, &identity, Some(bytes), mtime, stored_identity)
+    {
+        return Some(sha256);
+    }
+    let inspection = read_inline_file(path.to_owned()).ok()?;
+    inspection.body.and(inspection.sha256)
+}
+
 fn inventory_stats(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<Value> {
     let (mut files, mut present, mut fully_read, mut reviewed) = (0, 0, 0, 0);
     let mut tally = FileCounts::default();
@@ -194,8 +303,10 @@ fn inventory_stats(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result
             "{rows}
              SELECT count(*), count(*) FILTER (WHERE present AND fully_read),
                     count(*) FILTER (WHERE present AND review_note IS NOT NULL),
-                    present, requested_options, indexed_options, matches_revision, archived
-             FROM inventory GROUP BY present, requested_options, indexed_options, matches_revision, archived",
+                    present, requested_options, indexed_options, matches_revision, archived,
+                    relocated_to IS NOT NULL
+             FROM inventory GROUP BY present, requested_options, indexed_options, matches_revision,
+                                     archived, (relocated_to IS NOT NULL)",
         ))?;
         let mut counts = statement.query(params![
             scope.map(|scope| scope.session),
@@ -215,61 +326,62 @@ fn inventory_stats(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result
                     row.get::<_, Option<String>>(5)?.as_deref(),
                     row.get(6)?,
                     row.get(7)?,
+                    row.get(8)?,
                 )?,
                 count,
             );
         }
     }
     Ok(json!({
-        "files": files, "present": present, "indexed": tally.indexed,
+        "files": files - tally.relocated, "present": present, "indexed": tally.indexed,
         "unindexed": tally.unindexed + tally.stale, "missing": tally.missing,
         "stale": tally.stale, "archived_excluded": tally.archived,
+        "relocated_excluded": tally.relocated,
         "fully_read": fully_read, "reviewed_no_finding": reviewed, "review_scope": scope_json(scope),
     }))
 }
 
-pub fn list(conn: &Connection, limit: usize, offset: usize) -> Result<Value> {
-    inventory_page(conn, limit, offset, None)
-}
-
-pub fn scoped_list(
+pub fn search(
     conn: &Connection,
     limit: usize,
     offset: usize,
-    scope: &ReviewScope<'_>,
-) -> Result<Value> {
-    inventory_page(conn, limit, offset, Some(scope))
-}
-
-fn inventory_page(
-    conn: &Connection,
-    limit: usize,
-    offset: usize,
+    text: Option<&str>,
     scope: Option<&ReviewScope<'_>>,
 ) -> Result<Value> {
     ensure!((1..=200).contains(&limit), "limit must be 1–200");
     ensure!(offset < 1_000_000, "offset must be below 1000000");
+    let text = text.filter(|value| !value.is_empty());
+    ensure!(
+        text.is_none_or(|value| value.len() <= 1024),
+        "Inventory search text must not exceed 1024 bytes"
+    );
     let mut entries = Vec::new();
     if let Some(rows) = inventory_rows(conn, scope)? {
         let mut statement = conn.prepare(&format!(
             "{rows} SELECT id, path, byte_size, present, source_id, sha256, fully_read,
-                            review_note, requested_options, indexed_options, matches_revision, archived
-             FROM inventory ORDER BY id LIMIT ? OFFSET ?",
+                            review_note, requested_options, indexed_options, matches_revision, archived,
+                            relocated_to, relocated_to_path, historical_review_note
+             FROM inventory WHERE CAST(? AS VARCHAR) IS NULL OR contains(lower(path),lower(?))
+             ORDER BY id LIMIT ? OFFSET ?",
         ))?;
         let mut rows = statement.query(params![
             scope.map(|scope| scope.session),
             scope.map(|scope| scope.objective_sha256),
+            text,
+            text,
             i64::try_from(limit + 1)?,
             i64::try_from(offset)?,
         ])?;
         while let Some(row) = rows.next()? {
             let present = row.get(3)?;
+            let relocated_to: Option<i64> = row.get(12)?;
             let status = recorded_status(
                 present,
                 &row.get::<_, String>(8)?,
                 row.get::<_, Option<String>>(9)?.as_deref(),
                 row.get(10)?,
                 row.get(11)?,
+                relocated_to.is_some(),
             )?;
             entries.push(InventoryEntry {
                 inventory_id: row.get(0)?,
@@ -285,6 +397,9 @@ fn inventory_page(
                 sha256: row.get(5)?,
                 fully_read: row.get(6)?,
                 review_note: row.get(7)?,
+                relocated_to,
+                relocated_to_path: row.get(13)?,
+                historical_review_note: row.get(14)?,
             });
         }
     }
@@ -314,6 +429,9 @@ struct InventoryEntry {
     sha256: Option<String>,
     fully_read: bool,
     review_note: Option<String>,
+    relocated_to: Option<i64>,
+    relocated_to_path: Option<String>,
+    historical_review_note: Option<String>,
 }
 
 fn matching_options(stored: &str, requested: &str) -> Result<bool> {
@@ -326,6 +444,7 @@ fn matching_options(stored: &str, requested: &str) -> Result<bool> {
 enum FileStatus {
     Indexed,
     Archived,
+    Relocated,
     Stale,
     Unindexed,
     Missing,
@@ -336,6 +455,7 @@ enum FileStatus {
 struct FileCounts {
     indexed: i64,
     archived: i64,
+    relocated: i64,
     stale: i64,
     unindexed: i64,
     missing: i64,
@@ -347,6 +467,7 @@ impl FileCounts {
         let field = match status {
             FileStatus::Indexed => &mut self.indexed,
             FileStatus::Archived => &mut self.archived,
+            FileStatus::Relocated => &mut self.relocated,
             FileStatus::Stale => &mut self.stale,
             FileStatus::Unindexed => &mut self.unindexed,
             FileStatus::Missing => &mut self.missing,
@@ -362,8 +483,10 @@ fn recorded_status(
     indexed: Option<&str>,
     matches_revision: bool,
     archived: bool,
+    relocated: bool,
 ) -> Result<FileStatus> {
     Ok(match indexed {
+        _ if relocated => FileStatus::Relocated,
         Some(stored) if !present && archived && matching_options(stored, requested)? => {
             FileStatus::Archived
         }
@@ -395,20 +518,25 @@ pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
         (LATEST_INDEXED_BY_PATH, "FULL OUTER JOIN")
     };
     let registered = if inventory_present(conn)? {
-        let identity = if has_inventory_identity(conn)? {
+        let identity = if has_inventory_column(conn, "file_identity")? {
             "file_identity"
         } else {
             "NULL::VARCHAR"
         };
+        let relocated = if has_inventory_column(conn, "relocated_to")? {
+            "relocated_to"
+        } else {
+            "NULL::BIGINT"
+        };
         format!(
             "SELECT path, options, inspected_sha256, byte_size, modified_ns, present,
-                    {identity} AS file_identity FROM inventory_files"
+                    {identity} AS file_identity, {relocated} AS relocated_to FROM inventory_files"
         )
     } else {
         "SELECT NULL::VARCHAR AS path, NULL::VARCHAR AS options,
                 NULL::VARCHAR AS inspected_sha256, NULL::BIGINT AS byte_size,
                 NULL::BIGINT AS modified_ns, FALSE AS present,
-                NULL::VARCHAR AS file_identity WHERE FALSE"
+                NULL::VARCHAR AS file_identity, NULL::BIGINT AS relocated_to WHERE FALSE"
             .to_owned()
     };
     let mut statement = conn.prepare(&format!(
@@ -416,28 +544,33 @@ pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
          SELECT coalesce(s.path,i.path), s.id, s.byte_size, s.modified_unix_ns,
                 s.file_identity, s.sha256, s.options, coalesce(s.active,FALSE),
                 coalesce(s.archived,FALSE), i.options, i.inspected_sha256, i.byte_size,
-                i.modified_ns, i.file_identity, coalesce(i.present,FALSE)
+                i.modified_ns, i.file_identity, coalesce(i.present,FALSE), i.relocated_to
          FROM selected s {join} registered i ON i.path=s.path",
     ))?;
     let mut rows = statement.query(duckdb::params_from_iter(source_id))?;
     let mut files = 0;
+    let mut present = 0;
     let mut tally = FileCounts::default();
     let mut historical = false;
     let mut archived = false;
     let mut original_status = None;
     while let Some(row) = rows.next()? {
-        files += 1;
         let source_active: bool = row.get(7)?;
+        if !explicit && !source_active && row.get::<_, Option<i64>>(15)?.is_some() {
+            tally.add(FileStatus::Relocated, 1);
+            continue;
+        }
+        files += 1;
         let source_archived: bool = row.get(8)?;
         historical |= explicit && !source_active;
         archived |= explicit && source_archived;
         let path: String = row.get(0)?;
         let indexed: Option<i64> = row.get(1)?;
-        let status = if indexed.is_none() {
+        let (status, is_present) = if indexed.is_none() {
             if row.get::<_, bool>(14)? {
-                FileStatus::Unindexed
+                (FileStatus::Unindexed, true)
             } else {
-                FileStatus::Missing
+                (FileStatus::Missing, false)
             }
         } else {
             let requested: Option<String> = row.get(9)?;
@@ -460,7 +593,7 @@ pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
                             row.get(13)?,
                         )
                         && observed_sha != row.get::<_, Option<String>>(5)?;
-                    if !matches_options
+                    let status = if !matches_options
                         || known_hash_mismatch
                         || !metadata_matches(
                             &meta,
@@ -468,23 +601,24 @@ pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
                             row.get(2)?,
                             row.get(3)?,
                             row.get(4)?,
-                        )
-                    {
+                        ) {
                         FileStatus::Stale
                     } else if intentionally_archived {
                         FileStatus::Archived
                     } else {
                         FileStatus::Indexed
-                    }
+                    };
+                    (status, true)
                 }
-                Ok(None) | Err(_) if intentionally_archived => FileStatus::Archived,
-                Ok(None) => FileStatus::Missing,
-                Err(_) => FileStatus::Unavailable,
+                Ok(None) | Err(_) if intentionally_archived => (FileStatus::Archived, false),
+                Ok(None) => (FileStatus::Missing, false),
+                Err(_) => (FileStatus::Unavailable, false),
             }
         };
         if explicit {
             original_status = Some(status);
         }
+        present += i64::from(is_present);
         tally.add(status, 1);
     }
     if let Some(source_id) = source_id {
@@ -494,9 +628,10 @@ pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
         historical || tally.missing + tally.stale + tally.unindexed + tally.unavailable == 0;
     Ok(json!({
         "scope": if explicit { "source" } else { "inventory" },
-        "source_id": source_id, "files": files, "indexed": tally.indexed,
+        "source_id": source_id, "files": files, "present": present, "indexed": tally.indexed,
         "missing": tally.missing, "unavailable": tally.unavailable,
         "stale": tally.stale, "unindexed": tally.unindexed, "archived_excluded": tally.archived,
+        "relocated_excluded": tally.relocated,
         "historical": historical, "archived": archived, "original_status": original_status,
         "complete": complete,
     }))
@@ -518,10 +653,20 @@ fn inventory_rows(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<
     if !inventory_present(conn)? {
         return Ok(None);
     }
-    let identity_match = if has_inventory_identity(conn)? {
+    let identity_match = if has_inventory_column(conn, "file_identity")? {
         "AND (i.file_identity IS NULL OR s.file_identity IS NULL OR i.file_identity=s.file_identity)"
     } else {
         ""
+    };
+    let (relocated, destination, join_destination) = if has_inventory_column(conn, "relocated_to")?
+    {
+        (
+            "i.relocated_to",
+            "destination.path",
+            "LEFT JOIN inventory_files destination ON destination.id=i.relocated_to",
+        )
+    } else {
+        ("NULL::BIGINT", "NULL::VARCHAR", "")
     };
     let matches_revision = format!(
         "i.present AND s.id IS NOT NULL AND s.byte_size=i.byte_size
@@ -531,20 +676,22 @@ fn inventory_rows(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<
     );
     let sha256 =
         format!("coalesce(i.inspected_sha256, CASE WHEN {matches_revision} THEN s.sha256 END)");
-    let (join_review, fully_read, note) = match scope {
+    let (join_review, fully_read, note, historical_note) = match scope {
         Some(_) if exists(conn, "inventory_scoped_reviews")? => (
             format!(
                 "LEFT JOIN inventory_scoped_reviews r
-                 ON i.present AND r.inventory_id=i.id AND r.sha256={sha256}
+                 ON (i.present OR {relocated} IS NOT NULL) AND r.inventory_id=i.id AND r.sha256={sha256}
                     AND r.session=k.session AND r.objective_sha256=k.objective"
             ),
-            "r.inventory_id IS NOT NULL",
-            "r.review_note",
+            "i.present AND r.inventory_id IS NOT NULL",
+            "CASE WHEN i.present THEN r.review_note END",
+            "CASE WHEN NOT i.present THEN r.review_note END",
         ),
-        Some(_) => (String::new(), "FALSE", "NULL::VARCHAR"),
+        Some(_) => (String::new(), "FALSE", "NULL::VARCHAR", "NULL::VARCHAR"),
         None => (
             String::new(),
             "i.present AND i.inspected_complete",
+            "NULL::VARCHAR",
             "NULL::VARCHAR",
         ),
     };
@@ -555,8 +702,11 @@ fn inventory_rows(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<
              SELECT i.id, i.path, i.byte_size, i.present, s.id AS source_id,
                     {sha256} AS sha256, {fully_read} AS fully_read, {note} AS review_note,
                     i.options AS requested_options, s.options AS indexed_options,
-                    ({matches_revision}) AS matches_revision, coalesce(s.archived,FALSE) AS archived
+                    ({matches_revision}) AS matches_revision, coalesce(s.archived,FALSE) AS archived,
+                    {relocated} AS relocated_to, {destination} AS relocated_to_path,
+                    {historical_note} AS historical_review_note
              FROM inventory_files i LEFT JOIN latest_indexed s ON i.path=s.path
+             {join_destination}
              CROSS JOIN review_key k
              {join_review}
          )",
@@ -565,14 +715,22 @@ fn inventory_rows(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<
 
 fn file_entry(conn: &Connection, id: i64) -> Result<(PathBuf, String)> {
     ensure!(id > 0, "inventory ID must be positive");
-    let (path, options): (String, String) = conn
+    let relocation = if has_inventory_column(conn, "relocated_to")? {
+        "relocated_to"
+    } else {
+        "NULL::BIGINT"
+    };
+    let (path, options, relocated): (String, String, Option<i64>) = conn
         .query_row(
-            "SELECT path, options FROM inventory_files WHERE id = ?",
+            &format!("SELECT path, options, {relocation} FROM inventory_files WHERE id = ?"),
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?
         .context("Unknown inventory source")?;
+    if let Some(destination) = relocated {
+        anyhow::bail!("Inventory source {id} was relocated; use inventory source {destination}");
+    }
     let path = PathBuf::from(path);
     ensure!(
         path.canonicalize()? == path && fs::symlink_metadata(&path)?.is_file(),
@@ -583,7 +741,10 @@ fn file_entry(conn: &Connection, id: i64) -> Result<(PathBuf, String)> {
 
 pub fn index(conn: &Connection, id: i64, cancelled: &AtomicBool) -> Result<Value> {
     let (path, options) = file_entry(conn, id)?;
-    let options: ImportOptions = serde_json::from_str(&options)?;
+    let mut options: ImportOptions = serde_json::from_str(&options)?;
+    // This command selects the registered path explicitly, even if the file
+    // was renamed after discovery. Only record options apply to indexing.
+    options.filename_contains = None;
     let result = ingest::import_with_cancel(
         &mut conn.try_clone()?,
         std::slice::from_ref(&path),
@@ -632,8 +793,28 @@ pub(crate) fn observe_indexed_revision(
         "UPDATE inventory_files SET
            inspected_complete=inspected_complete AND coalesce(inspected_sha256=?4,FALSE),
            inspected_sha256=?4, byte_size=?2, modified_ns=?3, file_identity=?5,
-           present=TRUE WHERE path=?1",
+           present=TRUE, relocated_to=NULL WHERE path=?1",
         params![path, bytes, mtime, sha256, file_identity],
+    )?;
+    Ok(())
+}
+
+/// Transfer a definitively relocated path without attaching its reviews to a
+/// different, already registered destination.
+pub(crate) fn move_observed_path(conn: &Connection, old_path: &str, new_path: &str) -> Result<()> {
+    if old_path == new_path {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE inventory_files SET path=?2, relocated_to=NULL WHERE path=?1
+         AND NOT EXISTS (SELECT 1 FROM inventory_files WHERE path=?2)",
+        params![old_path, new_path],
+    )?;
+    conn.execute(
+        "UPDATE inventory_files SET present=FALSE,
+            relocated_to=(SELECT id FROM inventory_files WHERE path=?2)
+         WHERE path=?1",
+        params![old_path, new_path],
     )?;
     Ok(())
 }
@@ -666,6 +847,10 @@ struct SmallInspection {
 
 fn read_small(conn: &Connection, id: i64) -> Result<SmallInspection> {
     let (path, _) = file_entry(conn, id)?;
+    read_inline_file(path)
+}
+
+fn read_inline_file(path: PathBuf) -> Result<SmallInspection> {
     let file = File::open(&path)?;
     let before = file.metadata()?;
     ensure!(before.is_file(), "Source is no longer a regular file");
@@ -819,6 +1004,212 @@ mod tests {
     }
 
     #[test]
+    fn searches_literal_paths_before_paginating_large_inventories() -> Result<()> {
+        let conn = database()?;
+        conn.execute_batch(
+            "INSERT INTO inventory_files(path,byte_size,options)
+             SELECT '/logs/ordinary-' || i || '.log', 0, '{}' FROM range(20000) t(i);
+             INSERT INTO inventory_files(path,byte_size,options) VALUES
+               ('/logs/Example_%_Marker.log',0,'{}'),
+               ('/logs/other/example_%_marker.LOG',0,'{}'),
+               ('/logs/other/example_abc_marker.LOG',0,'{}');",
+        )?;
+        let first = search(&conn, 1, 0, Some("ExAmPlE_%_MaRkEr"), None)?;
+        assert_eq!(first["items"][0]["inventory_id"], 20001);
+        assert_eq!(first["next_offset"], 1);
+        let second = search(&conn, 1, 1, Some("ExAmPlE_%_MaRkEr"), None)?;
+        assert_eq!(second["items"][0]["inventory_id"], 20002);
+        assert_eq!(second["truncated"], false);
+        assert_eq!(search(&conn, 10, 0, Some("'%_"), None)?["items"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn relocated_inventory_retains_id_without_overwriting_a_registered_destination() -> Result<()> {
+        let conn = database()?;
+        conn.execute_batch(
+            "INSERT INTO inventory_files(path,byte_size,options) VALUES
+               ('/old.log',0,'{}'), ('/existing.log',0,'{}');",
+        )?;
+        move_observed_path(&conn, "/old.log", "/new.log")?;
+        assert_eq!(
+            search(&conn, 1, 0, Some("/new.log"), None)?["items"][0]["inventory_id"],
+            1
+        );
+        move_observed_path(&conn, "/new.log", "/existing.log")?;
+        let entries = search(&conn, 10, 0, None, None)?;
+        assert_eq!(entries["items"][0]["path"], "/new.log");
+        assert_eq!(entries["items"][0]["present"], false);
+        assert_eq!(entries["items"][0]["status"], "relocated");
+        assert_eq!(entries["items"][0]["relocated_to"], 2);
+        assert_eq!(entries["items"][0]["relocated_to_path"], "/existing.log");
+        assert_eq!(entries["items"][1]["path"], "/existing.log");
+        assert_eq!(entries["items"][1]["present"], true);
+        assert_eq!(entries["items"][1]["inventory_id"], 2);
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn observed_destination_keeps_old_relocation_history_out_of_live_coverage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old = dir.path().join("old.log");
+        let new = dir.path().join("new.log");
+        fs::write(&old, "original fixture event\n")?;
+        let conn = database()?;
+        let cancelled = AtomicBool::new(false);
+        let options = ImportOptions::default();
+        let directory = [dir.path().to_owned()];
+        refresh(&conn, &directory, &options, &cancelled)?;
+        let scope = ReviewScope {
+            session: "relocation",
+            objective_sha256: &crate::agent::objective_sha256("Review fixture events"),
+        };
+        let inspection = inspect_scoped(&conn, 1, &scope)?;
+        let sha256 = inspection["sha256"].as_str().unwrap();
+        no_finding(&conn, 1, &scope, sha256, "No finding in original")?;
+        ingest::import_with_cancel(
+            &mut conn.try_clone()?,
+            std::slice::from_ref(&old),
+            &options,
+            &cancelled,
+        )?;
+        fs::rename(&old, &new)?;
+        refresh(&conn, &directory, &options, &cancelled)?;
+        assert_eq!(stats(&conn)?["missing"], 1);
+        let import = ingest::import_with_cancel(
+            &mut conn.try_clone()?,
+            std::slice::from_ref(&new),
+            &options,
+            &cancelled,
+        )?;
+        assert_eq!(import.relocated_sources, 1);
+        assert_eq!(import.records, 0);
+
+        let current = coverage(&conn, None)?;
+        assert_eq!(current["complete"], true);
+        assert_eq!(current["files"], 1);
+        assert_eq!(current["indexed"], 1);
+        assert_eq!(current["missing"], 0);
+        assert_eq!(current["relocated_excluded"], 1);
+        let historic = search(&conn, 10, 0, Some("old.log"), Some(&scope))?;
+        assert_eq!(historic["items"][0]["inventory_id"], 1);
+        assert_eq!(historic["items"][0]["status"], "relocated");
+        assert_eq!(historic["items"][0]["relocated_to"], 2);
+        assert_eq!(historic["items"][0]["review_note"], Value::Null);
+        assert_eq!(
+            historic["items"][0]["historical_review_note"],
+            "No finding in original"
+        );
+        assert_eq!(live_stats(&conn, Some(&scope))?["stale_reviews"], 0);
+        assert!(
+            file_entry(&conn, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("use inventory source 2")
+        );
+
+        fs::write(&old, "different fixture event\n")?;
+        refresh(&conn, &directory, &options, &cancelled)?;
+        let revived = coverage(&conn, None)?;
+        assert_eq!(revived["complete"], false);
+        assert_eq!(revived["unindexed"], 1);
+        assert_eq!(revived["relocated_excluded"], 0);
+        let old_path = search(&conn, 10, 0, Some("old.log"), Some(&scope))?;
+        assert_eq!(old_path["items"][0]["inventory_id"], 1);
+        assert_eq!(old_path["items"][0]["status"], "unindexed");
+        let history: i64 = conn.query_row(
+            "SELECT count(*) FROM inventory_scoped_reviews WHERE inventory_id=1 AND sha256=?",
+            [sha256],
+            |row| row.get(0),
+        )?;
+        assert_eq!(history, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reads_inventory_without_a_relocation_column_in_a_read_only_catalog() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("old.duckdb");
+        let older = Connection::open(&db_path)?;
+        ingest::init(&older)?;
+        init(&older)?;
+        older.execute_batch(
+            "ALTER TABLE inventory_files DROP COLUMN relocated_to;
+             INSERT INTO inventory_files(path,byte_size,options) VALUES ('/legacy.log',0,'{}');",
+        )?;
+        drop(older);
+
+        let config = duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?;
+        let read = Connection::open_with_flags(&db_path, config)?;
+        let rows = search(&read, 10, 0, None, None)?;
+        assert_eq!(rows["items"][0]["status"], "unindexed");
+        assert_eq!(rows["items"][0]["relocated_to"], Value::Null);
+        assert_eq!(stats(&read)?["relocated_excluded"], 0);
+        assert_eq!(live_stats(&read, None)?["unindexed"], 1);
+        assert!(!has_inventory_column(&read, "relocated_to")?);
+        drop(read);
+
+        let writer = Connection::open(&db_path)?;
+        init(&writer)?;
+        assert!(has_inventory_column(&writer, "relocated_to")?);
+        assert_eq!(
+            search(&writer, 10, 0, None, None)?["items"][0]["inventory_id"],
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn live_report_excludes_stale_no_finding_notes_without_reindexing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = dir.path().join("a-indexed.log");
+        let second = dir.path().join("b-unindexed.log");
+        fs::write(&first, "first report event\n")?;
+        fs::write(&second, "second report event\n")?;
+        let conn = database()?;
+        let cancelled = AtomicBool::new(false);
+        let options = ImportOptions::default();
+        refresh(&conn, &[dir.path().to_owned()], &options, &cancelled)?;
+        ingest::import_with_cancel(
+            &mut conn.try_clone()?,
+            std::slice::from_ref(&first),
+            &options,
+            &cancelled,
+        )?;
+        let scope = ReviewScope {
+            session: "review",
+            objective_sha256: &crate::agent::objective_sha256("Review log events"),
+        };
+        for id in 1..=2 {
+            let observed = inspect_scoped(&conn, id, &scope)?;
+            no_finding(
+                &conn,
+                id,
+                &scope,
+                observed["sha256"].as_str().unwrap(),
+                "No findings",
+            )?;
+        }
+        fs::write(&first, "new longer indexed event\n")?;
+        let counts = live_stats(&conn, Some(&scope))?;
+        assert_eq!(counts["indexed"], 0);
+        assert_eq!(counts["unindexed"], 2);
+        assert_eq!(counts["stale"], 1);
+        assert_eq!(counts["reviewed_no_finding"], 1);
+        assert_eq!(counts["stale_reviews"], 1);
+        assert_eq!(counts["fully_read"], 1);
+        assert_eq!(scoped_stats(&conn, &scope)?["reviewed_no_finding"], 2);
+
+        fs::write(&first, "first report event\n")?;
+        let restored = live_stats(&conn, Some(&scope))?;
+        assert_eq!(restored["reviewed_no_finding"], 2);
+        assert_eq!(restored["stale_reviews"], 0);
+        assert_eq!(live_stats(&conn, None)?["reviewed_no_finding"], 0);
+        Ok(())
+    }
+
+    #[test]
     fn reviews_require_their_own_scope_and_exact_observed_content() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let source = dir.path().join("tiny.log");
@@ -867,10 +1258,13 @@ mod tests {
         assert_eq!(scoped_stats(&conn, &first)?["reviewed_no_finding"], 0);
         no_finding(&conn, 1, &second, new_sha, "No relevant file changes")?;
         assert_eq!(
-            scoped_list(&conn, 10, 0, &second)?["items"][0]["review_note"],
+            search(&conn, 10, 0, None, Some(&second))?["items"][0]["review_note"],
             "No relevant file changes"
         );
-        assert_eq!(list(&conn, 10, 0)?["items"][0]["review_note"], Value::Null);
+        assert_eq!(
+            search(&conn, 10, 0, None, None)?["items"][0]["review_note"],
+            Value::Null
+        );
         Ok(())
     }
 
@@ -887,13 +1281,19 @@ mod tests {
         refresh(&conn, input, &options, &cancelled)?;
         options.contains = Some("keep".into());
         ingest::import_with_cancel(&mut conn.try_clone()?, input, &options, &cancelled)?;
-        assert_eq!(list(&conn, 10, 0)?["items"][0]["source_id"], Value::Null);
+        assert_eq!(
+            search(&conn, 10, 0, None, None)?["items"][0]["source_id"],
+            Value::Null
+        );
         assert_eq!(stats(&conn)?["unindexed"], 1);
 
         options.group_index = true;
         options.filename_contains = Some("events".into());
         refresh(&conn, input, &options, &cancelled)?;
-        assert_eq!(list(&conn, 10, 0)?["items"][0]["source_id"], 1);
+        assert_eq!(
+            search(&conn, 10, 0, None, None)?["items"][0]["source_id"],
+            1
+        );
         assert_eq!(stats(&conn)?["indexed"], 1);
         let indexed = index(&conn, 1, &cancelled)?;
         assert_eq!(indexed["source_id"], 1);
@@ -905,7 +1305,10 @@ mod tests {
         let archived_stats = stats(&conn)?;
         assert_eq!(archived_stats["unindexed"], 0);
         assert_eq!(archived_stats["archived_excluded"], 1);
-        assert_eq!(list(&conn, 10, 0)?["items"][0]["status"], "archived");
+        assert_eq!(
+            search(&conn, 10, 0, None, None)?["items"][0]["status"],
+            "archived"
+        );
         Ok(())
     }
 
@@ -968,7 +1371,10 @@ mod tests {
         assert_eq!(archive["missing"], 1);
         refresh(&conn, input, &options, &cancelled)?;
         assert_eq!(stats(&conn)?["missing"], 1);
-        assert_eq!(list(&conn, 10, 0)?["items"][2]["status"], "missing");
+        assert_eq!(
+            search(&conn, 10, 0, None, None)?["items"][2]["status"],
+            "missing"
+        );
         Ok(())
     }
 
@@ -993,7 +1399,7 @@ mod tests {
         assert_eq!(scoped_stats(&conn, &scope)?["reviewed_no_finding"], 1);
         fs::write(&path, "replacement revision\n")?;
         ingest::import_with_cancel(&mut conn.try_clone()?, input, &options, &cancelled)?;
-        let listing = scoped_list(&conn, 10, 0, &scope)?;
+        let listing = search(&conn, 10, 0, None, Some(&scope))?;
         assert_eq!(listing["items"][0]["status"], "indexed");
         assert_ne!(listing["items"][0]["sha256"], sha256);
         assert_eq!(listing["items"][0]["review_note"], Value::Null);
@@ -1017,12 +1423,15 @@ mod tests {
         assert_eq!(stats(&conn)?["fully_read"], 1);
         assert_eq!(scoped_stats(&conn, &scope)?["fully_read"], 0);
         assert_eq!(
-            scoped_list(&conn, 20, 0, &scope)?["items"][0]["review_note"],
+            search(&conn, 20, 0, None, Some(&scope))?["items"][0]["review_note"],
             Value::Null
         );
         init(&conn)?;
         assert_eq!(scoped_stats(&conn, &scope)?["reviewed_no_finding"], 0);
-        assert_eq!(list(&conn, 20, 0)?["items"][0]["review_note"], Value::Null);
+        assert_eq!(
+            search(&conn, 20, 0, None, None)?["items"][0]["review_note"],
+            Value::Null
+        );
         Ok(())
     }
 }

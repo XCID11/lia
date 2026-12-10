@@ -13,6 +13,11 @@ const MAX_OFFSET: usize = 1_000_000;
 const MAX_MEMBERSHIP_RANGES: usize = 1_000_000;
 const FIELD_PREVIEW_BYTES: usize = 8192;
 const KNOWN_UNPARSED: &str = "(records.malformed OR records.parse_failed IS TRUE)";
+pub(crate) const AT_OR_AFTER_TIMESTAMP: &str = "normalized_timestamp IS NOT NULL
+    AND row(normalized_timestamp, coalesce(normalized_submicro_ns, 0)) >= row(?, ?)";
+pub(crate) const BEFORE_TIMESTAMP: &str = "normalized_timestamp IS NOT NULL
+    AND row(normalized_timestamp, coalesce(normalized_submicro_ns, 999)) < row(?, ?)";
+
 pub(crate) const CURRENT_SOURCE: &str = "sources.active AND NOT sources.archived";
 pub(crate) const RECORDS_FROM: &str = "records JOIN sources ON sources.id = records.source_id";
 pub(crate) const CONTENT_UNAVAILABLE: &str =
@@ -34,11 +39,7 @@ fn preview(chars: usize) -> String {
 }
 
 fn text_match(text: &str, params: &mut Vec<Param>, require_original: bool) -> String {
-    params.push(Param::Text(text.to_owned()));
-    if !text.is_ascii() {
-        return format!("contains(lower({}), lower(?))", raw(require_original));
-    }
-    params.push(Param::Text(text.to_owned()));
+    params.extend([Param::Text(text.to_owned()), Param::Text(text.to_owned())]);
     format!(
         "coalesce(contains(lower(records.raw_message), lower(?)),
           lia_reference_contains({REFERENCE_ARGS}, ?){})",
@@ -86,6 +87,8 @@ pub struct Search {
     pub group: Option<GroupScope>,
 }
 
+type DateBounds = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GroupScope {
@@ -107,35 +110,33 @@ pub enum GroupMode {
     },
 }
 
-impl GroupMode {
-    fn display(&self, params: &mut Vec<Param>, required: bool) -> Result<String> {
-        Ok(match self {
-            Self::Normalized => format!(
-                "coalesce(records.normalized_message, lia_reference_normalize({}, sources.options))",
-                raw(required)
-            ),
-            Self::Exact => raw(required),
-            Self::Field { field } => {
-                ensure!(
-                    !field.is_empty() && field.len() <= 256,
-                    "field must be 1–256 bytes"
-                );
-                // Treat the name as one top-level JSON key, including any literal dots.
-                params.push(Param::Text(format!("$.{}", serde_json::to_string(field)?)));
-                format!("json_extract_string({}, ?)", fields(required))
-            }
-            Self::Pattern { pattern } => {
-                ensure!(
-                    !pattern.is_empty() && pattern.len() <= 512,
-                    "pattern must be 1–512 bytes"
-                );
-                regex::Regex::new(pattern)?;
-                params.push(Param::Text(pattern.clone()));
-                format!("nullif(regexp_extract({}, ?, 0), '')", raw(required))
-            }
-        })
-    }
+fn field_value(field: &str, params: &mut Vec<Param>, required: bool) -> Result<String> {
+    ensure!(
+        !field.is_empty() && field.len() <= 256,
+        "field must be 1–256 bytes"
+    );
+    // Treat the name as one top-level JSON key, including any literal dots.
+    params.push(Param::Text(format!("$.{}", serde_json::to_string(field)?)));
+    Ok(format!(
+        "CAST(json_extract({}, ?) AS VARCHAR)",
+        fields(required)
+    ))
+}
 
+fn bind_pattern(pattern: &str, params: &mut Vec<Param>) -> Result<()> {
+    ensure!(
+        !pattern.is_empty() && pattern.len() <= 512,
+        "pattern must be 1–512 bytes"
+    );
+    crate::reference::grouping_pattern(pattern)?;
+    params.extend([
+        Param::Text(pattern.to_owned()),
+        Param::Text(pattern.to_owned()),
+    ]);
+    Ok(())
+}
+
+impl GroupMode {
     fn digest(&self, params: &mut Vec<Param>, required: bool) -> Result<String> {
         let digest = match self {
             Self::Normalized => {
@@ -161,7 +162,24 @@ impl GroupMode {
                     unavailable_error(required)
                 )
             }
-            _ => format!("sha256({})", self.display(params, required)?),
+            Self::Field { field } => format!(
+                "sha256('lia:field-json:v1:' || {})",
+                field_value(field, params, required)?
+            ),
+            Self::Pattern { pattern } => {
+                bind_pattern(pattern, params)?;
+                let reference_digest = format!("lia_reference_pattern_sha256({REFERENCE_ARGS}, ?)");
+                let reference_digest = if required {
+                    format!("coalesce({reference_digest}{})", unavailable_error(true))
+                } else {
+                    reference_digest
+                };
+                format!(
+                    "nullif(CASE WHEN records.raw_message IS NOT NULL
+                        THEN lia_pattern_sha256(records.raw_message, ?)
+                        ELSE {reference_digest} END, '')"
+                )
+            }
         };
         // A captured prefix cannot prove equality of complete records.
         Ok(format!("CASE WHEN NOT records.truncated THEN {digest} END"))
@@ -191,10 +209,19 @@ impl GroupMode {
                 preview(520)
             ),
             Self::Exact => preview(513),
-            _ => format!(
+            Self::Field { field } => format!(
                 "CASE WHEN records.byte_length <= {FIELD_PREVIEW_BYTES} THEN {} END",
-                self.display(params, false)?
+                field_value(field, params, false)?
             ),
+            Self::Pattern { pattern } => {
+                bind_pattern(pattern, params)?;
+                format!(
+                    "CASE WHEN records.raw_message IS NOT NULL
+                          THEN lia_pattern_preview(records.raw_message, ?, 513::BIGINT)
+                          ELSE lia_reference_pattern_preview({REFERENCE_ARGS}, ?, 513::BIGINT)
+                     END"
+                )
+            }
         })
     }
 }
@@ -219,6 +246,43 @@ impl Search {
             .is_some_and(|scope| matches!(scope.mode, GroupMode::Field { .. }))
     }
 
+    pub(crate) fn uses_versioned_group_keys(&self) -> bool {
+        self.group.as_ref().is_some_and(|scope| {
+            matches!(
+                scope.mode,
+                GroupMode::Field { .. } | GroupMode::Pattern { .. }
+            )
+        })
+    }
+
+    pub(crate) fn has_submicrosecond_bounds(&self) -> Result<bool> {
+        let (from, to) = self.date_bounds()?;
+        Ok(from
+            .into_iter()
+            .chain(to)
+            .any(|value| submicro_ns(value) != 0))
+    }
+
+    fn date_bounds(&self) -> Result<DateBounds> {
+        let from = self
+            .from
+            .as_deref()
+            .map(DateTime::parse_from_rfc3339)
+            .transpose()?;
+        let to = self
+            .to
+            .as_deref()
+            .map(DateTime::parse_from_rfc3339)
+            .transpose()?;
+        if let (Some(from), Some(to)) = (from, to) {
+            ensure!(from < to, "--from must precede --to");
+        }
+        Ok((
+            from.map(|value| value.to_utc()),
+            to.map(|value| value.to_utc()),
+        ))
+    }
+
     fn source_predicate(&self, params: &mut Vec<Param>) -> Result<String> {
         let mut parts = vec!["TRUE".to_owned()];
         if self.source.is_none() && self.id.is_none() {
@@ -239,23 +303,11 @@ impl Search {
         if timeline {
             parts.push("normalized_timestamp IS NOT NULL".into());
         }
-        let from = self
-            .from
-            .as_deref()
-            .map(DateTime::parse_from_rfc3339)
-            .transpose()?;
-        let to = self
-            .to
-            .as_deref()
-            .map(DateTime::parse_from_rfc3339)
-            .transpose()?;
-        if let (Some(from), Some(to)) = (from, to) {
-            ensure!(from < to, "--from must precede --to");
-        }
-        for (value, operator) in [(from, ">="), (to, "<")] {
+        let (from, to) = self.date_bounds()?;
+        for (value, predicate) in [(from, AT_OR_AFTER_TIMESTAMP), (to, BEFORE_TIMESTAMP)] {
             if let Some(value) = value {
-                parts.push(format!("normalized_timestamp {operator} ?"));
-                params.push(timestamp_bound(value.to_utc()));
+                parts.push(predicate.into());
+                params.extend(timestamp_bound(value));
             }
         }
         Ok(parts.join(" AND "))
@@ -399,13 +451,87 @@ impl Search {
             |row| row.get(0),
         )?)
     }
+
+    fn imprecise_timestamp_candidates(
+        &self,
+        conn: &Connection,
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+    ) -> Result<i64> {
+        let fractional = from
+            .into_iter()
+            .chain(to)
+            .filter(|bound| submicro_ns(*bound) != 0);
+        let ambiguous: Vec<Param> = fractional
+            .map(|value| timestamp_bound(value)[0].clone())
+            .collect();
+        if ambiguous.is_empty() {
+            return Ok(0);
+        }
+
+        // Without the residual, a record in a fractional boundary microsecond
+        // may belong to either side. Count these candidates separately from
+        // undated records. Aligned bounds can still use legacy timestamps exactly.
+        let mut params = Vec::new();
+        let source_scope = self.source_predicate(&mut params)?;
+        let mut dates = Vec::new();
+        if let Some(from) = from {
+            dates.push("normalized_timestamp >= ?");
+            params.push(timestamp_bound(from)[0].clone());
+        }
+        if let Some(to) = to {
+            dates.push(if submicro_ns(to) == 0 {
+                "normalized_timestamp < ?"
+            } else {
+                "normalized_timestamp <= ?"
+            });
+            params.push(timestamp_bound(to)[0].clone());
+        }
+        let placeholders = vec!["?"; ambiguous.len()].join(", ");
+        params.extend(ambiguous);
+        Ok(conn.query_row(
+            &format!(
+                "SELECT count(*) FROM {RECORDS_FROM}
+                 WHERE ({source_scope}) AND {}
+                   AND normalized_submicro_ns IS NULL
+                   AND normalized_timestamp IN ({placeholders})",
+                dates.join(" AND "),
+            ),
+            params_from_iter(params),
+            |row| row.get(0),
+        )?)
+    }
 }
 
-pub(crate) fn timestamp_bound(timestamp: DateTime<Utc>) -> Param {
-    // The index has microsecond precision. Rounding the inclusive lower and
-    // exclusive upper bounds up preserves comparisons with indexed values.
-    let extra = i64::from(!timestamp.timestamp_subsec_nanos().is_multiple_of(1000));
-    Param::Timestamp(TimeUnit::Microsecond, timestamp.timestamp_micros() + extra)
+pub(crate) fn timestamp_bound(timestamp: DateTime<Utc>) -> [Param; 2] {
+    [
+        Param::Timestamp(TimeUnit::Microsecond, timestamp.timestamp_micros()),
+        Param::SmallInt(submicro_ns(timestamp)),
+    ]
+}
+
+fn submicro_ns(timestamp: DateTime<Utc>) -> i16 {
+    (timestamp.timestamp_subsec_nanos() % 1000) as i16
+}
+
+pub(crate) fn imprecise_timestamp_window(
+    conn: &Connection,
+    source_id: i64,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<i64> {
+    Search {
+        source: Some(source_id),
+        ..Default::default()
+    }
+    .imprecise_timestamp_candidates(conn, Some(from), Some(to))
+}
+
+fn timestamp_label(micros: &str, remainder: &str) -> String {
+    format!(
+        "(strftime({micros}, '%Y-%m-%dT%H:%M:%S.%f')
+          || CASE WHEN {remainder} > 0 THEN lpad(CAST({remainder} AS VARCHAR), 3, '0') ELSE '' END || 'Z')"
+    )
 }
 
 pub fn page(items: &mut Vec<Value>, limit: usize, offset: usize) -> Value {
@@ -434,11 +560,12 @@ pub fn records(
     let mut params = Vec::new();
     let filter = search.predicate(&mut params, timeline, false)?;
     let order = if timeline {
-        "normalized_timestamp, records.id"
+        "normalized_timestamp, coalesce(normalized_submicro_ns, 0), records.id"
     } else {
         "records.id"
     };
     let raw = preview(2049);
+    let timestamp = timestamp_label("normalized_timestamp", "normalized_submicro_ns");
     let (fields, fields_deferred) = if search.id.is_some() {
         (fields(false), "false".to_owned())
     } else {
@@ -456,9 +583,9 @@ pub fn records(
            ORDER BY {order} LIMIT {} OFFSET {offset}
          )
          SELECT records.id, source_id, path, start_line, end_line,
-                strftime(normalized_timestamp, '%Y-%m-%dT%H:%M:%S.%fZ'),
-                original_timestamp, {raw}, truncated, records.batch_id,
-                LEFT({fields}, 4097), {fields_deferred}, records.parse_failed, records.malformed
+                {timestamp}, original_timestamp, {raw}, truncated, records.batch_id,
+                LEFT({fields}, 4097), {fields_deferred}, records.parse_failed, records.malformed,
+                normalized_timestamp IS NOT NULL AND normalized_submicro_ns IS NULL
          FROM {RECORDS_FROM} SEMI JOIN selected ON selected.id = records.id
          ORDER BY {order}",
         limit + 1
@@ -484,6 +611,7 @@ pub fn records(
             "parsed_fields_truncated": fields_truncated,
             "parsed_fields_deferred": row.get::<_, bool>(11)?,
             "parse_failed": if malformed { Some(true) } else { parse_failed },
+            "timestamp_microsecond_only": row.get::<_, bool>(14)?,
         }))
     })?.collect::<duckdb::Result<Vec<_>>>()?;
     let truncated = if search.uses_content() {
@@ -496,6 +624,7 @@ pub fn records(
     } else {
         0
     };
+    let (from, to) = search.date_bounds()?;
     with_completeness(
         conn,
         search,
@@ -505,6 +634,7 @@ pub fn records(
             unparsed,
             unavailable: search.unavailable_candidates(conn, timeline, None)?,
             unknown_timestamps: search.unknown_timestamps(conn, timeline)?,
+            imprecise_timestamps: search.imprecise_timestamp_candidates(conn, from, to)?,
         },
     )
 }
@@ -520,18 +650,23 @@ pub fn groups(
     let mut params = Vec::new();
     let key = mode.digest(&mut params, false)?;
     let filter = search.predicate(&mut params, false, false)?;
+    let first_label = timestamp_label("first_seen[1]", "first_seen[2]");
+    let last_label = timestamp_label("last_seen[1]", "last_seen[2]");
     let mut statement = conn.prepare(&format!(
         "WITH members AS MATERIALIZED (
-           SELECT {key} AS group_key, records.id, normalized_timestamp, source_id
+           SELECT {key} AS group_key, records.id, normalized_timestamp, normalized_submicro_ns, source_id
            FROM {RECORDS_FROM} WHERE {filter}
          ), grouped AS (
            SELECT group_key, count(*) AS tally, min(id) AS sample,
-                  strftime(min(normalized_timestamp), '%Y-%m-%dT%H:%M:%S.%fZ') AS first_seen,
-                  strftime(max(normalized_timestamp), '%Y-%m-%dT%H:%M:%S.%fZ') AS last_seen,
+                  min(row(normalized_timestamp, coalesce(normalized_submicro_ns, 0)))
+                      FILTER (WHERE normalized_timestamp IS NOT NULL) AS first_seen,
+                  max(row(normalized_timestamp, coalesce(normalized_submicro_ns, 0)))
+                      FILTER (WHERE normalized_timestamp IS NOT NULL) AS last_seen,
                   count(DISTINCT source_id) AS source_count
            FROM members WHERE group_key IS NOT NULL GROUP BY group_key
          )
-         SELECT * FROM grouped ORDER BY tally DESC, sample LIMIT {} OFFSET {offset}",
+         SELECT group_key, tally, sample, {first_label}, {last_label}, source_count
+         FROM grouped ORDER BY tally DESC, sample LIMIT {} OFFSET {offset}",
         limit + 1
     ))?;
     let mut rows = statement
@@ -555,12 +690,15 @@ pub fn groups(
         .collect();
     let mut previews = group_previews(conn, mode, &representatives)?;
     for row in rows.iter_mut().take(limit) {
-        let (key, truncated) = row["representative_id"]
+        let preview = row["representative_id"]
             .as_i64()
             .and_then(|id| previews.remove(&id))
             .unwrap_or_default();
-        row["key"] = json!(key);
-        row["key_truncated"] = json!(truncated);
+        row["key"] = json!(preview.label);
+        row["key_truncated"] = json!(preview.truncated);
+        if matches!(mode, GroupMode::Field { .. }) {
+            row["key_type"] = json!(preview.field_type);
+        }
     }
 
     let truncated = search.truncated_candidates(conn, false)?;
@@ -569,6 +707,7 @@ pub fn groups(
     } else {
         0
     };
+    let (from, to) = search.date_bounds()?;
     let mut result = with_completeness(
         conn,
         search,
@@ -578,17 +717,25 @@ pub fn groups(
             unparsed,
             unavailable: search.unavailable_candidates(conn, false, Some(mode))?,
             unknown_timestamps: search.unknown_timestamps(conn, false)?,
+            imprecise_timestamps: search.imprecise_timestamp_candidates(conn, from, to)?,
         },
     )?;
     result["grouping"] = serde_json::to_value(mode)?;
     Ok(result)
 }
 
+#[derive(Default)]
+struct GroupPreview {
+    label: Option<String>,
+    truncated: bool,
+    field_type: Option<String>,
+}
+
 fn group_previews(
     conn: &Connection,
     mode: &GroupMode,
     ids: &[i64],
-) -> Result<HashMap<i64, (Option<String>, bool)>> {
+) -> Result<HashMap<i64, GroupPreview>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
@@ -596,16 +743,32 @@ fn group_previews(
     let display = mode.preview_expression(&mut params)?;
     let placeholders: Vec<_> = ids.iter().map(|_| "?").collect();
     params.extend(ids.iter().copied().map(Param::BigInt));
+    let label = if matches!(mode, GroupMode::Field { .. }) {
+        "LEFT(coalesce(json_extract_string(preview_value, '$'), preview_value), 513),
+         json_type(preview_value)"
+    } else {
+        "LEFT(preview_value, 513), NULL::VARCHAR"
+    };
     let mut statement = conn.prepare(&format!(
-        "SELECT records.id, LEFT({display}, 513), records.byte_length
-         FROM {RECORDS_FROM} WHERE records.id IN ({}) ORDER BY records.id",
+        "WITH previews AS MATERIALIZED (
+           SELECT records.id, {display} AS preview_value, records.byte_length
+           FROM {RECORDS_FROM} WHERE records.id IN ({})
+         )
+         SELECT id, {label}, byte_length FROM previews ORDER BY id",
         placeholders.join(", ")
     ))?;
     Ok(statement
         .query_map(params_from_iter(params), |row| {
             let (label, clipped) = bounded(row.get(1)?, 512);
-            let prefix_only = matches!(mode, GroupMode::Normalized) && row.get::<_, i64>(2)? > 520;
-            Ok((row.get(0)?, (label, clipped || prefix_only)))
+            let prefix_only = matches!(mode, GroupMode::Normalized) && row.get::<_, i64>(3)? > 520;
+            Ok((
+                row.get(0)?,
+                GroupPreview {
+                    label,
+                    truncated: clipped || prefix_only,
+                    field_type: row.get(2)?,
+                },
+            ))
         })?
         .collect::<duckdb::Result<_>>()?)
 }
@@ -626,6 +789,7 @@ struct Omissions {
     unparsed: i64,
     unavailable: i64,
     unknown_timestamps: i64,
+    imprecise_timestamps: i64,
 }
 
 fn with_completeness(
@@ -638,7 +802,8 @@ fn with_completeness(
     let indexed_scope_complete = omissions.truncated == 0
         && omissions.unparsed == 0
         && omissions.unavailable == 0
-        && omissions.unknown_timestamps == 0;
+        && omissions.unknown_timestamps == 0
+        && omissions.imprecise_timestamps == 0;
     response["indexed_scope_complete"] = json!(indexed_scope_complete);
     response["complete"] =
         json!(indexed_scope_complete && (search.id.is_some() || source_scope["complete"] == true));
@@ -648,6 +813,7 @@ fn with_completeness(
         "unparsed_candidates": omissions.unparsed,
         "unavailable_records": omissions.unavailable,
         "unknown_timestamps": omissions.unknown_timestamps,
+        "imprecise_timestamps": omissions.imprecise_timestamps,
     });
     Ok(response)
 }
@@ -770,6 +936,11 @@ pub fn classification_scope(
             "Field-based classification cannot establish membership for unparsed records; narrow the scope or select explicit record IDs"
         );
     }
+    let (from, to) = search.date_bounds()?;
+    ensure!(
+        search.imprecise_timestamp_candidates(conn, from, to)? == 0,
+        "Classification boundary crosses records with only microsecond precision; use a microsecond-aligned bound or explicit record IDs"
+    );
     let batch = conn.query_row(
         "SELECT coalesce(max(id), 0) FROM import_batches",
         [],
@@ -815,35 +986,25 @@ pub(crate) fn matching_members(
     Ok((count, members))
 }
 
-/// Neighbor IDs in the same source may have gaps after appending to a log.
-pub fn neighbors(conn: &Connection, id: i64, source_id: i64, radius: i64) -> Result<Vec<Value>> {
-    let raw = preview(2049);
-    let mut statement = conn.prepare(&format!(
-        "WITH adjacent AS MATERIALIZED (
-           SELECT id FROM (
-             SELECT id FROM records WHERE source_id = ? AND id < ? ORDER BY id DESC LIMIT ?
-           )
-           UNION ALL
-           SELECT id FROM (
-             SELECT id FROM records WHERE source_id = ? AND id > ? ORDER BY id LIMIT ?
-           )
-         )
-         SELECT records.id, start_line, end_line, {raw}, truncated
-         FROM {RECORDS_FROM} SEMI JOIN adjacent ON adjacent.id = records.id
-         ORDER BY records.id",
-    ))?;
+/// Nearest indexed neighbors from the same source, in record order.
+pub fn neighbor_ids(conn: &Connection, id: i64, radius: i64) -> Result<Vec<i64>> {
+    let mut statement = conn.prepare(
+        "WITH anchor AS MATERIALIZED (SELECT source_id FROM records WHERE id = ?),
+          adjacent AS (
+            SELECT id FROM (
+              SELECT records.id FROM records WHERE source_id = (SELECT source_id FROM anchor)
+              AND records.id < ? ORDER BY records.id DESC LIMIT ?
+            )
+            UNION ALL
+            SELECT id FROM (
+              SELECT records.id FROM records WHERE source_id = (SELECT source_id FROM anchor)
+              AND records.id > ? ORDER BY records.id LIMIT ?
+            )
+          )
+          SELECT id FROM adjacent ORDER BY id",
+    )?;
     Ok(statement
-        .query_map([source_id, id, radius, source_id, id, radius], |row| {
-            let (raw, excerpt_truncated) = bounded(row.get(3)?, 2048);
-            Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "start_line": row.get::<_, i64>(1)?,
-                "end_line": row.get::<_, i64>(2)?,
-                "raw": raw,
-                "raw_available": raw.is_some(),
-                "raw_truncated": raw.is_some() && (row.get::<_, bool>(4)? || excerpt_truncated),
-            }))
-        })?
+        .query_map([id, id, radius, id, radius], |row| row.get(0))?
         .collect::<duckdb::Result<Vec<_>>>()?)
 }
 
@@ -874,6 +1035,98 @@ mod tests {
             &AtomicBool::new(false),
         )?;
         Ok(conn)
+    }
+
+    #[test]
+    fn field_group_keys_distinguish_json_types() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("typed.jsonl");
+        fs::write(
+            &source,
+            "{\"field\":1}\n{\"field\":\"1\"}\n{\"field\":null}\n{}\n",
+        )?;
+        let conn = import(&source, ingest::ImportOptions::default())?;
+        let mode = GroupMode::Field {
+            field: "field".into(),
+        };
+        let grouped = groups(&conn, &Search::default(), &mode, 10, 0)?;
+        let items = grouped["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["key"], "1");
+        assert_eq!(items[1]["key"], "1");
+        assert_ne!(items[0]["key_type"], items[1]["key_type"]);
+        assert_ne!(items[0]["key_sha256"], items[1]["key_sha256"]);
+        assert_eq!(items[2]["key_type"], "NULL");
+
+        let typed = Search {
+            group: Some(GroupScope {
+                mode,
+                key_sha256: items[0]["key_sha256"].as_str().unwrap().to_owned(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(classification_scope(&conn, &typed, false)?.2, vec![(1, 1)]);
+        Ok(())
+    }
+
+    #[test]
+    fn nanosecond_bounds_timeline_and_groups_use_full_timestamp_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("events.log");
+        fs::write(
+            &source,
+            "2026-12-10T03:00:00.000000900Z sample\n2026-12-10T03:00:00.000000500Z sample\n",
+        )?;
+        let conn = import(&source, ingest::ImportOptions::default())?;
+        let query = Search {
+            from: Some("2026-12-10T03:00:00.000000500Z".into()),
+            to: Some("2026-12-10T03:00:00.000000900Z".into()),
+            ..Default::default()
+        };
+
+        let page = records(&conn, &query, 10, 0, true)?;
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["items"][0]["id"], 2);
+        assert_eq!(
+            page["items"][0]["timestamp"],
+            "2026-12-10T03:00:00.000000500Z"
+        );
+        assert_eq!(classification_scope(&conn, &query, false)?.2, vec![(2, 2)]);
+        let timeline = records(&conn, &Search::default(), 10, 0, true)?;
+        assert_eq!(timeline["items"][0]["id"], 2);
+        assert_eq!(timeline["items"][1]["id"], 1);
+
+        let grouped = groups(&conn, &Search::default(), &GroupMode::Normalized, 10, 0)?;
+        assert_eq!(
+            grouped["items"][0]["first_seen"],
+            "2026-12-10T03:00:00.000000500Z"
+        );
+        assert_eq!(
+            grouped["items"][0]["last_seen"],
+            "2026-12-10T03:00:00.000000900Z"
+        );
+        conn.execute(
+            "UPDATE records SET normalized_submicro_ns = NULL WHERE id = 2",
+            [],
+        )?;
+        let page = records(&conn, &query, 10, 0, true)?;
+        assert_eq!(page["items"], json!([]));
+        assert_eq!(page["omitted"]["imprecise_timestamps"], 1);
+        assert_eq!(page["complete"], false);
+        assert!(classification_scope(&conn, &query, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn neighbors_keep_source_membership_across_noncontiguous_ids() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE records (id BIGINT, source_id BIGINT);
+             INSERT INTO records VALUES (1, 1), (2, 2), (3, 1), (4, 2), (5, 1);",
+        )?;
+        assert_eq!(neighbor_ids(&conn, 3, 1)?, vec![1, 5]);
+        assert!(neighbor_ids(&conn, 100, 1)?.is_empty());
+        Ok(())
     }
 
     #[test]

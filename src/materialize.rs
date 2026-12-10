@@ -1,4 +1,7 @@
-use crate::{ingest, query::timestamp_bound};
+use crate::{
+    ingest,
+    query::{AT_OR_AFTER_TIMESTAMP, BEFORE_TIMESTAMP, imprecise_timestamp_window, timestamp_bound},
+};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use duckdb::{Connection, OptionalExt, Rows, params};
@@ -57,19 +60,27 @@ pub fn materialize(
     let source = source(&tx, source_id)?;
     let options: ingest::ImportOptions =
         serde_json::from_str(&source.options).context("Read stored import options")?;
-    let lower = timestamp_bound(from);
-    let upper = timestamp_bound(to);
+    ensure!(
+        imprecise_timestamp_window(&tx, source_id, from, to)? == 0,
+        "Materialization boundary crosses records with only microsecond precision"
+    );
+    let [lower, lower_ns] = timestamp_bound(from);
+    let [upper, upper_ns] = timestamp_bound(to);
     let (matched, missing, indexed_bytes, latest_missing_batch) = tx.query_row(
-        "SELECT count(*), count(*) FILTER (WHERE raw_message IS NULL),
+        &format!(
+            "SELECT count(*), count(*) FILTER (WHERE raw_message IS NULL),
                 coalesce(sum(least(byte_length, ?)) FILTER (WHERE raw_message IS NULL), 0)::UBIGINT,
                 max(batch_id) FILTER (WHERE raw_message IS NULL)
          FROM records
-         WHERE source_id = ? AND normalized_timestamp >= ? AND normalized_timestamp < ?",
+         WHERE source_id = ? AND {AT_OR_AFTER_TIMESTAMP} AND {BEFORE_TIMESTAMP}"
+        ),
         params![
             i64::try_from(options.max_record_bytes)?,
             source_id,
             &lower,
-            &upper
+            &lower_ns,
+            &upper,
+            &upper_ns
         ],
         |row| {
             Ok((
@@ -121,13 +132,13 @@ pub fn materialize(
         // Original range coordinates are stable under the workspace lock.
         // Use a second connection so this cursor and the appender can coexist.
         let index = tx.try_clone()?;
-        let mut statement = index.prepare(
+        let mut statement = index.prepare(&format!(
             "SELECT byte_offset, byte_length FROM records
-             WHERE source_id = ? AND normalized_timestamp >= ? AND normalized_timestamp < ?
+             WHERE source_id = ? AND {AT_OR_AFTER_TIMESTAMP} AND {BEFORE_TIMESTAMP}
                AND raw_message IS NULL
              ORDER BY byte_offset",
-        )?;
-        let mut targets = statement.query(params![source_id, lower, upper])?;
+        ))?;
+        let mut targets = statement.query(params![source_id, lower, lower_ns, upper, upper_ns])?;
         let mut next = next_range(&mut targets)?;
         let mut appender =
             tx.appender_to_catalog_and_db("lia_materialize_stage", "temp", "main")?;
@@ -215,17 +226,23 @@ pub fn unmaterialize(
     let file_bytes_before = database_file_bytes(conn);
     let tx = conn.transaction()?;
     let source = source(&tx, source_id)?;
-    let lower = timestamp_bound(from);
-    let upper = timestamp_bound(to);
+    ensure!(
+        imprecise_timestamp_window(&tx, source_id, from, to)? == 0,
+        "Eviction boundary crosses records with only microsecond precision"
+    );
+    let [lower, lower_ns] = timestamp_bound(from);
+    let [upper, upper_ns] = timestamp_bound(to);
     let (matched, cached, removed_bytes) = tx.query_row(
-        "SELECT count(*), count(raw_message),
+        &format!(
+            "SELECT count(*), count(raw_message),
                 coalesce(sum(strlen(raw_message)
                              + coalesce(strlen(parsed_fields), 0)
                              + coalesce(strlen(normalized_message), 0))
                          FILTER (WHERE raw_message IS NOT NULL), 0)::UBIGINT
          FROM records
-         WHERE source_id = ? AND normalized_timestamp >= ? AND normalized_timestamp < ?",
-        params![source_id, &lower, &upper],
+         WHERE source_id = ? AND {AT_OR_AFTER_TIMESTAMP} AND {BEFORE_TIMESTAMP}"
+        ),
+        params![source_id, &lower, &lower_ns, &upper, &upper_ns],
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -242,10 +259,10 @@ pub fn unmaterialize(
     if cached > 0 {
         check_cancelled(cancelled)?;
         let removed = tx.execute(
-            "UPDATE records SET raw_message = NULL, parsed_fields = NULL, normalized_message = NULL
-             WHERE source_id = ? AND normalized_timestamp >= ? AND normalized_timestamp < ?
-               AND raw_message IS NOT NULL",
-            params![source_id, &lower, &upper],
+            &format!("UPDATE records SET raw_message = NULL, parsed_fields = NULL, normalized_message = NULL
+             WHERE source_id = ? AND {AT_OR_AFTER_TIMESTAMP} AND {BEFORE_TIMESTAMP}
+               AND raw_message IS NOT NULL"),
+            params![source_id, &lower, &lower_ns, &upper, &upper_ns],
         )?;
         ensure!(
             i64::try_from(removed)? == cached,
@@ -359,6 +376,43 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn materialize_and_evict_match_the_same_nanosecond_window() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.log");
+        fs::write(
+            &path,
+            "2026-12-10T03:00:00.000000500Z early\n2026-12-10T03:00:00.000000900Z late\n",
+        )?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        let cancelled = AtomicBool::new(false);
+        ingest::import_with_cancel(
+            &mut conn,
+            &[path],
+            &ingest::ImportOptions::default(),
+            &cancelled,
+        )?;
+        let from = "2026-12-10T03:00:00.000000500Z".parse::<DateTime<Utc>>()?;
+        let to = "2026-12-10T03:00:00.000000900Z".parse::<DateTime<Utc>>()?;
+        assert_eq!(
+            materialize(&mut conn, 1, from, to, 1024, 1024, &cancelled)?["cached_now"],
+            1
+        );
+        let cached: i64 = conn.query_row(
+            "SELECT id FROM records WHERE raw_message IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(cached, 1);
+        assert_eq!(
+            unmaterialize(&mut conn, 1, from, to, &cancelled)?["evicted_now"],
+            1
+        );
+        Ok(())
+    }
+
     use crate::ingest::ImportOptions;
     use std::fs;
 

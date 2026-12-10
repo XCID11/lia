@@ -1,5 +1,5 @@
 use crate::{
-    inventory::{inventory_present, observe_indexed_revision},
+    inventory::{inventory_present, move_observed_path, observe_indexed_revision},
     reference::{file_identity, modified_unix_ns},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -23,7 +23,7 @@ const INPUT_BUFFER: usize = 128 * 1024;
 const SAMPLE_RECORDS: usize = 5;
 const INSPECTION_RECORDS: usize = 256;
 const SAMPLE_BYTES: usize = 1_024;
-const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -163,6 +163,7 @@ pub struct ImportSummary {
     pub refreshed_sources: i64,
     pub appended_sources: i64,
     pub replaced_sources: i64,
+    pub relocated_sources: i64,
     pub archived_sources: Vec<i64>,
     pub backfilled_group_keys: i64,
     pub records: i64,
@@ -217,12 +218,13 @@ pub fn init(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS records (
             id BIGINT NOT NULL, source_id BIGINT NOT NULL, byte_offset BIGINT NOT NULL,
             byte_length BIGINT NOT NULL, start_line BIGINT NOT NULL, end_line BIGINT NOT NULL,
-            original_timestamp VARCHAR, normalized_timestamp TIMESTAMP,
+            original_timestamp VARCHAR, normalized_timestamp TIMESTAMP, normalized_submicro_ns SMALLINT,
             raw_message VARCHAR, parsed_fields VARCHAR,
             batch_id BIGINT NOT NULL, normalized_message VARCHAR,
             truncated BOOLEAN NOT NULL, malformed BOOLEAN NOT NULL DEFAULT FALSE,
             normalized_sha256 VARCHAR, parse_failed BOOLEAN
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS log_index_migrations (name VARCHAR PRIMARY KEY);",
     )?;
     tx.commit()?;
     if !has_column(conn, "records", "normalized_sha256")? {
@@ -242,6 +244,15 @@ pub fn init(conn: &Connection) -> Result<()> {
             "ALTER TABLE sources ADD COLUMN IF NOT EXISTS file_identity VARCHAR",
             [],
         )?;
+    }
+    if !has_column(conn, "records", "normalized_submicro_ns")? {
+        conn.execute(
+            "ALTER TABLE records ADD COLUMN IF NOT EXISTS normalized_submicro_ns SMALLINT",
+            [],
+        )?;
+    }
+    if !timestamp_precision_migrated(conn)? {
+        migrate_timestamp_precision(conn)?;
     }
     Ok(())
 }
@@ -273,7 +284,73 @@ pub fn needs_migration(conn: &Connection) -> Result<bool> {
     Ok(!has_column(conn, "records", "normalized_sha256")?
         || !has_table(conn, "source_revisions")?
         || !has_column(conn, "records", "parse_failed")?
-        || !has_column(conn, "sources", "file_identity")?)
+        || !has_column(conn, "sources", "file_identity")?
+        || !has_column(conn, "records", "normalized_submicro_ns")?
+        || !timestamp_precision_migrated(conn)?)
+}
+
+fn timestamp_precision_migrated(conn: &Connection) -> Result<bool> {
+    Ok(has_table(conn, "log_index_migrations")?
+        && conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM log_index_migrations WHERE name = 'timestamp_precision')",
+            [],
+            |row| row.get(0),
+        )?)
+}
+
+fn migrate_timestamp_precision(conn: &Connection) -> Result<()> {
+    // The column addition is committed separately. Stage recoverable fractions
+    // and mark the migration complete together so a retry remains safe.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TEMP TABLE lia_timestamp_stage (id BIGINT NOT NULL, fraction SMALLINT NOT NULL)",
+    )?;
+    {
+        let reader = conn.try_clone()?;
+        let formats = {
+            let mut statement = reader.prepare("SELECT id, options FROM sources")?;
+            let mut rows = statement.query([])?;
+            let mut formats = BTreeMap::new();
+            while let Some(row) = rows.next()? {
+                if let Ok(options) =
+                    serde_json::from_str::<ImportOptions>(&row.get::<_, String>(1)?)
+                {
+                    let format = options.parser.and_then(|parser| parser.timestamp_format);
+                    formats.insert(row.get::<_, i64>(0)?, format);
+                }
+            }
+            formats
+        };
+        let mut statement = reader.prepare(
+            "SELECT id, source_id, original_timestamp, epoch_us(normalized_timestamp) FROM records
+             WHERE original_timestamp IS NOT NULL AND normalized_timestamp IS NOT NULL
+               AND normalized_submicro_ns IS NULL",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut appender = tx.appender_to_catalog_and_db("lia_timestamp_stage", "temp", "main")?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let source_id: i64 = row.get(1)?;
+            let text: String = row.get(2)?;
+            let micros: i64 = row.get(3)?;
+            if let Some(timestamp) = formats
+                .get(&source_id)
+                .and_then(|format| normalize_timestamp(&text, format.as_deref()))
+                .filter(|timestamp| timestamp.timestamp_micros() == micros)
+            {
+                appender.append_row(params![id, submicro_ns(timestamp)])?;
+            }
+        }
+        appender.flush()?;
+    }
+    tx.execute_batch(
+        "UPDATE records SET normalized_submicro_ns = stage.fraction
+         FROM lia_timestamp_stage stage WHERE records.id = stage.id;
+         DROP TABLE lia_timestamp_stage;
+         INSERT INTO log_index_migrations VALUES ('timestamp_precision');",
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn has_table(conn: &Connection, table: &str) -> Result<bool> {
@@ -456,6 +533,7 @@ pub fn import_with_cancel(
         tx.query_row("SELECT coalesce(max(id), 0) + 1 FROM sources", [], |row| {
             row.get::<_, i64>(0)
         })?;
+    let may_have_relocations = source_id > 1;
     let mut next_record_id =
         tx.query_row("SELECT coalesce(max(id), 0) + 1 FROM records", [], |row| {
             row.get::<_, i64>(0)
@@ -467,6 +545,64 @@ pub fn import_with_cancel(
         let path_str = path.to_str().context("Source path is not UTF-8")?;
         let previous = latest_source(&tx, path_str)?;
         let mut file = File::open(&path).with_context(|| format!("Opening {path_str}"))?;
+        let mut retired_location = false;
+        if may_have_relocations
+            && previous.is_none()
+            && let Some((old_path, prior, fingerprint)) =
+                relocated_source(&tx, &mut file, cancelled)?
+        {
+            let compatible = source_options_match(&prior.options, options)?
+                && matches_source_format(&mut file, &path, &parser, &prior)?;
+            ensure!(
+                absent_source_path(&old_path)
+                    && path.symlink_metadata()?.is_file()
+                    && path.canonicalize()? == path
+                    && file_identity(&File::open(&path)?)? == fingerprint.file_identity,
+                "Source changed while relocating {path_str}"
+            );
+            tx.execute(
+                "UPDATE sources SET path = ?, modified_unix_ns = ?, file_identity = ?,
+                    active = active AND ? WHERE id = ?",
+                params![
+                    path_str,
+                    fingerprint.modified_ns,
+                    fingerprint.file_identity,
+                    compatible,
+                    prior.id
+                ],
+            )?;
+            if update_inventory {
+                move_observed_path(&tx, &old_path, path_str)?;
+            }
+            summary.relocated_sources += 1;
+            if compatible {
+                if options.group_index {
+                    summary.backfilled_group_keys += backfill_group_index(
+                        &tx,
+                        prior.id,
+                        &path,
+                        &parser,
+                        &fingerprint.sha256,
+                        cancelled,
+                    )?;
+                }
+                if update_inventory {
+                    observe_indexed_revision(
+                        &tx,
+                        path_str,
+                        i64::try_from(fingerprint.byte_size)?,
+                        fingerprint.modified_ns,
+                        &fingerprint.sha256,
+                        fingerprint.file_identity.as_deref(),
+                    )?;
+                }
+                if prior.archived {
+                    summary.archived_sources.push(prior.id);
+                }
+                continue;
+            }
+            retired_location = true;
+        }
         let same_scope = match previous.as_ref() {
             Some(source) if source_options_match(&source.options, options)? => Some(source),
             _ => None,
@@ -540,6 +676,7 @@ pub fn import_with_cancel(
                     "end_line",
                     "original_timestamp",
                     "normalized_timestamp",
+                    "normalized_submicro_ns",
                     "batch_id",
                     "truncated",
                     "malformed",
@@ -552,6 +689,7 @@ pub fn import_with_cancel(
                     let timestamp = parsed.normalized_timestamp.map(|value| {
                         DatabaseValue::Timestamp(TimeUnit::Microsecond, value.timestamp_micros())
                     });
+                    let remainder = parsed.normalized_timestamp.map(submicro_ns);
                     let normalized_sha256 = (options.group_index && !frame.truncated)
                         .then(|| format!("{:x}", Sha256::digest(parser.normalize(message))));
                     appender.append_row(params![
@@ -563,6 +701,7 @@ pub fn import_with_cancel(
                         frame.end_line,
                         parsed.original_timestamp,
                         timestamp,
+                        remainder,
                         batch_id,
                         frame.truncated,
                         frame.malformed,
@@ -608,6 +747,9 @@ pub fn import_with_cancel(
                 ],
             )?;
             summary.appended_sources += 1;
+            if previous.as_ref().is_some_and(|source| source.archived) {
+                summary.archived_sources.push(target_id);
+            }
             if options.group_index {
                 summary.backfilled_group_keys += backfill_group_index(
                     &tx,
@@ -619,7 +761,7 @@ pub fn import_with_cancel(
                 )?;
             }
         } else {
-            if previous.is_some() {
+            if previous.is_some() || retired_location {
                 tx.execute(
                     "UPDATE sources SET active = FALSE WHERE path = ? AND active",
                     [path_str],
@@ -802,6 +944,96 @@ fn latest_source(conn: &Connection, path: &str) -> Result<Option<IndexedSource>>
     ).optional()?)
 }
 
+fn stable_identity_prefix(identity: &str) -> Option<&str> {
+    if !identity.starts_with("unix:") && !identity.starts_with("windows:") {
+        return None;
+    }
+    // Reference fingerprints end in change time. A rename can change that
+    // time while preserving the volume and operating-system file ID.
+    let last = identity.match_indices(':').nth(2)?.0;
+    Some(&identity[..=last])
+}
+
+fn absent_source_path(path: &str) -> bool {
+    fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+fn relocated_source(
+    conn: &Connection,
+    file: &mut File,
+    cancelled: &AtomicBool,
+) -> Result<Option<(String, IndexedSource, SourceFingerprint)>> {
+    let identity = file_identity(file)?;
+    let Some(prefix) = identity.as_deref().and_then(stable_identity_prefix) else {
+        return Ok(None);
+    };
+    let metadata = file.metadata()?;
+    let mut statement = conn.prepare(
+        "SELECT s.path FROM sources s WHERE (s.active OR s.archived)
+           AND starts_with(s.file_identity, ?) AND s.byte_size = ?
+           AND s.modified_unix_ns IS NOT DISTINCT FROM ?
+           AND NOT EXISTS (
+             SELECT 1 FROM sources newer WHERE newer.path = s.path AND newer.id > s.id
+           )",
+    )?;
+    let mut paths = statement.query(params![
+        prefix,
+        i64::try_from(metadata.len())?,
+        modified_unix_ns(&metadata),
+    ])?;
+    let mut candidate = None;
+    while let Some(row) = paths.next()? {
+        let path: String = row.get(0)?;
+        if absent_source_path(&path) {
+            if candidate.is_some() {
+                return Ok(None);
+            }
+            candidate = Some(path);
+        } else {
+            // A still-existing registered name may be a hard link. Do not
+            // collapse separately selected names into one source.
+            return Ok(None);
+        }
+    }
+    let Some(path) = candidate else {
+        return Ok(None);
+    };
+    let Some(previous) = latest_source(conn, &path)? else {
+        return Ok(None);
+    };
+    let fingerprint = hash_file(file, cancelled)?;
+    file.rewind()?;
+    if fingerprint.sha256 == previous.sha256
+        && fingerprint.byte_size == previous.byte_size
+        && fingerprint.modified_ns == previous.modified_ns
+        && fingerprint
+            .file_identity
+            .as_deref()
+            .and_then(stable_identity_prefix)
+            == Some(prefix)
+        && absent_source_path(&path)
+    {
+        return Ok(Some((path, previous, fingerprint)));
+    }
+    Ok(None)
+}
+
+fn matches_source_format(
+    file: &mut File,
+    path: &Path,
+    parser: &Parser,
+    prior: &IndexedSource,
+) -> Result<bool> {
+    let (frames, compressed, _) = open_frames(
+        file.try_clone()?,
+        path,
+        &parser.options,
+        parser.record_start.clone(),
+    )?;
+    file.rewind()?;
+    Ok(compressed == prior.compressed && frames.format.name() == prior.format)
+}
+
 fn prepare_source(
     mut file: File,
     path: &Path,
@@ -810,7 +1042,7 @@ fn prepare_source(
     cancelled: &AtomicBool,
 ) -> Result<(ParsedSource, bool)> {
     if let Some(prior) = prior.filter(|prior| {
-        prior.active
+        (prior.active || prior.archived)
             && !prior.compressed
             && prior.byte_size > 0
             && parser.record_start.is_none()
@@ -1007,6 +1239,10 @@ pub fn read_evidence_with_cancel(
 const MAX_EVIDENCE_IDS: usize = 16;
 // Invalid UTF-8 can expand to three bytes per captured byte when displayed.
 const MAX_EVIDENCE_BYTES: usize = 3 * MAX_RECORD_BYTES;
+pub(crate) const MAX_NEIGHBORS_PER_SIDE: usize = 20;
+pub(crate) const NEIGHBOR_PREVIEW_CHARS: usize = 2048;
+// Capture a character beyond the preview to detect clipping, plus any CRLF.
+const NEIGHBOR_CAPTURE_BYTES: usize = (NEIGHBOR_PREVIEW_CHARS + 1) * 4 + 2;
 
 #[derive(Clone, Copy)]
 struct EvidenceSpan {
@@ -1057,12 +1293,39 @@ pub fn read_evidence_many(
         (1..=MAX_EVIDENCE_IDS).contains(&record_ids.len()),
         "Evidence reads accept 1–16 record IDs"
     );
+    read_selected_evidence(conn, record_ids, None, cancelled)
+}
+
+pub fn read_evidence_with_neighbors(
+    conn: &Connection,
+    record_id: i64,
+    neighbor_ids: &[i64],
+    cancelled: &AtomicBool,
+) -> Result<(Evidence, Vec<Evidence>)> {
+    ensure!(
+        neighbor_ids.len() <= 2 * MAX_NEIGHBORS_PER_SIDE,
+        "Too many evidence neighbors"
+    );
+    let ids = std::iter::once(record_id)
+        .chain(neighbor_ids.iter().copied())
+        .collect::<Vec<_>>();
+    let mut records = read_selected_evidence(conn, &ids, Some(record_id), cancelled)?.into_iter();
+    let evidence = records.next().context("Evidence result is missing")?;
+    Ok((evidence, records.collect()))
+}
+
+fn read_selected_evidence(
+    conn: &Connection,
+    record_ids: &[i64],
+    primary: Option<i64>,
+    cancelled: &AtomicBool,
+) -> Result<Vec<Evidence>> {
     ensure!(
         !cancelled.load(Ordering::Relaxed),
         "Evidence verification cancelled"
     );
 
-    let mut results = load_evidence_records(conn, record_ids)?;
+    let mut results = load_evidence_records(conn, record_ids, primary)?;
     let mut sources = BTreeMap::<i64, Vec<&mut EvidenceRead>>::new();
     for result in results.values_mut() {
         sources
@@ -1107,18 +1370,26 @@ pub fn read_evidence_many(
 fn load_evidence_records(
     conn: &Connection,
     record_ids: &[i64],
+    primary: Option<i64>,
 ) -> Result<BTreeMap<i64, EvidenceRead>> {
     let parameters = vec!["?"; record_ids.len()].join(", ");
+    let cached_preview_chars = NEIGHBOR_PREVIEW_CHARS + 1;
     let mut statement = conn.prepare(&format!(
         "SELECT r.id, r.source_id, s.path, s.sha256, s.compressed, r.byte_offset,
-                r.byte_length, r.start_line, r.end_line, r.raw_message, r.truncated,
+                r.byte_length, r.start_line, r.end_line,
+                CASE WHEN r.id <> ? THEN LEFT(r.raw_message, {cached_preview_chars}) ELSE r.raw_message END,
+                r.truncated,
                 s.byte_size, s.options, coalesce(rev.sha256, s.sha256),
                 coalesce(rev.byte_size, s.byte_size), r.batch_id
          FROM records r JOIN sources s ON s.id = r.source_id
          LEFT JOIN source_revisions rev ON rev.source_id = r.source_id AND rev.batch_id = r.batch_id
          WHERE r.id IN ({parameters})",
     ))?;
-    let mut rows = statement.query(duckdb::params_from_iter(record_ids))?;
+    let mut rows = statement.query(duckdb::params_from_iter(
+        std::iter::once(primary).chain(record_ids.iter().copied().map(Some)),
+    ))?;
+    let byte_budget = MAX_EVIDENCE_BYTES
+        + primary.map_or(0, |_| 3 * NEIGHBOR_CAPTURE_BYTES * (record_ids.len() - 1));
     let mut reserved_bytes = 0usize;
     let mut results = BTreeMap::new();
     while let Some(row) = rows.next()? {
@@ -1149,11 +1420,18 @@ fn load_evidence_records(
             truncated: row.get(10)?,
             original_status: "unavailable",
         };
-        let span = if evidence.materialized {
+        let mut span = if evidence.materialized {
             None
         } else {
             EvidenceSpan::from_record(&evidence, &row.get::<_, String>(12)?).ok()
         };
+        if primary.is_some_and(|id| id != evidence.record_id)
+            && let Some(span) = &mut span
+            && span.captured_bytes > NEIGHBOR_CAPTURE_BYTES
+        {
+            span.captured_bytes = NEIGHBOR_CAPTURE_BYTES;
+            span.truncated = true;
+        }
         let bytes = span.map_or(evidence.raw_message.len(), |span| 3 * span.captured_bytes);
         let occurrences = record_ids
             .iter()
@@ -1161,7 +1439,7 @@ fn load_evidence_records(
             .count();
         reserved_bytes = reserved_bytes.saturating_add(bytes.saturating_mul(occurrences));
         ensure!(
-            reserved_bytes <= MAX_EVIDENCE_BYTES,
+            reserved_bytes <= byte_budget,
             "Evidence byte budget exceeded. Request fewer records."
         );
         results.insert(
@@ -2173,21 +2451,14 @@ impl Parser {
                     .captures(message)
                     .map(|value| value[1].to_owned())
             });
+        let timestamp_format = self
+            .options
+            .parser
+            .as_ref()
+            .and_then(|parser| parser.timestamp_format.as_deref());
         let normalized_timestamp = original_timestamp
             .as_deref()
-            .and_then(|timestamp| {
-                if let Some(format) = self
-                    .options
-                    .parser
-                    .as_ref()
-                    .and_then(|parser| parser.timestamp_format.as_deref())
-                {
-                    DateTime::parse_from_str(timestamp, format).ok()
-                } else {
-                    DateTime::parse_from_rfc3339(timestamp).ok()
-                }
-            })
-            .map(|value| value.to_utc());
+            .and_then(|timestamp| normalize_timestamp(timestamp, timestamp_format));
         Parsed {
             failed: fields.is_none(),
             fields: fields.unwrap_or_else(|| Value::Object(Map::new())),
@@ -2220,6 +2491,18 @@ impl Parser {
         let message = self.variable.replace_all(&message, "<n>");
         self.spaces.replace_all(message.trim(), " ").into_owned()
     }
+}
+
+fn normalize_timestamp(timestamp: &str, format: Option<&str>) -> Option<DateTime<Utc>> {
+    match format {
+        Some(format) => DateTime::parse_from_str(timestamp, format).ok(),
+        None => DateTime::parse_from_rfc3339(timestamp).ok(),
+    }
+    .map(|timestamp| timestamp.to_utc())
+}
+
+fn submicro_ns(timestamp: DateTime<Utc>) -> i16 {
+    (timestamp.timestamp_subsec_nanos() % 1_000) as i16
 }
 
 fn columns(message: &str, delimiter: u8, names: &[String]) -> Option<Value> {
@@ -2560,15 +2843,18 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE sources (
                  id BIGINT, path VARCHAR, batch_id BIGINT, sha256 VARCHAR,
-                 byte_size BIGINT, records BIGINT NOT NULL
+                 byte_size BIGINT, records BIGINT NOT NULL, options VARCHAR NOT NULL
              );
-             INSERT INTO sources VALUES (1, 'events.log', 1, 'old', 9, 1);
-             INSERT INTO sources VALUES (2, 'events.log', 2, 'new', 11, 1);
+             INSERT INTO sources VALUES (1, 'events.log', 1, 'old', 9, 1, '{}');
+             INSERT INTO sources VALUES (2, 'events.log', 2, 'new', 11, 1, '{}');
              CREATE TABLE records (
+                 id BIGINT, source_id BIGINT, original_timestamp VARCHAR, normalized_timestamp TIMESTAMP,
                  raw_message VARCHAR NOT NULL, parsed_fields VARCHAR NOT NULL,
                  normalized_message VARCHAR NOT NULL
              );
-             INSERT INTO records VALUES ('event 12', '{}', 'event <n>');",
+             INSERT INTO records VALUES
+                 (1, 2, '1969-12-31T23:59:59.999999999Z',
+                  TIMESTAMP '1969-12-31 23:59:59.999999', 'event 12', '{}', 'event <n>');",
         )?;
         assert!(needs_migration(&conn)?);
         conn.execute(
@@ -2601,12 +2887,186 @@ mod tests {
         assert!(marked_cached);
         assert_eq!(raw, "event 12");
         assert_eq!(normalized, "event <n>");
+        let residual: i16 =
+            conn.query_row("SELECT normalized_submicro_ns FROM records", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(residual, 999);
         let (active, revisions) = conn.query_row(
             "SELECT (SELECT count(*) FROM sources WHERE active), (SELECT count(*) FROM source_revisions)",
             [],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         )?;
         assert_eq!((active, revisions), (1, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn new_imports_retain_submicroseconds_across_the_rfc3339_range() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.log");
+        let first = "0001-01-01T00:00:00.123456789Z";
+        let last = "9999-12-31T23:59:59.000123456Z";
+        fs::write(&path, format!("{first} early\n{last} late\n"))?;
+        let mut conn = database()?;
+        import(&mut conn, &[path], &ImportOptions::default())?;
+        let mut statement = conn.prepare(
+            "SELECT epoch_us(normalized_timestamp), normalized_submicro_ns FROM records ORDER BY id",
+        )?;
+        let values = statement
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i16>(1)?)))?
+            .collect::<duckdb::Result<Vec<_>>>()?;
+        assert_eq!(
+            values,
+            [
+                (first.parse::<DateTime<Utc>>()?.timestamp_micros(), 789),
+                (last.parse::<DateTime<Utc>>()?.timestamp_micros(), 456),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migration_recovers_custom_timestamp_precision_without_guessing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("custom.log");
+        fs::write(
+            &path,
+            concat!(
+                "2024/01/02 03:04:05.000001234 +0900|first\n",
+                "2024/01/02 03:04:05.000001000 +0900|second\n",
+                "2024/01/02 03:04:05.000001345 +0900|third\n"
+            ),
+        )?;
+        let mut conn = database()?;
+        let options = ImportOptions {
+            parser: Some(ParserDefinition {
+                rule: ParserRule::Delimited {
+                    delimiter: '|',
+                    fields: vec!["time".to_owned(), "message".to_owned()],
+                },
+                timestamp_field: Some("time".to_owned()),
+                timestamp_format: Some("%Y/%m/%d %H:%M:%S%.f %z".to_owned()),
+                record_start: None,
+            }),
+            ..Default::default()
+        };
+        let imported = import(&mut conn, &[path], &options)?;
+        assert_eq!(imported.unknown_timestamps, 0);
+        conn.execute_batch(
+            "UPDATE records SET normalized_submicro_ns = NULL;
+             UPDATE records SET original_timestamp = '2024/01/02 03:04:05.000002345 +0900' WHERE id = 3;
+             DELETE FROM log_index_migrations WHERE name = 'timestamp_precision';",
+        )?;
+        assert!(needs_migration(&conn)?);
+        init(&conn)?;
+        assert!(!needs_migration(&conn)?);
+        let mut statement =
+            conn.prepare("SELECT normalized_submicro_ns FROM records ORDER BY id")?;
+        let values = statement
+            .query_map([], |row| row.get::<_, Option<i16>>(0))?
+            .collect::<duckdb::Result<Vec<_>>>()?;
+        assert_eq!(values, [Some(234), Some(0), None]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_verified_rename_preserves_source_and_record_ids_but_copies_stay_distinct() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old_path = dir.path().join("events.log");
+        let copy_path = dir.path().join("copy.log");
+        let new_path = dir.path().join("relocated.log");
+        fs::write(&old_path, "routine evidence\n")?;
+        fs::copy(&old_path, &copy_path)?;
+        let options = ImportOptions::default();
+        let mut conn = database()?;
+        import(&mut conn, std::slice::from_ref(&old_path), &options)?;
+        let duplicate = import(&mut conn, &[copy_path], &options)?;
+        assert_eq!((duplicate.records, duplicate.relocated_sources), (1, 0));
+        let evidence = read_evidence(&conn, 1)?;
+        conn.execute(
+            "UPDATE records SET raw_message = ? WHERE id = 1",
+            [&evidence.raw_message],
+        )?;
+        let old_identity = file_identity(&File::open(&old_path)?)?;
+        fs::rename(&old_path, &new_path)?;
+        let new_identity = file_identity(&File::open(&new_path)?)?;
+        let renamed = import(&mut conn, std::slice::from_ref(&new_path), &options)?;
+        if old_identity.is_some() && new_identity.is_some() {
+            assert_eq!(
+                (renamed.records, renamed.batch_id, renamed.relocated_sources),
+                (0, None, 1)
+            );
+            let resolved = read_evidence(&conn, 1)?;
+            assert_eq!(resolved.path, new_path.canonicalize()?.to_string_lossy());
+            assert_eq!(resolved.source_id, evidence.source_id);
+            assert_eq!(resolved.sha256, evidence.sha256);
+            assert_eq!(resolved.original_status, "verified");
+            assert!(resolved.materialized);
+
+            let changed_format = dir.path().join("relocated.jsonl");
+            fs::rename(&new_path, &changed_format)?;
+            if file_identity(&File::open(&changed_format)?)?.is_some() {
+                let reindexed = import(&mut conn, std::slice::from_ref(&changed_format), &options)?;
+                assert_eq!(
+                    (
+                        reindexed.records,
+                        reindexed.relocated_sources,
+                        reindexed.replaced_sources
+                    ),
+                    (1, 1, 1),
+                );
+                let active: bool =
+                    conn.query_row("SELECT active FROM sources WHERE id = 1", [], |row| {
+                        row.get(0)
+                    })?;
+                assert!(!active);
+                assert_eq!(read_evidence(&conn, 1)?.original_status, "verified");
+                assert_eq!(read_evidence(&conn, 3)?.source_id, 3);
+            }
+        } else {
+            assert_eq!(renamed.relocated_sources, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_verified_append_leaves_an_archived_source_hidden() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("archived.log");
+        let paths = std::slice::from_ref(&path);
+        let options = ImportOptions::default();
+        let mut conn = database()?;
+        fs::write(&path, "older line\n")?;
+        import(&mut conn, paths, &options)?;
+        archive_source(&conn, 1)?;
+        fs::write(&path, "older line\nnewer line\n")?;
+        let updated = import(&mut conn, paths, &options)?;
+        assert_eq!(
+            (
+                updated.records,
+                updated.appended_sources,
+                updated.replaced_sources
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(updated.archived_sources, [1]);
+        let registered = conn.query_row(
+            "SELECT active, archived, records FROM sources WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, bool>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )?;
+        assert_eq!(registered, (false, true, 2));
+        let evidence = read_evidence(&conn, 2)?;
+        assert_eq!(evidence.source_id, 1);
+        assert_eq!(evidence.raw_message, "newer line");
         Ok(())
     }
 

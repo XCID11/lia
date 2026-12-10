@@ -78,6 +78,9 @@ enum Command {
     Inventory {
         #[command(flatten)]
         page: Page,
+        /// Filter by a case-insensitive literal path fragment.
+        #[arg(long)]
+        path: Option<String>,
         #[arg(long, requires = "objective")]
         session: Option<String>,
         #[arg(long, requires = "session")]
@@ -611,20 +614,27 @@ async fn main() -> Result<()> {
         }
         Command::Inventory {
             page,
+            path,
             session,
             objective,
-        } => match session.as_deref().zip(objective.as_deref()) {
-            Some((session, objective)) => inventory::scoped_list(
+        } => {
+            let digest = objective.as_deref().map(agent::objective_sha256);
+            let scope =
+                session
+                    .as_deref()
+                    .zip(digest.as_deref())
+                    .map(|(session, objective_sha256)| inventory::ReviewScope {
+                        session,
+                        objective_sha256,
+                    });
+            inventory::search(
                 &conn,
                 page.limit,
                 page.offset,
-                &inventory::ReviewScope {
-                    session,
-                    objective_sha256: &agent::objective_sha256(objective),
-                },
-            )?,
-            None => inventory::list(&conn, page.limit, page.offset)?,
-        },
+                path.as_deref(),
+                scope.as_ref(),
+            )?
+        }
         Command::InspectSource { inventory_id } => audited(
             &state,
             "inspect_source",
@@ -701,17 +711,32 @@ async fn main() -> Result<()> {
             &json!({"ids": ids, "context": context}),
             || {
                 if let [id] = ids.as_slice() {
-                    let evidence = ingest::read_evidence_with_cancel(&conn, *id, &cancelled)?;
-                    let source_id = evidence.source_id;
-                    let mut result = serde_json::to_value(evidence)?;
-                    if context > 0 {
-                        result["neighbors"] = serde_json::to_value(query::neighbors(
-                            &conn,
-                            *id,
-                            source_id,
-                            i64::from(context),
-                        )?)?;
+                    if context == 0 {
+                        return Ok(serde_json::to_value(ingest::read_evidence_with_cancel(
+                            &conn, *id, &cancelled,
+                        )?)?);
                     }
+                    let neighbors = query::neighbor_ids(&conn, *id, i64::from(context))?;
+                    let (evidence, neighbors) =
+                        ingest::read_evidence_with_neighbors(&conn, *id, &neighbors, &cancelled)?;
+                    let mut result = serde_json::to_value(evidence)?;
+                    let mut previews = Vec::with_capacity(neighbors.len());
+                    for item in neighbors {
+                        let (raw, clipped) = runtime::evidence_excerpt(
+                            &item.raw_message,
+                            0,
+                            ingest::NEIGHBOR_PREVIEW_CHARS,
+                        )?;
+                        previews.push(json!({
+                            "id": item.record_id, "start_line": item.start_line, "end_line": item.end_line,
+                            "raw": item.payload_available.then_some(raw),
+                            "raw_available": item.payload_available,
+                            "raw_truncated": item.payload_available && (item.truncated || clipped.is_some()),
+                            "original_status": item.original_status,
+                            "sha256": item.verified_byte_size.map(|_| item.sha256),
+                        }));
+                    }
+                    result["neighbors"] = json!(previews);
                     return Ok(result);
                 }
                 ensure!(context == 0, "--context requires one record ID");
@@ -826,10 +851,7 @@ async fn main() -> Result<()> {
                 } else if status == "completed" && let Some(objective) = objective.as_deref() {
                     state.record_todo("Investigation objective", objective, None)?;
                 }
-                let inventory = match &scope {
-                    Some(scope) => inventory::scoped_stats(&conn, scope)?,
-                    None => inventory::stats(&conn)?,
-                };
+                let inventory = inventory::live_stats(&conn, scope.as_ref())?;
                 let overview = query::overview(&conn)?;
                 let progress = state.shortlist(None)?;
                 let mut report = triage_report(&inventory, &overview, &progress);
@@ -925,6 +947,7 @@ fn command_uses_read_only_logs(command: &Command) -> bool {
             | Command::ExportReport { .. }
             | Command::Inventory { .. }
             | Command::Sources(_)
+            | Command::Read { .. }
     )
 }
 
@@ -1031,15 +1054,18 @@ fn record_node(
 fn triage_report(inventory: &Value, overview: &Value, progress: &Value) -> String {
     let mut report = format!(
         "# Log triage\n\nThe inventory records {} present files. {} are indexed and {} need indexing,
-including {} with a stale index. It records {} missing files and {} archive exclusions.
-{} files have a recorded no-finding review. The current index holds {} records across {} sources.\n",
+including {} with a stale index. It records {} missing files, {} unavailable files and {} archive exclusions.
+{} files have a current no-finding review. {} files have reviews for earlier content awaiting recheck.
+The current index holds {} records across {} sources.\n",
         inventory["present"],
         inventory["indexed"],
         inventory["unindexed"],
         inventory["stale"],
         inventory["missing"],
+        inventory["unavailable"],
         inventory["archived_excluded"],
         inventory["reviewed_no_finding"],
+        inventory["stale_reviews"],
         overview["records"],
         overview["sources"],
     );

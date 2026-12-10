@@ -45,6 +45,7 @@ let coverageTime;
 let coverageError;
 let coverageLoading = false;
 let cancellationRequested = false;
+let inventoryFilter = "";
 let recordFilter = { q: "", source: null, group: null, timeline: false, day: "" };
 
 function element(tag, className = "", ...children) {
@@ -284,13 +285,15 @@ function inventoryTable(files) {
   return table([["File"], ["Size (bytes)", "cell-number"], ["Status"], ["Review"], [""]], files, (file) => [
     [element("div", "item-title", blank(file.path)),
       element("div", "hint", "Inventory #" + file.inventory_id),
+      file.relocated_to_path && element("div", "hint", "Moved to " + file.relocated_to_path),
       file.sha256 && description("SHA-256", file.sha256)],
     count(file.byte_size),
     pill(file.status || (!file.present ? "Missing" : file.source_id != null ? "Indexed" : "Unindexed")),
-    file.review_note == null ? "—" : description("Reviewed, no finding", file.review_note),
+    file.review_note != null ? description("Reviewed, no finding", file.review_note)
+      : file.historical_review_note != null ? description("Earlier review", file.historical_review_note) : "—",
     file.present && file.source_id != null
       ? timelineLink("Browse records", { source: file.source_id }) : null,
-  ], "No files have been registered in the inventory.");
+  ], inventoryFilter ? "No inventory files match this path filter." : "No files have been registered in the inventory.");
 }
 
 function incompleteNotice(data) {
@@ -314,6 +317,10 @@ function incompleteNotice(data) {
   if (omitted.unknown_timestamps > 0) {
     reasons.push(count(omitted.unknown_timestamps) + (omitted.unknown_timestamps === 1
       ? " record had no normalized timestamp." : " records had no normalized timestamp."));
+  }
+  if (omitted.imprecise_timestamps > 0) {
+    reasons.push(count(omitted.imprecise_timestamps) + (omitted.imprecise_timestamps === 1
+      ? " record had insufficient timestamp precision." : " records had insufficient timestamp precision."));
   }
   const filtered = data.source_scope?.filtered_records;
   if (filtered > 0) {
@@ -348,8 +355,9 @@ function recordsTable(records, complete = true) {
     ["ID", "cell-mono cell-nowrap"], ["Timestamp", "cell-nowrap"], ["Source"], ["Log message"],
   ], records, (record) => [
     button("#" + record.id, () => showEvidence(record.id), "link-button"),
-    record.timestamp ?? [blank(record.original_timestamp),
-      record.original_timestamp ? element("div", "hint", "Unnormalized") : null],
+    [blank(record.timestamp ?? record.original_timestamp),
+      record.timestamp_microsecond_only ? element("div", "hint", "Microsecond precision")
+        : !record.timestamp && record.original_timestamp ? element("div", "hint", "Unnormalized") : null],
     [element("div", "", blank(record.path ?? record.source_id)), element("div", "hint",
       record.start_line ? "Line " + record.start_line : "")],
     messageText(record.raw, record.raw_available, record.raw_truncated, "cell-log"),
@@ -403,6 +411,29 @@ function recordFilters() {
     recordFilter.q = text.value;
     recordFilter.day = day.value;
     recordFilter.timeline = order.value === "true";
+    pageOffset = 0;
+    void render();
+  });
+  return form;
+}
+
+function inventoryFilters() {
+  const input = element("input");
+  input.type = "search";
+  input.maxLength = 128;
+  input.value = inventoryFilter;
+  const form = element("form", "filter-bar",
+    element("label", "", "Path contains", input), element("button", "primary-button", "Filter"));
+  if (inventoryFilter) {
+    form.append(button("Clear path filter", () => {
+      inventoryFilter = "";
+      pageOffset = 0;
+      void render();
+    }));
+  }
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    inventoryFilter = input.value;
     pageOffset = 0;
     void render();
   });
@@ -649,7 +680,8 @@ async function render(background = false) {
     }
     if (["inventory", "sources", "groups", "timeline"].includes(activeView)) {
       const current = activeView;
-      const filters = current === "timeline" ? recordFilters() : null;
+      const filters = current === "timeline" ? recordFilters()
+        : current === "inventory" ? inventoryFilters() : null;
       const title = { inventory: "Discovered files", sources: "Indexed files", groups: "Patterns", timeline: "Log records" }[current];
       const body = element("div", "", filters, empty("Loading…"));
       const section = panel(title, body, null, true);
@@ -657,7 +689,9 @@ async function render(background = false) {
       try {
         const revision = metadataRevision();
         const resource = current === "timeline" ? "records" : current;
-        const params = { offset: pageOffset, limit: pageSize, ...(filters ? recordFilter : {}) };
+        const params = { offset: pageOffset, limit: pageSize };
+        if (current === "timeline") Object.assign(params, recordFilter);
+        if (current === "inventory") params.q = inventoryFilter;
         const data = await readLogs(resource, params);
         if (token !== generation) return;
         const items = list(data.items);
@@ -693,12 +727,13 @@ async function render(background = false) {
   }
 }
 
-async function showEvidence(id) {
+async function showEvidence(id, offset = 0, previousOffsets = []) {
   const token = ++evidenceGeneration;
+  const moving = drawer.open;
   if (!drawer.open) drawer.showModal();
   drawerContent.replaceChildren(empty("Loading source evidence…"));
   try {
-    const data = await readLogs("evidence", { id });
+    const data = await readLogs("evidence", { id, offset });
     if (token !== evidenceGeneration || !drawer.open) return;
     const rows = [
       ["Record", data.id ?? id], ["Source", data.path], ["Start line", data.start_line],
@@ -713,10 +748,37 @@ async function showEvidence(id) {
       if (value == null) continue;
       meta.append(element("dt", "", name), element("dd", "", name === "Source status" ? pill(value) : value));
     }
-    drawerContent.replaceChildren(meta, messageText(data.raw, data.payload_available, false, "log-full"));
+    const notice = data.original_record_truncated
+      ? element("p", "query-notice", "The original record exceeded the import capture limit.")
+      : null;
+    const start = data.offset ?? offset;
+    const readable = data.payload_available !== false && typeof data.raw === "string";
+    const next = readable && Number.isSafeInteger(data.next_offset) && data.next_offset > start
+      ? data.next_offset : null;
+    let controls;
+    let focusTarget;
+    if (previousOffsets.length || next != null) {
+      const previous = button("Previous excerpt", () => void showEvidence(
+        id, previousOffsets.at(-1), previousOffsets.slice(0, -1),
+      ));
+      previous.disabled = previousOffsets.length === 0;
+      const forward = button("Next excerpt", () => void showEvidence(id, next, previousOffsets.concat(start)));
+      forward.disabled = next == null;
+      const end = readable ? next ?? start + Array.from(data.raw).length : start;
+      const position = end > start ? element("span", "hint", "Characters " + count(start + 1) + "–" + count(end)) : null;
+      if (position) position.tabIndex = -1;
+      focusTarget = position ?? previous;
+      controls = element("div", "pager", position, previous, forward);
+    }
+    drawerContent.replaceChildren(...[
+      meta, notice, controls, messageText(data.raw, data.payload_available, false, "log-full"),
+    ].filter(Boolean));
+    drawer.scrollTop = 0;
+    if (moving) focusTarget?.focus({ preventScroll: true });
   } catch (error) {
     if (token !== evidenceGeneration || !drawer.open) return;
-    drawerContent.replaceChildren(empty(error.message, true), button("Retry", () => showEvidence(id)));
+    drawerContent.replaceChildren(empty(error.message, true),
+      button("Retry", () => void showEvidence(id, offset, previousOffsets)));
   }
 }
 

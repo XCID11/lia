@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use duckdb::Connection;
+use duckdb::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -31,6 +31,27 @@ pub fn summary(conn: &Connection, state: &State) -> Result<Value> {
                 legacy_classifications += 1;
                 let selector: Search = serde_json::from_value(rule.scope.clone())
                     .with_context(|| format!("Read legacy classification {}", rule.id))?;
+                if selector.source.is_some() || selector.id.is_some() {
+                    let contributes: bool = conn.query_row(
+                        &format!(
+                            "SELECT EXISTS (SELECT 1 FROM {RECORDS_FROM}
+                                 WHERE {CURRENT_SOURCE} AND records.batch_id <= ?1
+                                   AND (?2 IS NULL OR source_id=?2)
+                                   AND (?3 IS NULL OR records.id=?3))"
+                        ),
+                        params![rule.max_batch_id, selector.source, selector.id],
+                        |row| row.get(0),
+                    )?;
+                    if !contributes {
+                        continue;
+                    }
+                }
+                if selector.uses_versioned_group_keys() || selector.has_submicrosecond_bounds()? {
+                    return Ok(unavailable(
+                        active.len(),
+                        "A legacy classification uses earlier group keys or fractional timestamp bounds. Replace it with a frozen classification.",
+                    ));
+                }
                 if has_unparsed_members(conn, &selector, rule.max_batch_id)? {
                     return Ok(unavailable(
                         active.len(),
@@ -160,7 +181,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_scope_replay_stays_unavailable_when_the_original_is_missing() -> Result<()> {
+    fn legacy_scope_replay_requires_only_originals_in_current_coverage() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let source = workspace.path().join("sample.log");
         std::fs::write(&source, "sample event\n")?;
@@ -176,7 +197,7 @@ mod tests {
         let state_path = workspace.path().join("investigation.sqlite");
         let state = State::open(&state_path)?;
         let id = state.record_classification(
-            &json!({"text":"sample"}),
+            &json!({"source":1,"text":"sample"}),
             1,
             1,
             "benign",
@@ -199,6 +220,18 @@ mod tests {
                 .unwrap()
                 .contains("missing or changed")
         );
+        crate::ingest::archive_source(&logs, 1)?;
+        let current = workspace.path().join("current.log");
+        std::fs::write(&current, "another event in a current source\n")?;
+        crate::ingest::import_with_cancel(
+            &mut logs,
+            &[current],
+            &crate::ingest::ImportOptions::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )?;
+        let coverage = summary(&logs, &state)?;
+        assert_eq!(coverage["available"], true);
+        assert_eq!(coverage["unreviewed"], 1);
         Ok(())
     }
 

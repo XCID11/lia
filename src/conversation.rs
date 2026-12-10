@@ -2,7 +2,7 @@ use crate::{
     agent::{self, Agent, Tool},
     ingest, inventory, output,
     query::{self, GroupMode, GroupScope, Search},
-    runtime::{audited, finding_scope, with_inventory_coverage},
+    runtime::{audited, evidence_excerpt, finding_scope, with_inventory_coverage},
     skills::SkillCatalog,
     state::State,
 };
@@ -67,14 +67,14 @@ pub async fn chat_loop(
             "" => continue,
             "/help" => {
                 println!(
-                    "/inventory, /sources, /search <text>, /groups, /read <id>, /state, /resume, /quit"
+                    "/inventory [path], /sources, /search <text>, /groups, /read <id>, /state, /resume, /quit"
                 );
                 if agent.is_some() {
                     println!("Enter an investigation question to ask your configured model.");
                 }
                 continue;
             }
-            "/inventory" => inventory::list(conn, 20, 0),
+            "/inventory" => inventory::search(conn, 20, 0, Some(arg), None),
             "/sources" => query::sources(conn, 20, 0),
             "/state" => state.snapshot(),
             "/search" if !arg.is_empty() => {
@@ -231,6 +231,7 @@ fn tools() -> Vec<Tool> {
     [
         ("overview", "Get indexed record counts, parsing counters and source inventory coverage.", json!({}), json!([])),
         ("inventory", "List discovered files, including files without a record index. Use inventory_id to inspect or index a file.", json!({
+            "path":{"type":"string","description":"Case-insensitive literal fragment of the file path. Use this to locate relevant files before paging."},
             "offset":{"type":"integer","minimum":0}
         }), json!([])),
         ("inspect_source", "Read all text in a registered tiny source (up to 2 KiB), with its SHA-256. Larger files return metadata.", json!({
@@ -278,6 +279,13 @@ fn tools() -> Vec<Tool> {
 #[serde(deny_unknown_fields)]
 struct RecordArgs {
     id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InventoryArgs {
+    path: Option<String>,
+    offset: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -358,14 +366,19 @@ fn model_tool(
             data["inventory"] = inventory::scoped_stats(conn, scope)?;
             Ok(data)
         }
-        "inventory" | "sources" => {
+        "inventory" => {
+            let input: InventoryArgs = serde_json::from_value(args.clone())?;
+            inventory::search(
+                conn,
+                20,
+                input.offset.unwrap_or_default(),
+                input.path.as_deref(),
+                Some(scope),
+            )
+        }
+        "sources" => {
             let input: OffsetArgs = serde_json::from_value(args.clone())?;
-            let offset = input.offset.unwrap_or_default();
-            if tool == "inventory" {
-                inventory::scoped_list(conn, 20, offset, scope)
-            } else {
-                query::sources(conn, 20, offset)
-            }
+            query::sources(conn, 20, input.offset.unwrap_or_default())
         }
         "inspect_source" | "index_source" => {
             let input: RecordArgs = serde_json::from_value(args.clone())?;
@@ -479,26 +492,11 @@ fn evidence_page(mut evidence: ingest::Evidence, offset: usize, limit: usize) ->
     let original_record_truncated = evidence.truncated;
     let mut next_offset = None;
     if evidence.payload_available {
-        let text = &evidence.raw_message;
-        let start = if offset == 0 {
-            0
-        } else {
-            let (index, character) = text
-                .char_indices()
-                .nth(offset - 1)
-                .context("Offset exceeds the available evidence text")?;
-            index + character.len_utf8()
-        };
-        let remaining = &text[start..];
-        let end = if let Some((end, _)) = remaining.char_indices().nth(limit) {
-            next_offset = Some(offset + limit);
-            evidence.truncated = true;
-            end
-        } else {
-            remaining.len()
-        };
-        if start != 0 || end != text.len() {
-            evidence.raw_message = remaining[..end].to_owned();
+        let (page, next) = evidence_excerpt(&evidence.raw_message, offset, limit)?;
+        next_offset = next;
+        evidence.truncated |= next.is_some();
+        if page.len() != evidence.raw_message.len() {
+            evidence.raw_message = page.to_owned();
         }
     }
     let mut value = serde_json::to_value(evidence)?;
