@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use duckdb::{
     Connection, params_from_iter,
@@ -10,20 +10,42 @@ use std::collections::HashMap;
 
 const MAX_PAGE: usize = 200;
 const MAX_OFFSET: usize = 1_000_000;
+const MAX_MEMBERSHIP_RANGES: usize = 1_000_000;
+const FIELD_PREVIEW_BYTES: usize = 8192;
+pub(crate) const CURRENT_SOURCE: &str = "sources.active AND NOT sources.archived";
 pub(crate) const RECORDS_FROM: &str = "records JOIN sources ON sources.id = records.source_id";
 pub(crate) const CONTENT_UNAVAILABLE: &str =
     "Original source content is unavailable for a referenced record";
-pub(crate) const REFERENCED_RAW: &str = "lia_reference_raw(sources.path, sources.byte_size,
+const REFERENCE_ARGS: &str = "sources.path, sources.byte_size,
     sources.compressed, sources.modified_unix_ns, records.byte_offset, records.byte_length,
-    COALESCE(CAST(json_extract(sources.options, '$.max_record_bytes') AS BIGINT), 1048576))";
+    COALESCE(CAST(json_extract(sources.options, '$.max_record_bytes') AS BIGINT), 1048576)";
+
+fn preview(chars: usize) -> String {
+    format!(
+        "coalesce(left(records.raw_message, {chars}),
+             lia_reference_preview({REFERENCE_ARGS}, {chars}::BIGINT))"
+    )
+}
+
+fn text_match(text: &str, params: &mut Vec<Param>) -> String {
+    params.push(Param::Text(text.to_owned()));
+    if !text.is_ascii() {
+        return format!("contains(lower({}), lower(?))", raw(true));
+    }
+    params.push(Param::Text(text.to_owned()));
+    format!(
+        "coalesce(contains(lower(records.raw_message), lower(?)),
+          lia_reference_contains({REFERENCE_ARGS}, ?), error('{CONTENT_UNAVAILABLE}'))"
+    )
+}
 
 fn raw(required: bool) -> String {
-    if required {
-        return format!(
-            "coalesce(records.raw_message, {REFERENCED_RAW}, error('{CONTENT_UNAVAILABLE}'))"
-        );
-    }
-    format!("coalesce(records.raw_message, {REFERENCED_RAW})")
+    let fallback = if required {
+        format!(", error('{CONTENT_UNAVAILABLE}')")
+    } else {
+        String::new()
+    };
+    format!("coalesce(records.raw_message, lia_reference_raw({REFERENCE_ARGS}){fallback})")
 }
 
 pub(crate) fn referenced_fields(raw: &str) -> String {
@@ -101,20 +123,54 @@ impl GroupMode {
         })
     }
 
-    fn digest(&self, params: &mut Vec<Param>) -> Result<String> {
-        Ok(match self {
+    fn digest(&self, params: &mut Vec<Param>, required: bool) -> Result<String> {
+        let digest = match self {
             Self::Normalized => {
-                "coalesce(records.normalized_sha256, sha256(records.normalized_message))".into()
+                let referenced_digest =
+                    format!("lia_reference_normalized_sha256({REFERENCE_ARGS}, sources.options)");
+                let referenced_digest = if required {
+                    format!("coalesce({referenced_digest}, error('{CONTENT_UNAVAILABLE}'))")
+                } else {
+                    referenced_digest
+                };
+                format!(
+                    "coalesce(records.normalized_sha256, sha256(records.normalized_message),
+                        CASE WHEN records.raw_message IS NOT NULL
+                          THEN sha256(lia_reference_normalize(records.raw_message, sources.options))
+                          ELSE {referenced_digest}
+                        END)"
+                )
             }
-            Self::Exact => format!("sha256({})", raw(true)),
-            Self::Field { .. } | Self::Pattern { .. } => {
-                format!("sha256({})", self.display(params, true)?)
+            Self::Exact => {
+                let fallback = if required {
+                    format!(", error('{CONTENT_UNAVAILABLE}')")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "coalesce(sha256(records.raw_message),
+                         lia_reference_exact_sha256({REFERENCE_ARGS}){fallback})"
+                )
             }
-        })
+            _ => format!("sha256({})", self.display(params, required)?),
+        };
+        // A captured prefix cannot prove equality of complete records.
+        Ok(format!("CASE WHEN NOT records.truncated THEN {digest} END"))
     }
 
-    fn needs_content(&self) -> bool {
-        !matches!(self, Self::Normalized)
+    fn preview_expression(&self, params: &mut Vec<Param>) -> Result<String> {
+        Ok(match self {
+            Self::Normalized => format!(
+                "coalesce(left(records.normalized_message, 513),
+                 lia_reference_normalize({}, sources.options))",
+                preview(520)
+            ),
+            Self::Exact => preview(513),
+            _ => format!(
+                "CASE WHEN records.byte_length <= {FIELD_PREVIEW_BYTES} THEN {} END",
+                self.display(params, false)?
+            ),
+        })
     }
 }
 
@@ -128,22 +184,18 @@ impl Search {
             && self.group.is_none()
     }
 
-    fn table_expression(&self) -> &'static str {
-        if self.text.is_some()
-            || self
-                .group
-                .as_ref()
-                .is_some_and(|scope| scope.mode.needs_content())
-        {
-            RECORDS_FROM
-        } else {
-            "records"
-        }
+    fn uses_content(&self) -> bool {
+        self.text.is_some() || self.group.is_some()
     }
 
-    pub(crate) fn predicate(&self, params: &mut Vec<Param>) -> Result<String> {
+    fn metadata_predicate(&self, params: &mut Vec<Param>, timeline: bool) -> Result<String> {
         let mut parts = vec!["TRUE".to_owned()];
-        let mut content = Vec::new();
+        if self.source.is_none() && self.id.is_none() {
+            parts.push(CURRENT_SOURCE.into());
+        }
+        if timeline {
+            parts.push("normalized_timestamp IS NOT NULL".into());
+        }
         for (value, column) in [(self.source, "source_id"), (self.id, "records.id")] {
             if let Some(value) = value {
                 ensure!(value > 0, "record and source IDs must be positive");
@@ -170,6 +222,19 @@ impl Search {
                 params.push(timestamp_bound(value.to_utc()));
             }
         }
+        Ok(parts.join(" AND "))
+    }
+
+    fn predicate(&self, params: &mut Vec<Param>, timeline: bool) -> Result<String> {
+        let metadata = self.metadata_predicate(params, timeline)?;
+        let mut content = Vec::new();
+        if let Some(text) = &self.text {
+            ensure!(
+                !text.is_empty() && text.len() <= 4096,
+                "search text must be 1–4096 bytes"
+            );
+            content.push(text_match(text, params));
+        }
         if let Some(group) = &self.group {
             ensure!(
                 group.key_sha256.len() == 64
@@ -179,34 +244,29 @@ impl Search {
                         .all(|byte| byte.is_ascii_hexdigit()),
                 "group key must be a SHA-256 digest"
             );
-            if !group.mode.needs_content() {
-                parts.push(format!("{} = ?", group.mode.digest(params)?));
-                params.push(Param::Text(group.key_sha256.to_ascii_lowercase()));
-            }
-        }
-        if let Some(text) = &self.text {
-            ensure!(
-                !text.is_empty() && text.len() <= 4096,
-                "search text must be 1–4096 bytes"
-            );
-            content.push(format!("contains(lower({}), lower(?))", raw(true)));
-            params.push(Param::Text(text.clone()));
-        }
-        if let Some(group) = &self.group
-            && group.mode.needs_content()
-        {
-            content.push(format!("{} = ?", group.mode.digest(params)?));
+            content.push(format!("{} = ?", group.mode.digest(params, true)?));
             params.push(Param::Text(group.key_sha256.to_ascii_lowercase()));
         }
-        // Rows outside the indexed scope never require the original source.
+        // The content reader must never see rows outside the indexed scope.
         if !content.is_empty() {
             return Ok(format!(
-                "CASE WHEN ({}) THEN ({}) ELSE false END",
-                parts.join(" AND "),
+                "CASE WHEN ({metadata}) THEN ({}) ELSE false END",
                 content.join(" AND ")
             ));
         }
-        Ok(parts.join(" AND "))
+        Ok(metadata)
+    }
+
+    fn truncated_candidates(&self, conn: &Connection, timeline: bool) -> Result<i64> {
+        let mut params = Vec::new();
+        let metadata = self.metadata_predicate(&mut params, timeline)?;
+        Ok(conn.query_row(
+            &format!(
+                "SELECT count(*) FROM {RECORDS_FROM} WHERE records.truncated AND ({metadata})"
+            ),
+            params_from_iter(params),
+            |row| row.get(0),
+        )?)
     }
 }
 
@@ -241,30 +301,33 @@ pub fn records(
 ) -> Result<Value> {
     check_page(limit, offset)?;
     let mut params = Vec::new();
-    let filter = search.predicate(&mut params)?;
-    let timeline_filter = if timeline {
-        "AND normalized_timestamp IS NOT NULL"
-    } else {
-        ""
-    };
+    let filter = search.predicate(&mut params, timeline)?;
     let order = if timeline {
         "normalized_timestamp, records.id"
     } else {
         "records.id"
     };
-    let raw = raw(false);
-    let fields = fields(false);
-    let selection_from = search.table_expression();
+    let raw = preview(2049);
+    let (fields, fields_deferred) = if search.id.is_some() {
+        (fields(false), "false".to_owned())
+    } else {
+        let preview_fields = referenced_fields(&preview(FIELD_PREVIEW_BYTES));
+        (
+            format!("coalesce(records.parsed_fields,
+                   CASE WHEN records.byte_length <= {FIELD_PREVIEW_BYTES} THEN {preview_fields} END)"),
+            format!("records.parsed_fields IS NULL AND records.byte_length > {FIELD_PREVIEW_BYTES}"),
+        )
+    };
     let mut statement = conn.prepare(&format!(
         "WITH selected AS MATERIALIZED (
-           SELECT records.id FROM {selection_from}
-           WHERE {filter} {timeline_filter}
+           SELECT records.id FROM {RECORDS_FROM}
+           WHERE {filter}
            ORDER BY {order} LIMIT {} OFFSET {offset}
          )
          SELECT records.id, source_id, path, start_line, end_line,
                 strftime(normalized_timestamp, '%Y-%m-%dT%H:%M:%S.%fZ'),
-                original_timestamp, LEFT({raw}, 2049), truncated, records.batch_id,
-                LEFT({fields}, 4097)
+                original_timestamp, {raw}, truncated, records.batch_id,
+                LEFT({fields}, 4097), {fields_deferred}
          FROM {RECORDS_FROM} SEMI JOIN selected ON selected.id = records.id
          ORDER BY {order}",
         limit + 1
@@ -286,9 +349,19 @@ pub fn records(
             "batch_id": row.get::<_, i64>(9)?,
             "parsed_fields": fields.filter(|_| !fields_truncated).and_then(|text| serde_json::from_str::<Value>(&text).ok()),
             "parsed_fields_truncated": fields_truncated,
+            "parsed_fields_deferred": row.get::<_, bool>(11)?,
         }))
     })?.collect::<duckdb::Result<Vec<_>>>()?;
-    Ok(page(&mut rows, limit, offset))
+    let truncated = if search.uses_content() {
+        search.truncated_candidates(conn, timeline)?
+    } else {
+        0
+    };
+    Ok(with_completeness(
+        page(&mut rows, limit, offset),
+        truncated,
+        0,
+    ))
 }
 
 pub fn groups(
@@ -300,39 +373,51 @@ pub fn groups(
 ) -> Result<Value> {
     check_page(limit, offset)?;
     let mut params = Vec::new();
-    let key = mode.digest(&mut params)?;
-    let filter = search.predicate(&mut params)?;
-    let (from_clause, materialized) = if mode.needs_content() {
-        // Keep payload-dependent grouping behind the user's scope filters.
-        (RECORDS_FROM, "MATERIALIZED ")
-    } else {
-        (search.table_expression(), "")
-    };
+    // Normalized groups can use an optional persisted digest even without the original.
+    // Unindexed unavailable rows appear in the incomplete count, not in a misleading empty bucket.
+    let key = mode.digest(&mut params, !matches!(mode, GroupMode::Normalized))?;
+    let filter = search.predicate(&mut params, false)?;
     let mut statement = conn.prepare(&format!(
-        "WITH members AS {materialized}(
-           SELECT {key} AS group_key, records.id, normalized_timestamp, source_id
-           FROM {from_clause} WHERE {filter}
+        "WITH members AS MATERIALIZED (
+           SELECT {key} AS group_key, records.id, normalized_timestamp, source_id, records.truncated
+           FROM {RECORDS_FROM} WHERE {filter}
+         ), grouped AS (
+           SELECT group_key, count(*) AS tally, min(id) AS sample,
+                  strftime(min(normalized_timestamp), '%Y-%m-%dT%H:%M:%S.%fZ') AS first_seen,
+                  strftime(max(normalized_timestamp), '%Y-%m-%dT%H:%M:%S.%fZ') AS last_seen,
+                  count(DISTINCT source_id) AS source_count,
+                  count(*) FILTER (WHERE NOT truncated) AS complete_rows
+           FROM members GROUP BY group_key
          )
-         SELECT group_key, count(*) AS tally, min(id) AS sample,
-                strftime(min(normalized_timestamp), '%Y-%m-%dT%H:%M:%S.%fZ'),
-                strftime(max(normalized_timestamp), '%Y-%m-%dT%H:%M:%S.%fZ'),
-                count(DISTINCT source_id)
-         FROM members WHERE group_key IS NOT NULL GROUP BY group_key
-         ORDER BY tally DESC, sample LIMIT {} OFFSET {offset}",
+         SELECT * FROM (
+           SELECT * FROM grouped WHERE group_key IS NULL
+           UNION ALL
+           SELECT * FROM (SELECT * FROM grouped WHERE group_key IS NOT NULL
+               ORDER BY tally DESC, sample LIMIT {} OFFSET {offset})
+         )
+         ORDER BY group_key IS NOT NULL, tally DESC, sample",
         limit + 1
     ))?;
-    let mut rows = statement
-        .query_map(params_from_iter(params), |row| {
-            Ok(json!({
-                "key_sha256": row.get::<_, String>(0)?,
-                "count": row.get::<_, i64>(1)?,
-                "representative_id": row.get::<_, i64>(2)?,
-                "first_seen": row.get::<_, Option<String>>(3)?,
-                "last_seen": row.get::<_, Option<String>>(4)?,
-                "source_count": row.get::<_, i64>(5)?,
-            }))
-        })?
-        .collect::<duckdb::Result<Vec<_>>>()?;
+    let mut omitted_unavailable = 0;
+    let mut groups = statement.query(params_from_iter(params))?;
+    let mut rows = Vec::new();
+    while let Some(row) = groups.next()? {
+        let Some(key): Option<String> = row.get(0)? else {
+            if matches!(mode, GroupMode::Normalized) {
+                omitted_unavailable = row.get::<_, i64>(6)?;
+            }
+            continue;
+        };
+        rows.push(json!({
+            "key_sha256": key,
+            "count": row.get::<_, i64>(1)?,
+            "representative_id": row.get::<_, i64>(2)?,
+            "first_seen": row.get::<_, Option<String>>(3)?,
+            "last_seen": row.get::<_, Option<String>>(4)?,
+            "source_count": row.get::<_, i64>(5)?,
+        }));
+    }
+    drop(groups);
 
     // Aggregate compact keys first and resolve labels for just the returned buckets.
     let representatives: Vec<i64> = rows
@@ -350,7 +435,12 @@ pub fn groups(
         row["key_truncated"] = json!(truncated);
     }
 
-    let mut result = page(&mut rows, limit, offset);
+    let truncated = search.truncated_candidates(conn, false)?;
+    let mut result = with_completeness(
+        page(&mut rows, limit, offset),
+        truncated,
+        omitted_unavailable,
+    );
     result["grouping"] = serde_json::to_value(mode)?;
     Ok(result)
 }
@@ -364,17 +454,19 @@ fn group_previews(
         return Ok(HashMap::new());
     }
     let mut params = Vec::new();
-    let display = mode.display(&mut params, false)?;
+    let display = mode.preview_expression(&mut params)?;
     let placeholders: Vec<_> = ids.iter().map(|_| "?").collect();
     params.extend(ids.iter().copied().map(Param::BigInt));
     let mut statement = conn.prepare(&format!(
-        "SELECT records.id, LEFT({display}, 513)
+        "SELECT records.id, LEFT({display}, 513), records.byte_length
          FROM {RECORDS_FROM} WHERE records.id IN ({}) ORDER BY records.id",
         placeholders.join(", ")
     ))?;
     Ok(statement
         .query_map(params_from_iter(params), |row| {
-            Ok((row.get(0)?, bounded(row.get(1)?, 512)))
+            let (label, clipped) = bounded(row.get(1)?, 512);
+            let prefix_only = matches!(mode, GroupMode::Normalized) && row.get::<_, i64>(2)? > 520;
+            Ok((row.get(0)?, (label, clipped || prefix_only)))
         })?
         .collect::<duckdb::Result<_>>()?)
 }
@@ -390,12 +482,22 @@ fn bounded(text: Option<String>, max_chars: usize) -> (Option<String>, bool) {
     (Some(text), false)
 }
 
+fn with_completeness(mut response: Value, truncated: i64, unavailable: i64) -> Value {
+    response["complete"] = json!(truncated == 0 && unavailable == 0);
+    response["omitted"] = json!({
+        "truncated_candidates": truncated,
+        "unavailable_records": unavailable,
+    });
+    response
+}
+
 pub fn sources(conn: &Connection, limit: usize, offset: usize) -> Result<Value> {
     check_page(limit, offset)?;
     let mut statement = conn.prepare(&format!(
         "SELECT id, path, format, sha256, compressed, byte_size, records, batch_id,
                 filtered, parse_failures, unknown_timestamps, oversized_records, materialized,
-                CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END
+                CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
+                active, archived
          FROM sources
          ORDER BY sources.id LIMIT {} OFFSET {offset}",
         limit + 1
@@ -417,6 +519,8 @@ pub fn sources(conn: &Connection, limit: usize, offset: usize) -> Result<Value> 
                 "oversized_records": row.get::<_, i64>(11)?,
                 "materialized": row.get::<_, bool>(12)?,
                 "cached_records": row.get::<_, i64>(13)?,
+                "active": row.get::<_, bool>(14)?,
+                "archived": row.get::<_, bool>(15)?,
             }))
         })?
         .collect::<duckdb::Result<Vec<_>>>()?;
@@ -425,10 +529,16 @@ pub fn sources(conn: &Connection, limit: usize, offset: usize) -> Result<Value> 
 
 pub fn overview(conn: &Connection) -> Result<Value> {
     Ok(conn.query_row(
-        "SELECT (SELECT count(*) FROM records), (SELECT count(*) FROM sources),
-                count(*), coalesce(sum(filtered), 0)::BIGINT, coalesce(sum(parse_failures), 0)::BIGINT,
+        &format!("WITH current_batches AS (
+            SELECT batch_id FROM sources WHERE {CURRENT_SOURCE}
+            UNION
+            SELECT records.batch_id FROM {RECORDS_FROM} WHERE {CURRENT_SOURCE}
+         )
+         SELECT coalesce(sum(records), 0)::BIGINT, count(*),
+                (SELECT count(*) FROM current_batches),
+                coalesce(sum(filtered), 0)::BIGINT, coalesce(sum(parse_failures), 0)::BIGINT,
                 coalesce(sum(unknown_timestamps), 0)::BIGINT, coalesce(sum(oversized_records), 0)::BIGINT
-         FROM import_batches",
+         FROM sources WHERE {CURRENT_SOURCE}"),
         [],
         |row| Ok(json!({
             "records": row.get::<_, i64>(0)?,
@@ -442,57 +552,94 @@ pub fn overview(conn: &Connection) -> Result<Value> {
     )?)
 }
 
+/// Inclusive, sorted, disjoint runs of record IDs.
+pub type Membership = Vec<(i64, i64)>;
+
 pub fn classification_scope(
     conn: &Connection,
     search: &Search,
     allow_all: bool,
-) -> Result<(i64, i64)> {
+) -> Result<(i64, i64, Membership)> {
     ensure!(
         !search.is_empty() || allow_all,
         "specify a filter or explicitly choose --all"
     );
-    let mut params = Vec::new();
-    let predicate = search.predicate(&mut params)?;
-    let from_clause = search.table_expression();
-    let (batch, count) = conn.query_row(
-        &format!("SELECT (SELECT coalesce(max(id), 0) FROM import_batches), count(*) FROM {from_clause} WHERE {predicate}"),
-        params_from_iter(params),
-        |row| Ok((row.get(0)?, row.get(1)?))
-    )?;
-    if count == 0 {
-        bail!("classification scope matches no records");
+    if search.uses_content() {
+        ensure!(
+            search.truncated_candidates(conn, false)? == 0,
+            "Content-based classification cannot establish membership for truncated records; narrow the scope or select explicit record IDs"
+        );
     }
-    Ok((batch, count))
+    let batch = conn.query_row(
+        "SELECT coalesce(max(id), 0) FROM import_batches",
+        [],
+        |row| row.get(0),
+    )?;
+    let (count, members) = matching_members(conn, search, batch)?;
+    ensure!(count > 0, "classification scope matches no records");
+    Ok((batch, count, members))
 }
 
-/// Record IDs are allocated in import order within a source revision.
-pub fn neighbors(conn: &Connection, id: i64, source_id: i64, radius: i64) -> Result<Vec<Value>> {
-    let raw = raw(false);
+pub(crate) fn matching_members(
+    conn: &Connection,
+    search: &Search,
+    batch: i64,
+) -> Result<(i64, Membership)> {
+    let mut params = Vec::new();
+    let predicate = search.predicate(&mut params, false)?;
+    params.insert(0, Param::BigInt(batch));
     let mut statement = conn.prepare(&format!(
-        "SELECT records.id, start_line, end_line, LEFT({raw}, 2049), truncated
-         FROM {RECORDS_FROM} WHERE source_id = ? AND records.id BETWEEN ? AND ? AND records.id <> ?
+        "WITH ordered AS (
+           SELECT records.id, records.id - row_number() OVER (ORDER BY records.id) AS span
+           FROM {RECORDS_FROM}
+           WHERE CASE WHEN records.batch_id <= ? THEN ({predicate}) ELSE false END
+         )
+         SELECT min(id), max(id) FROM ordered GROUP BY span ORDER BY min(id)
+         LIMIT {}",
+        MAX_MEMBERSHIP_RANGES + 1
+    ))?;
+    let members = statement
+        .query_map(params_from_iter(params), |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<duckdb::Result<Membership>>()?;
+    ensure!(
+        members.len() <= MAX_MEMBERSHIP_RANGES,
+        "The classification has too many disjoint record ranges; narrow its scope"
+    );
+    let count = members.iter().map(|(first, last)| last - first + 1).sum();
+    Ok((count, members))
+}
+
+/// Neighbor IDs in the same source may have gaps after appending to a log.
+pub fn neighbors(conn: &Connection, id: i64, source_id: i64, radius: i64) -> Result<Vec<Value>> {
+    let raw = preview(2049);
+    let mut statement = conn.prepare(&format!(
+        "WITH adjacent AS MATERIALIZED (
+           SELECT id FROM (
+             SELECT id FROM records WHERE source_id = ? AND id < ? ORDER BY id DESC LIMIT ?
+           )
+           UNION ALL
+           SELECT id FROM (
+             SELECT id FROM records WHERE source_id = ? AND id > ? ORDER BY id LIMIT ?
+           )
+         )
+         SELECT records.id, start_line, end_line, {raw}, truncated
+         FROM {RECORDS_FROM} SEMI JOIN adjacent ON adjacent.id = records.id
          ORDER BY records.id",
     ))?;
     Ok(statement
-        .query_map(
-            [
-                source_id,
-                id.saturating_sub(radius),
-                id.saturating_add(radius),
-                id,
-            ],
-            |row| {
-                let (raw, excerpt_truncated) = bounded(row.get(3)?, 2048);
-                Ok(json!({
-                    "id": row.get::<_, i64>(0)?,
-                    "start_line": row.get::<_, i64>(1)?,
-                    "end_line": row.get::<_, i64>(2)?,
-                    "raw": raw,
-                    "raw_available": raw.is_some(),
-                    "raw_truncated": raw.is_some() && (row.get::<_, bool>(4)? || excerpt_truncated),
-                }))
-            },
-        )?
+        .query_map([source_id, id, radius, source_id, id, radius], |row| {
+            let (raw, excerpt_truncated) = bounded(row.get(3)?, 2048);
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "start_line": row.get::<_, i64>(1)?,
+                "end_line": row.get::<_, i64>(2)?,
+                "raw": raw,
+                "raw_available": raw.is_some(),
+                "raw_truncated": raw.is_some() && (row.get::<_, bool>(4)? || excerpt_truncated),
+            }))
+        })?
         .collect::<duckdb::Result<Vec<_>>>()?)
 }
 

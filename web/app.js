@@ -2,6 +2,7 @@ import { renderGraph } from "./graph.js";
 
 const views = {
   overview: ["Overview", "Sources, evidence, and investigation progress."],
+  inventory: ["Inventory", "Discovered files, indexing status, and review notes."],
   sources: ["Sources", "Imported files and their fingerprints."],
   groups: ["Event groups", "Recurring events and representative records."],
   timeline: ["Timeline", "Search log messages and follow records back to their source."],
@@ -85,6 +86,7 @@ function pill(value) {
     benign: "good", done: "good", complete: "good", verified: "good", completed: "good",
     suspicious: "danger", missing: "danger", changed: "danger", revoked: "danger",
     undetermined: "warning", in_progress: "warning", blocked: "warning",
+    unreviewed: "warning", unindexed: "warning", reviewed: "good", indexed: "good", active: "good",
   };
   return element("span", "pill " + (palette[key] || ""), label(value));
 }
@@ -190,6 +192,7 @@ async function refreshState() {
         ready: ["ready", "Workspace online"],
         failed: ["offline", "Scan failed"],
         cancelled: ["idle", "Scan cancelled"],
+        partial: ["busy", "Partial scan saved"],
       }[next.runtime_status] ?? ["ready", "Workspace online"];
       connect(...status);
       return changed;
@@ -210,7 +213,7 @@ const groupColumns = [
   ["Event pattern"], ["Records", "cell-number"], ["First seen", "cell-nowrap"],
   ["Last seen", "cell-nowrap"], ["Evidence"],
 ];
-function groupTable(groups, compact = false) {
+function groupTable(groups, compact = false, complete = true) {
   const columns = compact ? [groupColumns[0], groupColumns[1], groupColumns[4]] : groupColumns;
   return table(columns, groups, (group) => {
     const pattern = typeof group.key === "string"
@@ -223,7 +226,7 @@ function groupTable(groups, compact = false) {
     const id = group.representative_id;
     first.push(id == null ? "—" : button("Record " + id, () => showEvidence(id)));
     return first;
-  }, "No event groups are available.");
+  }, complete ? "No event groups are available." : "No groups in the evaluated records.");
 }
 
 function timelineLink(name, filter) {
@@ -239,7 +242,7 @@ function timelineLink(name, filter) {
 }
 
 function sourcesTable(sources) {
-  return table([["Source"], ["Format"], ["Storage"], ["Records", "cell-number"], [""]], sources, (source) => {
+  return table([["Source"], ["Format"], ["Status"], ["Storage"], ["Records", "cell-number"], [""]], sources, (source) => {
     let storage = "—";
     if (source.materialized === true) {
       storage = pill("Materialized");
@@ -248,6 +251,8 @@ function sourcesTable(sources) {
     } else if (source.cached_records === 0 || source.materialized === false) {
       storage = pill("Reference");
     }
+    const status = source.archived ? pill("Archived")
+      : typeof source.active === "boolean" ? pill(source.active ? "Active" : "Inactive") : "—";
     return [
       [element("div", "item-title", blank(source.path)),
         source.filtered || source.parse_failures
@@ -255,9 +260,40 @@ function sourcesTable(sources) {
           : null,
         source.sha256 && description("SHA-256", source.sha256)],
       blank(source.format) + (source.compressed ? " / GZIP" : ""),
-      storage, count(source.records), timelineLink("Browse records", { source: source.id }),
+      status, storage, count(source.records), timelineLink("Browse records", { source: source.id }),
     ];
   }, "No source files have been imported.");
+}
+
+function inventoryTable(files) {
+  return table([["File"], ["Size (bytes)", "cell-number"], ["Status"], ["Review"], [""]], files, (file) => [
+    [element("div", "item-title", blank(file.path)),
+      element("div", "hint", "Inventory #" + file.inventory_id),
+      file.sha256 && description("SHA-256", file.sha256)],
+    count(file.byte_size),
+    pill(!file.present ? "Missing" : file.source_id != null ? "Indexed" : "Unindexed"),
+    file.review_note == null ? "—" : description("Reviewed, no finding", file.review_note),
+    file.present && file.source_id != null
+      ? timelineLink("Browse records", { source: file.source_id }) : null,
+  ], "No files have been registered in the inventory.");
+}
+
+function incompleteNotice(data) {
+  if (data.complete !== false) return null;
+  const omitted = data.omitted ?? {};
+  const reasons = [];
+  if (omitted.truncated_candidates > 0) {
+    const singular = omitted.truncated_candidates === 1;
+    reasons.push(count(omitted.truncated_candidates)
+      + (singular ? " truncated candidate" : " truncated candidates") + " could not be fully evaluated.");
+  }
+  if (omitted.unavailable_records > 0) {
+    reasons.push(count(omitted.unavailable_records) + (omitted.unavailable_records === 1
+      ? " unavailable record was omitted." : " unavailable records were omitted."));
+  }
+  return element("aside", "query-notice",
+    element("strong", "", "Incomplete results"),
+    element("p", "", reasons.join(" ") || "The query could not evaluate all records in scope."));
 }
 
 function messageText(raw, available, truncated, variant) {
@@ -268,7 +304,7 @@ function messageText(raw, available, truncated, variant) {
   return element("pre", variant, raw + (truncated ? "…" : ""));
 }
 
-function recordsTable(records) {
+function recordsTable(records, complete = true) {
   return table([
     ["ID", "cell-mono cell-nowrap"], ["Timestamp", "cell-nowrap"], ["Source"], ["Log message"],
   ], records, (record) => [
@@ -278,7 +314,7 @@ function recordsTable(records) {
     [element("div", "", blank(record.path ?? record.source_id)), element("div", "hint",
       record.start_line ? "Line " + record.start_line : "")],
     messageText(record.raw, record.raw_available, record.raw_truncated, "cell-log"),
-  ], "No records match these filters.");
+  ], complete ? "No records match these filters." : "No matches in the evaluated records.");
 }
 
 function recordFilters() {
@@ -334,17 +370,18 @@ function recordFilters() {
   return form;
 }
 
-function pager(size, truncated) {
+function pager(size, truncated, nextOffset) {
   const previous = button("Previous", () => {
     pageOffset = Math.max(0, pageOffset - pageSize);
     void render();
   });
   previous.disabled = pageOffset === 0;
+  nextOffset ??= pageOffset + pageSize;
   const next = button("Next", () => {
-    pageOffset += pageSize;
+    pageOffset = nextOffset;
     void render();
   });
-  next.disabled = !truncated || pageOffset + pageSize > 1_000_000;
+  next.disabled = !truncated || nextOffset >= 1_000_000;
   const range = size ? count(pageOffset + 1) + "–" + count(pageOffset + size) : "0 results";
   return element("div", "pager", element("span", "hint", range), previous, next);
 }
@@ -368,7 +405,8 @@ function todos(items, compact = false) {
 function findings(items) {
   return listPanel(items, (finding) => [
     element("div", "item-title", finding.title),
-    element("div", "item-meta", pill(finding.kind), finding.created_at),
+    element("div", "item-meta", pill(finding.kind), finding.provenance && pill(finding.provenance),
+      finding.review_status && pill(finding.review_status), finding.created_at),
     element("p", "item-body", finding.body),
     element("div", "item-tag-row", evidenceButtons(finding.evidence)),
   ], "No findings have been recorded.");
@@ -469,6 +507,23 @@ function overviewMetrics() {
   )));
 }
 
+function inventoryPanel(stats) {
+  const values = [
+    ["Registered files", stats.files],
+    ["Present at last check", stats.present],
+    ["Indexed", stats.indexed],
+    ["Unindexed", stats.unindexed],
+    ["Read end to end", stats.fully_read],
+    ["Reviewed, no finding", stats.reviewed_no_finding],
+  ];
+  const totals = element("dl", "inventory-stats", values.map(([name, total]) =>
+    element("div", "", element("dt", "", name), element("dd", "", count(total)))
+  ));
+  const section = panel("Source inventory", totals, "inventory");
+  section.classList.add("wide");
+  return section;
+}
+
 async function calculateCoverage() {
   coverageLoading = true;
   coverageError = null;
@@ -528,7 +583,8 @@ function updateOverview(maybeGroups) {
   const coverage = coveragePanel();
   coverage.classList.add("wide");
   content.replaceChildren(overviewMetrics(), element("div", "overview-grid", groupPanel,
-    panel("Open tasks", todos(open, true), "todos", true), coverage, history));
+    panel("Open tasks", todos(open, true), "todos", true),
+    overviewCounts?.inventory ? inventoryPanel(overviewCounts.inventory) : null, coverage, history));
   if (stateError) content.prepend(element("p", "empty error state-message", stateError));
 }
 
@@ -549,13 +605,13 @@ async function render() {
       updateOverview();
       const groups = await readLogs("groups", { limit: 6 });
       if (token !== generation) return;
-      updateOverview(groupTable(list(groups.items), true));
+      updateOverview(element("div", "", incompleteNotice(groups), groupTable(list(groups.items), true, groups.complete)));
       return;
     }
-    if (activeView === "sources" || activeView === "groups" || activeView === "timeline") {
+    if (["inventory", "sources", "groups", "timeline"].includes(activeView)) {
       const current = activeView;
       const filters = current === "timeline" ? recordFilters() : null;
-      const title = { sources: "Imported files", groups: "Patterns", timeline: "Log records" }[current];
+      const title = { inventory: "Discovered files", sources: "Indexed files", groups: "Patterns", timeline: "Log records" }[current];
       const body = element("div", "", filters, empty("Loading…"));
       content.replaceChildren(panel(title, body, null, true));
       try {
@@ -564,8 +620,14 @@ async function render() {
         const data = await readLogs(resource, params);
         if (token !== generation) return;
         const items = list(data.items);
-        const output = { sources: sourcesTable, groups: groupTable, timeline: recordsTable }[current](items);
-        body.replaceChildren(filters || document.createDocumentFragment(), output, pager(items.length, data.truncated));
+        const output = {
+          inventory: inventoryTable,
+          sources: sourcesTable,
+          groups: (rows) => groupTable(rows, false, data.complete),
+          timeline: (rows) => recordsTable(rows, data.complete),
+        }[current](items);
+        body.replaceChildren(element("div", "", filters, incompleteNotice(data), output,
+          pager(items.length, data.truncated, data.next_offset)));
       } catch (error) {
         if (token === generation) body.replaceChildren(filters || document.createDocumentFragment(), empty(error.message, true));
       }
@@ -636,7 +698,7 @@ window.setInterval(async () => {
   const wasScanning = snapshot.runtime_status === "scanning";
   if (!await refreshState() || token !== generation || refreshButton.disabled || drawer.open) return;
   if (wasScanning && snapshot.runtime_status !== "scanning"
-      && ["overview", "sources", "groups", "timeline"].includes(activeView)) {
+      && ["overview", "inventory", "sources", "groups", "timeline"].includes(activeView)) {
     void render();
     return;
   }

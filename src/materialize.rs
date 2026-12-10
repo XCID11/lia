@@ -4,66 +4,109 @@ use chrono::{DateTime, Utc};
 use duckdb::{Connection, OptionalExt, Rows, params};
 use serde_json::{Value, json};
 use std::{
+    fs,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
+
+struct Source {
+    path: String,
+    options: String,
+    sha256: String,
+    records: i64,
+    cached_records: i64,
+    materialized: bool,
+    byte_size: i64,
+    modified_unix_ns: Option<i64>,
+}
+
+fn source(conn: &Connection, source_id: i64) -> Result<Source> {
+    conn.query_row(
+        "SELECT path, options, sha256, records,
+                CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
+                materialized, byte_size, modified_unix_ns
+         FROM sources WHERE id = ?",
+        [source_id],
+        |row| {
+            Ok(Source {
+                path: row.get(0)?,
+                options: row.get(1)?,
+                sha256: row.get(2)?,
+                records: row.get(3)?,
+                cached_records: row.get(4)?,
+                materialized: row.get(5)?,
+                byte_size: row.get(6)?,
+                modified_unix_ns: row.get(7)?,
+            })
+        },
+    )
+    .optional()?
+    .with_context(|| format!("Unknown source {source_id}"))
+}
 
 pub fn materialize(
     conn: &mut Connection,
     source_id: i64,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
+    max_bytes: u64,
+    max_total_bytes: u64,
     cancelled: &AtomicBool,
 ) -> Result<Value> {
     ensure!(source_id > 0, "source ID must be positive");
     ensure!(from < to, "materialization start must precede its end");
     let tx = conn.transaction()?;
-    let (path, options, sha256, records, cached_records, materialized) = tx
-        .query_row(
-            "SELECT path, options, sha256, records,
-                    CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
-                    materialized
-             FROM sources WHERE id = ?",
-            [source_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, bool>(5)?,
-                ))
-            },
-        )
-        .optional()?
-        .with_context(|| format!("Unknown source {source_id}"))?;
-
+    let source = source(&tx, source_id)?;
+    let options: ingest::ImportOptions =
+        serde_json::from_str(&source.options).context("Read stored import options")?;
     let lower = timestamp_bound(from);
     let upper = timestamp_bound(to);
-    let selected = tx.query_row(
-        "SELECT count(*), count(*) FILTER (WHERE raw_message IS NULL) FROM records
+    let (matched, missing, indexed_bytes) = tx.query_row(
+        "SELECT count(*), count(*) FILTER (WHERE raw_message IS NULL),
+                coalesce(sum(least(byte_length, ?)) FILTER (WHERE raw_message IS NULL), 0)::UBIGINT
+         FROM records
          WHERE source_id = ? AND normalized_timestamp >= ? AND normalized_timestamp < ?",
-        params![source_id, &lower, &upper],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        params![
+            i64::try_from(options.max_record_bytes)?,
+            source_id,
+            &lower,
+            &upper
+        ],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, u64>(2)?,
+            ))
+        },
     )?;
-    let (matched, missing) = selected;
-    let result = |cached_now, cached_total, fully_cached| {
+    let total_before = workspace_cached_payload_bytes(&tx)?;
+    let result = |cached_now, cached_bytes, cached_total, fully_cached| {
         json!({
             "source_id": source_id,
             "from": from,
             "to": to,
             "records": matched,
             "cached_now": cached_now,
+            "cached_payload_bytes": cached_bytes,
+            "indexed_input_bytes": indexed_bytes,
+            "workspace_cached_payload_bytes": total_before + cached_bytes,
             "source_cached_records": cached_total,
             "materialized": fully_cached,
             "already_materialized": matched > 0 && missing == 0,
         })
     };
     if missing == 0 {
-        return Ok(result(0, cached_records, materialized));
+        return Ok(result(0, 0, source.cached_records, source.materialized));
     }
     check_cancelled(cancelled)?;
+    let budget = Budget {
+        max_bytes,
+        max_total_bytes,
+        total_before,
+    };
+    budget.check(indexed_bytes, "Indexed bytes for the selected window")?;
+    let mut staged_bytes = 0u64;
 
     // Stage just the missing ranges. The source reader hashes the same input stream
     // that supplies the staged bytes, before the transaction can publish them.
@@ -89,9 +132,9 @@ pub fn materialize(
         let mut appender =
             tx.appender_to_catalog_and_db("lia_materialize_stage", "temp", "main")?;
         ingest::visit_payloads(
-            Path::new(&path),
-            &options,
-            &sha256,
+            Path::new(&source.path),
+            &source.options,
+            &source.sha256,
             cancelled,
             |offset, length, raw| {
                 if let Some((expected_offset, expected_length)) = next {
@@ -104,6 +147,10 @@ pub fn materialize(
                             length == expected_length,
                             "Original record length differs from the index"
                         );
+                        staged_bytes = staged_bytes
+                            .checked_add(u64::try_from(raw.len())?)
+                            .context("Selected payload size exceeds the supported byte count")?;
+                        budget.check(staged_bytes, "Decoded payload bytes")?;
                         appender.append_row(params![offset, length, raw])?;
                         next = next_range(&mut targets)?;
                     }
@@ -131,8 +178,8 @@ pub fn materialize(
         updated == missing,
         "Original record coordinates differ from the index"
     );
-    let cached_total = cached_records + updated;
-    let fully_cached = cached_total == records;
+    let cached_total = source.cached_records + updated;
+    let fully_cached = cached_total == source.records;
     tx.execute(
         "UPDATE sources SET cached_records = ?, materialized = ? WHERE id = ?",
         params![cached_total, fully_cached, source_id],
@@ -141,7 +188,150 @@ pub fn materialize(
     check_cancelled(cancelled)?;
     tx.commit()?;
 
-    Ok(result(updated, cached_total, fully_cached))
+    Ok(result(updated, staged_bytes, cached_total, fully_cached))
+}
+
+pub fn unmaterialize(
+    conn: &mut Connection,
+    source_id: i64,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    cancelled: &AtomicBool,
+) -> Result<Value> {
+    ensure!(source_id > 0, "source ID must be positive");
+    ensure!(from < to, "eviction start must precede its end");
+    let file_bytes_before = database_file_bytes(conn);
+    let tx = conn.transaction()?;
+    let source = source(&tx, source_id)?;
+    let lower = timestamp_bound(from);
+    let upper = timestamp_bound(to);
+    let (matched, cached, removed_bytes) = tx.query_row(
+        "SELECT count(*), count(raw_message),
+                coalesce(sum(strlen(raw_message)
+                             + coalesce(strlen(parsed_fields), 0)
+                             + coalesce(strlen(normalized_message), 0))
+                         FILTER (WHERE raw_message IS NOT NULL), 0)::UBIGINT
+         FROM records
+         WHERE source_id = ? AND normalized_timestamp >= ? AND normalized_timestamp < ?",
+        params![source_id, &lower, &upper],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, u64>(2)?,
+            ))
+        },
+    )?;
+    let cached_after = source.cached_records - cached;
+    ensure!(
+        cached_after >= 0,
+        "Cached record count differs from the stored index"
+    );
+    if cached > 0 {
+        check_cancelled(cancelled)?;
+        let removed = tx.execute(
+            "UPDATE records SET raw_message = NULL, parsed_fields = NULL, normalized_message = NULL
+             WHERE source_id = ? AND normalized_timestamp >= ? AND normalized_timestamp < ?
+               AND raw_message IS NOT NULL",
+            params![source_id, &lower, &upper],
+        )?;
+        ensure!(
+            i64::try_from(removed)? == cached,
+            "Cached record count changed during eviction"
+        );
+        tx.execute(
+            "UPDATE sources SET cached_records = ?, materialized = FALSE WHERE id = ?",
+            params![cached_after, source_id],
+        )?;
+        // Verify after preparing the update so a failed check rolls back the
+        // whole eviction, and the SHA check is as close as possible to commit.
+        ingest::verify_reference_source(
+            Path::new(&source.path),
+            source.byte_size,
+            source.modified_unix_ns,
+            &source.sha256,
+            cancelled,
+        )
+        .with_context(|| format!("Cannot evict cached evidence for source {source_id}"))?;
+        check_cancelled(cancelled)?;
+        tx.commit()?;
+    } else {
+        drop(tx);
+    }
+
+    // Update/Delete can leave free blocks inside DuckDB's file. Report actual
+    // file length and currently reusable space independently after checkpoint.
+    let checkpoint_error = if cached > 0 && conn.path().is_some() {
+        conn.execute_batch("CHECKPOINT")
+            .err()
+            .map(|err| err.to_string())
+    } else {
+        None
+    };
+    let reusable_database_bytes = conn
+        .query_row(
+            "SELECT (free_blocks * block_size)::UBIGINT
+             FROM pragma_database_size() WHERE database_name = current_database()",
+            [],
+            |row| row.get::<_, Option<u64>>(0),
+        )
+        .ok()
+        .flatten();
+    Ok(json!({
+        "source_id": source_id,
+        "from": from,
+        "to": to,
+        "records": matched,
+        "evicted_now": cached,
+        "evicted_payload_bytes": removed_bytes,
+        "source_cached_records": cached_after,
+        "materialized": cached == 0 && source.materialized,
+        "database_file_bytes_before": file_bytes_before,
+        "database_file_bytes_after": database_file_bytes(conn),
+        "reusable_database_bytes": reusable_database_bytes,
+        "checkpoint_error": checkpoint_error,
+    }))
+}
+
+fn database_file_bytes(conn: &Connection) -> Option<u64> {
+    fs::metadata(conn.path()?)
+        .ok()
+        .map(|metadata| metadata.len())
+}
+
+struct Budget {
+    max_bytes: u64,
+    max_total_bytes: u64,
+    total_before: u64,
+}
+
+impl Budget {
+    fn check(&self, bytes: u64, description: &str) -> Result<()> {
+        ensure!(
+            bytes <= self.max_bytes,
+            "{description} ({bytes} bytes) exceed --max-bytes ({} bytes)",
+            self.max_bytes
+        );
+        ensure!(
+            self.total_before <= self.max_total_bytes
+                && bytes <= self.max_total_bytes - self.total_before,
+            "{description} ({bytes} bytes) would exceed --max-total-bytes ({} bytes) with {} bytes already cached",
+            self.max_total_bytes,
+            self.total_before
+        );
+        Ok(())
+    }
+}
+
+fn workspace_cached_payload_bytes(conn: &Connection) -> Result<u64> {
+    Ok(conn.query_row(
+        "SELECT coalesce(sum(coalesce(strlen(raw_message), 0)
+                            + coalesce(strlen(parsed_fields), 0)
+                            + coalesce(strlen(normalized_message), 0)), 0)::UBIGINT
+         FROM records WHERE raw_message IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 fn next_range(rows: &mut Rows<'_>) -> duckdb::Result<Option<(i64, i64)>> {
@@ -151,10 +341,7 @@ fn next_range(rows: &mut Rows<'_>) -> duckdb::Result<Option<(i64, i64)>> {
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
-    ensure!(
-        !cancelled.load(Ordering::Relaxed),
-        "Materialization cancelled"
-    );
+    ensure!(!cancelled.load(Ordering::Relaxed), "Cache update cancelled");
     Ok(())
 }
 
@@ -206,11 +393,11 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let from = "2025-03-01T00:00:00Z".parse()?;
         let to = "2025-03-02T00:00:00Z".parse()?;
-        assert!(materialize(&mut db, 1, from, to, &cancelled).is_err());
+        assert!(materialize(&mut db, 1, from, to, u64::MAX, u64::MAX, &cancelled).is_err());
         assert_eq!(inspect(&db)?, before);
 
         fs::write(&source, original)?;
-        let promoted = materialize(&mut db, 1, from, to, &cancelled)?;
+        let promoted = materialize(&mut db, 1, from, to, u64::MAX, u64::MAX, &cancelled)?;
         assert_eq!(promoted["records"], 1);
         assert_eq!(promoted["cached_now"], 1);
         assert_eq!(promoted["materialized"], false);
@@ -220,17 +407,95 @@ mod tests {
         );
 
         let next_day = "2025-03-03T00:00:00Z".parse()?;
-        let overlapping = materialize(&mut db, 1, from, next_day, &cancelled)?;
+        let overlapping = materialize(&mut db, 1, from, next_day, u64::MAX, u64::MAX, &cancelled)?;
         assert_eq!(overlapping["records"], 2);
         assert_eq!(overlapping["cached_now"], 1);
         assert_eq!(overlapping["source_cached_records"], 2);
         assert_eq!(overlapping["materialized"], false);
 
         fs::remove_file(source)?;
-        let repeated = materialize(&mut db, 1, from, next_day, &cancelled)?;
+        let repeated = materialize(&mut db, 1, from, next_day, u64::MAX, u64::MAX, &cancelled)?;
         assert_eq!(repeated["records"], 2);
         assert_eq!(repeated["cached_now"], 0);
         assert_eq!(repeated["already_materialized"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn payload_budgets_and_verified_eviction_hold_across_cached_windows() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("events.log");
+        let day_one = "2025-03-01T23:59:59Z α first day";
+        let day_two = "2025-03-02T00:00:00Z second day";
+        fs::write(&source, format!("{day_one}\n{day_two}\n"))?;
+        let mut db = Connection::open(temp.path().join("logs.duckdb"))?;
+        ingest::init(&db)?;
+        let import = ingest::import(
+            &mut db,
+            std::slice::from_ref(&source),
+            &ImportOptions::default(),
+        )?;
+        assert_eq!(import.records, 2);
+
+        let cancelled = AtomicBool::new(false);
+        let start = "2025-03-01T00:00:00Z".parse()?;
+        let midnight = "2025-03-02T00:00:00Z".parse()?;
+        let end = "2025-03-03T00:00:00Z".parse()?;
+        let rejected = materialize(&mut db, 1, start, midnight, 8, 1024, &cancelled);
+        assert!(format!("{:#}", rejected.unwrap_err()).contains("--max-bytes"));
+        assert_eq!(workspace_cached_payload_bytes(&db)?, 0);
+
+        let promoted = materialize(&mut db, 1, start, midnight, 1024, 1024, &cancelled)?;
+        assert_eq!(promoted["cached_payload_bytes"], day_one.len());
+        assert_eq!(promoted["workspace_cached_payload_bytes"], day_one.len());
+        let rejected = materialize(&mut db, 1, midnight, end, 1024, 40, &cancelled);
+        assert!(format!("{:#}", rejected.unwrap_err()).contains("--max-total-bytes"));
+        assert_eq!(workspace_cached_payload_bytes(&db)?, day_one.len() as u64);
+
+        let evicted = unmaterialize(&mut db, 1, start, midnight, &cancelled)?;
+        assert_eq!(evicted["evicted_now"], 1);
+        assert_eq!(evicted["evicted_payload_bytes"], day_one.len());
+        assert_eq!(evicted["source_cached_records"], 0);
+        assert!(evicted["database_file_bytes_after"].is_u64());
+        assert!(evicted["reusable_database_bytes"].is_u64());
+        assert!(evicted["checkpoint_error"].is_null());
+        let evidence = ingest::read_evidence_with_cancel(&db, 1, &cancelled)?;
+        assert!(!evidence.materialized && evidence.payload_available);
+        assert_eq!(evidence.raw_message, day_one);
+
+        materialize(&mut db, 1, midnight, end, 1024, 40, &cancelled)?;
+        fs::remove_file(&source)?;
+        let rejected = unmaterialize(&mut db, 1, midnight, end, &cancelled);
+        assert!(format!("{:#}", rejected.unwrap_err()).contains("Cannot evict cached evidence"));
+        let evidence = ingest::read_evidence_with_cancel(&db, 2, &cancelled)?;
+        assert!(evidence.materialized && evidence.payload_available);
+        assert_eq!(evidence.raw_message, day_two);
+        Ok(())
+    }
+
+    #[test]
+    fn decoded_replacement_bytes_are_checked_before_staging() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("events.log");
+        let original = b"2025-03-01T01:00:00Z bad byte: \xff";
+        fs::write(&source, original)?;
+        let mut db = Connection::open_in_memory()?;
+        ingest::init(&db)?;
+        let import = ingest::import(&mut db, &[source], &ImportOptions::default())?;
+        assert_eq!(import.records, 1);
+
+        let failure = materialize(
+            &mut db,
+            1,
+            "2025-03-01T00:00:00Z".parse()?,
+            "2025-03-02T00:00:00Z".parse()?,
+            original.len() as u64,
+            1024,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert!(format!("{failure:#}").contains("Decoded payload bytes"));
+        assert_eq!(workspace_cached_payload_bytes(&db)?, 0);
         Ok(())
     }
 }

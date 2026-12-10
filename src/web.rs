@@ -184,6 +184,7 @@ fn runtime_status(workspace: &std::path::Path) -> Option<&'static str> {
         "ready" => Some("ready"),
         "failed" => Some("failed"),
         "cancelled" => Some("cancelled"),
+        "partial" => Some("partial"),
         _ => None,
     }
 }
@@ -234,7 +235,7 @@ async fn log_data(
 ) -> Response {
     if !matches!(
         resource.as_str(),
-        "overview" | "sources" | "groups" | "records" | "evidence" | "coverage"
+        "overview" | "inventory" | "sources" | "groups" | "records" | "evidence" | "coverage"
     ) {
         return error(StatusCode::NOT_FOUND, "Unknown data resource.");
     }

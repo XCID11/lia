@@ -1,5 +1,5 @@
 use crate::{
-    coverage, ingest, query, reference,
+    coverage, ingest, inventory, query, reference,
     state::{Activity, State},
     web,
 };
@@ -84,6 +84,7 @@ impl Workspace {
             connection = open(AccessMode::ReadOnly)?;
         } else if !read_only {
             ingest::init(&connection)?;
+            inventory::init(&connection)?;
         }
         reference::register(&connection)?;
         Ok(connection)
@@ -108,19 +109,17 @@ pub fn audited(
     let references: Vec<i64> = rows
         .into_iter()
         .flatten()
-        .filter_map(|row| {
-            if tool == "query" {
-                row["id"].as_i64()
-            } else {
-                row["representative_id"].as_i64()
-            }
+        .filter_map(|row| match tool {
+            "query" => row["id"].as_i64(),
+            "read" => row["record_id"].as_i64(),
+            _ => row["representative_id"].as_i64(),
         })
         .take(100)
         .chain(value.and_then(|v| v["record_id"].as_i64()))
         .collect();
     let count = rows
         .map(|r| r.len() as i64)
-        .or_else(|| value.and_then(|v| v["records"].as_i64()));
+        .or_else(|| value.and_then(|v| v["records"].as_i64().or_else(|| v["seen"].as_i64())));
     let error = result.as_ref().err().map(|e| format!("{e:#}"));
     state.record_activity(Activity {
         tool,
@@ -133,6 +132,38 @@ pub fn audited(
         error: error.as_deref(),
     })?;
     result
+}
+
+pub fn finding_scope(
+    conn: &Connection,
+    state: &State,
+    source: Option<i64>,
+) -> Result<Option<Vec<i64>>> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    ensure!(source > 0, "source ID must be positive");
+    let found: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sources WHERE id=?)",
+        [source],
+        |row| row.get(0),
+    )?;
+    ensure!(found, "Unknown source {source}");
+    let evidence = state.finding_evidence_ids()?;
+    let mut matched = Vec::new();
+    for ids in evidence.chunks(512) {
+        let values = vec!["?"; ids.len()].join(",");
+        let mut statement = conn.prepare(&format!(
+            "SELECT id FROM records WHERE source_id=? AND id IN ({values})"
+        ))?;
+        let params = duckdb::params_from_iter(std::iter::once(source).chain(ids.iter().copied()));
+        matched.extend(
+            statement
+                .query_map(params, |row| row.get::<_, i64>(0))?
+                .collect::<duckdb::Result<Vec<_>>>()?,
+        );
+    }
+    Ok(Some(matched))
 }
 
 pub fn web_reader(
@@ -160,7 +191,12 @@ pub fn web_reader(
         };
         let limit = input.limit.clamp(1, 100);
         match resource {
-            "overview" => query::overview(&conn),
+            "overview" => {
+                let mut data = query::overview(&conn)?;
+                data["inventory"] = inventory::stats(&conn)?;
+                Ok(data)
+            }
+            "inventory" => inventory::list(&conn, limit, input.offset),
             "coverage" => coverage::summary(&conn, &State::open_read_only(&state_path)?),
             "sources" => query::sources(&conn, limit, input.offset),
             "records" => query::records(
@@ -187,7 +223,8 @@ pub fn web_reader(
                 }
                 Ok(json!({
                     "id": record.record_id, "source_id": record.source_id, "path": record.path,
-                    "sha256": record.sha256, "offset_space": record.offset_space,
+                    "sha256": record.sha256, "indexed_sha256": record.indexed_sha256,
+                    "offset_space": record.offset_space,
                     "byte_offset": record.byte_offset, "byte_length": record.byte_length,
                     "start_line": record.start_line, "end_line": record.end_line,
                     "raw": record.payload_available.then_some(raw),

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -100,6 +100,8 @@ pub struct ImportOptions {
     pub until: Option<DateTime<Utc>>,
     pub parser: Option<ParserDefinition>,
     pub max_record_bytes: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub group_index: bool,
     #[serde(skip)]
     pub excluded_directory: Option<PathBuf>,
 }
@@ -115,6 +117,7 @@ impl Default for ImportOptions {
             until: None,
             parser: None,
             max_record_bytes: 1024 * 1024,
+            group_index: false,
             excluded_directory: None,
         }
     }
@@ -140,6 +143,9 @@ pub struct ImportSummary {
     pub batch_id: Option<i64>,
     pub sources: i64,
     pub skipped_sources: i64,
+    pub refreshed_sources: i64,
+    pub appended_sources: i64,
+    pub replaced_sources: i64,
     pub records: i64,
     pub reference_records: i64,
     pub filtered: i64,
@@ -148,12 +154,14 @@ pub struct ImportSummary {
     pub oversized_records: i64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Evidence {
     pub record_id: i64,
     pub source_id: i64,
     pub path: String,
     pub sha256: String,
+    pub indexed_sha256: String,
+    pub indexed_byte_size: i64,
     pub offset_space: &'static str,
     pub byte_offset: i64,
     pub byte_length: i64,
@@ -181,7 +189,9 @@ pub fn init(conn: &Connection) -> Result<()> {
             filtered BIGINT NOT NULL, parse_failures BIGINT NOT NULL,
             unknown_timestamps BIGINT NOT NULL, oversized_records BIGINT NOT NULL,
             materialized BOOLEAN NOT NULL DEFAULT FALSE, modified_unix_ns BIGINT, headers VARCHAR,
-            cached_records BIGINT NOT NULL DEFAULT 0
+            cached_records BIGINT NOT NULL DEFAULT 0,
+            active BOOLEAN NOT NULL DEFAULT TRUE, archived BOOLEAN NOT NULL DEFAULT FALSE,
+            indexed_lines BIGINT
         );
         CREATE TABLE IF NOT EXISTS records (
             id BIGINT NOT NULL, source_id BIGINT NOT NULL, byte_offset BIGINT NOT NULL,
@@ -194,8 +204,11 @@ pub fn init(conn: &Connection) -> Result<()> {
         );",
     )?;
     tx.commit()?;
-    if needs_migration(conn)? {
+    if !has_column(conn, "records", "normalized_sha256")? {
         migrate_materialized_payloads(conn)?;
+    }
+    if !has_table(conn, "source_revisions")? {
+        migrate_source_lifecycle(conn)?;
     }
     Ok(())
 }
@@ -220,16 +233,82 @@ fn migrate_materialized_payloads(conn: &Connection) -> Result<()> {
 }
 
 pub fn needs_migration(conn: &Connection) -> Result<bool> {
-    let (has_records, needs_migration) = conn.query_row(
-        "SELECT count(*) > 0, count(*) FILTER (WHERE column_name = 'normalized_sha256') = 0
-           FROM information_schema.columns
+    ensure!(
+        has_table(conn, "records")?,
+        "Workspace log database has no records table"
+    );
+    Ok(!has_column(conn, "records", "normalized_sha256")? || !has_table(conn, "source_revisions")?)
+}
+
+fn has_table(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables
+          WHERE table_catalog = current_database() AND table_schema = 'main' AND table_name = ?)",
+        [table],
+        |row| row.get(0),
+    )?)
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns
           WHERE table_catalog = current_database() AND table_schema = 'main'
-            AND table_name = 'records'",
-        [],
-        |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+            AND table_name = ? AND column_name = ?)",
+        [table, column],
+        |row| row.get(0),
+    )?)
+}
+
+fn migrate_source_lifecycle(conn: &Connection) -> Result<()> {
+    for statement in [
+        "ALTER TABLE sources ADD COLUMN IF NOT EXISTS active BOOLEAN DEFAULT TRUE",
+        "ALTER TABLE sources ADD COLUMN IF NOT EXISTS archived BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE sources ADD COLUMN IF NOT EXISTS indexed_lines BIGINT",
+    ] {
+        conn.execute(statement, [])?;
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE source_revisions (
+            source_id BIGINT NOT NULL, batch_id BIGINT NOT NULL, sha256 VARCHAR NOT NULL,
+            byte_size BIGINT NOT NULL, modified_unix_ns BIGINT, records BIGINT NOT NULL,
+            PRIMARY KEY (source_id, batch_id)
+        );
+        UPDATE sources SET active = FALSE WHERE id NOT IN (
+            SELECT max(id) FROM sources GROUP BY path
+        );
+        INSERT INTO source_revisions
+            SELECT id, batch_id, sha256, byte_size, modified_unix_ns, records FROM sources;",
     )?;
-    ensure!(has_records, "Workspace log database has no records table");
-    Ok(needs_migration)
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn archive_source(conn: &Connection, id: i64) -> Result<()> {
+    let changed = conn.execute(
+        "UPDATE sources SET active = FALSE, archived = TRUE WHERE id = ?",
+        [id],
+    )?;
+    ensure!(changed != 0, "Unknown source {id}");
+    Ok(())
+}
+
+pub fn restore_source(conn: &Connection, id: i64) -> Result<()> {
+    let changed = conn.execute(
+        "UPDATE sources s SET active = TRUE, archived = FALSE WHERE id = ?
+           AND NOT EXISTS (SELECT 1 FROM sources newer WHERE newer.path = s.path AND newer.id > s.id)",
+        [id],
+    )?;
+    if changed == 0 {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sources WHERE id = ?)",
+            [id],
+            |row| row.get(0),
+        )?;
+        ensure!(exists, "Unknown source {id}");
+        bail!("Source {id} has a newer revision; reimport the original to make it current");
+    }
+    Ok(())
 }
 
 pub fn inspect(paths: &[PathBuf], options: &ImportOptions) -> Result<Vec<SourceInspection>> {
@@ -349,24 +428,39 @@ pub fn import_with_cancel(
     for path in paths {
         check_cancelled(cancelled)?;
         let path_str = path.to_str().context("Source path is not UTF-8")?;
-        let previous = tx
-            .prepare("SELECT sha256 FROM sources WHERE path = ? AND options = ?")?
-            .query_map(params![path_str, option_key], |row| row.get::<_, String>(0))?
-            .collect::<duckdb::Result<Vec<_>>>()?;
+        let previous = latest_source(&tx, path_str)?;
         let mut file = File::open(&path).with_context(|| format!("Opening {path_str}"))?;
-        let preflight = if previous.is_empty() {
-            None
-        } else {
-            let hash = hash_file(&mut file, cancelled)?;
-            if previous.contains(&hash) {
+        let same_scope = previous
+            .as_ref()
+            .filter(|source| source.options == option_key);
+        let byte_size = file.metadata()?.len();
+        let mut preflight = None;
+        if let Some(previous) = same_scope.filter(|source| source.byte_size == byte_size) {
+            let (hash, modified_ns) = hash_file(&mut file, cancelled)?;
+            if previous.sha256 == hash {
+                if previous.modified_ns != modified_ns {
+                    tx.execute(
+                        "UPDATE sources SET modified_unix_ns = ? WHERE id = ?",
+                        params![modified_ns, previous.id],
+                    )?;
+                    summary.refreshed_sources += 1;
+                }
                 summary.skipped_sources += 1;
                 continue;
             }
             file.rewind()?;
-            Some(hash)
-        };
-        let mut source = ParsedSource::open(file, &path, &parser, cancelled)
+            preflight = Some(hash);
+        }
+        let (mut source, appended) = prepare_source(file, &path, &parser, same_scope, cancelled)
             .with_context(|| format!("Reading {path_str}"))?;
+        let target_id = if appended {
+            previous
+                .as_ref()
+                .context("No prior source for appended records")?
+                .id
+        } else {
+            source_id
+        };
         let counts = {
             let mut appender = tx.appender_with_columns(
                 "records",
@@ -390,11 +484,12 @@ pub fn import_with_cancel(
                     let timestamp = parsed.normalized_timestamp.map(|value| {
                         DatabaseValue::Timestamp(TimeUnit::Microsecond, value.timestamp_micros())
                     });
-                    let normalized_sha256 =
-                        format!("{:x}", Sha256::digest(parser.normalize(message)));
+                    let normalized_sha256 = options
+                        .group_index
+                        .then(|| format!("{:x}", Sha256::digest(parser.normalize(message))));
                     appender.append_row(params![
                         next_record_id,
-                        source_id,
+                        target_id,
                         frame.byte_offset,
                         frame.byte_length,
                         frame.start_line,
@@ -414,6 +509,7 @@ pub fn import_with_cancel(
             counts
         };
         let format = source.frames.format;
+        let indexed_lines = source.frames.line - 1;
         let headers = source
             .headers
             .as_ref()
@@ -426,31 +522,50 @@ pub fn import_with_cancel(
                 "Source changed while importing {path_str}"
             );
         }
+        let byte_size = i64::try_from(source.byte_size)?;
+        if appended {
+            tx.execute(
+                "UPDATE sources SET sha256 = ?, byte_size = ?, batch_id = ?, modified_unix_ns = ?,
+                    indexed_lines = ?, records = records + ?, filtered = filtered + ?,
+                    parse_failures = parse_failures + ?, unknown_timestamps = unknown_timestamps + ?,
+                    oversized_records = oversized_records + ?,
+                    cached_records = CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
+                    materialized = materialized AND ? = 0
+                 WHERE id = ?",
+                params![
+                    sha256, byte_size, batch_id, modified_ns, indexed_lines, counts.records,
+                    counts.filtered, counts.parse_failures, counts.unknown_timestamps,
+                    counts.oversized_records, counts.records, target_id,
+                ],
+            )?;
+            summary.appended_sources += 1;
+        } else {
+            if previous.is_some() {
+                tx.execute(
+                    "UPDATE sources SET active = FALSE WHERE path = ? AND active",
+                    [path_str],
+                )?;
+                summary.replaced_sources += 1;
+            }
+            tx.execute(
+                "INSERT INTO sources (
+                        id, path, sha256, format, compressed, byte_size, batch_id, options, records,
+                        filtered, parse_failures, unknown_timestamps, oversized_records, materialized,
+                        modified_unix_ns, headers, cached_records, active, archived, indexed_lines
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, 0, TRUE, FALSE, ?)",
+                params![
+                    target_id, path_str, sha256, format.name(), source.compressed, byte_size,
+                    batch_id, option_key, counts.records, counts.filtered, counts.parse_failures,
+                    counts.unknown_timestamps, counts.oversized_records, modified_ns, headers, indexed_lines,
+                ],
+            )?;
+            source_id += 1;
+        }
         tx.execute(
-            "INSERT INTO sources (
-                    id, path, sha256, format, compressed, byte_size, batch_id, options, records,
-                    filtered, parse_failures, unknown_timestamps, oversized_records, materialized,
-                    modified_unix_ns, headers, cached_records
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, 0)",
-            params![
-                source_id,
-                path_str,
-                sha256,
-                format.name(),
-                source.compressed,
-                i64::try_from(source.byte_size)?,
-                batch_id,
-                option_key,
-                counts.records,
-                counts.filtered,
-                counts.parse_failures,
-                counts.unknown_timestamps,
-                counts.oversized_records,
-                modified_ns,
-                headers,
-            ],
+            "INSERT INTO source_revisions
+             SELECT id, batch_id, sha256, byte_size, modified_unix_ns, records FROM sources WHERE id = ?",
+            [target_id],
         )?;
-        source_id += 1;
         summary.sources += 1;
         summary.records += counts.records;
         summary.filtered += counts.filtered;
@@ -475,9 +590,123 @@ pub fn import_with_cancel(
             ],
         )?;
         summary.batch_id = Some(batch_id);
+    }
+    if summary.sources > 0 || summary.refreshed_sources > 0 {
         tx.commit()?;
     }
     Ok(summary)
+}
+
+struct IndexedSource {
+    id: i64,
+    sha256: String,
+    byte_size: u64,
+    modified_ns: Option<i64>,
+    format: String,
+    compressed: bool,
+    options: String,
+    active: bool,
+    indexed_lines: Option<i64>,
+}
+
+fn latest_source(conn: &Connection, path: &str) -> Result<Option<IndexedSource>> {
+    Ok(conn.query_row(
+        "SELECT id, sha256, byte_size, modified_unix_ns, format, compressed, options, active, indexed_lines
+         FROM sources WHERE path = ? ORDER BY id DESC LIMIT 1",
+        [path],
+        |row| Ok(IndexedSource {
+            id: row.get(0)?,
+            sha256: row.get(1)?,
+            byte_size: row.get(2)?,
+            modified_ns: row.get(3)?,
+            format: row.get(4)?,
+            compressed: row.get(5)?,
+            options: row.get(6)?,
+            active: row.get(7)?,
+            indexed_lines: row.get(8)?,
+        }),
+    ).optional()?)
+}
+
+fn prepare_source(
+    mut file: File,
+    path: &Path,
+    parser: &Parser,
+    prior: Option<&IndexedSource>,
+    cancelled: &AtomicBool,
+) -> Result<(ParsedSource, bool)> {
+    if let Some(prior) = prior.filter(|prior| {
+        prior.active
+            && !prior.compressed
+            && prior.byte_size > 0
+            && parser.record_start.is_none()
+            && matches!(prior.format.as_str(), "text" | "jsonl")
+    }) {
+        let mut hash = HashReader::new(file)?;
+        let byte_size = hash.metadata.len();
+        if byte_size > prior.byte_size
+            && let Some((format, line)) =
+                verified_append_boundary(&mut hash, prior, path, parser, cancelled)?
+        {
+            let frames = Frames::new(
+                SourceStream::Plain(BufReader::with_capacity(INPUT_BUFFER, hash)),
+                format,
+                parser.options.max_record_bytes,
+                None,
+                i64::try_from(prior.byte_size)?,
+                line,
+            );
+            return Ok((
+                ParsedSource {
+                    frames,
+                    headers: None,
+                    compressed: false,
+                    byte_size,
+                },
+                true,
+            ));
+        }
+        file = hash.file;
+        file.rewind()?;
+    }
+    Ok((ParsedSource::open(file, path, parser, cancelled)?, false))
+}
+
+fn verified_append_boundary(
+    hash: &mut HashReader,
+    prior: &IndexedSource,
+    path: &Path,
+    parser: &Parser,
+    cancelled: &AtomicBool,
+) -> Result<Option<(LogFormat, i64)>> {
+    let mut buffer = vec![0; INPUT_BUFFER];
+    let sampled = hash.file.read(&mut buffer)?;
+    hash.file.rewind()?;
+    let format = infer_format(path, false, &parser.options, None, &buffer[..sampled]);
+    if format.name() != prior.format {
+        return Ok(None);
+    }
+
+    let mut remaining = prior.byte_size;
+    let mut newlines = prior.indexed_lines.unwrap_or(0);
+    let mut last = 0;
+    while remaining > 0 {
+        check_cancelled(cancelled)?;
+        let length = remaining.min(buffer.len() as u64) as usize;
+        hash.read_exact(&mut buffer[..length])?;
+        if prior.indexed_lines.is_none() {
+            newlines += buffer[..length]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count() as i64;
+        }
+        remaining -= length as u64;
+        last = buffer[length - 1];
+    }
+    if last != b'\n' || format!("{:x}", hash.hasher.clone().finalize()) != prior.sha256 {
+        return Ok(None);
+    }
+    Ok(Some((format, newlines + 1)))
 }
 
 struct ParsedSource {
@@ -567,124 +796,262 @@ pub fn read_evidence_with_cancel(
     record_id: i64,
     cancelled: &AtomicBool,
 ) -> Result<Evidence> {
+    read_evidence_many(conn, &[record_id], cancelled)?
+        .pop()
+        .context("Evidence result is missing")
+}
+
+const MAX_EVIDENCE_IDS: usize = 16;
+// Invalid UTF-8 can expand to three bytes per captured byte when displayed.
+const MAX_EVIDENCE_BYTES: usize = 3 * MAX_RECORD_BYTES;
+
+#[derive(Clone, Copy)]
+struct EvidenceSpan {
+    offset: u64,
+    captured_bytes: usize,
+    truncated: bool,
+}
+
+impl EvidenceSpan {
+    fn from_record(evidence: &Evidence, options_json: &str) -> Result<Self> {
+        let options: ImportOptions = serde_json::from_str(options_json)?;
+        let offset = u64::try_from(evidence.byte_offset)?;
+        let length = usize::try_from(evidence.byte_length)?;
+        let limit = options.max_record_bytes;
+        ensure!(
+            (1..=MAX_RECORD_BYTES).contains(&limit),
+            "Invalid record size limit"
+        );
+        ensure!(
+            evidence.truncated == (length > limit),
+            "Invalid record span"
+        );
+        let captured_bytes = length.min(limit);
+        offset
+            .checked_add(captured_bytes as u64)
+            .context("Invalid record offset")?;
+        Ok(Self {
+            offset,
+            captured_bytes,
+            truncated: evidence.truncated,
+        })
+    }
+}
+
+struct EvidenceRead {
+    evidence: Evidence,
+    original_size: i64,
+    span: Option<EvidenceSpan>,
+}
+
+pub fn read_evidence_many(
+    conn: &Connection,
+    record_ids: &[i64],
+    cancelled: &AtomicBool,
+) -> Result<Vec<Evidence>> {
+    ensure!(
+        (1..=MAX_EVIDENCE_IDS).contains(&record_ids.len()),
+        "Evidence reads accept 1–16 record IDs"
+    );
     ensure!(
         !cancelled.load(Ordering::Relaxed),
         "Evidence verification cancelled"
     );
-    let (mut evidence, original_size, options_json) = conn
-        .query_row(
-            "SELECT r.id, r.source_id, s.path, s.sha256, s.compressed, r.byte_offset,
-                r.byte_length, r.start_line, r.end_line, r.raw_message, r.truncated,
-                s.byte_size, s.options
-         FROM records r JOIN sources s ON s.id = r.source_id WHERE r.id = ?",
-            [record_id],
-            |row| {
-                let compressed: bool = row.get(4)?;
-                let raw_message: Option<String> = row.get(9)?;
-                let evidence = Evidence {
-                    record_id: row.get(0)?,
-                    source_id: row.get(1)?,
-                    path: row.get(2)?,
-                    sha256: row.get(3)?,
-                    offset_space: if compressed {
-                        "decompressed"
-                    } else {
-                        "original"
-                    },
-                    byte_offset: row.get(5)?,
-                    byte_length: row.get(6)?,
-                    start_line: row.get(7)?,
-                    end_line: row.get(8)?,
-                    payload_available: raw_message.is_some(),
-                    materialized: raw_message.is_some(),
-                    raw_message: raw_message.unwrap_or_default(),
-                    truncated: row.get(10)?,
-                    original_status: "unavailable",
-                };
-                Ok((evidence, row.get::<_, i64>(11)?, row.get::<_, String>(12)?))
-            },
-        )
-        .optional()?
-        .with_context(|| format!("Unknown record {record_id}"))?;
-    let (status, original) = verify_source(&evidence, original_size, &options_json, cancelled);
-    evidence.original_status = status;
-    if let Some(original) = original {
-        evidence.raw_message = original;
-        evidence.payload_available = true;
+
+    let mut results = load_evidence_records(conn, record_ids)?;
+    let mut sources = BTreeMap::<i64, Vec<&mut EvidenceRead>>::new();
+    for result in results.values_mut() {
+        sources
+            .entry(result.evidence.source_id)
+            .or_default()
+            .push(result);
+    }
+    for mut records in sources.into_values() {
+        ensure!(
+            !cancelled.load(Ordering::Relaxed),
+            "Evidence verification cancelled"
+        );
+        verify_evidence_source(&mut records, cancelled);
     }
     ensure!(
         !cancelled.load(Ordering::Relaxed),
         "Evidence verification cancelled"
     );
-    Ok(evidence)
+
+    if results.len() == record_ids.len() {
+        return record_ids
+            .iter()
+            .map(|id| {
+                results
+                    .remove(id)
+                    .map(|entry| entry.evidence)
+                    .with_context(|| format!("Unknown record {id}"))
+            })
+            .collect();
+    }
+    record_ids
+        .iter()
+        .map(|id| {
+            results
+                .get(id)
+                .map(|entry| entry.evidence.clone())
+                .with_context(|| format!("Unknown record {id}"))
+        })
+        .collect()
 }
 
-fn verify_source(
-    evidence: &Evidence,
-    original_size: i64,
-    options_json: &str,
-    cancelled: &AtomicBool,
-) -> (&'static str, Option<String>) {
-    let path = Path::new(&evidence.path);
+fn load_evidence_records(
+    conn: &Connection,
+    record_ids: &[i64],
+) -> Result<BTreeMap<i64, EvidenceRead>> {
+    let parameters = vec!["?"; record_ids.len()].join(", ");
+    let mut statement = conn.prepare(&format!(
+        "SELECT r.id, r.source_id, s.path, s.sha256, s.compressed, r.byte_offset,
+                r.byte_length, r.start_line, r.end_line, r.raw_message, r.truncated,
+                s.byte_size, s.options, coalesce(rev.sha256, s.sha256),
+                coalesce(rev.byte_size, s.byte_size)
+         FROM records r JOIN sources s ON s.id = r.source_id
+         LEFT JOIN source_revisions rev ON rev.source_id = r.source_id AND rev.batch_id = r.batch_id
+         WHERE r.id IN ({parameters})",
+    ))?;
+    let mut rows = statement.query(duckdb::params_from_iter(record_ids))?;
+    let mut reserved_bytes = 0usize;
+    let mut results = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let compressed: bool = row.get(4)?;
+        let raw_message: Option<String> = row.get(9)?;
+        let evidence = Evidence {
+            record_id: row.get(0)?,
+            source_id: row.get(1)?,
+            path: row.get(2)?,
+            sha256: row.get(3)?,
+            indexed_sha256: row.get(13)?,
+            indexed_byte_size: row.get(14)?,
+            offset_space: if compressed {
+                "decompressed"
+            } else {
+                "original"
+            },
+            byte_offset: row.get(5)?,
+            byte_length: row.get(6)?,
+            start_line: row.get(7)?,
+            end_line: row.get(8)?,
+            payload_available: raw_message.is_some(),
+            materialized: raw_message.is_some(),
+            raw_message: raw_message.unwrap_or_default(),
+            truncated: row.get(10)?,
+            original_status: "unavailable",
+        };
+        let span = if evidence.materialized {
+            None
+        } else {
+            EvidenceSpan::from_record(&evidence, &row.get::<_, String>(12)?).ok()
+        };
+        let bytes = span.map_or(evidence.raw_message.len(), |span| 3 * span.captured_bytes);
+        let occurrences = record_ids
+            .iter()
+            .filter(|&&id| id == evidence.record_id)
+            .count();
+        reserved_bytes = reserved_bytes.saturating_add(bytes.saturating_mul(occurrences));
+        ensure!(
+            reserved_bytes <= MAX_EVIDENCE_BYTES,
+            "Evidence byte budget exceeded. Request fewer records."
+        );
+        results.insert(
+            evidence.record_id,
+            EvidenceRead {
+                evidence,
+                original_size: row.get(11)?,
+                span,
+            },
+        );
+    }
+    if let Some(id) = record_ids.iter().find(|id| !results.contains_key(id)) {
+        bail!("Unknown record {id}");
+    }
+    Ok(results)
+}
+
+fn open_evidence_source(path: &Path, original_size: i64) -> Result<File, &'static str> {
     match path.canonicalize() {
-        Ok(current) if current != path => return ("changed", None),
+        Ok(current) if current != path => return Err("changed"),
         Ok(_) => (),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return ("missing", None),
-        Err(_) => return ("unavailable", None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err("missing"),
+        Err(_) => return Err("unavailable"),
     }
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() || metadata.len() != original_size as u64 => {
-            return ("changed", None);
+            return Err("changed");
         }
         Ok(_) => (),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return ("missing", None),
-        Err(_) => return ("unavailable", None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err("missing"),
+        Err(_) => return Err("unavailable"),
     }
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return ("missing", None),
-        Err(_) => return ("unavailable", None),
+    File::open(path).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound {
+            "missing"
+        } else {
+            "unavailable"
+        }
+    })
+}
+
+fn verify_evidence_source(records: &mut [&mut EvidenceRead], cancelled: &AtomicBool) {
+    records.sort_by_key(|record| record.span.map(|span| span.offset));
+    let first = &records[0];
+    let source = open_evidence_source(Path::new(&first.evidence.path), first.original_size);
+    let mut messages = BTreeMap::new();
+    let status = match source {
+        Ok(file) => {
+            let spans = records
+                .iter()
+                .filter_map(|record| Some((record.evidence.record_id, record.span?)))
+                .collect::<Vec<_>>();
+            match read_evidence_spans(
+                file,
+                first.evidence.offset_space == "decompressed",
+                &spans,
+                cancelled,
+            ) {
+                Ok((sha256, captured)) if sha256 == first.evidence.sha256 => {
+                    messages = captured;
+                    "verified"
+                }
+                Ok(_) => "changed",
+                Err(_) => "unavailable",
+            }
+        }
+        Err(status) => status,
     };
-    let verified = if evidence.payload_available {
-        hash_file(&mut file, cancelled).map(|hash| (hash, None))
-    } else {
-        read_reference_evidence(file, evidence, options_json, cancelled)
-    };
-    match verified {
-        Ok((hash, message)) if hash == evidence.sha256 => ("verified", message),
-        Ok(_) => ("changed", None),
-        Err(_) => ("unavailable", None),
+    for record in records {
+        if let Some(message) = messages.remove(&record.evidence.record_id) {
+            record.evidence.raw_message = message;
+            record.evidence.payload_available = true;
+        }
+        record.evidence.original_status =
+            if status == "verified" && !record.evidence.payload_available {
+                "unavailable"
+            } else {
+                status
+            };
     }
 }
 
-fn read_reference_evidence(
+fn read_evidence_spans(
     file: File,
-    evidence: &Evidence,
-    options_json: &str,
+    compressed: bool,
+    spans: &[(i64, EvidenceSpan)],
     cancelled: &AtomicBool,
-) -> Result<(String, Option<String>)> {
-    let options: ImportOptions = serde_json::from_str(options_json)?;
-    let offset = u64::try_from(evidence.byte_offset)?;
-    let length = usize::try_from(evidence.byte_length)?;
-    let limit = options.max_record_bytes;
-    ensure!(
-        (1..=MAX_RECORD_BYTES).contains(&limit),
-        "Invalid record size limit"
-    );
-    ensure!(
-        evidence.truncated == (length > limit),
-        "Invalid record span"
-    );
-    let mut bytes = vec![0; length.min(limit)];
+) -> Result<(String, BTreeMap<i64, String>)> {
     let mut buffer = vec![0; INPUT_BUFFER];
     let mut hash = HashReader::new(file)?;
-    let span = if evidence.offset_space == "decompressed" {
+    let captured = if compressed && !spans.is_empty() {
         let mut decoded = MultiGzDecoder::new(hash);
-        let span = fill_span(&mut decoded, offset, &mut bytes, &mut buffer, cancelled);
+        let captured = capture_spans(&mut decoded, spans, &mut buffer, cancelled);
         hash = decoded.into_inner();
-        span
+        captured
     } else {
-        fill_span(&mut hash, offset, &mut bytes, &mut buffer, cancelled)
+        capture_spans(&mut hash, spans, &mut buffer, cancelled)
     };
     loop {
         check_cancelled(cancelled)?;
@@ -693,14 +1060,31 @@ fn read_reference_evidence(
         }
     }
     let (digest, _) = hash.finish()?;
-    if digest != evidence.sha256 {
-        return Ok((digest, None));
+    Ok((digest, captured))
+}
+
+fn capture_spans(
+    reader: &mut impl Read,
+    spans: &[(i64, EvidenceSpan)],
+    buffer: &mut [u8],
+    cancelled: &AtomicBool,
+) -> BTreeMap<i64, String> {
+    let mut captured = BTreeMap::new();
+    let mut position = 0;
+    for (id, span) in spans {
+        let Some(gap) = span.offset.checked_sub(position) else {
+            continue;
+        };
+        let mut bytes = vec![0; span.captured_bytes];
+        if fill_span(reader, gap, &mut bytes, buffer, cancelled).is_err() {
+            // Continue hashing the raw stream. A changed compressed source
+            // can fail decoding before its raw bytes have been verified.
+            break;
+        }
+        position = span.offset + span.captured_bytes as u64;
+        captured.insert(*id, decode_message(&bytes, span.truncated).into_owned());
     }
-    span?;
-    Ok((
-        digest,
-        Some(decode_message(&bytes, evidence.truncated).into_owned()),
-    ))
+    captured
 }
 
 fn fill_span(
@@ -723,7 +1107,7 @@ fn fill_span(
     Ok(())
 }
 
-fn discover(
+pub(crate) fn discover(
     paths: &[PathBuf],
     options: &ImportOptions,
     cancelled: &AtomicBool,
@@ -809,7 +1193,7 @@ impl Read for HashReader {
     }
 }
 
-fn hash_file(file: &mut File, cancelled: &AtomicBool) -> Result<String> {
+fn hash_file(file: &mut File, cancelled: &AtomicBool) -> Result<(String, Option<i64>)> {
     let metadata = file.metadata()?;
     ensure!(metadata.is_file(), "Source is not a regular file");
     let mut bytes_read = 0;
@@ -825,7 +1209,36 @@ fn hash_file(file: &mut File, cancelled: &AtomicBool) -> Result<String> {
         bytes_read += read as u64;
     }
     verify_metadata(file, &metadata, bytes_read)?;
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok((
+        format!("{:x}", hasher.finalize()),
+        modified_unix_ns(&metadata),
+    ))
+}
+
+pub(crate) fn verify_reference_source(
+    path: &Path,
+    expected_size: i64,
+    expected_mtime: Option<i64>,
+    expected_sha256: &str,
+    cancelled: &AtomicBool,
+) -> Result<()> {
+    ensure!(
+        expected_mtime.is_some()
+            && path.canonicalize()? == path
+            && path.symlink_metadata()?.is_file(),
+        "Indexed original cannot be reopened; refresh the source before removing cached records"
+    );
+    let mut file = File::open(path)?;
+    ensure!(
+        file.metadata()?.len() == u64::try_from(expected_size)?,
+        "Original source size has changed"
+    );
+    let (sha256, modified_ns) = hash_file(&mut file, cancelled)?;
+    ensure!(
+        sha256 == expected_sha256 && modified_ns == expected_mtime,
+        "Original source has changed; refresh the source before removing cached records"
+    );
+    Ok(())
 }
 
 fn verify_metadata(file: &File, before: &fs::Metadata, bytes_read: u64) -> Result<()> {
@@ -879,14 +1292,6 @@ fn open_frames(
     let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
     let gzip_extension = extension.eq_ignore_ascii_case("gz");
     let compressed = gzip_extension || (read == 2 && magic == [0x1f, 0x8b]);
-    let log_extension = if gzip_extension {
-        Path::new(path.file_stem().unwrap_or_default())
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or("")
-    } else {
-        extension
-    };
     let hash = HashReader::new(file)?;
     let byte_size = hash.metadata.len();
     let mut reader = if compressed {
@@ -898,36 +1303,42 @@ fn open_frames(
         SourceStream::Plain(BufReader::with_capacity(INPUT_BUFFER, hash))
     };
     let sample = reader.fill_buf()?;
-    let format = options
-        .format
-        .or_else(|| record_start.as_ref().map(|_| LogFormat::Text))
-        .or_else(|| {
-            log_extension
-                .parse()
-                .ok()
-                .filter(|hint| *hint != LogFormat::Text)
-        })
-        .unwrap_or_else(|| detect_format(sample));
+    let format = infer_format(path, gzip_extension, options, record_start.as_ref(), sample);
     ensure!(
         record_start.is_none() || format == LogFormat::Text,
         "record_start is only supported for text input",
     );
     let has_bom = sample.starts_with(b"\xef\xbb\xbf");
-    let mut frames = Frames {
-        reader,
-        format,
-        offset: 0,
-        line: 1,
-        max_record_bytes: options.max_record_bytes,
-        json_state: JsonState::Start,
-        record_start,
-        lookahead: Frame::default(),
-        has_lookahead: false,
-    };
+    let mut frames = Frames::new(reader, format, options.max_record_bytes, record_start, 0, 1);
     if has_bom && format != LogFormat::Text {
         frames.consume(3, 0);
     }
     Ok((frames, compressed, byte_size))
+}
+
+fn infer_format(
+    path: &Path,
+    gzip_extension: bool,
+    options: &ImportOptions,
+    record_start: Option<&regex::bytes::Regex>,
+    sample: &[u8],
+) -> LogFormat {
+    let path = if gzip_extension {
+        Path::new(path.file_stem().unwrap_or_default())
+    } else {
+        path
+    };
+    options
+        .format
+        .or_else(|| record_start.map(|_| LogFormat::Text))
+        .or_else(|| {
+            path.extension()?
+                .to_str()?
+                .parse()
+                .ok()
+                .filter(|hint| *hint != LogFormat::Text)
+        })
+        .unwrap_or_else(|| detect_format(sample))
 }
 
 fn detect_format(sample: &[u8]) -> LogFormat {
@@ -994,6 +1405,27 @@ enum JsonState {
 }
 
 impl Frames {
+    fn new(
+        reader: SourceStream,
+        format: LogFormat,
+        max_record_bytes: usize,
+        record_start: Option<regex::bytes::Regex>,
+        offset: i64,
+        line: i64,
+    ) -> Self {
+        Self {
+            reader,
+            format,
+            offset,
+            line,
+            max_record_bytes,
+            json_state: JsonState::Start,
+            record_start,
+            lookahead: Frame::default(),
+            has_lookahead: false,
+        }
+    }
+
     fn consume(&mut self, bytes: usize, lines: i64) {
         self.reader.consume(bytes);
         self.offset += bytes as i64;
@@ -1576,6 +2008,7 @@ mod tests {
         let options = ImportOptions {
             since: Some("2026-01-01T00:00:00Z".parse()?),
             until: Some("2026-01-03T00:00:00Z".parse()?),
+            group_index: true,
             ..Default::default()
         };
         let mut conn = database()?;
@@ -1656,11 +2089,63 @@ mod tests {
     }
 
     #[test]
+    fn batch_evidence_preserves_order_and_withholds_changed_live_payloads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.log");
+        let second = dir.path().join("other.log");
+        fs::write(&path, "first\nsecond\nthird\n")?;
+        fs::write(&second, "separate\n")?;
+        let mut conn = database()?;
+        let cancelled = AtomicBool::new(false);
+        import(
+            &mut conn,
+            &[path.clone(), second],
+            &ImportOptions::default(),
+        )?;
+        conn.execute(
+            "UPDATE records SET raw_message = 'cached second' WHERE id = 2",
+            [],
+        )?;
+
+        let requested = [3, 1, 4, 2, 3];
+        let read = read_evidence_many(&conn, &requested, &cancelled)?;
+        assert_eq!(
+            read.iter().map(|item| item.record_id).collect::<Vec<_>>(),
+            requested
+        );
+        assert_eq!(
+            read.iter()
+                .map(|item| item.raw_message.as_str())
+                .collect::<Vec<_>>(),
+            ["third", "first", "separate", "cached second", "third"]
+        );
+        assert!(read.iter().all(|item| item.original_status == "verified"));
+        assert!(read_evidence_many(&conn, &[1; 17], &cancelled).is_err());
+        assert!(read_evidence_many(&conn, &[1, 999], &cancelled).is_err());
+
+        // A same-size replacement defeats a size check. None of its live
+        // excerpts may be returned until its content digest matches.
+        fs::write(path, "FIRST\nsecond\nTHIRD\n")?;
+        let changed = read_evidence_many(&conn, &[3, 2, 1], &cancelled)?;
+        assert!(changed.iter().all(|item| item.original_status == "changed"));
+        assert!(!changed[0].payload_available);
+        assert!(changed[0].raw_message.is_empty());
+        assert_eq!(changed[1].raw_message, "cached second");
+        assert!(changed[1].materialized);
+        assert!(!changed[2].payload_available);
+        Ok(())
+    }
+
+    #[test]
     fn migration_retains_legacy_payloads_and_initializes_cache_counts() -> Result<()> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(
-            "CREATE TABLE sources (records BIGINT NOT NULL);
-             INSERT INTO sources VALUES (1);
+            "CREATE TABLE sources (
+                 id BIGINT, path VARCHAR, batch_id BIGINT, sha256 VARCHAR,
+                 byte_size BIGINT, records BIGINT NOT NULL
+             );
+             INSERT INTO sources VALUES (1, 'events.log', 1, 'old', 9, 1);
+             INSERT INTO sources VALUES (2, 'events.log', 2, 'new', 11, 1);
              CREATE TABLE records (
                  raw_message VARCHAR NOT NULL, parsed_fields VARCHAR NOT NULL,
                  normalized_message VARCHAR NOT NULL
@@ -1683,7 +2168,7 @@ mod tests {
         let (count, marked_cached, raw, normalized) = conn.query_row(
             "SELECT CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
                     materialized, raw_message, normalized_message
-             FROM records CROSS JOIN sources",
+             FROM records CROSS JOIN sources WHERE sources.active",
             [],
             |row| {
                 Ok((
@@ -1698,6 +2183,117 @@ mod tests {
         assert!(marked_cached);
         assert_eq!(raw, "event 12");
         assert_eq!(normalized, "event <n>");
+        let (active, revisions) = conn.query_row(
+            "SELECT (SELECT count(*) FROM sources WHERE active), (SELECT count(*) FROM source_revisions)",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        assert_eq!((active, revisions), (1, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn verified_appends_preserve_ids_and_replacements_keep_history() -> Result<()> {
+        use std::fs::{FileTimes, OpenOptions};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.log");
+        let paths = std::slice::from_ref(&path);
+        let prefix = "observed 1\nignored 2\n";
+        fs::write(&path, prefix)?;
+        let opts = ImportOptions {
+            contains: Some("observed".into()),
+            ..Default::default()
+        };
+        let mut conn = database()?;
+        let original = import(&mut conn, paths, &opts)?;
+        assert_eq!(original.records, 1);
+        let old_sha = read_evidence(&conn, 1)?.sha256;
+        let digest_absent: bool = conn.query_row(
+            "SELECT normalized_sha256 IS NULL FROM records WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(digest_absent);
+
+        File::open(&path)?.set_times(
+            FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000)),
+        )?;
+        let touch = import(&mut conn, paths, &opts)?;
+        assert_eq!(
+            (touch.batch_id, touch.refreshed_sources, touch.records),
+            (None, 1, 0)
+        );
+
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(b"observed 3\n")?;
+        let append = import(&mut conn, paths, &opts)?;
+        assert_eq!(
+            (
+                append.records,
+                append.appended_sources,
+                append.replaced_sources
+            ),
+            (1, 1, 0)
+        );
+        let old = read_evidence(&conn, 1)?;
+        let newly_added = read_evidence(&conn, 2)?;
+        assert_eq!(old.indexed_sha256, old_sha);
+        assert_ne!(old.sha256, old.indexed_sha256);
+        assert_eq!(newly_added.sha256, newly_added.indexed_sha256);
+        assert_eq!(newly_added.source_id, old.source_id);
+        assert_eq!(newly_added.start_line, 3);
+        assert_eq!(newly_added.byte_offset, prefix.len() as i64);
+        assert_eq!(newly_added.raw_message, "observed 3");
+        assert_eq!(old.original_status, "verified");
+
+        fs::write(&path, "observed 4\n")?;
+        let replacement = import(&mut conn, paths, &opts)?;
+        assert_eq!(
+            (
+                replacement.records,
+                replacement.appended_sources,
+                replacement.replaced_sources
+            ),
+            (1, 0, 1)
+        );
+        let current_id: i64 =
+            conn.query_row("SELECT id FROM sources WHERE active", [], |row| row.get(0))?;
+        assert_ne!(current_id, old.source_id);
+        assert_eq!(read_evidence(&conn, 1)?.original_status, "changed");
+        archive_source(&conn, current_id)?;
+        let active: i64 =
+            conn.query_row("SELECT count(*) FROM sources WHERE active", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(active, 0);
+        assert!(restore_source(&conn, old.source_id).is_err());
+        restore_source(&conn, current_id)?;
+        let restored: i64 =
+            conn.query_row("SELECT id FROM sources WHERE active", [], |row| row.get(0))?;
+        assert_eq!(restored, current_id);
+        Ok(())
+    }
+
+    #[test]
+    fn append_that_changes_an_unfinished_record_creates_a_revision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.log");
+        let paths = std::slice::from_ref(&path);
+        let mut conn = database()?;
+        let opts = ImportOptions::default();
+        fs::write(&path, "partial")?;
+        import(&mut conn, paths, &opts)?;
+        fs::write(&path, "partial entry\n")?;
+        let replacement = import(&mut conn, paths, &opts)?;
+        assert_eq!(
+            (replacement.appended_sources, replacement.replaced_sources),
+            (0, 1)
+        );
+        assert_eq!(read_evidence(&conn, 2)?.raw_message, "partial entry");
         Ok(())
     }
 
@@ -1731,6 +2327,9 @@ mod tests {
             evidence.raw_message,
             "{\"id\": 2,\n   \"message\": \"hello\"}"
         );
+        let spans = read_evidence_many(&conn, &[2, 1], &AtomicBool::new(false))?;
+        assert_eq!(spans[0].raw_message, evidence.raw_message);
+        assert!(spans[1].raw_message.starts_with("{\"id\": 1,"));
         let mut altered = fs::read(&path)?;
         altered[0] = 0;
         fs::write(path, altered)?;

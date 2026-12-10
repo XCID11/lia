@@ -2,6 +2,7 @@ mod agent;
 mod conversation;
 mod coverage;
 mod ingest;
+mod inventory;
 mod materialize;
 mod query;
 mod reference;
@@ -61,7 +62,29 @@ enum Command {
     /// Import a source revision with its original evidence coordinates.
     Import(Input),
     /// Persist log text for a selected time window without changing evidence IDs.
-    Materialize(MaterializeArgs),
+    Materialize {
+        #[command(flatten)]
+        window: MaterializeArgs,
+        /// Maximum new cached text bytes for this operation.
+        #[arg(long, default_value_t = 268_435_456)]
+        max_bytes: u64,
+        /// Maximum total cached text bytes in this workspace.
+        #[arg(long, default_value_t = 1_073_741_824)]
+        max_total_bytes: u64,
+    },
+    /// Evict cached text for a window with a verified original.
+    Unmaterialize(MaterializeArgs),
+    /// List discovered files without reading or indexing their content.
+    Inventory(Page),
+    /// Read and fingerprint a small file selected by inventory ID.
+    InspectSource { inventory_id: i64 },
+    /// Index a selected inventoried file or refresh its revision.
+    IndexSource { inventory_id: i64 },
+    /// Exclude or restore an indexed source from the current investigation.
+    Source {
+        #[command(subcommand)]
+        command: SourceCommand,
+    },
     /// Search imported records, optionally in known timestamp order.
     Query {
         #[command(flatten)]
@@ -80,9 +103,10 @@ enum Command {
     },
     /// List imported sources and parsing counters.
     Sources(Page),
-    /// Resolve an evidence record and verify the original source hash.
+    /// Resolve evidence records and verify each original source once.
     Read {
-        id: i64,
+        #[arg(required = true, num_args = 1..=16)]
+        ids: Vec<i64>,
         /// Include up to this many nearby imported records on each side.
         #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=20))]
         context: u8,
@@ -94,6 +118,13 @@ enum Command {
     },
     /// Record an evidence-backed fact, hypothesis, finding, or evidence node.
     Finding(Node),
+    /// List persisted findings, optionally by evidence source ID.
+    Findings {
+        #[arg(long)]
+        source: Option<i64>,
+        #[command(flatten)]
+        page: Page,
+    },
     /// Record an entity with supporting records.
     Entity(Node),
     /// Link two finding or entity nodes.
@@ -142,7 +173,7 @@ enum Command {
     },
     /// Investigate interactively, with commands available offline.
     Chat {
-        /// Logs to import before opening the session.
+        /// Files or directories to inventory before opening the session.
         paths: Vec<PathBuf>,
         #[command(flatten)]
         model: Model,
@@ -158,6 +189,14 @@ enum Command {
     Skill { name: Option<String> },
     /// Export the built-in Markdown prompts and skills without overwriting files.
     Init { directory: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum SourceCommand {
+    /// Exclude a source from broad search while preserving evidence references.
+    Archive { source_id: i64 },
+    /// Restore a previously archived current source.
+    Restore { source_id: i64 },
 }
 
 #[derive(Subcommand)]
@@ -191,6 +230,9 @@ struct Input {
     parser: Option<PathBuf>,
     #[arg(long, default_value_t = 1_048_576)]
     max_record_bytes: usize,
+    /// Precompute normalized group keys for the indexed records.
+    #[arg(long)]
+    group_index: bool,
 }
 
 impl Input {
@@ -211,6 +253,7 @@ impl Input {
                 })
                 .transpose()?,
             max_record_bytes: self.max_record_bytes,
+            group_index: self.group_index,
             excluded_directory,
         })
     }
@@ -413,8 +456,6 @@ struct Model {
     temperature: Option<f64>,
     #[arg(long, default_value = "default")]
     session: String,
-    #[arg(long, default_value_t = 180)]
-    deadline: u64,
     #[arg(long, default_value_t = 12)]
     max_tool_calls: usize,
     #[arg(long, default_value_t = 8)]
@@ -438,7 +479,6 @@ impl Model {
             allow_external: self.allow_external,
             temperature: self.temperature,
             limits: Limits {
-                deadline: Duration::from_secs(self.deadline),
                 max_tool_calls: self.max_tool_calls,
                 max_rounds: self.max_rounds,
                 max_request_bytes: self.max_context_bytes,
@@ -523,13 +563,69 @@ async fn main() -> Result<()> {
     })?;
     let result = match command {
         Command::Import(input) => import_logs(&mut conn, &state, &input, &workspace, &cancelled)?,
-        Command::Materialize(input) => {
-            let (from, to) = input.window()?;
+        Command::Materialize {
+            window,
+            max_bytes,
+            max_total_bytes,
+        } => {
+            let (from, to) = window.window()?;
             audited(
                 &state,
                 "materialize",
-                &json!({"source_id": input.source_id, "from": from, "to": to}),
-                || materialize::materialize(&mut conn, input.source_id, from, to, &cancelled),
+                &json!({"source_id": window.source_id, "from": from, "to": to,
+                    "max_bytes": max_bytes, "max_total_bytes": max_total_bytes}),
+                || {
+                    materialize::materialize(
+                        &mut conn,
+                        window.source_id,
+                        from,
+                        to,
+                        max_bytes,
+                        max_total_bytes,
+                        &cancelled,
+                    )
+                },
+            )?
+        }
+        Command::Unmaterialize(window) => {
+            let (from, to) = window.window()?;
+            audited(
+                &state,
+                "unmaterialize",
+                &json!({"source_id": window.source_id, "from": from, "to": to}),
+                || materialize::unmaterialize(&mut conn, window.source_id, from, to, &cancelled),
+            )?
+        }
+        Command::Inventory(page) => inventory::list(&conn, page.limit, page.offset)?,
+        Command::InspectSource { inventory_id } => audited(
+            &state,
+            "inspect_source",
+            &json!({"inventory_id": inventory_id}),
+            || inventory::inspect_small(&conn, inventory_id),
+        )?,
+        Command::IndexSource { inventory_id } => audited(
+            &state,
+            "index_source",
+            &json!({"inventory_id": inventory_id}),
+            || inventory::index(&conn, inventory_id, &cancelled),
+        )?,
+        Command::Source { command } => {
+            let (source_id, active) = match command {
+                SourceCommand::Archive { source_id } => (source_id, false),
+                SourceCommand::Restore { source_id } => (source_id, true),
+            };
+            audited(
+                &state,
+                "source_visibility",
+                &json!({"source_id":source_id,"active":active}),
+                || {
+                    if active {
+                        ingest::restore_source(&conn, source_id)?;
+                    } else {
+                        ingest::archive_source(&conn, source_id)?;
+                    }
+                    Ok(json!({"source_id":source_id,"active":active}))
+                },
             )?
         }
         Command::Query {
@@ -559,27 +655,35 @@ async fn main() -> Result<()> {
             )?
         }
         Command::Sources(page) => query::sources(&conn, page.limit, page.offset)?,
-        Command::Read { id, context } => audited(
+        Command::Read { ids, context } => audited(
             &state,
             "read",
-            &json!({"id": id, "context": context}),
+            &json!({"ids": ids, "context": context}),
             || {
-                let evidence = ingest::read_evidence_with_cancel(&conn, id, &cancelled)?;
-                let source_id = evidence.source_id;
-                let mut result = serde_json::to_value(evidence)?;
-                if context > 0 {
-                    result["neighbors"] = serde_json::to_value(query::neighbors(
-                        &conn,
-                        id,
-                        source_id,
-                        i64::from(context),
-                    )?)?;
+                if let [id] = ids.as_slice() {
+                    let evidence = ingest::read_evidence_with_cancel(&conn, *id, &cancelled)?;
+                    let source_id = evidence.source_id;
+                    let mut result = serde_json::to_value(evidence)?;
+                    if context > 0 {
+                        result["neighbors"] = serde_json::to_value(query::neighbors(
+                            &conn,
+                            *id,
+                            source_id,
+                            i64::from(context),
+                        )?)?;
+                    }
+                    return Ok(result);
                 }
-                Ok(result)
+                ensure!(context == 0, "--context requires one record ID");
+                Ok(json!({"items":ingest::read_evidence_many(&conn, &ids, &cancelled)?}))
             },
         )?,
         Command::Classify { command } => classify(&conn, &state, command)?,
         Command::Finding(node) => record_node(&conn, &state, node, true)?,
+        Command::Findings { source, page } => {
+            let evidence = runtime::finding_scope(&conn, &state, source)?;
+            state.findings(evidence.as_deref(), page.limit, page.offset)?
+        }
         Command::Entity(node) => record_node(&conn, &state, node, false)?,
         Command::Relate {
             from_id,
@@ -634,37 +738,60 @@ async fn main() -> Result<()> {
                 None
             };
             let triage = async {
-                let import = import_logs(&mut conn, &state, &input, &workspace, &cancelled)?;
-                ensure!(!cancelled.load(Ordering::Relaxed), "scan cancelled");
-                let overview = query::overview(&conn)?;
-                let groups = audited(&state, "group", &json!({"grouping": "normalized", "limit": 10}),
-                    || query::groups(&conn, &Search::default(), &GroupMode::Normalized, 10, 0))?;
-                let mut report = triage_report(&overview, &groups);
+                let options = input.options(Some(workspace.root.clone()))?;
+                let discovered = audited(&state, "inventory", &json!({"paths": input.paths}), || {
+                    inventory::refresh(&conn, &input.paths, &options, &cancelled)
+                })?;
+                let mut status = "completed";
+                let mut answer = None;
+                let mut model_error = None;
                 if let Some(agent) = &agent {
-                    let question = objective.as_deref().unwrap_or(
-                        "Inventory and triage imported logs. Review the evidence behind observations, state sampling limits, and identify what to investigate next."
-                    );
-                    let response = model_turn(agent, &state_path, &model.session, &catalog, question, &conn, &state, &cancelled).await;
-                    let response = match response {
-                        Ok(response) => response,
-                        Err(error) => {
-                            state.record_report("Log triage", &report)?;
-                            return Err(error.context("Model step failed; offline triage was saved"));
-                        }
+                    let pending = if objective.is_none() {
+                        agent::pending_prompt(&state_path, &model.session)?
+                    } else {
+                        None
                     };
+                    let question = objective.as_deref().or(pending.as_deref()).unwrap_or(
+                        "Triage the inventoried log sources. Inspect small sources in full and index only selected sources when needed. Record findings as they are supported and identify unexamined scope."
+                    );
+                    match model_turn(agent, &state_path, &model.session, &catalog, question, &conn, &state, &cancelled).await {
+                        Ok(response) => answer = Some(response),
+                        Err(error) => {
+                            status = if cancelled.load(Ordering::Relaxed) { "cancelled" } else { "partial" };
+                            model_error = Some(terminal_text(&format!("{error:#}")));
+                        }
+                    }
+                } else if let Some(objective) = objective.as_deref() {
+                    state.record_todo("Investigation objective", objective, None)?;
+                }
+                let inventory = inventory::stats(&conn)?;
+                let overview = query::overview(&conn)?;
+                let progress = state.shortlist(None)?;
+                let mut report = triage_report(&inventory, &overview, &progress);
+                if let Some(answer) = answer {
                     report.push_str("\n## Model-assisted investigation\n\n");
-                    report.push_str(&response);
-                } else if objective.is_some() {
-                    eprintln!("Saved the objective for manual follow-up. Offline scan ran database triage.");
-                    state.record_todo("Investigation objective", objective.as_deref().unwrap_or_default(), None)?;
+                    report.push_str(&answer);
+                }
+                if let Some(error) = &model_error {
+                    eprintln!("Model step paused: {error}");
+                    report.push_str("\n## Partial result\n\nThe model step ended before a final answer. The workspace contains saved findings and diagnostic traces.\n");
                 }
                 let report_id = state.record_report("Log triage", &report)?;
-                Ok::<Value, anyhow::Error>(json!({"import": import, "overview": overview, "report_id": report_id, "groups": groups}))
+                Ok::<Value, anyhow::Error>(json!({
+                    "status": status, "discovered": discovered, "inventory": inventory,
+                    "overview": overview, "progress": progress, "report_id": report_id,
+                    "model_error": model_error
+                }))
             }.await;
             if let Some(dashboard) = dashboard {
                 match triage {
                     Ok(result) => {
-                        dashboard.set_status("ready")?;
+                        let status = match result["status"].as_str() {
+                            Some("cancelled") => "cancelled",
+                            Some("partial") => "partial",
+                            _ => "ready",
+                        };
+                        dashboard.set_status(status)?;
                         output(&result)?;
                     }
                     Err(error) => {
@@ -691,17 +818,10 @@ async fn main() -> Result<()> {
                     excluded_directory: Some(workspace.root.clone()),
                     ..Default::default()
                 };
-                let imported = audited(
-                    &state,
-                    "import",
-                    &json!({"paths": paths, "options": options}),
-                    || {
-                        Ok(serde_json::to_value(ingest::import_with_cancel(
-                            &mut conn, &paths, &options, &cancelled,
-                        )?)?)
-                    },
-                )?;
-                output(&imported)?;
+                let discovered = audited(&state, "inventory", &json!({"paths": paths}), || {
+                    inventory::refresh(&conn, &paths, &options, &cancelled)
+                })?;
+                output(&discovered)?;
             }
             return chat_loop(
                 &conn,
@@ -758,7 +878,7 @@ fn classify(conn: &duckdb::Connection, state: &State, command: Classify) -> Resu
                 "classify",
                 &json!({"scope": scope, "status": decision.status.as_str(), "allow_all": all}),
                 || {
-                    let (batch, count) = query::classification_scope(conn, &search, all)?;
+                    let (batch, count, members) = query::classification_scope(conn, &search, all)?;
                     let id = state.record_classification(
                         &scope,
                         batch,
@@ -767,6 +887,7 @@ fn classify(conn: &duckdb::Connection, state: &State, command: Classify) -> Resu
                         &decision.reason,
                         &decision.evidence,
                         &decision.actor,
+                        &members,
                     )?;
                     Ok(json!({"id": id, "max_batch_id": batch, "records": count}))
                 },
@@ -819,24 +940,28 @@ fn record_node(
     Ok(json!({"id": id}))
 }
 
-fn triage_report(overview: &Value, groups: &Value) -> String {
+fn triage_report(inventory: &Value, overview: &Value, progress: &Value) -> String {
     let mut report = format!(
-        "# Log triage\n\nImported {} records from {} source revisions in {} batches.\n\n- Filtered records: {}\n- Parse failures: {}\n- Unknown timestamps: {}\n- Oversized records: {}\n\n## Most frequent message groups\n\n",
+        "# Log triage\n\nDiscovered {} present files. {} are indexed, {} are not indexed,
+and {} have a recorded no-finding review. The current index holds {} records across {} sources.\n",
+        inventory["present"],
+        inventory["indexed"],
+        inventory["unindexed"],
+        inventory["reviewed_no_finding"],
         overview["records"],
         overview["sources"],
-        overview["batches"],
-        overview["filtered"],
-        overview["parse_failures"],
-        overview["unknown_timestamps"],
-        overview["oversized_records"],
     );
-    for item in groups["items"].as_array().into_iter().flatten() {
-        report.push_str(&format!(
-            "- {} records. Representative evidence record #{}.\n",
-            item["count"], item["representative_id"]
-        ));
+    let findings = progress["findings"]["items"].as_array();
+    if let Some(findings) = findings.filter(|findings| !findings.is_empty()) {
+        report.push_str("\n## Saved findings\n\n");
+        for finding in findings {
+            report.push_str(&format!(
+                "- {} ({})\n",
+                finding["title"].as_str().unwrap_or("Untitled"),
+                finding["review_status"].as_str().unwrap_or("unknown")
+            ));
+        }
     }
-    report.push_str("\nGrouped messages cover recurring patterns. Review record excerpts, timing, and parsed fields before classifying a scope.\n");
     report
 }
 

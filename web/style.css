@@ -218,6 +218,10 @@ details { margin-top: 6px; color: var(--muted); font-size: 12px; }
 .empty { color: var(--muted); font-size: 13px; padding: 18px; }
 .error { color: var(--danger); background: var(--danger-soft); }
 .state-message { margin-bottom: 12px; border: 1px solid var(--border); border-radius: var(--radius); }
+.query-notice { padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--warning-soft); color: var(--warning); font-size: 12px; }
+.inventory-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 12px; margin: 0; }
+.inventory-stats dt { color: var(--muted); font-size: 12px; }
+.inventory-stats dd { margin: 2px 0 0; font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .hint { font-size: 12px; color: var(--muted); }
 .filter-bar, .pager {
   display: flex; align-items: flex-end; flex-wrap: wrap; gap: 10px;

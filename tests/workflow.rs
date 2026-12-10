@@ -40,6 +40,10 @@ fn offline_workspace_preserves_evidence_across_decisions_and_source_changes() ->
         "2026-10-01T08:00:00.000000Z"
     );
     assert_eq!(timeline["items"][1]["parsed_fields"]["user"], "bob");
+    let evidence_list = invoke(&case, &["read", "2", "1"])?;
+    assert_eq!(evidence_list["items"][0]["record_id"], 2);
+    assert_eq!(evidence_list["items"][1]["record_id"], 1);
+    assert_eq!(evidence_list["items"][1]["original_status"], "verified");
 
     let groups = invoke(&case, &["group", "--field", "user"])?;
     assert_eq!(groups["items"][0]["key"], "bob");
@@ -79,10 +83,15 @@ fn offline_workspace_preserves_evidence_across_decisions_and_source_changes() ->
             .unwrap()
             .contains("login failed")
     );
-    assert_eq!(invoke(&case, &["import", source_arg])?["records"], 3);
+    let appended = invoke(&case, &["import", source_arg])?;
+    assert_eq!(appended["records"], 1);
+    assert_eq!(appended["appended_sources"], 1);
+    let updated = invoke(&case, &["read", "1"])?;
+    assert_eq!(updated["original_status"], "verified");
+    assert_ne!(updated["sha256"], updated["indexed_sha256"]);
     let coverage = invoke(&case, &["coverage"])?;
     assert_eq!(coverage["suspicious"], 1);
-    assert_eq!(coverage["unreviewed"], 4);
+    assert_eq!(coverage["unreviewed"], 2);
     invoke(&case, &["classify", "undo", "1"])?;
     assert_eq!(invoke(&case, &["coverage"])?["reviewed"], 0);
     assert!(
@@ -107,7 +116,10 @@ fn references_resolve_originals_and_materialize_without_moving_evidence_ids() ->
         "{\"timestamp\":\"2026-10-02T00:00:00Z\",\"user\":\"alice\",\"message\":\"login accepted\"}\n",
     );
     fs::write(&source, original)?;
-    assert_eq!(invoke(&case, &["import", source_arg])?["records"], 2);
+    assert_eq!(
+        invoke(&case, &["import", source_arg, "--group-index"])?["records"],
+        2
+    );
     assert_eq!(
         invoke(&case, &["sources"])?["items"][0]["materialized"],
         false
@@ -150,15 +162,18 @@ fn references_resolve_originals_and_materialize_without_moving_evidence_ids() ->
     assert!(metadata["items"][0]["raw"].is_null());
     assert_eq!(metadata["items"][0]["id"], 1);
     assert_eq!(invoke(&case, &["group"])?["items"][0]["key_sha256"], digest);
-    assert_eq!(invoke(&case, &["coverage"])?["available"], false);
-    let failed = Command::new(env!("CARGO_BIN_EXE_lia"))
+    let coverage = invoke(&case, &["coverage"])?;
+    assert_eq!(coverage["available"], true);
+    assert_eq!(coverage["suspicious"], 1);
+    let unavailable_search = Command::new(env!("CARGO_BIN_EXE_lia"))
         .arg("-w")
         .arg(&case)
         .args(["query", "--text", "login failed"])
         .output()?;
+    assert!(!unavailable_search.status.success());
     assert!(
-        !failed.status.success(),
-        "search should identify unavailable originals"
+        String::from_utf8_lossy(&unavailable_search.stderr)
+            .contains("Original source content is unavailable")
     );
 
     fs::rename(&unavailable, &source)?;
@@ -177,5 +192,124 @@ fn references_resolve_originals_and_materialize_without_moving_evidence_ids() ->
     let snapshot = invoke(&case, &["sources"])?;
     assert_eq!(snapshot["items"][0]["records"], 2);
     assert_eq!(snapshot["items"][0]["batch_id"], 1);
+    Ok(())
+}
+
+#[test]
+fn inventory_only_indexes_explicit_sources_and_replacement_keeps_scoped_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let case = dir.path().join("case");
+    let source_dir = dir.path().join("logs");
+    fs::create_dir(&source_dir)?;
+    let source = source_dir.join("focus.log");
+    let small = source_dir.join("small.log");
+    fs::write(
+        &source,
+        "2026-10-01T01:00:00Z check focus\n2026-10-01T01:00:01Z followup\n",
+    )?;
+    fs::write(&small, "routine event\n")?;
+    let scan = invoke(
+        &case,
+        &["scan", source_dir.to_str().context("UTF-8 log directory")?],
+    )?;
+    assert_eq!(scan["inventory"]["present"], 2);
+    assert_eq!(scan["overview"]["records"], 0);
+    assert_eq!(
+        invoke(&case, &["inventory"])?["items"][1]["sha256"],
+        Value::Null
+    );
+    let inspected = invoke(&case, &["inspect-source", "2"])?;
+    assert_eq!(inspected["complete"], true);
+    assert_eq!(inspected["text"], "routine event\n");
+    assert_eq!(inspected["sha256"].as_str().map(str::len), Some(64));
+    assert_eq!(
+        invoke(&case, &["sources"])?["items"]
+            .as_array()
+            .context("sources")?
+            .len(),
+        0
+    );
+
+    let indexed = invoke(&case, &["index-source", "1"])?;
+    assert_eq!(indexed["records"], 2);
+    assert_eq!(indexed["source_id"], 1);
+    invoke(
+        &case,
+        &[
+            "finding",
+            "fact",
+            "Checked original revision",
+            "--evidence",
+            "1",
+        ],
+    )?;
+    fs::write(&source, "2026-10-01T01:00:00Z check focus\n")?;
+    let replacement = invoke(&case, &["index-source", "1"])?;
+    assert_eq!(replacement["replaced_sources"], 1);
+    assert_eq!(replacement["records"], 1);
+    assert_eq!(replacement["source_id"], 2);
+    let page = invoke(&case, &["query", "--text", "check"])?;
+    assert_eq!(page["complete"], true);
+    assert_eq!(page["items"].as_array().context("active matches")?.len(), 1);
+    assert_eq!(page["items"][0]["source_id"], 2);
+    assert_eq!(
+        invoke(&case, &["findings", "--source", "1"])?["items"][0]["title"],
+        "Checked original revision"
+    );
+    assert_eq!(
+        invoke(&case, &["findings", "--source", "2"])?["items"]
+            .as_array()
+            .context("findings")?
+            .len(),
+        0
+    );
+
+    invoke(&case, &["source", "archive", "2"])?;
+    assert_eq!(
+        invoke(&case, &["query"])?["items"]
+            .as_array()
+            .context("unscoped records")?
+            .len(),
+        0
+    );
+    assert_eq!(
+        invoke(&case, &["query", "--source", "2"])?["items"][0]["id"],
+        3
+    );
+    invoke(&case, &["source", "restore", "2"])?;
+    assert_eq!(invoke(&case, &["query"])?["items"][0]["id"], 3);
+    Ok(())
+}
+
+#[test]
+fn truncated_records_never_make_an_exact_bucket_or_a_complete_negative_search() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let case = dir.path().join("case");
+    let source = dir.path().join("oversize.log");
+    fs::write(
+        &source,
+        "common prefix aaa hidden-one\ncommon prefix aaa hidden-two\n",
+    )?;
+    let result = invoke(
+        &case,
+        &[
+            "import",
+            source.to_str().context("UTF-8 log path")?,
+            "--max-record-bytes",
+            "16",
+        ],
+    )?;
+    assert_eq!(result["oversized_records"], 2);
+    for filtered in [
+        invoke(&case, &["query", "--text", "hidden-one"])?,
+        invoke(&case, &["group", "--exact"])?,
+    ] {
+        assert_eq!(filtered["complete"], false);
+        assert_eq!(filtered["omitted"]["truncated_candidates"], 2);
+        assert_eq!(
+            filtered["items"].as_array().context("result page")?.len(),
+            0
+        );
+    }
     Ok(())
 }

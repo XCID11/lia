@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, Url};
-use rusqlite::{Connection, params};
-use serde::Serialize;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{self, Instant};
@@ -29,7 +29,6 @@ pub struct AgentConfig {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Limits {
-    pub deadline: Duration,
     pub max_rounds: usize,
     pub max_tool_calls: usize,
     pub max_request_bytes: usize,
@@ -42,7 +41,6 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            deadline: Duration::from_secs(180),
             max_rounds: 8,
             max_tool_calls: 12,
             max_request_bytes: 128 * 1024,
@@ -59,6 +57,8 @@ pub struct Tool {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+    #[serde(skip)]
+    pub mutating: bool,
 }
 
 pub struct Agent {
@@ -78,9 +78,7 @@ impl Agent {
         );
         let limits = &config.limits;
         ensure!(
-            !limits.deadline.is_zero()
-                && limits.deadline <= Duration::from_secs(3600)
-                && (1..=100).contains(&limits.max_rounds)
+            (1..=100).contains(&limits.max_rounds)
                 && limits.max_tool_calls <= 1000
                 && (1024..=4 * 1024 * 1024).contains(&limits.max_request_bytes)
                 && (1024..=4 * 1024 * 1024).contains(&limits.max_response_bytes)
@@ -103,7 +101,7 @@ impl Agent {
         })
     }
 
-    /// Persist the user prompt, assistant messages, and tool results on each turn.
+    /// Resume the latest unfinished turn that matches the session and prompt.
     /// The executor supplies only local investigation operations.
     #[allow(clippy::too_many_arguments)]
     pub async fn run(
@@ -123,7 +121,6 @@ impl Agent {
             "invalid model session name"
         );
         let started = Instant::now();
-        let stop_at = started + self.config.limits.deadline;
         let key = model_key(self.config.api_key_env.as_deref());
         let redact = Redact::new(
             &self.config.endpoint,
@@ -131,6 +128,7 @@ impl Agent {
             key.as_ref().ok().and_then(|key| key.as_deref()),
         );
         let safe_session = redact.text(session);
+        let safe_prompt = redact.text(prompt);
         let run = TraceRun::start(
             &history_db.with_file_name(crate::trace::FILE_NAME),
             &safe_session,
@@ -142,14 +140,12 @@ impl Agent {
                 "allow_external": self.config.allow_external,
                 "authentication_configured": self.config.api_key_env.is_some(),
                 "limits": self.config.limits,
-                "system_sha256": format!("{:x}", Sha256::digest(system.as_bytes())),
+                "system_sha256": digest(system),
+                "objective_sha256": digest(&safe_prompt),
             })),
         )?;
         let audit = Audit { run, redact };
-        let mut messages = vec![json!({"role": "user", "content": prompt})];
-        let mut remaining_tokens = self.config.limits.max_output_tokens;
-        let mut remaining_tools = self.config.limits.max_tool_calls;
-        let mut history_turn = None;
+        let mut active = None;
         let result = async {
             audit.body(
                 "run.context",
@@ -161,34 +157,99 @@ impl Agent {
                     "user_prompt": prompt,
                     "context": trace_context,
                     "tool_declarations": tools,
+                    "mutating_tools": tools.iter().filter(|tool| tool.mutating)
+                        .map(|tool| &tool.name).collect::<Vec<_>>(),
                 }))?,
                 "application/json",
             )?;
             ensure!(!prompt.trim().is_empty(), "investigation prompt is empty");
-            check_running(stop_at, cancelled)?;
+            check_cancelled(cancelled)?;
             let key = key?;
             let allowed = validate_tools(tools)?;
             let history = History::open(history_db)?;
-            let mut prior = history.recent(&safe_session, self.config.limits.max_request_bytes)?;
-            let turn = history.start(
-                &safe_session,
-                &audit.redact.text(system),
-                &audit.messages(&messages),
-            )?;
-            history_turn = Some((history, turn));
-            let (history, turn) = history_turn.as_ref().context("missing model transcript")?;
+            let (turn, mut prior, resume) = match history.pending(&safe_session, &safe_prompt)? {
+                Some(mut turn) => {
+                    let prior = history.selected(&safe_session, &turn.checkpoint.prior_turn_ids)?;
+                    let previous = turn.checkpoint.trace_id;
+                    audit.record(
+                        "run.resume",
+                        None,
+                        None,
+                        &json!({
+                            "previous_trace_id": previous,
+                            "history_turn_id": turn.id,
+                            "checkpoint_round": turn.checkpoint.round,
+                            "message_count": turn.messages.len(),
+                            "pending_tool_count": turn.outstanding_calls()?.len(),
+                            "prior_turn_ids": turn.checkpoint.prior_turn_ids,
+                        }),
+                    )?;
+                    turn.checkpoint.trace_id = audit.run.id();
+                    history.save(&turn, &audit, "running", None)?;
+                    (turn, prior, Some(previous))
+                }
+                None => {
+                    let prior =
+                        history.recent(&safe_session, self.config.limits.max_request_bytes)?;
+                    let turn = history.begin(
+                        &safe_session,
+                        &audit.redact.text(system),
+                        &safe_prompt,
+                        prior.turn_ids(),
+                        audit.run.id(),
+                    )?;
+                    (turn, prior, None)
+                }
+            };
             audit.record(
                 "run.transcript",
                 None,
                 None,
-                &json!({"history_turn_id": turn}),
+                &json!({"history_turn_id": turn.id, "previous_trace_id": resume}),
             )?;
-            for step in 0..self.config.limits.max_rounds {
-                let round = step + 1;
-                check_running(stop_at, cancelled)?;
+            active = Some((history, turn));
+            let (history, turn) = active.as_mut().context("missing model transcript")?;
+
+            if let Some(answer) = turn.completed_answer() {
+                on_delta(answer);
+                return Ok(answer.to_owned());
+            }
+
+            let mut rounds = 0;
+            let mut remaining_tokens = self.config.limits.max_output_tokens;
+            let mut remaining_tools = self.config.limits.max_tool_calls;
+            loop {
+                check_cancelled(cancelled)?;
+                let calls = turn.outstanding_calls()?;
+                // Finish a saved tool batch before requiring another model response.
+                if !calls.is_empty() {
+                    for call in calls {
+                        check_cancelled(cancelled)?;
+                        if remaining_tools == 0 {
+                            return Err(RunStop::Limited("model tool-call budget exhausted").into());
+                        }
+                        self.run_tool(history, turn, &audit, &allowed, call, &mut execute)?;
+                        remaining_tools -= 1;
+                    }
+                }
+                if rounds == self.config.limits.max_rounds || remaining_tokens == 0 {
+                    return Err(
+                        RunStop::Limited("model round or output token budget exhausted").into(),
+                    );
+                }
+
+                let round = turn.checkpoint.round + 1;
                 let max_tokens = remaining_tokens.min(self.config.limits.max_tokens_per_response);
                 let candidates = prior.turn_ids();
-                let request = self.request(system, tools, &mut prior.turns, &messages, max_tokens);
+                let mut skipped_messages = 0;
+                let request = self.request(
+                    system,
+                    tools,
+                    &mut prior.turns,
+                    &turn.messages,
+                    max_tokens,
+                    &mut skipped_messages,
+                );
                 audit.record(
                     "context",
                     Some(round),
@@ -197,7 +258,8 @@ impl Agent {
                         "completed_history_turns": prior.completed,
                         "candidate_turn_ids": candidates,
                         "retained_turn_ids": prior.turn_ids(),
-                        "current_message_count": messages.len(),
+                        "current_message_count": turn.messages.len(),
+                        "omitted_current_messages": skipped_messages,
                         "request_bytes": request.as_ref().ok().map(Vec::len),
                         "request_byte_limit": self.config.limits.max_request_bytes,
                         "remaining_output_tokens": remaining_tokens,
@@ -205,6 +267,9 @@ impl Agent {
                     }),
                 )?;
                 let request = request?;
+                // Persist the chosen history slice before issuing the request.
+                turn.checkpoint.prior_turn_ids = prior.turn_ids();
+                history.save(turn, &audit, "running", None)?;
                 audit.body(
                     "model.request",
                     Some(round),
@@ -220,7 +285,6 @@ impl Agent {
                         round,
                         request,
                         key.as_deref(),
-                        stop_at,
                         cancelled,
                         &mut on_delta,
                     )
@@ -228,70 +292,57 @@ impl Agent {
                 if output_tokens.is_some_and(|tokens| tokens > max_tokens) {
                     return Err(RunStop::Limited("model exceeded its output token limit").into());
                 }
+                rounds += 1;
                 remaining_tokens -= output_tokens.unwrap_or(max_tokens);
-                messages.push(message);
-                history.update(*turn, &audit.messages(&messages), "running", None)?;
-                if calls.is_empty() {
-                    ensure!(!answer.trim().is_empty(), "model returned an empty answer");
-                    return Ok(answer);
-                }
-
-                if calls.len() > remaining_tools {
-                    return Err(RunStop::Limited("model tool-call budget exhausted").into());
-                }
-                if round == self.config.limits.max_rounds || remaining_tokens == 0 {
-                    return Err(RunStop::Limited(
-                        "model round or token budget exhausted before tool execution",
-                    )
-                    .into());
-                }
                 for call in &calls {
-                    if !allowed.contains(call.name.as_str()) {
+                    if !allowed.contains_key(call.name.as_str()) {
                         let reason = "model requested a tool outside the declared allowlist";
                         audit.record(
                             "tool.rejected",
                             Some(round),
                             Some(&call.id),
-                            &json!({
-                                "name": call.name,
-                                "reason": reason,
-                            }),
+                            &json!({"name": call.name, "reason": reason}),
                         )?;
                         bail!(reason);
                     }
                 }
-                for call in calls {
-                    check_running(stop_at, cancelled)?;
-                    let content = self.execute_tool(&audit, round, &mut execute, call)?;
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": content.0,
-                        "content": content.1
-                    }));
-                    history.update(*turn, &audit.messages(&messages), "running", None)?;
-                    remaining_tools -= 1;
-                    check_running(stop_at, cancelled)?;
+                if calls.is_empty() {
+                    ensure!(!answer.trim().is_empty(), "model returned an empty answer");
+                }
+                turn.messages.push(message);
+                turn.checkpoint.round = round;
+                history.save(turn, &audit, "running", None)?;
+                audit.record(
+                    "run.checkpoint",
+                    Some(round),
+                    None,
+                    &json!({
+                        "history_turn_id": turn.id,
+                        "message_count": turn.messages.len(),
+                        "pending_tool_count": calls.len(),
+                    }),
+                )?;
+                if calls.is_empty() {
+                    return Ok(answer);
                 }
             }
-            Err(RunStop::Limited("model round budget exhausted").into())
         }
         .await;
         let error = result.as_ref().err().map(|error| format!("{error:#}"));
-        if let Some((history, turn)) = history_turn {
-            let safe_error = error.as_deref().map(|text| audit.redact.text(text));
-            if let Err(history_error) = history.update(
-                turn,
-                &audit.messages(&messages),
+        if let Some((history, turn)) = active
+            && let Err(history_error) = history.save(
+                &turn,
+                &audit,
                 if result.is_ok() { "complete" } else { "failed" },
-                safe_error.as_deref(),
-            ) {
-                audit.finish(
-                    "failed",
-                    elapsed_ms(started),
-                    Some(&history_error.to_string()),
-                )?;
-                return Err(history_error);
-            }
+                error.as_deref(),
+            )
+        {
+            audit.finish(
+                "failed",
+                elapsed_ms(started),
+                Some(&history_error.to_string()),
+            )?;
+            return Err(history_error);
         }
         audit.finish(
             result.as_ref().err().map_or("completed", exit_status),
@@ -301,6 +352,77 @@ impl Agent {
         result
     }
 
+    fn run_tool(
+        &self,
+        history: &History,
+        turn: &mut PendingTurn,
+        audit: &Audit,
+        allowed: &BTreeMap<&str, bool>,
+        call: Call,
+        execute: &mut impl FnMut(&str, Value) -> Result<Value>,
+    ) -> Result<()> {
+        let round = turn.checkpoint.round;
+        let fingerprint =
+            digest(&json!([call.name, audit.redact.value(&call.arguments)]).to_string());
+        let uncertain = turn.checkpoint.in_flight.as_deref() == Some(&fingerprint);
+        ensure!(
+            uncertain || turn.checkpoint.in_flight.is_none(),
+            "model checkpoint has an unmatched pending mutation"
+        );
+        let previous = turn.checkpoint.mutations.get(&fingerprint);
+        let (content, reused, execution) = if uncertain {
+            let result = json!({
+                "error": "The previous tool execution was interrupted. Its outcome is unknown; inspect the workspace before attempting it again.",
+                "outcome": "unknown",
+            });
+            (result.to_string(), Some("uncertain"), None)
+        } else if let Some(previous) = previous {
+            (previous.clone(), Some("recorded"), None)
+        } else if let Some(mutating) = allowed.get(call.name.as_str()) {
+            if *mutating {
+                turn.checkpoint.in_flight = Some(fingerprint.clone());
+                history.save(turn, audit, "running", None)?;
+            }
+            let execution = self.execute_tool(audit, round, execute, &call)?;
+            (execution.outbound.clone(), None, Some(execution))
+        } else {
+            let result = json!({"error": "The pending tool is unavailable in this run."});
+            (result.to_string(), Some("unavailable"), None)
+        };
+
+        if turn.checkpoint.in_flight.take().is_some() {
+            turn.checkpoint
+                .mutations
+                .insert(fingerprint, audit.redact.text(&content).into_owned());
+        }
+        turn.messages
+            .push(json!({"role": "tool", "tool_call_id": call.id, "content": content}));
+        history.save(turn, audit, "running", None)?;
+        if let Some(execution) = execution {
+            execution.record(audit, round, &call)?;
+        } else {
+            audit.record(
+                "tool.resumed",
+                Some(round),
+                Some(&call.id),
+                &json!({
+                    "name": call.name,
+                    "outcome": reused,
+                }),
+            )?;
+        }
+        audit.record(
+            "run.checkpoint",
+            Some(round),
+            Some(&call.id),
+            &json!({
+                "history_turn_id": turn.id,
+                "message_count": turn.messages.len(),
+                "pending_tool_count": turn.outstanding_calls()?.len(),
+            }),
+        )
+    }
+
     fn request(
         &self,
         system: &str,
@@ -308,6 +430,7 @@ impl Agent {
         prior: &mut Vec<PriorTurn>,
         current: &[Value],
         max_tokens: usize,
+        skipped_messages: &mut usize,
     ) -> Result<Vec<u8>> {
         let declarations: Vec<_> = tools
             .iter()
@@ -321,7 +444,8 @@ impl Agent {
                     .rev()
                     .flat_map(|turn| turn.messages.iter().cloned()),
             );
-            messages.extend_from_slice(current);
+            messages.push(current[0].clone());
+            messages.extend_from_slice(&current[1 + *skipped_messages..]);
             let mut payload = json!({
                 "model": self.config.model,
                 "messages": messages,
@@ -338,12 +462,22 @@ impl Agent {
             if bytes.len() <= self.config.limits.max_request_bytes {
                 return Ok(bytes);
             }
-            if prior.pop().is_none() {
+            if prior.pop().is_some() {
+                continue;
+            }
+            // Keep the original objective and omit complete oldest assistant/tool groups.
+            let old = 1 + *skipped_messages;
+            if old >= current.len() {
                 return Err(RunStop::Limited(
-                    "current messages and tool declarations exceed the request byte limit",
+                    "the system prompt, objective and tool declarations exceed the request byte limit",
                 )
                 .into());
             }
+            let next = current[old + 1..]
+                .iter()
+                .position(|message| message["role"] == "assistant")
+                .map_or(current.len(), |position| old + 1 + position);
+            *skipped_messages = next - 1;
         }
     }
 
@@ -354,16 +488,13 @@ impl Agent {
         round: usize,
         request: Vec<u8>,
         key: Option<&str>,
-        stop_at: Instant,
         cancelled: &AtomicBool,
         on_delta: &mut impl FnMut(&str),
     ) -> Result<(Value, Vec<Call>, String, Option<usize>)> {
         let mut capture = ProviderCapture::new();
         let exchange = tokio::select! {
             _ = wait_for_cancel(cancelled) => Err(RunStop::Cancelled.into()),
-            response = time::timeout_at(stop_at, self.complete(request, key, &mut capture, on_delta)) => {
-                response.unwrap_or_else(|_| Err(RunStop::Limited("model execution deadline exceeded").into()))
-            }
+            response = self.complete(request, key, &mut capture, on_delta) => response,
         };
         let output_tokens = capture.completion.output_tokens;
         let partial = capture.completion.trace_snapshot();
@@ -414,7 +545,6 @@ impl Agent {
             "application/json",
         )?;
         let (message, calls, answer) = outcome?;
-        check_running(stop_at, cancelled)?;
         Ok((message, calls, answer, output_tokens))
     }
 
@@ -423,8 +553,8 @@ impl Agent {
         audit: &Audit,
         round: usize,
         execute: &mut impl FnMut(&str, Value) -> Result<Value>,
-        call: Call,
-    ) -> Result<(String, String)> {
+        call: &Call,
+    ) -> Result<ToolExecution> {
         audit.body(
             "tool.start",
             Some(round),
@@ -436,36 +566,28 @@ impl Agent {
             "application/json",
         )?;
         let started = Instant::now();
-        let outcome = execute(&call.name, call.arguments);
+        let outcome = execute(&call.name, call.arguments.clone());
         let duration_ms = elapsed_ms(started);
         let error = outcome.as_ref().err().map(|error| format!("{error:#}"));
         let result = outcome.unwrap_or_else(|error| json!({"error": error.to_string()}));
         let body = serde_json::to_string(&result)?;
         let truncated = body.len() > self.config.limits.max_tool_result_bytes;
-        audit.body(
-            "tool.finish",
-            Some(round),
-            Some(&call.id),
-            json!({
-                "name": call.name,
-                "status": if error.is_some() { "failed" } else { "completed" },
-                "duration_ms": duration_ms,
-                "error": error,
-                "outbound_truncated": truncated,
-            }),
-            body.as_bytes(),
-            "application/json",
-        )?;
-        let content = if truncated {
+        let outbound = if truncated {
             json!({
                 "error": "Tool result exceeded the byte limit. Request a narrower result.",
                 "truncated": true
             })
             .to_string()
         } else {
-            body
+            body.clone()
         };
-        Ok((call.id, content))
+        Ok(ToolExecution {
+            body,
+            outbound,
+            error,
+            duration_ms,
+            truncated,
+        })
     }
 
     async fn complete(
@@ -493,6 +615,33 @@ impl Agent {
             on_delta,
         )
         .await
+    }
+}
+
+struct ToolExecution {
+    body: String,
+    outbound: String,
+    error: Option<String>,
+    duration_ms: u64,
+    truncated: bool,
+}
+
+impl ToolExecution {
+    fn record(self, audit: &Audit, round: usize, call: &Call) -> Result<()> {
+        audit.body(
+            "tool.finish",
+            Some(round),
+            Some(&call.id),
+            json!({
+                "name": call.name,
+                "status": if self.error.is_some() { "failed" } else { "completed" },
+                "duration_ms": self.duration_ms,
+                "error": self.error,
+                "outbound_truncated": self.truncated,
+            }),
+            self.body.as_bytes(),
+            "application/json",
+        )
     }
 }
 
@@ -594,7 +743,7 @@ impl Redact {
 
     fn text<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let mut result = Cow::Borrowed(text);
-        for secret in &self.values {
+        for secret in self.encoded.iter().chain(&self.values) {
             if result.contains(secret) {
                 result = Cow::Owned(result.replace(secret, "[REDACTED]"));
             }
@@ -688,8 +837,8 @@ fn is_loopback(url: &Url) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn validate_tools(tools: &[Tool]) -> Result<HashSet<&str>> {
-    let mut allowed = HashSet::new();
+fn validate_tools(tools: &[Tool]) -> Result<BTreeMap<&str, bool>> {
+    let mut allowed = BTreeMap::new();
     for tool in tools {
         ensure!(
             (1..=64).contains(&tool.name.len())
@@ -701,7 +850,7 @@ fn validate_tools(tools: &[Tool]) -> Result<HashSet<&str>> {
             "invalid model tool declaration"
         );
         ensure!(
-            allowed.insert(tool.name.as_str()),
+            allowed.insert(tool.name.as_str(), tool.mutating).is_none(),
             "duplicate model tool name"
         );
     }
@@ -737,14 +886,15 @@ fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn check_running(stop_at: Instant, cancelled: &AtomicBool) -> Result<()> {
+fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
     if cancelled.load(Ordering::Relaxed) {
         return Err(RunStop::Cancelled.into());
     }
-    if Instant::now() >= stop_at {
-        return Err(RunStop::Limited("model execution deadline exceeded").into());
-    }
     Ok(())
+}
+
+fn digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
 async fn wait_for_cancel(cancelled: &AtomicBool) {
@@ -754,6 +904,66 @@ async fn wait_for_cancel(cancelled: &AtomicBool) {
 }
 
 struct History(Connection);
+
+/// Read the objective for the most recently attempted unfinished turn in this session.
+pub fn pending_prompt(history_db: &Path, session: &str) -> Result<Option<String>> {
+    if !history_db.try_exists()? {
+        return Ok(None);
+    }
+    History::open(history_db)?.pending_prompt(session)
+}
+
+#[derive(Deserialize, Serialize)]
+struct Checkpoint {
+    trace_id: i64,
+    round: usize,
+    prior_turn_ids: Vec<i64>,
+    in_flight: Option<String>,
+    mutations: BTreeMap<String, String>,
+}
+
+struct PendingTurn {
+    id: i64,
+    messages: Vec<Value>,
+    checkpoint: Checkpoint,
+}
+
+impl PendingTurn {
+    fn outstanding_calls(&self) -> Result<Vec<Call>> {
+        let Some(index) = self
+            .messages
+            .iter()
+            .rposition(|value| value["role"] == "assistant")
+        else {
+            return Ok(Vec::new());
+        };
+        let tools = self.messages[index]["tool_calls"].as_array();
+        let mut calls = tools
+            .into_iter()
+            .flatten()
+            .map(Call::from_checkpoint)
+            .collect::<Result<Vec<_>>>()?;
+        let responses = &self.messages[index + 1..];
+        ensure!(
+            responses.len() <= calls.len()
+                && responses.iter().zip(&calls).all(|(response, call)| {
+                    response["role"] == "tool" && response["tool_call_id"] == call.id
+                }),
+            "model checkpoint has an inconsistent tool batch"
+        );
+        Ok(calls.split_off(responses.len()))
+    }
+
+    fn completed_answer(&self) -> Option<&str> {
+        let message = self.messages.last()?;
+        if message["role"] != "assistant" || !message["tool_calls"].is_null() {
+            return None;
+        }
+        message["content"]
+            .as_str()
+            .filter(|text| !text.trim().is_empty())
+    }
+}
 
 struct PriorTurn {
     id: i64,
@@ -788,17 +998,18 @@ impl History {
                  status TEXT NOT NULL CHECK (status IN ('running', 'complete', 'failed')),
                  error TEXT
              );
-             CREATE INDEX IF NOT EXISTS agent_turns_session_id ON agent_turns(session, id);",
+             CREATE INDEX IF NOT EXISTS agent_turns_session_id ON agent_turns(session, id);
+             CREATE TABLE IF NOT EXISTS agent_checkpoints (
+                 turn_id INTEGER PRIMARY KEY REFERENCES agent_turns(id),
+                 objective_sha256 TEXT NOT NULL,
+                 checkpoint TEXT NOT NULL
+             );",
         )?;
         Ok(Self(connection))
     }
 
     fn recent(&self, session: &str, max_bytes: usize) -> Result<PriorHistory> {
-        let completed = self.0.query_row(
-            "SELECT count(*) FROM agent_turns WHERE session = ? AND status = 'complete'",
-            [session],
-            |row| row.get::<_, i64>(0),
-        )?;
+        let completed = self.completed_count(session)?;
         let mut statement = self.0.prepare(
             "SELECT id, messages FROM agent_turns WHERE session = ? AND status = 'complete'
                AND length(CAST(messages AS BLOB)) <= ?
@@ -821,6 +1032,131 @@ impl History {
             });
         }
         Ok(PriorHistory { completed, turns })
+    }
+
+    fn completed_count(&self, session: &str) -> Result<i64> {
+        Ok(self.0.query_row(
+            "SELECT count(*) FROM agent_turns WHERE session = ? AND status = 'complete'",
+            [session],
+            |row| row.get::<_, i64>(0),
+        )?)
+    }
+
+    fn selected(&self, session: &str, ids: &[i64]) -> Result<PriorHistory> {
+        let completed = self.completed_count(session)?;
+        let mut statement = self.0.prepare(
+            "SELECT messages FROM agent_turns
+             WHERE session = ? AND id = ? AND status = 'complete'",
+        )?;
+        let mut turns = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let messages =
+                statement.query_row(params![session, id], |row| row.get::<_, String>(0))?;
+            turns.push(PriorTurn {
+                id,
+                messages: serde_json::from_str(&messages)?,
+            });
+        }
+        Ok(PriorHistory { completed, turns })
+    }
+
+    fn pending_prompt(&self, session: &str) -> Result<Option<String>> {
+        let messages: Option<String> = self
+            .0
+            .query_row(
+                "SELECT t.messages FROM agent_turns t JOIN agent_checkpoints c ON c.turn_id = t.id
+             WHERE t.session = ? AND t.status <> 'complete'
+             ORDER BY t.updated_at DESC, t.id DESC LIMIT 1",
+                [session],
+                |row| row.get(0),
+            )
+            .optional()?;
+        messages
+            .map(|messages| {
+                let messages: Vec<Value> = serde_json::from_str(&messages)?;
+                Ok(messages
+                    .first()
+                    .and_then(|message| message["content"].as_str())
+                    .context("unfinished model turn is missing its objective")?
+                    .to_owned())
+            })
+            .transpose()
+    }
+
+    fn pending(&self, session: &str, prompt: &str) -> Result<Option<PendingTurn>> {
+        let row: Option<(i64, String, String)> = self
+            .0
+            .query_row(
+                "SELECT t.id, t.messages, c.checkpoint
+             FROM agent_turns t JOIN agent_checkpoints c ON c.turn_id = t.id
+             WHERE t.session = ? AND c.objective_sha256 = ? AND t.status <> 'complete'
+             ORDER BY t.id DESC LIMIT 1",
+                params![session, digest(prompt)],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        row.map(|(id, messages, checkpoint)| {
+            Ok(PendingTurn {
+                id,
+                messages: serde_json::from_str(&messages)?,
+                checkpoint: serde_json::from_str(&checkpoint)?,
+            })
+        })
+        .transpose()
+    }
+
+    fn begin(
+        &self,
+        session: &str,
+        system: &str,
+        prompt: &str,
+        prior_turn_ids: Vec<i64>,
+        trace_id: i64,
+    ) -> Result<PendingTurn> {
+        let messages = vec![json!({"role": "user", "content": prompt})];
+        let checkpoint = Checkpoint {
+            trace_id,
+            round: 0,
+            prior_turn_ids,
+            in_flight: None,
+            mutations: BTreeMap::new(),
+        };
+        let transaction = self.0.unchecked_transaction()?;
+        let id = self.start(session, system, &messages)?;
+        transaction.execute(
+            "INSERT INTO agent_checkpoints(turn_id, objective_sha256, checkpoint)
+             VALUES(?, ?, ?)",
+            params![id, digest(prompt), serde_json::to_string(&checkpoint)?],
+        )?;
+        transaction.commit()?;
+        Ok(PendingTurn {
+            id,
+            messages,
+            checkpoint,
+        })
+    }
+
+    fn save(
+        &self,
+        turn: &PendingTurn,
+        audit: &Audit,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        let transaction = self.0.unchecked_transaction()?;
+        let error = error.map(|error| audit.redact.text(error));
+        self.update(
+            turn.id,
+            &audit.messages(&turn.messages),
+            status,
+            error.as_deref(),
+        )?;
+        transaction.execute(
+            "UPDATE agent_checkpoints SET checkpoint = ? WHERE turn_id = ?",
+            params![serde_json::to_string(&turn.checkpoint)?, turn.id],
+        )?;
+        transaction.commit()?;
+        Ok(())
     }
 
     fn start(&self, session: &str, system: &str, messages: &[Value]) -> Result<i64> {
@@ -866,6 +1202,27 @@ struct Call {
     id: String,
     name: String,
     arguments: Value,
+}
+
+impl Call {
+    fn from_checkpoint(value: &Value) -> Result<Self> {
+        let id = value["id"]
+            .as_str()
+            .context("checkpoint tool call is missing its ID")?;
+        let name = value["function"]["name"]
+            .as_str()
+            .context("checkpoint tool call is missing its name")?;
+        let arguments = value["function"]["arguments"]
+            .as_str()
+            .context("checkpoint tool call is missing its arguments")?;
+        let arguments = serde_json::from_str(arguments)
+            .context("checkpoint tool arguments are not valid JSON")?;
+        Ok(Self {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+        })
+    }
 }
 
 impl Completion {
@@ -943,6 +1300,9 @@ impl Completion {
     }
 
     fn finish(self) -> Result<(Value, Vec<Call>, String)> {
+        if self.finish_reason.as_deref() == Some("length") {
+            return Err(RunStop::Limited("model reached its response token limit").into());
+        }
         ensure!(
             matches!(self.finish_reason.as_deref(), Some("stop" | "tool_calls")),
             "model did not complete its response"
@@ -958,6 +1318,7 @@ impl Completion {
             ensure!(
                 position == index as u64
                     && !fragments.id.is_empty()
+                    && fragments.id.len() <= 4096
                     && ids.insert(fragments.id.clone())
                     && !fragments.name.is_empty(),
                 "model returned an invalid or duplicate tool-call identity"
@@ -1253,6 +1614,7 @@ mod tests {
             name: "query".into(),
             description: "Read matching records".into(),
             parameters: json!({"type":"object"}),
+            mutating: false,
         }];
         let mut calls = 0;
         let mut deltas = String::new();
@@ -1416,10 +1778,7 @@ mod tests {
             api_key_env: None,
             allow_external: false,
             temperature: None,
-            limits: Limits {
-                deadline: Duration::from_secs(2),
-                ..Limits::default()
-            },
+            limits: Limits::default(),
         })
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1451,6 +1810,225 @@ mod tests {
         assert_eq!(response["body"]["content"], WIRE);
     }
 
+    #[tokio::test]
+    async fn resume_finishes_a_saved_tool_batch_without_repeating_a_mutation() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        async fn reply(
+            State(requests): State<Arc<Mutex<Vec<Value>>>>,
+            Json(request): Json<Value>,
+        ) -> Json<Value> {
+            let mut requests = requests.lock().unwrap();
+            requests.push(request);
+            if requests.len() == 1 {
+                Json(json!({"choices":[{
+                    "message":{"tool_calls":[fixture_call("first"), fixture_call("second")]},
+                    "finish_reason":"tool_calls"
+                }]}))
+            } else {
+                Json(json!({"choices":[{
+                    "message":{"content":"Both observations recorded."},
+                    "finish_reason":"stop"
+                }]}))
+            }
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let router = Router::new()
+            .route("/v1/chat/completions", post(reply))
+            .with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let agent = Agent::new(AgentConfig {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            model: "fixture".into(),
+            api_key_env: None,
+            allow_external: false,
+            temperature: None,
+            limits: Limits {
+                max_tool_calls: 1,
+                ..Limits::default()
+            },
+        })
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("investigation.sqlite");
+        let tools = [fixture_tool()];
+        let mut ran = Vec::new();
+        let mut execute = |_: &str, args: Value| {
+            ran.push(args["note"].as_str().unwrap().to_owned());
+            Ok(json!({"saved": args["note"]}))
+        };
+        let cancelled = AtomicBool::new(false);
+        let error = agent
+            .run(
+                &database,
+                "fixture",
+                "System",
+                &Value::Null,
+                "Objective",
+                &tools,
+                &cancelled,
+                &mut execute,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(exit_status(&error), "limited");
+        assert_eq!(
+            pending_prompt(&database, "fixture").unwrap().as_deref(),
+            Some("Objective")
+        );
+
+        let answer = agent
+            .run(
+                &database,
+                "fixture",
+                "System",
+                &Value::Null,
+                "Objective",
+                &tools,
+                &cancelled,
+                &mut execute,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(answer, "Both observations recorded.");
+        assert_eq!(ran, ["first", "second"]);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let resumed_messages = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(resumed_messages.len(), 5);
+        assert_eq!(
+            event_json_content(&resumed_messages[3]),
+            json!({"saved":"first"})
+        );
+        assert_eq!(
+            event_json_content(&resumed_messages[4]),
+            json!({"saved":"second"})
+        );
+        assert!(pending_prompt(&database, "fixture").unwrap().is_none());
+        let resumed_trace = trace_events_for(&database, 2);
+        assert_eq!(
+            event(&resumed_trace, "run.resume")["data"]["previous_trace_id"],
+            1
+        );
+        assert_eq!(event(&resumed_trace, "tool.start")["call_id"], "second");
+    }
+
+    #[tokio::test]
+    async fn ambiguous_mutation_is_reported_without_redispatching_it() {
+        use axum::{Json, Router, routing::post};
+
+        async fn reply(Json(request): Json<Value>) -> Json<Value> {
+            let messages = request["messages"].as_array().unwrap();
+            assert_eq!(messages[1]["content"], "Objective");
+            assert_eq!(messages[3]["tool_call_id"], "first");
+            assert_eq!(event_json_content(&messages[3])["outcome"], "unknown");
+            Json(json!({"choices":[{
+                "message":{"content":"Inspect the uncertain observation."},
+                "finish_reason":"stop"
+            }]}))
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("investigation.sqlite");
+        let history = History::open(&database).unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let agent = Agent::new(AgentConfig {
+            endpoint: endpoint.clone(),
+            model: "fixture".into(),
+            api_key_env: None,
+            allow_external: false,
+            temperature: None,
+            limits: Limits::default(),
+        })
+        .unwrap();
+        let trace = TraceRun::start(
+            &database.with_file_name(crate::trace::FILE_NAME),
+            "fixture",
+            &Value::Null,
+        )
+        .unwrap();
+        let audit = Audit {
+            run: trace,
+            redact: Redact::new(&endpoint, &agent.endpoint, None),
+        };
+        let earlier = history
+            .begin("fixture", "System", "Objective", vec![], audit.run.id())
+            .unwrap();
+        assert!(
+            history
+                .pending("fixture", "Different objective")
+                .unwrap()
+                .is_none()
+        );
+        let mut interrupted = earlier;
+        interrupted.messages.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [fixture_call("first")]
+        }));
+        interrupted.checkpoint.round = 1;
+        interrupted.checkpoint.in_flight =
+            Some(digest(&json!(["finding", {"note":"first"}]).to_string()));
+        history.save(&interrupted, &audit, "running", None).unwrap();
+        drop(audit);
+        drop(history);
+
+        let router = Router::new().route("/v1/chat/completions", post(reply));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let answer = agent
+            .run(
+                &database,
+                "fixture",
+                "System",
+                &Value::Null,
+                "Objective",
+                &[fixture_tool()],
+                &AtomicBool::new(false),
+                |_, _| panic!("uncertain mutation must not be run again"),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(answer, "Inspect the uncertain observation.");
+        assert_eq!(
+            event(&trace_events_for(&database, 2), "tool.resumed")["data"]["outcome"],
+            "uncertain"
+        );
+    }
+
+    fn fixture_tool() -> Tool {
+        Tool {
+            name: "finding".into(),
+            description: "Record an observation".into(),
+            parameters: json!({"type":"object"}),
+            mutating: true,
+        }
+    }
+
+    fn fixture_call(id: &str) -> Value {
+        json!({
+            "id": id,
+            "type": "function",
+            "function": {"name": "finding", "arguments": json!({"note": id}).to_string()}
+        })
+    }
+
+    fn event_json_content(message: &Value) -> Value {
+        serde_json::from_str(message["content"].as_str().unwrap()).unwrap()
+    }
+
     #[test]
     fn trace_masks_known_credentials_even_in_non_utf8_response_prefixes() {
         let endpoint = "https://model.example/private-fixture-path/chat/completions";
@@ -1470,10 +2048,14 @@ mod tests {
     }
 
     fn trace_events(history_path: &Path) -> Vec<Value> {
+        trace_events_for(history_path, 1)
+    }
+
+    fn trace_events_for(history_path: &Path, run_id: i64) -> Vec<Value> {
         let mut bytes = Vec::new();
         crate::trace::export(
             &history_path.with_file_name(crate::trace::FILE_NAME),
-            1,
+            run_id,
             &mut bytes,
         )
         .unwrap();

@@ -254,6 +254,9 @@ export function renderGraph(parent, snapshot, { showEvidence }) {
       element("p", "lia-graph-detail-kind", readable(node.kind)),
       element("h3", "lia-graph-detail-title", node.title || `Node #${node.id}`),
     );
+    if (node.group === "findings" && node.provenance && node.review_status) {
+      detail.append(element("p", "lia-graph-detail-kind", readable(node.provenance) + " · " + readable(node.review_status)));
+    }
     if (node.body) detail.append(element("p", "lia-graph-body", node.body));
     appendEvidence(detail, node.evidence, showEvidence);
 

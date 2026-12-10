@@ -15,12 +15,16 @@ use anyhow::{Result, anyhow};
 use duckdb::{
     Connection,
     arrow::{
-        array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray, StringBuilder},
+        array::{
+            Array, BooleanArray, BooleanBuilder, Int64Array, RecordBatch, StringArray,
+            StringBuilder,
+        },
         datatypes::DataType,
     },
     vscalar::{ArrowFunctionSignature, VArrowScalar},
 };
 use flate2::bufread::MultiGzDecoder;
+use sha2::{Digest, Sha256};
 
 use crate::ingest::{ReferenceParser, decode_message};
 
@@ -28,14 +32,24 @@ const READ_AHEAD: usize = 2 * 1024 * 1024;
 const READ_CHUNK: usize = 128 * 1024;
 const MAX_RECORD_BYTES: i64 = 16 * 1024 * 1024;
 const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PREVIEW_CHARS: i64 = 16 * 1024;
 const MAX_READERS: usize = 8;
 static READ_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 type ScalarResult = Result<Arc<dyn Array>, Box<dyn std::error::Error>>;
 type GzipDecoder = MultiGzDecoder<BufReader<File>>;
+type ReaderCache = Arc<Mutex<VecDeque<CacheEntry>>>;
 
 pub(crate) fn register(conn: &Connection) -> Result<()> {
-    conn.register_scalar_function::<RawRecord>("lia_reference_raw")?;
+    let cache = ReaderCache::default();
+    conn.register_scalar_function_with_state::<RawRecord>("lia_reference_raw", &cache)?;
+    conn.register_scalar_function_with_state::<Preview>("lia_reference_preview", &cache)?;
+    conn.register_scalar_function_with_state::<Contains>("lia_reference_contains", &cache)?;
+    conn.register_scalar_function_with_state::<ExactDigest>("lia_reference_exact_sha256", &cache)?;
+    conn.register_scalar_function_with_state::<NormalizedDigest>(
+        "lia_reference_normalized_sha256",
+        &cache,
+    )?;
     conn.register_scalar_function::<ParsedFields>("lia_reference_fields")?;
     conn.register_scalar_function::<Normalized>("lia_reference_normalize")?;
     Ok(())
@@ -142,6 +156,7 @@ impl SourceReader {
         )
     }
 
+    #[cfg(test)]
     fn read_record_at_generation(
         &mut self,
         offset: i64,
@@ -149,25 +164,81 @@ impl SourceReader {
         max_record_bytes: i64,
         generation: u64,
     ) -> io::Result<String> {
-        check_interrupted(generation)?;
-        if offset < 0 || length < 0 || !(1..=MAX_RECORD_BYTES).contains(&max_record_bytes) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid record bounds",
-            ));
+        let range = RecordRange::new(offset, length, max_record_bytes)?;
+        self.with_bytes(range.offset, range.captured, generation, |bytes| {
+            decode_message(bytes, range.truncated).into_owned()
+        })
+    }
+
+    fn preview(&mut self, range: RecordRange, chars: usize, generation: u64) -> io::Result<String> {
+        // A UTF-8 character uses at most four bytes, and a complete frame may
+        // have another two bytes for CRLF. The preview can end at a UTF-8 byte
+        // boundary without changing any of its first `chars` decoded characters.
+        let count = range
+            .captured
+            .min(chars.saturating_mul(4).saturating_add(2));
+        let clipped = range.truncated || count < range.captured;
+        self.with_bytes(range.offset, count, generation, |bytes| {
+            let decoded = decode_message(bytes, clipped);
+            let end = decoded
+                .char_indices()
+                .nth(chars)
+                .map_or(decoded.len(), |(end, _)| end);
+            decoded[..end].to_owned()
+        })
+    }
+
+    fn contains_ascii(
+        &mut self,
+        range: RecordRange,
+        needle: &AsciiNeedle,
+        generation: u64,
+    ) -> io::Result<bool> {
+        let mut consumed = 0;
+        while consumed < range.captured {
+            let remaining = range.captured - consumed;
+            // Leave both possible line-ending bytes in the final chunk.
+            let count = if remaining == READ_CHUNK + 1 {
+                READ_CHUNK - 1
+            } else {
+                remaining.min(READ_CHUNK)
+            };
+            let complete_frame = !range.truncated && count == remaining;
+            let matched =
+                self.with_bytes(range.offset + consumed as u64, count, generation, |bytes| {
+                    let message = if complete_frame {
+                        strip_line_ending(bytes)
+                    } else {
+                        bytes
+                    };
+                    needle.pattern.is_match(message)
+                })?;
+            if matched {
+                return Ok(true);
+            }
+            if count == remaining {
+                break;
+            }
+            consumed += count - needle.overlap;
         }
-        let offset = offset as u64;
-        let count = length.min(max_record_bytes) as usize;
-        let truncated = length > max_record_bytes;
+        Ok(false)
+    }
+
+    fn with_bytes<T>(
+        &mut self,
+        offset: u64,
+        count: usize,
+        generation: u64,
+        visit: impl FnOnce(&[u8]) -> T,
+    ) -> io::Result<T> {
+        check_interrupted(generation)?;
         let start = offset
             .checked_sub(self.window_start)
             .filter(|start| *start <= self.window_len as u64);
         if let Some(start) = start {
             let start = start as usize;
             if start + count <= self.window_len {
-                return Ok(
-                    decode_message(&self.window[start..start + count], truncated).into_owned(),
-                );
+                return Ok(visit(&self.window[start..start + count]));
             }
             if self.offset == self.window_start + self.window_len as u64 {
                 // Keep the tail when a record crosses the read-ahead boundary.
@@ -195,7 +266,7 @@ impl SourceReader {
                     "short original record",
                 ));
             }
-            return Ok(decode_message(&bytes, truncated).into_owned());
+            return Ok(visit(&bytes));
         }
         let n = fill_interrupted(
             &mut self.stream,
@@ -210,7 +281,7 @@ impl SourceReader {
                 "short original record",
             ));
         }
-        Ok(decode_message(&self.window[..count], truncated).into_owned())
+        Ok(visit(&self.window[..count]))
     }
 
     fn seek_to(&mut self, offset: u64, generation: u64) -> io::Result<()> {
@@ -330,24 +401,99 @@ impl CacheEntry {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RecordRange {
+    offset: u64,
+    captured: usize,
+    truncated: bool,
+}
+
+impl RecordRange {
+    fn new(offset: i64, length: i64, cap: i64) -> io::Result<Self> {
+        if offset < 0 || length < 0 || !(1..=MAX_RECORD_BYTES).contains(&cap) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid record bounds",
+            ));
+        }
+        Ok(Self {
+            offset: offset as u64,
+            captured: length.min(cap) as usize,
+            truncated: length > cap,
+        })
+    }
+}
+
+fn strip_line_ending(bytes: &[u8]) -> &[u8] {
+    bytes
+        .strip_suffix(b"\n")
+        .map_or(bytes, |line| line.strip_suffix(b"\r").unwrap_or(line))
+}
+
+struct AsciiNeedle {
+    pattern: regex::bytes::Regex,
+    overlap: usize,
+}
+
+impl AsciiNeedle {
+    fn new(needle: &str) -> io::Result<Self> {
+        if !needle.is_ascii() || needle.is_empty() || needle.len() > 4096 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ASCII search term must be 1–4096 bytes",
+            ));
+        }
+        // DuckDB uses simple lowercase. Only İ and K map from non-ASCII to
+        // ASCII, so matching their UTF-8 sequences preserves ASCII searches
+        // over Unicode logs. Other non-ASCII bytes never match the needle.
+        let mut expression = String::new();
+        let mut longest_match = needle.len();
+        for character in needle.chars() {
+            match character.to_ascii_lowercase() {
+                'i' => {
+                    expression.push_str(r"(?:i|\xC4\xB0)");
+                    longest_match += 1;
+                }
+                'k' => {
+                    expression.push_str(r"(?:k|\xE2\x84\xAA)");
+                    longest_match += 2;
+                }
+                _ => expression.push_str(&regex::escape(&character.to_string())),
+            }
+        }
+        let pattern = regex::bytes::RegexBuilder::new(&expression)
+            .unicode(false)
+            .case_insensitive(true)
+            .build()
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            pattern,
+            overlap: longest_match - 1,
+        })
+    }
+}
+
+fn range_signature(extra: Option<DataType>, result: DataType) -> Vec<ArrowFunctionSignature> {
+    let mut parameters = vec![
+        DataType::Utf8,
+        DataType::Int64,
+        DataType::Boolean,
+        DataType::Int64,
+        DataType::Int64,
+        DataType::Int64,
+        DataType::Int64,
+    ];
+    parameters.extend(extra);
+    vec![ArrowFunctionSignature::exact(parameters, result)]
+}
+
 struct RawRecord;
 
 impl VArrowScalar for RawRecord {
-    type State = Mutex<VecDeque<CacheEntry>>;
+    type State = ReaderCache;
 
     fn signatures() -> Vec<ArrowFunctionSignature> {
-        vec![ArrowFunctionSignature::exact(
-            vec![
-                DataType::Utf8,
-                DataType::Int64,
-                DataType::Boolean,
-                DataType::Int64,
-                DataType::Int64,
-                DataType::Int64,
-                DataType::Int64,
-            ],
-            DataType::Utf8,
-        )]
+        range_signature(None, DataType::Utf8)
     }
 
     fn volatile() -> bool {
@@ -355,98 +501,247 @@ impl VArrowScalar for RawRecord {
     }
 
     fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
-        let generation = READ_GENERATION.load(Ordering::Relaxed);
-        let paths = column::<StringArray>(&input, 0)?;
-        let sizes = column::<Int64Array>(&input, 1)?;
-        let compressed = column::<BooleanArray>(&input, 2)?;
-        let modified = column::<Int64Array>(&input, 3)?;
-        let offsets = column::<Int64Array>(&input, 4)?;
-        let lengths = column::<Int64Array>(&input, 5)?;
-        let caps = column::<Int64Array>(&input, 6)?;
-        let mut cache = state
-            .lock()
-            .map_err(|_| io::Error::other("source reader cache was poisoned"))?;
-        let mut result = StringBuilder::new();
-        let mut total_bytes = 0;
-        let mut previous = None;
-        let mut checked_files = Vec::new();
-        let thread_id = thread::current().id();
-        for row in 0..input.num_rows() {
-            check_interrupted(generation)?;
-            if input.columns().iter().any(|column| column.is_null(row)) || sizes.value(row) < 0 {
-                result.append_null();
-                continue;
-            }
-            let rev = Revision {
-                path: paths.value(row),
-                size: sizes.value(row) as u64,
-                mtime: modified.value(row),
-                compressed: compressed.value(row),
-            };
-            let offset = offsets.value(row);
-            let length = lengths.value(row);
-            if !rev.compressed && (offset as u64).saturating_add(length as u64) > rev.size {
-                result.append_null();
-                continue;
-            }
-            if previous != Some(rev) {
-                let owner = rev.compressed.then_some(thread_id);
-                let mut entry = cache
-                    .iter()
-                    .position(|entry| entry.revision() == rev && entry.thread == owner)
-                    .and_then(|i| cache.remove(i))
-                    .unwrap_or_else(|| CacheEntry {
-                        path: rev.path.to_owned(),
-                        size: rev.size,
-                        mtime: rev.mtime,
-                        compressed: rev.compressed,
-                        thread: owner,
-                        reader: None,
-                    });
-                let valid = checked_files
-                    .iter()
-                    .find(|(revision, _)| *revision == rev)
-                    .map(|(_, value)| *value)
-                    .unwrap_or_else(|| {
-                        let valid = rev.on_disk();
-                        checked_files.push((rev, valid));
-                        valid
-                    });
-                if !valid {
-                    entry.reader = None;
-                } else if entry.reader.is_none() {
-                    entry.reader = rev.open();
-                }
-                if cache.len() >= MAX_READERS {
-                    cache.pop_back();
-                }
-                cache.push_front(entry);
-                previous = Some(rev);
-            }
-            let entry = cache.front_mut().expect("selected source is cached");
-            let record = entry.reader.as_mut().map(|reader| {
-                reader.read_record_at_generation(offset, length, caps.value(row), generation)
-            });
-            match record {
-                Some(Ok(raw)) => {
-                    total_bytes += raw.len();
-                    if total_bytes > MAX_BATCH_BYTES {
-                        return Err("Log excerpts exceeded the query batch byte budget; narrow the record or source range.".into());
-                    }
-                    result.append_value(raw);
-                }
-                Some(Err(error)) => {
-                    entry.reader = None;
-                    if error.kind() == io::ErrorKind::Interrupted {
-                        return Err(error.into());
-                    }
-                    result.append_null();
-                }
-                None => result.append_null(),
+        text_records(state, &input, |reader, range, _, generation| {
+            reader.with_bytes(range.offset, range.captured, generation, |bytes| {
+                decode_message(bytes, range.truncated).into_owned()
+            })
+        })
+    }
+}
+
+struct Preview;
+
+impl VArrowScalar for Preview {
+    type State = ReaderCache;
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        range_signature(Some(DataType::Int64), DataType::Utf8)
+    }
+
+    fn volatile() -> bool {
+        true
+    }
+
+    fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
+        let cap = column::<Int64Array>(&input, 7)?;
+        for cap in cap.iter().flatten() {
+            if !(1..=MAX_PREVIEW_CHARS).contains(&cap) {
+                return Err("Reference preview length is out of range.".into());
             }
         }
+        text_records(state, &input, |reader, range, row, generation| {
+            reader.preview(range, cap.value(row) as usize, generation)
+        })
+    }
+}
+
+struct Contains;
+
+impl VArrowScalar for Contains {
+    type State = ReaderCache;
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        range_signature(Some(DataType::Utf8), DataType::Boolean)
+    }
+
+    fn volatile() -> bool {
+        true
+    }
+
+    fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
+        let terms = column::<StringArray>(&input, 7)?;
+        let mut previous = None;
+        let mut compiled = None;
+        let mut result = BooleanBuilder::new();
+        visit_records(
+            state,
+            &input,
+            |reader, range, row, generation| {
+                let needle = terms.value(row);
+                if previous != Some(needle) {
+                    compiled = Some(AsciiNeedle::new(needle)?);
+                    previous = Some(needle);
+                }
+                reader.contains_ascii(range, compiled.as_ref().expect("needle loaded"), generation)
+            },
+            |value| {
+                result.append_option(value);
+                Ok(())
+            },
+        )?;
         Ok(Arc::new(result.finish()))
     }
+}
+
+struct ExactDigest;
+
+impl VArrowScalar for ExactDigest {
+    type State = ReaderCache;
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        range_signature(None, DataType::Utf8)
+    }
+
+    fn volatile() -> bool {
+        true
+    }
+
+    fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
+        text_records(state, &input, |reader, range, _, generation| {
+            reader.with_bytes(range.offset, range.captured, generation, |bytes| {
+                format!(
+                    "{:x}",
+                    Sha256::digest(decode_message(bytes, range.truncated).as_bytes())
+                )
+            })
+        })
+    }
+}
+
+struct NormalizedDigest;
+
+impl VArrowScalar for NormalizedDigest {
+    type State = ReaderCache;
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        range_signature(Some(DataType::Utf8), DataType::Utf8)
+    }
+
+    fn volatile() -> bool {
+        true
+    }
+
+    fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
+        let options = column::<StringArray>(&input, 7)?;
+        let mut previous = None;
+        let mut parser = None;
+        text_records(state, &input, |reader, range, row, generation| {
+            let options = options.value(row);
+            if previous != Some(options) {
+                parser = Some(ReferenceParser::new(options, "text", "").map_err(io::Error::other)?);
+                previous = Some(options);
+            }
+            let parser = parser.as_ref().expect("parser loaded");
+            reader.with_bytes(range.offset, range.captured, generation, |bytes| {
+                let message = decode_message(bytes, range.truncated);
+                format!("{:x}", Sha256::digest(parser.normalize(&message)))
+            })
+        })
+    }
+}
+
+fn text_records(
+    state: &ReaderCache,
+    input: &RecordBatch,
+    read: impl FnMut(&mut SourceReader, RecordRange, usize, u64) -> io::Result<String>,
+) -> ScalarResult {
+    let mut total_bytes = 0;
+    let mut result = StringBuilder::new();
+    visit_records(state, input, read, |value| {
+        if let Some(raw) = value {
+            total_bytes += raw.len();
+            if total_bytes > MAX_BATCH_BYTES {
+                return Err("Log excerpts exceeded the query batch byte budget; narrow the record or source range.".into());
+            }
+            result.append_value(raw);
+        } else {
+            result.append_null();
+        }
+        Ok(())
+    })?;
+    Ok(Arc::new(result.finish()))
+}
+
+fn visit_records<T>(
+    state: &ReaderCache,
+    input: &RecordBatch,
+    mut read: impl FnMut(&mut SourceReader, RecordRange, usize, u64) -> io::Result<T>,
+    mut visit: impl FnMut(Option<T>) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let generation = READ_GENERATION.load(Ordering::Relaxed);
+    let paths = column::<StringArray>(input, 0)?;
+    let sizes = column::<Int64Array>(input, 1)?;
+    let compressed = column::<BooleanArray>(input, 2)?;
+    let modified = column::<Int64Array>(input, 3)?;
+    let offsets = column::<Int64Array>(input, 4)?;
+    let lengths = column::<Int64Array>(input, 5)?;
+    let caps = column::<Int64Array>(input, 6)?;
+    let mut cache = state
+        .lock()
+        .map_err(|_| io::Error::other("source reader cache was poisoned"))?;
+    let mut previous = None;
+    let mut checked_files = Vec::new();
+    let thread_id = thread::current().id();
+    for row in 0..input.num_rows() {
+        check_interrupted(generation)?;
+        if input.columns().iter().any(|column| column.is_null(row)) || sizes.value(row) < 0 {
+            visit(None)?;
+            continue;
+        }
+        let rev = Revision {
+            path: paths.value(row),
+            size: sizes.value(row) as u64,
+            mtime: modified.value(row),
+            compressed: compressed.value(row),
+        };
+        let offset = offsets.value(row);
+        let length = lengths.value(row);
+        if !rev.compressed && (offset as u64).saturating_add(length as u64) > rev.size {
+            visit(None)?;
+            continue;
+        }
+        if previous != Some(rev) {
+            let owner = rev.compressed.then_some(thread_id);
+            let mut entry = cache
+                .iter()
+                .position(|entry| entry.revision() == rev && entry.thread == owner)
+                .and_then(|i| cache.remove(i))
+                .unwrap_or_else(|| CacheEntry {
+                    path: rev.path.to_owned(),
+                    size: rev.size,
+                    mtime: rev.mtime,
+                    compressed: rev.compressed,
+                    thread: owner,
+                    reader: None,
+                });
+            let valid = checked_files
+                .iter()
+                .find(|(revision, _)| *revision == rev)
+                .map(|(_, value)| *value)
+                .unwrap_or_else(|| {
+                    let valid = rev.on_disk();
+                    checked_files.push((rev, valid));
+                    valid
+                });
+            if !valid {
+                entry.reader = None;
+            } else if entry.reader.is_none() {
+                entry.reader = rev.open();
+            }
+            if cache.len() >= MAX_READERS {
+                cache.pop_back();
+            }
+            cache.push_front(entry);
+            previous = Some(rev);
+        }
+        let entry = cache.front_mut().expect("selected source is cached");
+        let record = entry.reader.as_mut().map(|reader| {
+            let range = RecordRange::new(offset, length, caps.value(row))?;
+            read(reader, range, row, generation)
+        });
+        match record {
+            Some(Ok(value)) => visit(Some(value))?,
+            Some(Err(error)) => {
+                entry.reader = None;
+                if error.kind() == io::ErrorKind::Interrupted {
+                    return Err(error.into());
+                }
+                visit(None)?;
+            }
+            None => visit(None)?,
+        }
+    }
+    Ok(())
 }
 
 fn column<T: Array + 'static>(input: &RecordBatch, index: usize) -> Result<&T> {
@@ -603,6 +898,66 @@ mod tests {
         let missing: Option<String> =
             reader.query_row(sql, params![path, size, mtime, 0_i64, 7_i64], |r| r.get(0))?;
         assert_eq!(missing, None);
+        Ok(())
+    }
+
+    #[test]
+    fn previews_and_ascii_literals_respect_unicode_and_record_boundaries() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let source = folder.path().join("wide.log");
+        let mut raw = "🪵".as_bytes().to_vec();
+        raw.resize(READ_CHUNK - 1, b'x');
+        raw.extend_from_slice("İKeNd\r\n".as_bytes());
+        fs::write(&source, &raw)?;
+        let source = source.canonicalize()?;
+        let path = source.to_str().context("source path is UTF-8")?;
+        let metadata = source.metadata()?;
+        let mtime = modified_unix_ns(&metadata).context("source modification time")?;
+        let size = metadata.len() as i64;
+
+        let conn = Connection::open_in_memory()?;
+        register(&conn)?;
+        let preview: String = conn.query_row(
+            "SELECT lia_reference_preview(?, ?, false, ?, 0, ?, ?, 3)",
+            params![path, size, mtime, size, size],
+            |row| row.get(0),
+        )?;
+        assert_eq!(preview, "🪵xx");
+
+        let sql = "SELECT lia_reference_contains(?, ?, false, ?, 0, ?, ?, ?)";
+        for needle in ["XikEnd", "\r", "\n", "xikendx"] {
+            let matched: bool =
+                conn.query_row(sql, params![path, size, mtime, size, size, needle], |row| {
+                    row.get(0)
+                })?;
+            let duckdb: bool = conn.query_row(
+                "SELECT contains(lower(?), lower(?))",
+                params![decode_message(&raw, false).as_ref(), needle],
+                |row| row.get(0),
+            )?;
+            assert_eq!(matched, duckdb, "needle {needle:?}");
+        }
+        let capped: bool = conn.query_row(
+            sql,
+            params![path, size, mtime, size, READ_CHUNK as i64, "ikend"],
+            |row| row.get(0),
+        )?;
+        assert!(!capped);
+
+        let message = decode_message(&raw, false);
+        let digest_matches: bool = conn.query_row(
+            "SELECT lia_reference_exact_sha256(?, ?, false, ?, 0, ?, ?) = sha256(?)",
+            params![path, size, mtime, size, size, message.as_ref()],
+            |row| row.get(0),
+        )?;
+        assert!(digest_matches);
+        let digest_matches: bool = conn.query_row(
+            "SELECT lia_reference_normalized_sha256(?, ?, false, ?, 0, ?, ?, '{}')
+                = sha256(lia_reference_normalize(?, '{}'))",
+            params![path, size, mtime, size, size, message.as_ref()],
+            |row| row.get(0),
+        )?;
+        assert!(digest_matches);
         Ok(())
     }
 

@@ -16,37 +16,36 @@ The first build compiles embedded DuckDB and SQLite. The resulting `target/relea
 ## Run an investigation
 
 ```sh
-lia inspect ./logs
-lia --workspace ./case import ./logs
-lia --workspace ./case sources
-lia --workspace ./case group --limit 10
-lia --workspace ./case query --text "authentication failed" --limit 20
-lia --workspace ./case read 42
-lia --workspace ./case view
+lia -w ./case scan ./logs
+lia -w ./case inventory
+lia -w ./case inspect-source 1
+lia -w ./case index-source 2
+lia -w ./case sources
+lia -w ./case query --source 1 --text "authentication failed"
+lia -w ./case read 42
+lia -w ./case view
 ```
 
-`inspect` shows a bounded sample and the timestamp range in that sample. `import` processes plain text, CSV/TSV, JSONL, JSON objects or top-level arrays, and GZIP streams. It stores source paths and hashes, line numbers, byte spans, timestamp metadata, and a normalized-group digest per record. For GZIP, byte spans refer to the decompressed stream. `read` verifies the original SHA-256 before reading referenced evidence. Full verification requires a pass through the source. Use `read 42 --context 3` for nearby indexed records from the same source revision.
+`scan` and `chat` register files without indexing their contents. Inventory IDs identify paths discovered in this workspace. `inspect-source` reads the complete text and records SHA-256 for sufficiently small files (up to 2 KiB of original and displayed text). An analyst or the model can review a small source without adding a record index. `index-source` indexes one selected inventory entry. `import` explicitly indexes the files specified by path. Each indexed source version has a file SHA-256, evidence offsets, and stable record IDs.
 
-Keep originals available at their indexed paths for content searches, exact and field grouping, and evidence previews. During ordinary searches LIA checks the original size and modification time. Evidence verification and materialization check the full SHA-256. LIA still shows record coordinates, timestamps, normalized-group counts, and saved decisions if a referenced source is unavailable. If an operation needs unavailable text to evaluate a filter, LIA reports the incomplete result or explains why it cannot evaluate the scope.
+Reimporting identical content refreshes a changed file fingerprint. For plain text and JSONL with ordinary line framing, LIA can verify that the old bytes are an exact prefix and index only appended records. Replacements, shorter files, and uncertain record boundaries produce a new current revision. Historical records remain available by explicit source or record ID. `source archive ID` excludes a source from ordinary queries and `source restore ID` restores an eligible archived source. `findings --source ID` shows findings citing that indexed source.
 
-Materialize the time window you are investigating. For example, `lia -w ./case materialize 1 --day 2026-10-01` stores text from source 1 for that UTC day. Pass inclusive `--from` and exclusive `--to` RFC3339 timestamps for a custom interval. Records outside the interval and records with unknown timestamps stay referenced. Caching a window preserves record IDs, import batches, and evidence links. Use `sources` to find source IDs and see how many records have stored text. The cached window remains searchable when its original is unavailable, provided the search is scoped to that source and window. `read` reports the original's verification status separately.
+Search is case-insensitive and literal. Add `--source`, `--id`, inclusive `--from`, exclusive `--to`, or `--timeline` to narrow the indexed scope. Use RFC3339 timestamps with explicit offsets. During import, `--contains`, `--regex`, `--filename-contains`, `--since`, and `--until` constrain the imported subset. Check `complete` and `omitted` when interpreting results from truncated records or unavailable originals. Pagination is reported separately. `group --exact` excludes incomplete records. Normalized groups derive their keys on demand. Use `import --group-index` to precompute keys when the analysis needs repeated grouping.
 
-Search is case-insensitive and literal. Add `--source`, `--id`, inclusive `--from`, exclusive `--to`, or `--timeline` for a chronological view of records with known timestamps. Use RFC3339 timestamps with explicit offsets. During import, `--contains`, `--regex`, `--filename-contains`, `--since`, and `--until` constrain the imported subset. Counters indicate filtered, parse-failed, unknown-time, and oversized records. Record excerpts and query pages indicate when output is truncated.
-
-Group by normalized message, exact captured text (`--exact`), a parsed top-level value (`--field username`), or a regex match (`--pattern 'status=[0-9]+'`). Filter records with `query --group <key_sha256>`, adding the same grouping option if it used a custom mode. Split a normalized bucket with `group --group <key_sha256> --field username`. Inspect representative evidence and split a group before making a decision.
+`read` verifies the original SHA-256 in addition to displaying an evidence excerpt. Pass multiple record IDs to verify each original once. GZIP evidence offsets refer to the decompressed stream. Materialize a selected interval with `materialize SOURCE_ID --day YYYY-MM-DD` (UTC) or explicit `--from` and `--to` bounds. Only the selected window is cached. Use `--max-bytes` and `--max-total-bytes` to bound cached text. `unmaterialize` accepts the same time window and verifies the original before freeing cached data. DuckDB can reuse freed space.
 
 ```sh
 lia -w ./case classify set suspicious --text "authentication failed" \
   --reason "Failures require account verification" --evidence 42
 lia -w ./case finding hypothesis "Unusual login activity" --evidence 42
-lia -w ./case todo add "Check whether affected accounts have active sessions"
+lia -w ./case findings --source 1
 lia -w ./case coverage
 lia -w ./case state
 ```
 
-Classifications retain the selector, evidence, actor, and highest import batch at decision time. When active decisions overlap, the most recent applicable decision wins. Use `classify revise` or `classify undo` to change a decision with history intact. A file imported again with identical bytes and parsing or filter options is skipped. A changed file or different import options creates a source revision, so overlapping imports can contain duplicate events.
+Classifications retain a frozen set of matched record IDs, the selector, evidence, and actor. This keeps the decision reproducible if the original becomes unavailable or new records are appended. The newest applicable classification wins on overlapping records. Use `classify revise` or `classify undo` to change a decision with history intact. Earlier classifications may lack frozen membership and are identified as such.
 
-`scan` performs offline triage, saves a Markdown report, and keeps classifications for analyst review. Add `--web` to observe or cancel the scan from the dashboard and keep the dashboard running afterwards. `view` loads an existing workspace and uses an already-running dashboard for that workspace when available. The default address is `http://127.0.0.1:3000`. `chat` supports local commands including `/search`, `/groups`, `/read`, and `/state`. `export-report ID` writes the saved Markdown to stdout.
+Run `scan --web` or `view` to use the local dashboard. It shows discovered and indexed sources, current results, and partial progress. `export-report ID` writes a saved Markdown report to stdout.
 
 ## Optional model. Qwen4 via Polystrata
 
@@ -62,7 +61,7 @@ lia -w ./case scan ./logs --session triage --objective "Review authentication fa
 
 A loopback endpoint can run without credentials. When the server requires authentication, set the key in an environment variable and pass its **name** with `--key-env` or `LIA_MODEL_KEY_ENV`. Non-loopback endpoints must use HTTPS and require `--allow-external`, which permits sending selected evidence excerpts and investigation context to that server. The model can query local records, load trusted skills, and save evidence-linked findings using structured tools. Model transcripts and tool results stay in the workspace for resuming named sessions. Use a local workspace and endpoint for sensitive logs.
 
-LIA accepts streamed content and tool call fragments, ignores separate reasoning content, and provides deadline, tool call, and output-token limits. The integration can be tested with a local fixture. Live Polystrata interoperability depends on the deployment's chat and tool-call configuration.
+LIA accepts streamed content and tool-call fragments and exposes tool-call and output-token limits. Ctrl-C or dashboard cancellation preserves findings, the completed tool results, and a partial report. Resume a scan with the same session and omit `--objective` to pick up its unfinished objective. Providing the same objective also resumes it. Enter `/resume` in chat to continue an unfinished turn in that session. The model can read saved findings and open tasks. Its findings are saved immediately with model provenance and a pending-review status. Live Polystrata interoperability depends on the deployment's chat and tool-call configuration.
 
 ## Diagnostic traces
 
@@ -100,13 +99,13 @@ Other rule types are `delimited` (`delimiter` and `fields`) and `key_value`. A `
 
 ## Storage and trust
 
-A workspace holds `logs.duckdb` and `investigation.sqlite`. DuckDB owns the reference index, committed import batches, and any explicitly materialized text. SQLite persists decisions, history, and reports in WAL mode. An exclusive workspace lock prevents another LIA process from writing during a scan or local view. The local dashboard reads state while a batch is in progress. The dashboard can request cancellation of a running scan. Investigation edits are made through the CLI or model tools. The query interface uses bound parameters and a fixed set of operators. Log data is rendered as text and treated as evidence by the model.
+A workspace holds `logs.duckdb` and `investigation.sqlite`. DuckDB stores the file inventory, selected record indexes, source revisions, and explicitly materialized text. SQLite persists decisions, history, and reports in WAL mode. An exclusive workspace lock prevents another LIA process from writing during a scan or local view. The local dashboard reads state while a batch is in progress. The dashboard can request cancellation of a running scan. Investigation edits are made through the CLI or model tools. The query interface uses bound parameters and a fixed set of operators. Log data is rendered as text and treated as evidence by the model.
 
 The methodology follows the investigation process described in [Vibe-Based Log Analysis](https://sumeshi.github.io/posts/works/vibe-based-log-analysis), including separating observations from hypotheses and preserving context and counterevidence.
 
 ## Storage and performance measurements
 
-These measurements used synthetic timestamped text logs on Linux x86-64 with a 4-vCPU quota and 32 GiB of RAM. DuckDB used 2 threads, a 512 MB buffer budget, and its bundled dev build. LIA, regex, regex-automata, and SHA-256 used dev builds with optimization level 3. Workspace sizes exclude the source files.
+The following earlier measurements used precomputed normalized group keys and synthetic timestamped text logs on Linux x86-64 with a 4-vCPU quota and 32 GiB of RAM. DuckDB used 2 threads, a 512 MB buffer budget, and its bundled dev build. LIA, regex, regex-automata, and SHA-256 used dev builds with optimization level 3. Workspace sizes exclude the source files.
 
 | Workload | Storage | Import | Peak process RSS | Workspace at exit |
 | --- | --- | ---: | ---: | ---: |
@@ -117,3 +116,5 @@ These measurements used synthetic timestamped text logs on Linux x86-64 with a 4
 A literal search for a record near the end of the 256 MiB source took 1.21 s with full copies and 2.65 s with references. Verifying that record against the original took 0.36 s and 0.38 s respectively. The 10 GiB source used 8 KiB records with repeated event shapes. Finding a literal match in the last record took 63.51 s. Looking it up by ID took 0.66 s, and verifying its bytes and original SHA-256 took 19.65 s. Workspace size depends on the number of records and the compressibility of index metadata.
 
 Materializing a one-minute interval in the 256 MiB case added 15.50 MiB to the workspace for 1,920 selected records. Repeating the command added zero records. With the original moved away, the selected records retained their text and adjacent records stayed referenced.
+
+With inventory-only scanning, 20,000 synthetic one-line files were registered in 1.13 s, using 2.01 MiB in the log database with zero indexed records. On a separate 100,000-record fixture with distinct normalized keys, the default index used 1.76 MiB and the opt-in group index used 5.01 MiB. These runs used the debug CLI.

@@ -1,13 +1,13 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::types::Type;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const MAX_EVIDENCE: usize = 100;
 const MAX_SNAPSHOT_ITEMS: i64 = 100;
 const MAX_SNAPSHOT_REPORTS: i64 = 10;
@@ -81,6 +81,19 @@ CREATE TABLE reports (
 );
 ";
 
+const ADD_MEMBERSHIPS_AND_PROVENANCE: &str = "
+CREATE TABLE classification_memberships (
+    id INTEGER PRIMARY KEY,
+    ranges BLOB NOT NULL
+);
+ALTER TABLE classifications ADD COLUMN membership_id INTEGER REFERENCES classification_memberships(id);
+ALTER TABLE nodes ADD COLUMN provenance TEXT NOT NULL DEFAULT 'legacy'
+    CHECK (provenance IN ('analyst','model','legacy'));
+ALTER TABLE nodes ADD COLUMN review_status TEXT NOT NULL DEFAULT 'unreviewed'
+    CHECK (review_status IN ('reviewed','unreviewed'));
+ALTER TABLE nodes ADD COLUMN model_session TEXT;
+";
+
 const CLASSIFICATION_COLUMNS: &str = "id, scope, max_batch_id, record_count, status, reason, evidence, actor, created_at, revoked_at, revoked_by, replaces_id";
 
 #[derive(Debug, Serialize)]
@@ -97,6 +110,7 @@ pub struct Classification {
     pub revoked_at: Option<String>,
     pub revoked_by: Option<String>,
     pub replaces_id: Option<i64>,
+    pub membership_frozen: bool,
 }
 
 pub struct Activity<'a> {
@@ -123,14 +137,14 @@ impl State {
         db.pragma_update(None, "journal_mode", "WAL")?;
         let transaction = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let version = schema_version(&transaction)?;
-        if version == 0 {
-            transaction.execute_batch(SCHEMA)?;
+        match version {
+            0 => transaction.execute_batch(SCHEMA)?,
+            1 | SCHEMA_VERSION => {}
+            _ => bail!("Unsupported investigation schema version {version}"),
+        }
+        if version < SCHEMA_VERSION {
+            transaction.execute_batch(ADD_MEMBERSHIPS_AND_PROVENANCE)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else {
-            ensure!(
-                version == SCHEMA_VERSION,
-                "Unsupported investigation schema version {version}"
-            );
         }
         transaction.commit()?;
         Ok(Self { db })
@@ -142,7 +156,7 @@ impl State {
         db.busy_timeout(Duration::from_secs(5))?;
         let version = schema_version(&db)?;
         ensure!(
-            version == SCHEMA_VERSION,
+            matches!(version, 1 | SCHEMA_VERSION),
             "Unsupported investigation schema version {version}"
         );
         Ok(Self { db })
@@ -158,6 +172,7 @@ impl State {
         reason: &str,
         evidence: &[i64],
         actor: &str,
+        members: &[(i64, i64)],
     ) -> Result<i64> {
         ensure!(
             scope.is_object(),
@@ -170,12 +185,21 @@ impl State {
             "Classification scope is empty"
         );
         let evidence = classification_input(status, reason, evidence, actor)?;
-        self.db.execute(
-            "INSERT INTO classifications(scope,max_batch_id,record_count,status,reason,evidence,actor)
-             VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![scope, max_batch_id, count, status, reason, evidence, actor],
+        let ranges = encode_members(members, count)?;
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO classification_memberships(ranges) VALUES (?1)",
+            [ranges],
         )?;
-        Ok(self.db.last_insert_rowid())
+        let membership_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO classifications(scope,max_batch_id,record_count,status,reason,evidence,actor,membership_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![scope, max_batch_id, count, status, reason, evidence, actor, membership_id],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn revise_classification(
@@ -190,8 +214,8 @@ impl State {
         let transaction = self.db.unchecked_transaction()?;
         revoke(&transaction, id, actor)?;
         transaction.execute(
-            "INSERT INTO classifications(scope,max_batch_id,record_count,status,reason,evidence,actor,replaces_id)
-             SELECT scope, max_batch_id, record_count, ?2, ?3, ?4, ?5, id
+            "INSERT INTO classifications(scope,max_batch_id,record_count,status,reason,evidence,actor,replaces_id,membership_id)
+             SELECT scope, max_batch_id, record_count, ?2, ?3, ?4, ?5, id, membership_id
              FROM classifications WHERE id=?1",
             params![id, status, reason, evidence, actor],
         )?;
@@ -206,14 +230,44 @@ impl State {
     }
 
     pub fn classifications(&self) -> Result<Vec<Classification>> {
-        collect(
-            &self.db,
+        let db = self.db.unchecked_transaction()?;
+        let membership = membership_flag(&db)?;
+        let active = collect(
+            &db,
             &format!(
-                "SELECT {CLASSIFICATION_COLUMNS} FROM classifications WHERE revoked_at IS NULL ORDER BY id"
+                "SELECT {CLASSIFICATION_COLUMNS}, {membership} FROM classifications
+                 WHERE revoked_at IS NULL ORDER BY id"
             ),
             [],
             classification_row,
-        )
+        )?;
+        db.commit()?;
+        Ok(active)
+    }
+
+    pub fn classification_members(&self, id: i64) -> Result<Option<Vec<(i64, i64)>>> {
+        let db = self.db.unchecked_transaction()?;
+        let select = if schema_version(&db)? == 1 {
+            "SELECT record_count,NULL,NULL FROM classifications WHERE id=?1"
+        } else {
+            "SELECT c.record_count,c.membership_id,m.ranges FROM classifications c
+             LEFT JOIN classification_memberships m ON m.id=c.membership_id WHERE c.id=?1"
+        };
+        let (count, membership_id, ranges) = db
+            .query_row(select, [id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            })
+            .with_context(|| format!("Read members of classification {id}"))?;
+        db.commit()?;
+        if membership_id.is_none() {
+            return Ok(None);
+        }
+        let ranges = ranges.context("Classification membership is missing")?;
+        Ok(Some(decode_members(&ranges, count)?))
     }
 
     pub fn record_finding(
@@ -223,11 +277,41 @@ impl State {
         body: &str,
         evidence: &[i64],
     ) -> Result<i64> {
+        self.record_finding_with_session(kind, title, body, evidence, None)
+    }
+
+    pub fn record_model_finding(
+        &self,
+        kind: &str,
+        title: &str,
+        body: &str,
+        evidence: &[i64],
+        session: &str,
+    ) -> Result<i64> {
+        required(session, "Model session", 256)?;
+        self.record_finding_with_session(kind, title, body, evidence, Some(session))
+    }
+
+    fn record_finding_with_session(
+        &self,
+        kind: &str,
+        title: &str,
+        body: &str,
+        evidence: &[i64],
+        session: Option<&str>,
+    ) -> Result<i64> {
         ensure!(
             matches!(kind, "fact" | "hypothesis" | "finding" | "evidence"),
             "Finding kind must be fact, hypothesis, finding, or evidence"
         );
-        self.record_node("finding", kind, title, body, evidence_json(evidence, true)?)
+        self.record_node(
+            "finding",
+            kind,
+            title,
+            body,
+            evidence_json(evidence, true)?,
+            session,
+        )
     }
 
     pub fn record_entity(
@@ -238,7 +322,14 @@ impl State {
         evidence: &[i64],
     ) -> Result<i64> {
         required(kind, "Entity kind", 64)?;
-        self.record_node("entity", kind, title, body, evidence_json(evidence, false)?)
+        self.record_node(
+            "entity",
+            kind,
+            title,
+            body,
+            evidence_json(evidence, false)?,
+            None,
+        )
     }
 
     fn record_node(
@@ -248,14 +339,91 @@ impl State {
         title: &str,
         body: &str,
         evidence: String,
+        session: Option<&str>,
     ) -> Result<i64> {
         required(title, "Title", 512)?;
         bounded(body, "Details", 8192)?;
+        let (provenance, review_status) = if session.is_some() {
+            ("model", "unreviewed")
+        } else {
+            ("analyst", "reviewed")
+        };
         self.db.execute(
-            "INSERT INTO nodes(category,kind,title,body,evidence) VALUES (?1,?2,?3,?4,?5)",
-            params![category, kind, title, body, evidence],
+            "INSERT INTO nodes(category,kind,title,body,evidence,provenance,review_status,model_session)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![category, kind, title, body, evidence, provenance, review_status, session],
         )?;
         Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn findings(
+        &self,
+        evidence_ids: Option<&[i64]>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value> {
+        let db = self.db.unchecked_transaction()?;
+        let findings = finding_page(&db, evidence_ids, limit, offset)?;
+        db.commit()?;
+        Ok(findings)
+    }
+
+    pub fn finding_evidence_ids(&self) -> Result<Vec<i64>> {
+        collect(
+            &self.db,
+            "SELECT DISTINCT cited.value
+             FROM nodes AS n CROSS JOIN json_each(n.evidence) AS cited
+             WHERE n.category='finding' AND cited.type='integer' AND cited.value>0 ORDER BY cited.value",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    pub fn shortlist(&self, evidence_ids: Option<&[i64]>) -> Result<Value> {
+        let db = self.db.unchecked_transaction()?;
+        let mut findings = finding_page(&db, evidence_ids, 10, 0)?;
+        if let Some(items) = findings["items"].as_array_mut() {
+            for item in items {
+                if let Some(body) = item["body"].as_str()
+                    && body.len() > 1024
+                {
+                    item["body"] = json!(truncate(body, 1024));
+                    item["body_truncated"] = json!(true);
+                }
+                if let Some(evidence) = item["evidence"].as_array_mut()
+                    && evidence.len() > 10
+                {
+                    let count = evidence.len();
+                    evidence.truncate(10);
+                    item["evidence_count"] = json!(count);
+                }
+            }
+        }
+        let open_todos = collect(
+            &db,
+            "SELECT id,title,status,finding_id FROM todos WHERE status IN ('pending','in_progress')
+             ORDER BY id DESC LIMIT 10",
+            [],
+            |row| {
+                Ok(json!({
+                    "id": row.get::<_, i64>(0)?,
+                    "title": row.get::<_, String>(1)?,
+                    "status": row.get::<_, String>(2)?,
+                    "finding_id": row.get::<_, Option<i64>>(3)?,
+                }))
+            },
+        )?;
+        let active_classifications: i64 = db.query_row(
+            "SELECT count(*) FROM classifications WHERE revoked_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        db.commit()?;
+        Ok(json!({
+            "findings": findings,
+            "open_todos": open_todos,
+            "active_classifications": active_classifications,
+        }))
     }
 
     pub fn record_relation(
@@ -398,10 +566,12 @@ impl State {
 
     pub fn snapshot(&self) -> Result<Value> {
         let db = self.db.unchecked_transaction()?;
+        let membership = membership_flag(&db)?;
         let classifications = collect(
             &db,
             &format!(
-                "SELECT {CLASSIFICATION_COLUMNS} FROM classifications ORDER BY id DESC LIMIT ?1"
+                "SELECT {CLASSIFICATION_COLUMNS}, {membership} FROM classifications
+                 ORDER BY id DESC LIMIT ?1"
             ),
             [MAX_SNAPSHOT_ITEMS],
             classification_row,
@@ -515,6 +685,14 @@ fn schema_version(db: &Connection) -> Result<i64> {
     Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
+fn membership_flag(db: &Connection) -> Result<&'static str> {
+    Ok(if schema_version(db)? == 1 {
+        "0"
+    } else {
+        "membership_id IS NOT NULL"
+    })
+}
+
 fn classification_input(
     status: &str,
     reason: &str,
@@ -528,6 +706,82 @@ fn classification_input(
     required(reason, "Reason", 8192)?;
     required(actor, "Actor", 128)?;
     evidence_json(evidence, true)
+}
+
+// Store each positive inclusive interval as the gap after the previous end
+// and its length minus one. Dense sets can occupy just a few bytes.
+fn encode_members(members: &[(i64, i64)], expected_count: i64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut previous = 0;
+    let mut count = 0;
+    for &(start, end) in members {
+        ensure!(
+            start > previous && end >= start,
+            "Classification member ranges must be sorted and disjoint"
+        );
+        let span = end - start;
+        push_varint(&mut bytes, u64::try_from(start - previous - 1)?);
+        push_varint(&mut bytes, u64::try_from(span)?);
+        previous = end;
+        count += span + 1;
+    }
+    ensure!(
+        count == expected_count,
+        "Classification count does not match its recorded members"
+    );
+    Ok(bytes)
+}
+
+fn decode_members(mut bytes: &[u8], expected_count: i64) -> Result<Vec<(i64, i64)>> {
+    let mut ranges = Vec::new();
+    let mut previous = 0_i64;
+    let mut count = 0;
+    while !bytes.is_empty() {
+        let gap = i64::try_from(take_varint(&mut bytes)?)?;
+        let span = i64::try_from(take_varint(&mut bytes)?)?;
+        let start = previous
+            .checked_add(gap)
+            .and_then(|value| value.checked_add(1))
+            .context("Invalid stored classification member range")?;
+        let end = start
+            .checked_add(span)
+            .context("Invalid stored classification member range")?;
+        count += span + 1;
+        ranges.push((start, end));
+        previous = end;
+    }
+    ensure!(
+        count == expected_count,
+        "Stored classification membership does not match its record count"
+    );
+    Ok(ranges)
+}
+
+fn push_varint(bytes: &mut Vec<u8>, mut value: u64) {
+    while value >= 128 {
+        bytes.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    bytes.push(value as u8);
+}
+
+fn take_varint(bytes: &mut &[u8]) -> Result<u64> {
+    let mut value = 0;
+    for shift in (0..=63).step_by(7) {
+        let (&byte, tail) = bytes
+            .split_first()
+            .context("Incomplete classification member range")?;
+        *bytes = tail;
+        ensure!(
+            shift < 63 || byte <= 1,
+            "Invalid classification member range"
+        );
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 128 {
+            return Ok(value);
+        }
+    }
+    bail!("Invalid classification member range")
 }
 
 fn revoke(db: &Connection, id: i64, actor: &str) -> Result<()> {
@@ -554,25 +808,77 @@ fn classification_row(row: &Row<'_>) -> rusqlite::Result<Classification> {
         revoked_at: row.get(9)?,
         revoked_by: row.get(10)?,
         replaces_id: row.get(11)?,
+        membership_frozen: row.get(12)?,
     })
 }
 
 fn nodes(db: &Connection, category: &str) -> Result<Vec<Value>> {
+    let columns = node_columns(db)?;
     collect(
         db,
-        "SELECT id,kind,title,body,evidence,created_at FROM nodes WHERE category=?1 ORDER BY id DESC LIMIT ?2",
+        &format!("SELECT {columns} FROM nodes WHERE category=?1 ORDER BY id DESC LIMIT ?2"),
         params![category, MAX_SNAPSHOT_ITEMS],
-        |row| {
-            Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "kind": row.get::<_, String>(1)?,
-                "title": row.get::<_, String>(2)?,
-                "body": row.get::<_, String>(3)?,
-                "evidence": read_json::<Vec<i64>>(row, 4)?,
-                "created_at": row.get::<_, String>(5)?,
-            }))
-        },
+        node_row,
     )
+}
+
+fn node_columns(db: &Connection) -> Result<&'static str> {
+    Ok(if schema_version(db)? == 1 {
+        "id,kind,title,body,evidence,created_at,'legacy','unreviewed',NULL"
+    } else {
+        "id,kind,title,body,evidence,created_at,provenance,review_status,model_session"
+    })
+}
+
+fn node_row(row: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": row.get::<_, i64>(0)?,
+        "kind": row.get::<_, String>(1)?,
+        "title": row.get::<_, String>(2)?,
+        "body": row.get::<_, String>(3)?,
+        "evidence": read_json::<Vec<i64>>(row, 4)?,
+        "created_at": row.get::<_, String>(5)?,
+        "provenance": row.get::<_, String>(6)?,
+        "review_status": row.get::<_, String>(7)?,
+        "model_session": row.get::<_, Option<String>>(8)?,
+    }))
+}
+
+fn finding_page(
+    db: &Connection,
+    evidence_ids: Option<&[i64]>,
+    limit: usize,
+    offset: usize,
+) -> Result<Value> {
+    ensure!((1..=100).contains(&limit), "Finding limit must be 1–100");
+    if let Some(ids) = evidence_ids {
+        ensure!(
+            ids.iter().all(|id| *id > 0),
+            "Evidence record IDs must be positive"
+        );
+    }
+    let filter = evidence_ids.map(serde_json::to_string).transpose()?;
+    let columns = node_columns(db)?;
+    let mut items = collect(
+        db,
+        &format!(
+            "SELECT {columns} FROM nodes WHERE category='finding' AND
+             (?1 IS NULL OR EXISTS(
+               SELECT 1 FROM json_each(nodes.evidence) AS cited
+               WHERE cited.value IN (SELECT value FROM json_each(?1))
+             ))
+             ORDER BY id DESC LIMIT ?2 OFFSET ?3"
+        ),
+        params![filter, i64::try_from(limit + 1)?, i64::try_from(offset)?],
+        node_row,
+    )?;
+    let truncated = items.len() > limit;
+    items.truncate(limit);
+    Ok(json!({
+        "items": items,
+        "truncated": truncated,
+        "next_offset": truncated.then(|| offset.saturating_add(limit)),
+    }))
 }
 
 fn collect<T>(
@@ -638,6 +944,8 @@ mod tests {
         let db = Connection::open_in_memory()?;
         db.pragma_update(None, "foreign_keys", "ON")?;
         db.execute_batch(SCHEMA)?;
+        db.execute_batch(ADD_MEMBERSHIPS_AND_PROVENANCE)?;
+        db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(State { db })
     }
 
@@ -679,6 +987,7 @@ mod tests {
             "Needs context",
             &[3],
             "analyst",
+            &[(2, 6), (10, 10)],
         )?;
         let revision = state.revise_classification(
             original,
@@ -700,12 +1009,108 @@ mod tests {
         assert_eq!(active[0].max_batch_id, 2);
         assert_eq!(active[0].count, 6);
         assert_eq!(active[0].replaces_id, Some(original));
+        assert!(active[0].membership_frozen);
+        let members = Some(vec![(2, 6), (10, 10)]);
+        assert_eq!(state.classification_members(original)?, members);
+        assert_eq!(state.classification_members(revision)?, members);
+        let membership_count: i64 = state.db.query_row(
+            "SELECT count(*) FROM classification_memberships",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(membership_count, 1);
 
         state.undo_classification(revision, "reviewer")?;
         let saved = state.snapshot()?;
         assert_eq!(saved["counts"]["active_classifications"], 0);
         assert_eq!(saved["counts"]["classifications"], 2);
         assert_eq!(saved["classifications"][1]["revoked_by"], "reviewer");
+        Ok(())
+    }
+
+    #[test]
+    fn membership_round_trips_sparse_and_large_ranges() -> Result<()> {
+        let members = [(1, 1_000_000), (1_000_002, 1_000_002), (i64::MAX, i64::MAX)];
+        let packed = encode_members(&members, 1_000_002)?;
+        assert!(packed.len() <= 20);
+        assert_eq!(decode_members(&packed, 1_000_002)?, members);
+        assert!(encode_members(&[(1, 2), (2, 4)], 5).is_err());
+        assert!(encode_members(&[(1, 2)], 3).is_err());
+        assert!(decode_members(&[128], 1).is_err());
+        assert!(decode_members(&packed, 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_classifications_and_findings_read_before_and_after_upgrade() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("investigation.sqlite");
+        let legacy = Connection::open(&path)?;
+        legacy.execute_batch(SCHEMA)?;
+        legacy.pragma_update(None, "user_version", 1)?;
+        legacy.execute_batch(
+            "INSERT INTO classifications(id,scope,max_batch_id,record_count,status,reason,evidence,actor)
+                VALUES (1,'{}',1,1,'suspicious','old selector','[1]','old analyst');
+             INSERT INTO nodes(category,kind,title,body,evidence)
+                VALUES ('finding','hypothesis','old title','old body','[1]');",
+        )?;
+        drop(legacy);
+        let read = State::open_read_only(&path)?;
+        assert_eq!(read.snapshot()?["findings"][0]["provenance"], "legacy");
+        assert_eq!(
+            read.findings(Some(&[1]), 10, 0)?["items"][0]["title"],
+            "old title"
+        );
+        assert_eq!(read.classification_members(1)?, None);
+        assert!(!read.classifications()?[0].membership_frozen);
+        assert_eq!(schema_version(&read.db)?, 1);
+
+        let write = State::open(&path)?;
+        assert_eq!(schema_version(&write.db)?, SCHEMA_VERSION);
+        let revised = write.revise_classification(1, "benign", "revised", &[1], "analyst")?;
+        assert_eq!(write.classification_members(revised)?, None);
+        assert_eq!(
+            read.snapshot()?["findings"][0]["review_status"],
+            "unreviewed"
+        );
+        assert_eq!(read.classification_members(revised)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn saved_model_findings_keep_citations_provenance_and_pending_review() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("investigation.sqlite");
+        let write = State::open(&path)?;
+        let manual = write.record_finding("fact", "Manual", "", &[7, 9])?;
+        let model = write.record_model_finding(
+            "hypothesis",
+            "Check this",
+            &"あ".repeat(700),
+            &[7, 11],
+            "session a",
+        )?;
+        write.record_entity("host", "Unrelated", "", &[90])?;
+        drop(write);
+
+        let read = State::open_read_only(&path)?;
+        let first_page = read.findings(Some(&[7]), 1, 0)?;
+        assert_eq!(first_page["truncated"], true);
+        assert_eq!(first_page["next_offset"], 1);
+        let finding = &first_page["items"][0];
+        assert_eq!(finding["id"], model);
+        assert_eq!(finding["model_session"], "session a");
+        assert_eq!(finding["provenance"], "model");
+        assert_eq!(finding["review_status"], "unreviewed");
+        let second_page = read.findings(Some(&[7]), 1, 1)?;
+        assert_eq!(second_page["items"][0]["id"], manual);
+        assert_eq!(second_page["items"][0]["review_status"], "reviewed");
+        assert_eq!(read.findings(Some(&[]), 1, 0)?["items"], json!([]));
+        assert_eq!(read.finding_evidence_ids()?, vec![7, 9, 11]);
+        let relevant = read.shortlist(Some(&[11]))?;
+        assert_eq!(relevant["findings"]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(relevant["findings"]["items"][0]["id"], model);
+        assert_eq!(relevant["findings"]["items"][0]["body_truncated"], true);
         Ok(())
     }
 

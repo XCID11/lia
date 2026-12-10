@@ -119,7 +119,6 @@ impl TraceRun {
         Ok(Self { db, id, started })
     }
 
-    #[cfg(test)]
     pub fn id(&self) -> i64 {
         self.id
     }
