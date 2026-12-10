@@ -23,7 +23,7 @@ use runtime::{Workspace, audited};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use skills::SkillCatalog;
-use state::State;
+use state::{MAX_REPORT_BYTES, State};
 use std::{
     fs,
     io::{self, Write},
@@ -541,6 +541,66 @@ async fn main() -> Result<()> {
                 &options,
             )?)?);
         }
+        Command::State => {
+            return output(&open_workspace_state(&workspace, true)?.snapshot()?);
+        }
+        Command::Findings { source: None, page } => {
+            let state = open_workspace_state(&workspace, true)?;
+            return output(&state.findings(None, page.limit, page.offset)?);
+        }
+        Command::Classify {
+            command: Classify::List,
+        } => {
+            let state = open_workspace_state(&workspace, true)?;
+            return output(&serde_json::to_value(state.classifications()?)?);
+        }
+        Command::Classify {
+            command:
+                Classify::Undo {
+                    classification_id,
+                    actor,
+                },
+        } => {
+            let state = open_workspace_state(&workspace, false)?;
+            let result = audited(
+                &state,
+                "undo_classification",
+                &json!({"id": classification_id}),
+                || {
+                    state.undo_classification(*classification_id, actor)?;
+                    Ok(json!({"id": classification_id, "revoked": true}))
+                },
+            )?;
+            return output(&result);
+        }
+        Command::Todo { command } => {
+            let state = open_workspace_state(&workspace, false)?;
+            let result = match command {
+                Todo::Add {
+                    title,
+                    description,
+                    finding,
+                } => {
+                    json!({"id": state.record_todo(title, description, *finding)?})
+                }
+                Todo::Set { id, status, reason } => {
+                    state.set_todo_status(*id, status, reason.as_deref())?;
+                    json!({"id": id, "status": status})
+                }
+            };
+            return output(&result);
+        }
+        Command::Report { title, file } => {
+            let state = open_workspace_state(&workspace, false)?;
+            return output(
+                &json!({"id": state.record_report(title, &read_text(file, MAX_REPORT_BYTES)?)?}),
+            );
+        }
+        Command::ExportReport { id } => {
+            let state = open_workspace_state(&workspace, true)?;
+            io::stdout().write_all(state.report_markdown(*id)?.as_bytes())?;
+            return Ok(());
+        }
         Command::View { path, port } => {
             return view(
                 path.as_deref().unwrap_or(&workspace),
@@ -756,8 +816,11 @@ async fn main() -> Result<()> {
         )?,
         Command::Classify { command } => classify(&conn, &state, command)?,
         Command::Finding(node) => record_node(&conn, &state, node, true)?,
-        Command::Findings { source, page } => {
-            let evidence = runtime::finding_scope(&conn, &state, source)?;
+        Command::Findings {
+            source: Some(source),
+            page,
+        } => {
+            let evidence = runtime::finding_scope(&conn, &state, Some(source))?;
             state.findings(evidence.as_deref(), page.limit, page.offset)?
         }
         Command::Entity(node) => record_node(&conn, &state, node, false)?,
@@ -772,26 +835,7 @@ async fn main() -> Result<()> {
             query::validate_evidence(&conn, &evidence)?;
             json!({"id": state.record_relation(from_id, to_id, &kind, &basis, &note, &evidence)?})
         }
-        Command::Todo { command } => match command {
-            Todo::Add {
-                title,
-                description,
-                finding,
-            } => json!({"id": state.record_todo(&title, &description, finding)?}),
-            Todo::Set { id, status, reason } => {
-                state.set_todo_status(id, &status, reason.as_deref())?;
-                json!({"id": id, "status": status})
-            }
-        },
-        Command::State => state.snapshot()?,
         Command::Coverage => coverage::summary(&conn, &state)?,
-        Command::ExportReport { id } => {
-            io::stdout().write_all(state.report_markdown(id)?.as_bytes())?;
-            return Ok(());
-        }
-        Command::Report { title, file } => {
-            json!({"id": state.record_report(&title, &read_text(&file, 262_144)?)?})
-        }
         Command::Scan {
             input,
             model,
@@ -879,10 +923,13 @@ async fn main() -> Result<()> {
                 } else if status == "cancelled" {
                     report.push_str("\n## Partial result\n\nThe scan stopped after updating the file inventory. The workspace contains its committed state.\n");
                 }
+                let report_truncated =
+                    fit_generated_report(&mut report, &workspace.root.join(trace::FILE_NAME));
                 let report_id = state.record_report("Log triage", &report)?;
                 Ok::<Value, anyhow::Error>(json!({
                     "status": status, "discovered": discovered, "inventory": inventory,
                     "overview": overview, "progress": progress, "report_id": report_id,
+                    "report_truncated": report_truncated,
                     "inventory_error": inventory_error, "model_error": model_error
                 }))
             }.await;
@@ -943,19 +990,30 @@ async fn main() -> Result<()> {
     output(&result)
 }
 
+// SQLite-only commands should stay usable while a scan owns the DuckDB writer.
+fn open_workspace_state(workspace: &Path, read_only: bool) -> Result<State> {
+    let path = Workspace::state_reader(workspace)?.state_path();
+    if read_only && path.try_exists()? {
+        State::open_read_only(&path)
+    } else {
+        State::open(&path)
+    }
+}
+
 fn command_uses_read_only_logs(command: &Command) -> bool {
     matches!(
         command,
         Command::Finding(_)
-            | Command::Findings { .. }
+            | Command::Findings {
+                source: Some(_),
+                ..
+            }
             | Command::Entity(_)
             | Command::Relate { .. }
-            | Command::Todo { .. }
-            | Command::Classify { .. }
-            | Command::State
+            | Command::Classify {
+                command: Classify::Set { .. } | Classify::Revise { .. }
+            }
             | Command::Coverage
-            | Command::Report { .. }
-            | Command::ExportReport { .. }
             | Command::Inventory { .. }
             | Command::Sources(_)
             | Command::Read { .. }
@@ -1037,19 +1095,7 @@ fn classify(conn: &duckdb::Connection, state: &State, command: Classify) -> Resu
                 },
             )
         }
-        Classify::Undo {
-            classification_id,
-            actor,
-        } => audited(
-            state,
-            "undo_classification",
-            &json!({"id": classification_id}),
-            || {
-                state.undo_classification(classification_id, &actor)?;
-                Ok(json!({"id": classification_id, "revoked": true}))
-            },
-        ),
-        Classify::List => Ok(serde_json::to_value(state.classifications()?)?),
+        Classify::Undo { .. } | Classify::List => unreachable!(),
     }
 }
 
@@ -1098,6 +1144,33 @@ The current index holds {} records across {} sources.\n",
         }
     }
     report
+}
+
+fn fit_generated_report(report: &mut String, trace_path: &Path) -> bool {
+    if report.len() <= MAX_REPORT_BYTES {
+        return false;
+    }
+    // A completed model turn writes its trace before returning while the scan
+    // exclusively owns the workspace. Only lookup the run for an oversized report.
+    let run_id = trace::latest_id(trace_path).ok().flatten();
+    let mut suffix = String::from(
+        "\n\n## Report shortened\n\nThe model answer exceeded the saved report size limit.",
+    );
+    if let Some(run_id) = run_id {
+        suffix.push_str(&format!(
+            " See the model completion in trace run {run_id} (`lia trace export {run_id}`)."
+        ));
+    } else {
+        suffix.push_str(" See the workspace model traces for diagnostics.");
+    }
+    suffix.push('\n');
+    let mut end = MAX_REPORT_BYTES - suffix.len();
+    while !report.is_char_boundary(end) {
+        end -= 1;
+    }
+    report.truncate(end);
+    report.push_str(&suffix);
+    true
 }
 
 struct Dashboard {

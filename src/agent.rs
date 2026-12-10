@@ -19,6 +19,7 @@ use crate::trace::TraceRun;
 const TRACE_RESPONSE_BYTES: usize = 256 * 1024;
 const MAX_SSE_EVENT_BYTES: usize = 256 * 1024;
 const MAX_SSE_WIRE_BYTES: usize = 16 * 1024 * 1024;
+const REDACTED: &str = "[REDACTED]";
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -106,6 +107,16 @@ impl Agent {
         })
     }
 
+    pub(crate) fn audit_redactor(&self) -> impl Fn(&Value) -> Value + use<> {
+        let key = model_key(self.config.api_key_env.as_deref()).ok().flatten();
+        let redact = self.redactor(key.as_deref());
+        move |value| redact.value(value)
+    }
+
+    fn redactor(&self, key: Option<&str>) -> Redact {
+        Redact::new(&self.config.endpoint, &self.endpoint, key)
+    }
+
     /// Resume the latest unfinished turn that matches the session and prompt.
     /// The executor supplies only local investigation operations.
     #[allow(clippy::too_many_arguments)]
@@ -128,11 +139,7 @@ impl Agent {
         );
         let started = Instant::now();
         let key = model_key(self.config.api_key_env.as_deref());
-        let redact = Redact::new(
-            &self.config.endpoint,
-            &self.endpoint,
-            key.as_ref().ok().and_then(|key| key.as_deref()),
-        );
+        let redact = self.redactor(key.as_ref().ok().and_then(|key| key.as_deref()));
         let safe_session = redact.text(session);
         let safe_prompt = redact.text(prompt);
         let objective = match resume_objective_sha256 {
@@ -169,6 +176,7 @@ impl Agent {
             })),
         )?;
         let audit = Audit { run, redact };
+        let mut display = StreamRedactor::new(&audit.redact);
         let mut active = None;
         let result = async {
             audit.body(
@@ -240,7 +248,7 @@ impl Agent {
             let (history, turn) = active.as_mut().context("missing model transcript")?;
 
             if let Some(answer) = turn.completed_answer() {
-                on_delta(answer);
+                display.push(answer, &mut on_delta);
                 return Ok(answer.to_owned());
             }
 
@@ -315,7 +323,7 @@ impl Agent {
                         request,
                         key.as_deref(),
                         cancelled,
-                        &mut on_delta,
+                        &mut |fragment| display.push(fragment, &mut on_delta),
                     )
                     .await?;
                 if output_tokens.is_some_and(|tokens| tokens > max_tokens) {
@@ -326,8 +334,12 @@ impl Agent {
                 if calls.is_empty() {
                     ensure!(!answer.trim().is_empty(), "model returned an empty answer");
                 }
+                let redacted_tool_arguments = audit.redacted_tool_arguments(&message);
+                let redacted_tool_count = redacted_tool_arguments.len();
                 turn.messages.push(message);
                 turn.checkpoint.round = round;
+                turn.checkpoint.redacted_tool_arguments = Some(redacted_tool_arguments);
+                turn.restored_arguments = false;
                 history.save(turn, &audit, "running", None)?;
                 audit.record(
                     "run.checkpoint",
@@ -337,6 +349,7 @@ impl Agent {
                         "history_turn_id": turn.id,
                         "message_count": turn.messages.len(),
                         "pending_tool_count": calls.len(),
+                        "redacted_tool_argument_count": redacted_tool_count,
                     }),
                 )?;
                 if calls.is_empty() {
@@ -366,6 +379,9 @@ impl Agent {
             elapsed_ms(started),
             error.as_deref(),
         )?;
+        if result.is_ok() {
+            display.finish(&mut on_delta);
+        }
         result
     }
 
@@ -384,6 +400,7 @@ impl Agent {
             round,
             call_id: audit.redact.text(&call.id).into_owned(),
         };
+        let declared = allowed.get(call.name.as_str());
         let (content, diagnostic, execution) = if let Some(pending) = &turn.checkpoint.in_flight {
             let matches = match pending {
                 InFlightMutation::Invocation(saved) => saved == &invocation,
@@ -408,7 +425,9 @@ impl Agent {
                 )),
                 None,
             )
-        } else if let Some(mutating) = allowed.get(call.name.as_str()) {
+        } else if let Some(mutating) = declared
+            && !call.arguments_withheld
+        {
             if *mutating {
                 turn.checkpoint.in_flight = Some(InFlightMutation::Invocation(invocation));
                 history.save(turn, audit, "running", None)?;
@@ -416,14 +435,26 @@ impl Agent {
             let execution = self.execute_tool(audit, round, execute, &call)?;
             (execution.outbound.clone(), None, Some(execution))
         } else {
-            let result = json!({
-                "code": "tool_unavailable",
-                "error": "The requested tool is unavailable. Use a tool declared in this request.",
-            });
-            let reason = "model requested a tool outside the declared allowlist";
+            let (code, error, reason) = if declared.is_some() {
+                (
+                    "tool_arguments_unavailable",
+                    "The saved tool arguments were redacted. The tool was skipped. Reissue the call with exact arguments or report the limitation.",
+                    "restored tool arguments were redacted in the checkpoint",
+                )
+            } else {
+                (
+                    "tool_unavailable",
+                    "The requested tool is unavailable. Use a tool declared in this request.",
+                    "model requested a tool outside the declared allowlist",
+                )
+            };
+            let result = json!({"code":code,"error":error});
             (
                 result.to_string(),
-                Some(("tool.rejected", json!({"name":call.name,"reason":reason}))),
+                Some((
+                    "tool.rejected",
+                    json!({"name":call.name,"code":code,"reason":reason}),
+                )),
                 None,
             )
         };
@@ -530,9 +561,16 @@ impl Agent {
         };
         let output_tokens = capture.completion.output_tokens;
         let partial = capture.completion.trace_snapshot();
+        // A raw SSE prefix can disclose sensitive text across separate JSON
+        // deltas even when no individual fragment contains the whole value.
+        let wire_withheld_sensitive_fragments = capture
+            .media_type()
+            .eq_ignore_ascii_case("text/event-stream")
+            && !capture.body.is_empty()
+            && audit.redact.value(&partial) != partial;
         let outcome = exchange.and_then(|()| std::mem::take(&mut capture.completion).finish());
         let status = outcome.as_ref().err().map_or("completed", exit_status);
-        let data = json!({
+        let mut data = json!({
             "status": status,
             "http_status": capture.http_status,
             "content_type": capture.content_type,
@@ -544,6 +582,7 @@ impl Agent {
             "body_complete": capture.body_complete,
             "body_truncated": capture.body_truncated,
             "stream_done": capture.stream_done,
+            "wire_withheld_sensitive_fragments": wire_withheld_sensitive_fragments,
             "error": outcome.as_ref().err().map(|error| format!("{error:#}")),
         });
         let content_type = match capture.media_type() {
@@ -551,14 +590,21 @@ impl Agent {
             "text/event-stream" => "text/event-stream",
             _ => "application/octet-stream",
         };
-        audit.body(
-            "model.response",
-            Some(round),
-            None,
-            data,
-            &capture.body,
-            content_type,
-        )?;
+        if wire_withheld_sensitive_fragments {
+            data["captured_byte_count"] = json!(capture.body.len());
+            data["stored_byte_count"] = json!(0);
+            data["body_redacted"] = json!(true);
+            audit.record("model.response", Some(round), None, &data)?;
+        } else {
+            audit.body(
+                "model.response",
+                Some(round),
+                None,
+                data,
+                &capture.body,
+                content_type,
+            )?;
+        }
         let decoded = json!({
             "message": outcome.as_ref().ok().map(|(message, _, _)| message),
             "partial": partial,
@@ -576,7 +622,9 @@ impl Agent {
             &serde_json::to_vec(&decoded)?,
             "application/json",
         )?;
-        let (message, calls, answer) = outcome?;
+        let (mut message, calls, answer) = outcome?;
+        let answer = audit.redact.text(&answer).into_owned();
+        message["content"] = json!(answer);
         Ok((message, calls, answer, output_tokens))
     }
 
@@ -743,6 +791,19 @@ impl Audit {
             .map(|message| self.redact.value(message))
             .collect()
     }
+
+    fn redacted_tool_arguments(&self, message: &Value) -> Vec<usize> {
+        message["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, call)| {
+                let arguments = call["function"]["arguments"].as_str()?;
+                (self.redact.text(arguments) != arguments).then_some(index)
+            })
+            .collect()
+    }
 }
 
 struct Redact {
@@ -773,11 +834,15 @@ impl Redact {
         Self { values, encoded }
     }
 
+    fn patterns(&self) -> impl Iterator<Item = &str> {
+        self.encoded.iter().chain(&self.values).map(String::as_str)
+    }
+
     fn text<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let mut result = Cow::Borrowed(text);
-        for secret in self.encoded.iter().chain(&self.values) {
+        for secret in self.patterns() {
             if result.contains(secret) {
-                result = Cow::Owned(result.replace(secret, "[REDACTED]"));
+                result = Cow::Owned(result.replace(secret, REDACTED));
             }
         }
         result
@@ -803,7 +868,7 @@ impl Redact {
 
     fn bytes<'a>(&self, body: &'a [u8]) -> Cow<'a, [u8]> {
         let mut result = Cow::Borrowed(body);
-        for secret in self.encoded.iter().chain(&self.values) {
+        for secret in self.patterns() {
             let needle = secret.as_bytes();
             let mut remaining = result.as_ref();
             let Some(mut offset) = remaining
@@ -815,7 +880,7 @@ impl Redact {
             let mut out = Vec::new();
             loop {
                 out.extend_from_slice(&remaining[..offset]);
-                out.extend_from_slice(b"[REDACTED]");
+                out.extend_from_slice(REDACTED.as_bytes());
                 remaining = &remaining[offset + needle.len()..];
                 let Some(next) = remaining
                     .windows(needle.len())
@@ -829,6 +894,73 @@ impl Redact {
             result = Cow::Owned(out);
         }
         result
+    }
+}
+
+// A provider can split any string across deltas. Retain only a suffix that
+// could start a sensitive value, including across rounds in the same run.
+struct StreamRedactor<'a> {
+    redact: &'a Redact,
+    pending: String,
+}
+
+impl<'a> StreamRedactor<'a> {
+    fn new(redact: &'a Redact) -> Self {
+        Self {
+            redact,
+            pending: String::new(),
+        }
+    }
+
+    fn push(&mut self, fragment: &str, display: &mut impl FnMut(&str)) {
+        self.pending.push_str(fragment);
+        let bytes = self.pending.as_bytes();
+        let hold = self
+            .redact
+            .patterns()
+            .filter_map(|pattern| {
+                let longest = bytes.len().min(pattern.len().saturating_sub(1));
+                (1..=longest).rev().find(|&length| {
+                    pattern
+                        .as_bytes()
+                        .starts_with(&bytes[bytes.len() - length..])
+                })
+            })
+            .max()
+            .unwrap_or_default();
+        self.emit(bytes.len() - hold, display);
+    }
+
+    fn finish(&mut self, display: &mut impl FnMut(&str)) {
+        self.emit(self.pending.len(), display);
+    }
+
+    fn emit(&mut self, settled: usize, display: &mut impl FnMut(&str)) {
+        let mut output = String::new();
+        let mut consumed = 0;
+        while consumed < settled {
+            let remaining = &self.pending[consumed..];
+            let next_match = self
+                .redact
+                .patterns()
+                .filter_map(|pattern| remaining.find(pattern).map(|at| (at, pattern.len())))
+                .min_by_key(|&(at, size)| (at, std::cmp::Reverse(size)));
+            match next_match {
+                Some((at, size)) if consumed + at < settled => {
+                    output.push_str(&remaining[..at]);
+                    output.push_str(REDACTED);
+                    consumed += at + size;
+                }
+                _ => {
+                    output.push_str(&self.pending[consumed..settled]);
+                    consumed = settled;
+                }
+            }
+        }
+        self.pending.drain(..consumed);
+        if !output.is_empty() {
+            display(&output);
+        }
     }
 }
 
@@ -960,6 +1092,9 @@ struct Checkpoint {
     round: usize,
     prior_turn_ids: Vec<i64>,
     in_flight: Option<InFlightMutation>,
+    // Ordinals within the assistant message at `round`. None is a pre-mask checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redacted_tool_arguments: Option<Vec<usize>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -981,6 +1116,7 @@ struct PendingTurn {
     id: i64,
     messages: Vec<Value>,
     checkpoint: Checkpoint,
+    restored_arguments: bool,
 }
 
 impl PendingTurn {
@@ -996,7 +1132,17 @@ impl PendingTurn {
         let mut calls = tools
             .into_iter()
             .flatten()
-            .map(Call::from_checkpoint)
+            .enumerate()
+            .map(|(index, call)| {
+                let withheld = self.restored_arguments
+                    && match &self.checkpoint.redacted_tool_arguments {
+                        Some(positions) => positions.contains(&index),
+                        None => call["function"]["arguments"]
+                            .as_str()
+                            .is_some_and(|arguments| arguments.contains(REDACTED)),
+                    };
+                Call::from_checkpoint(call, withheld)
+            })
             .collect::<Result<Vec<_>>>()?;
         let responses = &self.messages[index + 1..];
         ensure!(
@@ -1151,6 +1297,7 @@ impl History {
                 id,
                 messages: serde_json::from_str(&messages)?,
                 checkpoint: serde_json::from_str(&checkpoint)?,
+                restored_arguments: true,
             })
         })
         .transpose()
@@ -1171,6 +1318,7 @@ impl History {
             round: 0,
             prior_turn_ids,
             in_flight: None,
+            redacted_tool_arguments: None,
         };
         let transaction = self.0.unchecked_transaction()?;
         let id = self.start(session, system, &messages)?;
@@ -1184,6 +1332,7 @@ impl History {
             id,
             messages,
             checkpoint,
+            restored_arguments: false,
         })
     }
 
@@ -1254,10 +1403,11 @@ struct Call {
     id: String,
     name: String,
     arguments: Value,
+    arguments_withheld: bool,
 }
 
 impl Call {
-    fn from_checkpoint(value: &Value) -> Result<Self> {
+    fn from_checkpoint(value: &Value, arguments_withheld: bool) -> Result<Self> {
         let id = value["id"]
             .as_str()
             .context("checkpoint tool call is missing its ID")?;
@@ -1267,12 +1417,19 @@ impl Call {
         let arguments = value["function"]["arguments"]
             .as_str()
             .context("checkpoint tool call is missing its arguments")?;
-        let arguments = serde_json::from_str(arguments)
-            .context("checkpoint tool arguments are not valid JSON")?;
+        let arguments = match serde_json::from_str(arguments) {
+            Ok(arguments) => arguments,
+            // Redaction can make the retained string invalid JSON. Never dispatch it.
+            Err(_) if arguments_withheld => Value::Null,
+            Err(error) => {
+                return Err(error).context("checkpoint tool arguments are not valid JSON");
+            }
+        };
         Ok(Self {
             id: id.into(),
             name: name.into(),
             arguments,
+            arguments_withheld,
         })
     }
 }
@@ -1423,6 +1580,7 @@ impl Completion {
                 id: fragments.id,
                 name: fragments.name,
                 arguments,
+                arguments_withheld: false,
             });
         }
         let mut message = json!({"role": "assistant", "content": self.content});
@@ -1678,8 +1836,22 @@ mod tests {
 
     #[tokio::test]
     async fn valid_reasoning_stream_can_exceed_the_trace_prefix() {
+        assert_stream_capture(false).await;
+    }
+
+    #[tokio::test]
+    async fn sensitive_stream_retains_only_the_redacted_completion() {
+        assert_stream_capture(true).await;
+    }
+
+    async fn assert_stream_capture(sensitive: bool) {
         use axum::{Router, routing::post};
 
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (left, right) = endpoint.split_at(endpoint.len() / 2);
         let chunk = json!({
             "id": "chatcmpl-fixture",
             "object": "chat.completion.chunk",
@@ -1688,10 +1860,21 @@ mod tests {
             "choices": [{"index": 0, "delta": {"reasoning_content": " next"},
                          "logprobs": null, "finish_reason": null}]
         });
-        let mut wire = format!("data: {chunk}\n\n").repeat(1_250);
-        assert!(wire.len() > TRACE_RESPONSE_BYTES);
+        let mut wire = if sensitive {
+            let first = json!({
+                "choices": [{"index": 0, "delta": {"content": format!("Reviewed {left}")}}]
+            });
+            format!("data: {first}\n\n")
+        } else {
+            format!("data: {chunk}\n\n").repeat(1_250)
+        };
+        let final_text = if sensitive {
+            format!("{right} fixture.")
+        } else {
+            "Reviewed fixture.".to_owned()
+        };
         let final_event = json!({
-            "choices": [{"index": 0, "delta": {"content": "Reviewed fixture."}, "finish_reason": "stop"}]
+            "choices": [{"index": 0, "delta": {"content": final_text}, "finish_reason": "stop"}]
         });
         wire.push_str(&format!("data: {final_event}\n\n"));
         wire.push_str("data: {\"choices\":[],\"usage\":{\"completion_tokens\":1258}}\n\n");
@@ -1704,11 +1887,8 @@ mod tests {
                 async move { ([("content-type", "text/event-stream")], wire) }
             }),
         );
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .unwrap();
         let agent = Agent::new(AgentConfig {
-            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            endpoint,
             model: "qwen-fixture".into(),
             api_key_env: None,
             allow_external: false,
@@ -1736,18 +1916,32 @@ mod tests {
             .await
             .unwrap();
         server.abort();
-        assert_eq!(answer, "Reviewed fixture.");
+        let expected = if sensitive {
+            "Reviewed [REDACTED] fixture."
+        } else {
+            "Reviewed fixture."
+        };
+        assert_eq!(answer, expected);
         assert_eq!(displayed, answer);
         let events = trace_events(&database);
         let response = event(&events, "model.response");
         assert_eq!(response["data"]["stream_done"], true);
-        assert_eq!(response["data"]["body_truncated"], true);
         assert_eq!(response["data"]["received_byte_count"], wire_len);
-        assert_eq!(response["body"]["byte_count"], TRACE_RESPONSE_BYTES);
         assert_eq!(
-            event(&events, "model.completion")["data"]["output_tokens"],
-            1258
+            response["data"]["wire_withheld_sensitive_fragments"],
+            sensitive
         );
+        if sensitive {
+            assert!(response["body"].is_null());
+            assert_eq!(response["data"]["captured_byte_count"], wire_len);
+            assert_eq!(response["data"]["stored_byte_count"], 0);
+        } else {
+            assert_eq!(response["data"]["body_truncated"], true);
+            assert_eq!(response["body"]["byte_count"], TRACE_RESPONSE_BYTES);
+        }
+        let completion = event(&events, "model.completion");
+        assert_eq!(event_json(completion)["message"]["content"], expected);
+        assert_eq!(completion["data"]["output_tokens"], 1258);
     }
 
     #[tokio::test]
@@ -2039,7 +2233,8 @@ mod tests {
     async fn trace_preserves_the_prefix_received_before_cancellation() {
         use std::io::{Read, Write};
 
-        const WIRE: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"trace prefix\"}}]}\n\n";
+        const WIRE: &str =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"trace prefix http://127.0.0.\"}}]}\n\n";
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let (stop, server_stopped) = std::sync::mpsc::channel();
@@ -2068,6 +2263,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("investigation.sqlite");
         let cancelled = AtomicBool::new(false);
+        let mut displayed = String::new();
         let error = agent
             .run(
                 &database,
@@ -2079,13 +2275,17 @@ mod tests {
                 &[],
                 &cancelled,
                 |_, _| unreachable!(),
-                |_| cancelled.store(true, Ordering::Relaxed),
+                |chunk| {
+                    displayed.push_str(chunk);
+                    cancelled.store(true, Ordering::Relaxed);
+                },
             )
             .await
             .unwrap_err();
         let _ = stop.send(());
         server.join().unwrap();
         assert_eq!(exit_status(&error), "cancelled");
+        assert_eq!(displayed, "trace prefix ");
         let events = trace_events(&database);
         assert_eq!(events[0]["run"]["status"], "cancelled");
         let response = event(&events, "model.response");
@@ -2297,6 +2497,9 @@ mod tests {
                 call_id: "first".to_owned(),
             })
         });
+        if !legacy {
+            interrupted.checkpoint.redacted_tool_arguments = Some(vec![0]);
+        }
         history.save(&interrupted, &audit, "running", None).unwrap();
         if legacy {
             let mut old_state = serde_json::to_value(&interrupted.checkpoint).unwrap();
@@ -2683,6 +2886,174 @@ mod tests {
         assert_eq!(answer, "Recovered from the unavailable tool.");
         assert_eq!(requests.lock().unwrap().len(), 2);
         assert_eq!(executions, 1);
+    }
+
+    #[tokio::test]
+    async fn resumed_call_with_redacted_arguments_is_rejected_instead_of_rewritten() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        async fn reply(
+            State((endpoint, results)): State<(String, Arc<Mutex<Vec<Value>>>)>,
+            Json(request): Json<Value>,
+        ) -> Json<Value> {
+            let tool_results: Vec<_> = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .collect();
+            if tool_results.is_empty() {
+                let mut second = fixture_call("endpoint-search");
+                second["function"]["arguments"] = json!(json!({"note":endpoint}).to_string());
+                Json(json!({"choices":[{
+                    "message":{"tool_calls":[fixture_call("setup"), second]},
+                    "finish_reason":"tool_calls"
+                }]}))
+            } else {
+                assert_eq!(tool_results[1]["tool_call_id"], "endpoint-search");
+                results
+                    .lock()
+                    .unwrap()
+                    .push(event_json_content(tool_results[1]));
+                Json(json!({"choices":[{
+                    "message":{"content":"Finished the fixture."},
+                    "finish_reason":"stop"
+                }]}))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let router = Router::new()
+            .route("/v1/chat/completions", post(reply))
+            .with_state((endpoint.clone(), results.clone()));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut config = AgentConfig {
+            endpoint: endpoint.clone(),
+            model: "fixture".into(),
+            api_key_env: None,
+            allow_external: false,
+            temperature: None,
+            limits: Limits::default(),
+        };
+        let uninterrupted = Agent::new(config.clone()).unwrap();
+        config.limits.max_tool_calls = 1;
+        let resumable = Agent::new(config).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let primary = directory.path().join("uninterrupted");
+        let resumed = directory.path().join("resumed");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&resumed).unwrap();
+        let primary_db = primary.join("investigation.sqlite");
+        let resumed_db = resumed.join("investigation.sqlite");
+        let tools = [fixture_tool()];
+        let cancelled = AtomicBool::new(false);
+        let mut original_args = Vec::new();
+        let answer = uninterrupted
+            .run(
+                &primary_db,
+                "fixture",
+                "System",
+                &Value::Null,
+                "Review fixture",
+                None,
+                &tools,
+                &cancelled,
+                |_, args| {
+                    original_args.push(args["note"].as_str().unwrap().to_owned());
+                    Ok(json!({"matched":1}))
+                },
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer, "Finished the fixture.");
+        assert_eq!(original_args, vec!["setup".to_owned(), endpoint.clone()]);
+
+        let paused = resumable
+            .run(
+                &resumed_db,
+                "fixture",
+                "System",
+                &Value::Null,
+                "Review fixture",
+                None,
+                &tools,
+                &cancelled,
+                |_, args| {
+                    assert_eq!(args, json!({"note":"setup"}));
+                    Ok(json!({"ready":true}))
+                },
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(exit_status(&paused), "limited");
+        let history = History::open(&resumed_db).unwrap();
+        let (messages, checkpoint): (String,String) = history.0.query_row(
+            "SELECT t.messages,c.checkpoint FROM agent_turns t JOIN agent_checkpoints c ON t.id=c.turn_id",
+            [], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).unwrap();
+        assert!(!messages.contains(&endpoint));
+        assert!(!checkpoint.contains(&endpoint));
+        let checkpoint: Value = serde_json::from_str(&checkpoint).unwrap();
+        assert_eq!(checkpoint["redacted_tool_arguments"], json!([1]));
+        let pending = pending_prompt(&resumed_db, "fixture").unwrap().unwrap();
+        let answer = resumable
+            .run(
+                &resumed_db,
+                "fixture",
+                "System",
+                &Value::Null,
+                &pending.prompt,
+                Some(&pending.objective_sha256),
+                &tools,
+                &cancelled,
+                |_, _| panic!("the restored call must not execute with changed arguments"),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(answer, "Finished the fixture.");
+        let results = results.lock().unwrap();
+        assert_eq!(results[0], json!({"matched":1}));
+        assert_eq!(results[1]["code"], "tool_arguments_unavailable");
+        let trace = trace_events_for(&resumed_db, 2);
+        let rejected = event(&trace, "tool.rejected");
+        assert_eq!(rejected["call_id"], "endpoint-search");
+        assert_eq!(rejected["data"]["code"], "tool_arguments_unavailable");
+        assert!(!trace.iter().any(|event| event["kind"] == "tool.start"));
+    }
+
+    #[test]
+    fn literal_redaction_marker_is_only_ambiguous_in_old_checkpoints() {
+        let mut call = fixture_call("literal-placeholder");
+        call["function"]["arguments"] = json!(json!({"note":REDACTED}).to_string());
+        let mut turn = PendingTurn {
+            id: 1,
+            messages: vec![
+                json!({"role":"user","content":"Find redacted records."}),
+                json!({"role":"assistant","content":"","tool_calls":[call]}),
+            ],
+            checkpoint: Checkpoint {
+                trace_id: 1,
+                round: 1,
+                prior_turn_ids: Vec::new(),
+                in_flight: None,
+                redacted_tool_arguments: None,
+            },
+            restored_arguments: true,
+        };
+        assert!(turn.outstanding_calls().unwrap()[0].arguments_withheld);
+        turn.checkpoint.redacted_tool_arguments = Some(Vec::new());
+        let calls = turn.outstanding_calls().unwrap();
+        assert!(!calls[0].arguments_withheld);
+        assert_eq!(calls[0].arguments, json!({"note":REDACTED}));
     }
 
     fn fixture_tool() -> Tool {

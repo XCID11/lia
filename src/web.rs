@@ -38,6 +38,7 @@ pub struct WebQuery {
     pub limit: usize,
     pub timeline: Option<bool>,
     pub after_id: Option<i64>,
+    pub snapshot: Option<String>,
 }
 
 impl Default for WebQuery {
@@ -52,6 +53,7 @@ impl Default for WebQuery {
             limit: 40,
             timeline: None,
             after_id: None,
+            snapshot: None,
         }
     }
 }
@@ -277,6 +279,10 @@ async fn log_data(
         || query
             .after_id
             .is_some_and(|id| id < 1 || resource != "records" || query.offset != 0)
+        || query
+            .snapshot
+            .as_ref()
+            .is_some_and(|token| resource != "evidence" || token.is_empty() || token.len() > 128)
         || query.group.as_ref().is_some_and(|group| {
             group.len() != 64 || !group.bytes().all(|byte| byte.is_ascii_hexdigit())
         })
@@ -322,6 +328,13 @@ fn data_response(result: std::result::Result<Result<Value>, tokio::task::JoinErr
             )
         }
         Ok(Err(err)) => {
+            if let Some(evidence) = err.downcast_ref::<crate::runtime::EvidencePageError>() {
+                let status = match evidence {
+                    crate::runtime::EvidencePageError::SnapshotExpired => StatusCode::CONFLICT,
+                    crate::runtime::EvidencePageError::InvalidOffset => StatusCode::BAD_REQUEST,
+                };
+                return (status, Json(evidence.response())).into_response();
+            }
             eprintln!("Dashboard request: {err:#}");
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,

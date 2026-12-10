@@ -546,62 +546,62 @@ pub fn import_with_cancel(
         let previous = latest_source(&tx, path_str)?;
         let mut file = File::open(&path).with_context(|| format!("Opening {path_str}"))?;
         let mut retired_location = false;
+        let mut append_relocation = None;
         if may_have_relocations
             && previous.is_none()
-            && let Some((old_path, prior, fingerprint)) =
-                relocated_source(&tx, &mut file, cancelled)?
+            && let Some(relocation) = relocation_candidate(&tx, &file)?
         {
-            let compatible = source_options_match(&prior.options, options)?
-                && matches_source_format(&mut file, &path, &parser, &prior)?;
-            ensure!(
-                absent_source_path(&old_path)
-                    && path.symlink_metadata()?.is_file()
-                    && path.canonicalize()? == path
-                    && file_identity(&File::open(&path)?)? == fingerprint.file_identity,
-                "Source changed while relocating {path_str}"
-            );
-            tx.execute(
-                "UPDATE sources SET path = ?, modified_unix_ns = ?, file_identity = ?,
-                    active = active AND ? WHERE id = ?",
-                params![
-                    path_str,
-                    fingerprint.modified_ns,
-                    fingerprint.file_identity,
-                    compatible,
-                    prior.id
-                ],
-            )?;
-            if update_inventory {
-                move_observed_path(&tx, &old_path, path_str)?;
-            }
-            summary.relocated_sources += 1;
-            if compatible {
-                if options.group_index {
-                    summary.backfilled_group_keys += backfill_group_index(
-                        &tx,
-                        prior.id,
-                        &path,
-                        &parser,
-                        &fingerprint.sha256,
-                        cancelled,
-                    )?;
-                }
-                if update_inventory {
-                    observe_indexed_revision(
-                        &tx,
+            let prior = &relocation.source;
+            let compatible_scope = source_options_match(&prior.options, options)?;
+            if let Some(fingerprint) = exact_relocation_fingerprint(&mut file, prior, cancelled)? {
+                let compatible =
+                    compatible_scope && matches_source_format(&mut file, &path, &parser, prior)?;
+                check_relocated_original(&relocation, &path, &fingerprint)?;
+                tx.execute(
+                    "UPDATE sources SET path = ?, modified_unix_ns = ?, file_identity = ?,
+                        active = active AND ? WHERE id = ?",
+                    params![
                         path_str,
-                        i64::try_from(fingerprint.byte_size)?,
                         fingerprint.modified_ns,
-                        &fingerprint.sha256,
-                        fingerprint.file_identity.as_deref(),
-                    )?;
+                        fingerprint.file_identity,
+                        compatible,
+                        prior.id
+                    ],
+                )?;
+                if update_inventory {
+                    move_observed_path(&tx, &relocation.old_path, path_str)?;
                 }
-                if prior.archived {
-                    summary.archived_sources.push(prior.id);
+                summary.relocated_sources += 1;
+                if compatible {
+                    if options.group_index {
+                        summary.backfilled_group_keys += backfill_group_index(
+                            &tx,
+                            prior.id,
+                            &path,
+                            &parser,
+                            &fingerprint.sha256,
+                            cancelled,
+                        )?;
+                    }
+                    if update_inventory {
+                        observe_indexed_revision(
+                            &tx,
+                            path_str,
+                            i64::try_from(fingerprint.byte_size)?,
+                            fingerprint.modified_ns,
+                            &fingerprint.sha256,
+                            fingerprint.file_identity.as_deref(),
+                        )?;
+                    }
+                    if prior.archived {
+                        summary.archived_sources.push(prior.id);
+                    }
+                    continue;
                 }
-                continue;
+                retired_location = true;
+            } else if compatible_scope && file.metadata()?.len() > prior.byte_size {
+                append_relocation = Some(relocation);
             }
-            retired_location = true;
         }
         let same_scope = match previous.as_ref() {
             Some(source) if source_options_match(&source.options, options)? => Some(source),
@@ -654,11 +654,15 @@ pub fn import_with_cancel(
             file.rewind()?;
             preflight = Some(fingerprint.sha256);
         }
-        let (mut source, appended) = prepare_source(file, &path, &parser, same_scope, cancelled)
+        let append_scope = same_scope.or_else(|| {
+            append_relocation
+                .as_ref()
+                .map(|candidate| &candidate.source)
+        });
+        let (mut source, appended) = prepare_source(file, &path, &parser, append_scope, cancelled)
             .with_context(|| format!("Reading {path_str}"))?;
         let target_id = if appended {
-            previous
-                .as_ref()
+            append_scope
                 .context("No prior source for appended records")?
                 .id
         } else {
@@ -731,8 +735,15 @@ pub fn import_with_cancel(
         }
         let byte_size = i64::try_from(fingerprint.byte_size)?;
         if appended {
+            if let Some(relocation) = &append_relocation {
+                check_relocated_original(relocation, &path, &fingerprint)?;
+                if update_inventory {
+                    move_observed_path(&tx, &relocation.old_path, path_str)?;
+                }
+                summary.relocated_sources += 1;
+            }
             tx.execute(
-                "UPDATE sources SET sha256 = ?, byte_size = ?, batch_id = ?, modified_unix_ns = ?, file_identity = ?,
+                "UPDATE sources SET path = ?, sha256 = ?, byte_size = ?, batch_id = ?, modified_unix_ns = ?, file_identity = ?,
                     indexed_lines = ?, records = records + ?, filtered = filtered + ?,
                     parse_failures = parse_failures + ?, unknown_timestamps = unknown_timestamps + ?,
                     oversized_records = oversized_records + ?,
@@ -740,14 +751,14 @@ pub fn import_with_cancel(
                     materialized = materialized AND ? = 0
                  WHERE id = ?",
                 params![
-                    fingerprint.sha256, byte_size, batch_id, fingerprint.modified_ns, fingerprint.file_identity,
+                    path_str, fingerprint.sha256, byte_size, batch_id, fingerprint.modified_ns, fingerprint.file_identity,
                     indexed_lines, counts.records,
                     counts.filtered, counts.parse_failures, counts.unknown_timestamps,
                     counts.oversized_records, counts.records, target_id,
                 ],
             )?;
             summary.appended_sources += 1;
-            if previous.as_ref().is_some_and(|source| source.archived) {
+            if append_scope.is_some_and(|source| source.archived) {
                 summary.archived_sources.push(target_id);
             }
             if options.group_index {
@@ -954,33 +965,33 @@ fn stable_identity_prefix(identity: &str) -> Option<&str> {
     Some(&identity[..=last])
 }
 
+pub(crate) fn same_native_file(first: Option<&str>, second: Option<&str>) -> bool {
+    let first = first.and_then(stable_identity_prefix);
+    first.is_some() && first == second.and_then(stable_identity_prefix)
+}
+
 fn absent_source_path(path: &str) -> bool {
     fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
-fn relocated_source(
-    conn: &Connection,
-    file: &mut File,
-    cancelled: &AtomicBool,
-) -> Result<Option<(String, IndexedSource, SourceFingerprint)>> {
+struct SourceRelocation {
+    old_path: String,
+    source: IndexedSource,
+}
+
+fn relocation_candidate(conn: &Connection, file: &File) -> Result<Option<SourceRelocation>> {
     let identity = file_identity(file)?;
     let Some(prefix) = identity.as_deref().and_then(stable_identity_prefix) else {
         return Ok(None);
     };
-    let metadata = file.metadata()?;
     let mut statement = conn.prepare(
         "SELECT s.path FROM sources s WHERE (s.active OR s.archived)
-           AND starts_with(s.file_identity, ?) AND s.byte_size = ?
-           AND s.modified_unix_ns IS NOT DISTINCT FROM ?
+           AND starts_with(s.file_identity, ?)
            AND NOT EXISTS (
              SELECT 1 FROM sources newer WHERE newer.path = s.path AND newer.id > s.id
            )",
     )?;
-    let mut paths = statement.query(params![
-        prefix,
-        i64::try_from(metadata.len())?,
-        modified_unix_ns(&metadata),
-    ])?;
+    let mut paths = statement.query([prefix])?;
     let mut candidate = None;
     while let Some(row) = paths.next()? {
         let path: String = row.get(0)?;
@@ -998,24 +1009,49 @@ fn relocated_source(
     let Some(path) = candidate else {
         return Ok(None);
     };
-    let Some(previous) = latest_source(conn, &path)? else {
+    let Some(source) = latest_source(conn, &path)? else {
         return Ok(None);
     };
+    Ok(Some(SourceRelocation {
+        old_path: path,
+        source,
+    }))
+}
+
+fn exact_relocation_fingerprint(
+    file: &mut File,
+    previous: &IndexedSource,
+    cancelled: &AtomicBool,
+) -> Result<Option<SourceFingerprint>> {
+    let metadata = file.metadata()?;
+    if metadata.len() != previous.byte_size || modified_unix_ns(&metadata) != previous.modified_ns {
+        return Ok(None);
+    }
     let fingerprint = hash_file(file, cancelled)?;
     file.rewind()?;
-    if fingerprint.sha256 == previous.sha256
+    Ok((fingerprint.sha256 == previous.sha256
         && fingerprint.byte_size == previous.byte_size
-        && fingerprint.modified_ns == previous.modified_ns
-        && fingerprint
-            .file_identity
-            .as_deref()
-            .and_then(stable_identity_prefix)
-            == Some(prefix)
-        && absent_source_path(&path)
-    {
-        return Ok(Some((path, previous, fingerprint)));
-    }
-    Ok(None)
+        && fingerprint.modified_ns == previous.modified_ns)
+        .then_some(fingerprint))
+}
+
+fn check_relocated_original(
+    relocation: &SourceRelocation,
+    path: &Path,
+    fingerprint: &SourceFingerprint,
+) -> Result<()> {
+    ensure!(
+        same_native_file(
+            relocation.source.file_identity.as_deref(),
+            fingerprint.file_identity.as_deref(),
+        ) && absent_source_path(&relocation.old_path)
+            && path.symlink_metadata()?.is_file()
+            && path.canonicalize()? == path
+            && file_identity(&File::open(path)?)? == fingerprint.file_identity,
+        "Source changed while relocating {}",
+        path.display(),
+    );
+    Ok(())
 }
 
 fn matches_source_format(
@@ -1084,6 +1120,12 @@ fn verified_append_boundary(
     parser: &Parser,
     cancelled: &AtomicBool,
 ) -> Result<Option<(LogFormat, i64)>> {
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("gz"))
+    {
+        return Ok(None);
+    }
     let mut buffer = vec![0; INPUT_BUFFER];
     let sampled = hash.file.read(&mut buffer)?;
     hash.file.rewind()?;
@@ -3077,6 +3119,121 @@ mod tests {
         let evidence = read_evidence(&conn, 2)?;
         assert_eq!(evidence.source_id, 1);
         assert_eq!(evidence.raw_message, "newer line");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relocated_append_indexes_only_the_suffix_and_keeps_cached_evidence() -> Result<()> {
+        for archived in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let old = dir.path().join("events.log");
+            let new = dir.path().join("moved.log");
+            fs::write(&old, "first event\n")?;
+            let mut conn = database()?;
+            let options = ImportOptions::default();
+            import(&mut conn, std::slice::from_ref(&old), &options)?;
+            let original = read_evidence(&conn, 1)?;
+            conn.execute_batch(
+                "UPDATE records SET raw_message = 'first event' WHERE id = 1;
+                 UPDATE sources SET materialized = TRUE, cached_records = 1 WHERE id = 1;",
+            )?;
+            if archived {
+                archive_source(&conn, 1)?;
+            }
+            let original_identity = file_identity(&File::open(&old)?)?;
+            fs::rename(&old, &new)?;
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&new)?
+                .write_all(b"second event\n")?;
+            let moved_identity = file_identity(&File::open(&new)?)?;
+            let outcome = import(&mut conn, std::slice::from_ref(&new), &options)?;
+            if !same_native_file(original_identity.as_deref(), moved_identity.as_deref()) {
+                assert_eq!(
+                    (outcome.relocated_sources, outcome.appended_sources),
+                    (0, 0)
+                );
+                continue;
+            }
+            assert_eq!(
+                (
+                    outcome.records,
+                    outcome.relocated_sources,
+                    outcome.appended_sources
+                ),
+                (1, 1, 1)
+            );
+            assert_eq!(
+                outcome.archived_sources,
+                if archived { vec![1] } else { vec![] }
+            );
+            let indexed = conn.query_row(
+                "SELECT path, records, cached_records, active, archived, materialized FROM sources",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, bool>(3)?,
+                        row.get::<_, bool>(4)?,
+                        row.get::<_, bool>(5)?,
+                    ))
+                },
+            )?;
+            assert_eq!(
+                indexed,
+                (
+                    new.canonicalize()?.to_string_lossy().into_owned(),
+                    2,
+                    1,
+                    !archived,
+                    archived,
+                    false
+                )
+            );
+            let first = read_evidence(&conn, 1)?;
+            let second = read_evidence(&conn, 2)?;
+            assert!(first.materialized);
+            assert_eq!(first.indexed_sha256, original.sha256);
+            assert_eq!(first.original_status, "verified");
+            assert_eq!(
+                (second.source_id, second.start_line, second.byte_offset),
+                (1, 2, 12)
+            );
+            assert_eq!(second.raw_message, "second event");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_inode_without_the_indexed_prefix_creates_a_separate_source() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old = dir.path().join("old.log");
+        let new = dir.path().join("renamed.log");
+        fs::write(&old, "before\n")?;
+        let mut conn = database()?;
+        let options = ImportOptions::default();
+        import(&mut conn, std::slice::from_ref(&old), &options)?;
+        fs::rename(&old, &new)?;
+        fs::write(&new, "change\nsuffix\n")?;
+        let outcome = import(&mut conn, std::slice::from_ref(&new), &options)?;
+        assert_eq!(
+            (
+                outcome.records,
+                outcome.appended_sources,
+                outcome.relocated_sources
+            ),
+            (2, 0, 0)
+        );
+        assert_eq!(read_evidence(&conn, 1)?.original_status, "missing");
+        let second = read_evidence(&conn, 2)?;
+        assert_eq!(
+            (second.source_id, second.raw_message.as_str()),
+            (2, "change")
+        );
         Ok(())
     }
 

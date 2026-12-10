@@ -13,6 +13,7 @@ const MAX_SNAPSHOT_ITEMS: i64 = 100;
 const MAX_SNAPSHOT_REPORTS: i64 = 10;
 const MAX_CASE_ITEMS: usize = 10;
 const FINDING_PREVIEW_BYTES: usize = 1024;
+pub(crate) const MAX_REPORT_BYTES: usize = 262_144;
 
 const SCHEMA: &str = "
 CREATE TABLE classifications (
@@ -609,7 +610,7 @@ impl State {
 
     pub fn record_report(&self, title: &str, markdown: &str) -> Result<i64> {
         required(title, "Title", 512)?;
-        required(markdown, "Report Markdown", 262_144)?;
+        required(markdown, "Report Markdown", MAX_REPORT_BYTES)?;
         self.db.execute(
             "INSERT INTO reports(title,markdown) VALUES (?1,?2)",
             params![title, markdown],

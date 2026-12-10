@@ -5,16 +5,16 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
-use duckdb::{AccessMode, Config, Connection};
+use duckdb::{AccessMode, Config, Connection, OptionalExt};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub(crate) fn utc_day_window(day: NaiveDate) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
@@ -32,13 +32,249 @@ pub fn evidence_excerpt(text: &str, offset: usize, limit: usize) -> Result<(&str
         let (index, character) = text
             .char_indices()
             .nth(offset - 1)
-            .context("Offset exceeds the available evidence text")?;
+            .ok_or(EvidencePageError::InvalidOffset)?;
         index + character.len_utf8()
     };
     let remaining = &text[start..];
     Ok(match remaining.char_indices().nth(limit) {
         Some((end, _)) => (&remaining[..end], Some(offset + limit)),
         None => (remaining, None),
+    })
+}
+
+const EVIDENCE_SNAPSHOT_TTL: Duration = Duration::from_secs(300);
+const EVIDENCE_POSITION_STEP: usize = 1024;
+static EVIDENCE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EvidencePageError {
+    SnapshotExpired,
+    InvalidOffset,
+}
+
+impl std::fmt::Display for EvidencePageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SnapshotExpired => {
+                "Evidence snapshot expired. Restart at the first page to verify the original again."
+            }
+            Self::InvalidOffset => "Offset exceeds the available evidence text.",
+        })
+    }
+}
+
+impl std::error::Error for EvidencePageError {}
+
+impl EvidencePageError {
+    pub(crate) fn response(self) -> Value {
+        let code = match self {
+            Self::SnapshotExpired => "evidence_snapshot_expired",
+            Self::InvalidOffset => "invalid_evidence_offset",
+        };
+        json!({"error": self.to_string(), "code": code, "restart_offset": 0})
+    }
+}
+
+struct EvidenceSnapshot {
+    token: String,
+    evidence: ingest::Evidence,
+    verified_at: DateTime<Utc>,
+    expires_at: Instant,
+    byte_positions: Vec<usize>,
+    chars: usize,
+}
+
+impl EvidenceSnapshot {
+    fn new(evidence: ingest::Evidence, verified_at: DateTime<Utc>) -> Self {
+        let token = format!(
+            "{:x}-{:x}-{:x}",
+            std::process::id(),
+            verified_at.timestamp_micros(),
+            EVIDENCE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        );
+        // A small sparse index keeps later page slices from scanning the
+        // complete prefix. The text itself exists only once in this receipt.
+        let mut byte_positions = Vec::new();
+        let mut chars = 0usize;
+        for (character, _) in evidence.raw_message.char_indices() {
+            if chars.is_multiple_of(EVIDENCE_POSITION_STEP) {
+                byte_positions.push(character);
+            }
+            chars += 1;
+        }
+        if chars.is_multiple_of(EVIDENCE_POSITION_STEP) {
+            byte_positions.push(evidence.raw_message.len());
+        }
+        Self {
+            token,
+            evidence,
+            verified_at,
+            expires_at: Instant::now() + EVIDENCE_SNAPSHOT_TTL,
+            byte_positions,
+            chars,
+        }
+    }
+
+    fn page(&self, offset: usize, limit: usize) -> Result<Value> {
+        if offset > self.chars {
+            return Err(EvidencePageError::InvalidOffset.into());
+        }
+        let position = self.byte_positions[offset / EVIDENCE_POSITION_STEP];
+        let relative = offset % EVIDENCE_POSITION_STEP;
+        let base = offset - relative;
+        let (text, next) =
+            evidence_excerpt(&self.evidence.raw_message[position..], relative, limit)?;
+        let mut page = render_evidence_page(
+            &self.evidence,
+            Some(text),
+            offset,
+            next.map(|next| next + base),
+            Some(self.verified_at),
+        );
+        page["snapshot"] = json!(self.token);
+        page["verification_mode"] = json!("snapshot");
+        Ok(page)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct EvidencePager {
+    snapshot: Option<EvidenceSnapshot>,
+}
+
+impl EvidencePager {
+    pub(crate) fn expire(&mut self) {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|capture| Instant::now() >= capture.expires_at)
+        {
+            self.snapshot = None;
+        }
+    }
+
+    pub(crate) fn page(
+        &mut self,
+        conn: &Connection,
+        id: i64,
+        offset: usize,
+        limit: usize,
+        token: Option<&str>,
+        cancelled: &AtomicBool,
+    ) -> Result<Value> {
+        ensure!(
+            !cancelled.load(Ordering::Relaxed),
+            "Evidence read cancelled"
+        );
+        self.expire();
+        if let Some(token) = token {
+            let snapshot = self
+                .snapshot
+                .as_ref()
+                .filter(|capture| capture.token == token && capture.evidence.record_id == id)
+                .ok_or(EvidencePageError::SnapshotExpired)?;
+            return snapshot.page(offset, limit);
+        }
+        if offset > 0 {
+            let length: i64 = conn
+                .query_row(
+                    "SELECT byte_length FROM records WHERE id = ?",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .with_context(|| format!("Unknown record {id}"))?;
+            let max_offset = usize::try_from(length)
+                .unwrap_or(0)
+                .min(ingest::MAX_RECORD_BYTES);
+            if offset > max_offset {
+                return Err(EvidencePageError::InvalidOffset.into());
+            }
+        }
+        self.snapshot = None;
+        let mut evidence = ingest::read_evidence_with_cancel(conn, id, cancelled)?;
+        let verified_at = verification_time(&evidence);
+        let mut page = evidence_page_at(&evidence, offset, limit, verified_at)?;
+        if let Some(verified_at) = verified_at
+            && (offset > 0 || page["next_offset"].is_number())
+            && evidence.raw_message.len() <= ingest::MAX_RECORD_BYTES
+        {
+            evidence.raw_message.shrink_to_fit();
+            let snapshot = EvidenceSnapshot::new(evidence, verified_at);
+            page["snapshot"] = json!(snapshot.token);
+            self.snapshot = Some(snapshot);
+        }
+        Ok(page)
+    }
+}
+
+fn verification_time(evidence: &ingest::Evidence) -> Option<DateTime<Utc>> {
+    (evidence.payload_available
+        && matches!(evidence.original_status, "verified" | "verified_indexed"))
+    .then(Utc::now)
+}
+
+pub(crate) fn evidence_page(
+    evidence: &ingest::Evidence,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
+    evidence_page_at(evidence, offset, limit, verification_time(evidence))
+}
+
+fn evidence_page_at(
+    evidence: &ingest::Evidence,
+    offset: usize,
+    limit: usize,
+    verified_at: Option<DateTime<Utc>>,
+) -> Result<Value> {
+    let (raw, next_offset) = if evidence.payload_available {
+        let (raw, next) = evidence_excerpt(&evidence.raw_message, offset, limit)?;
+        (Some(raw), next)
+    } else {
+        (None, None)
+    };
+    Ok(render_evidence_page(
+        evidence,
+        raw,
+        offset,
+        next_offset,
+        verified_at,
+    ))
+}
+
+fn render_evidence_page(
+    evidence: &ingest::Evidence,
+    raw: Option<&str>,
+    offset: usize,
+    next_offset: Option<usize>,
+    verified_at: Option<DateTime<Utc>>,
+) -> Value {
+    json!({
+        "record_id": evidence.record_id,
+        "source_id": evidence.source_id,
+        "path": evidence.path,
+        "sha256": evidence.sha256,
+        "current_sha256": evidence.current_sha256,
+        "indexed_sha256": evidence.indexed_sha256,
+        "indexed_byte_size": evidence.indexed_byte_size,
+        "verified_byte_size": evidence.verified_byte_size,
+        "offset_space": evidence.offset_space,
+        "byte_offset": evidence.byte_offset,
+        "byte_length": evidence.byte_length,
+        "start_line": evidence.start_line,
+        "end_line": evidence.end_line,
+        "raw_message": raw.unwrap_or_default(),
+        "payload_available": evidence.payload_available,
+        "materialized": evidence.materialized,
+        "truncated": evidence.truncated || next_offset.is_some(),
+        "original_record_truncated": evidence.truncated,
+        "original_status": evidence.original_status,
+        "offset": offset,
+        "next_offset": next_offset,
+        "snapshot": Value::Null,
+        "verified_at": verified_at,
+        "verification_mode": if verified_at.is_some() { "fresh" } else { "unverified" },
     })
 }
 
@@ -226,6 +462,7 @@ pub fn web_reader(
     review: Option<(String, String)>,
 ) -> web::LogReader {
     let connection = Mutex::new(connection);
+    let evidence = Mutex::new(EvidencePager::default());
     Arc::new(move |resource, input| {
         let conn = connection
             .lock()
@@ -252,6 +489,10 @@ pub fn web_reader(
             });
         match resource {
             "overview" => {
+                evidence
+                    .lock()
+                    .map_err(|_| anyhow!("evidence pager lock poisoned"))?
+                    .expire();
                 let mut data = query::overview(&conn)?;
                 data["inventory"] = match &scope {
                     Some(scope) => inventory::scoped_stats(&conn, scope)?,
@@ -293,27 +534,101 @@ pub fn web_reader(
             ),
             "evidence" => {
                 let id = input.id.context("evidence requires a record ID")?;
-                let record = ingest::read_evidence_with_cancel(&conn, id, &cancelled)?;
-                let (raw, next_offset) = if record.payload_available {
-                    let (raw, next) = evidence_excerpt(&record.raw_message, input.offset, 16_384)?;
-                    (Some(raw), next)
-                } else {
-                    (None, None)
-                };
-                Ok(json!({
-                    "id": record.record_id, "source_id": record.source_id, "path": record.path,
-                    "sha256": record.sha256, "indexed_sha256": record.indexed_sha256,
-                    "current_sha256": record.current_sha256, "verified_byte_size": record.verified_byte_size,
-                    "offset_space": record.offset_space,
-                    "byte_offset": record.byte_offset, "byte_length": record.byte_length,
-                    "start_line": record.start_line, "end_line": record.end_line,
-                    "raw": raw, "offset": input.offset, "next_offset": next_offset,
-                    "original_record_truncated": record.truncated,
-                    "payload_available": record.payload_available,
-                    "status": record.original_status, "truncated": record.truncated || next_offset.is_some(),
-                }))
+                let mut data = evidence
+                    .lock()
+                    .map_err(|_| anyhow!("evidence pager lock poisoned"))?
+                    .page(
+                        &conn,
+                        id,
+                        input.offset,
+                        16_384,
+                        input.snapshot.as_deref(),
+                        &cancelled,
+                    )?;
+                let fields = data.as_object_mut().expect("evidence page is an object");
+                for (from, to) in [
+                    ("record_id", "id"),
+                    ("raw_message", "raw"),
+                    ("original_status", "status"),
+                ] {
+                    let value = fields.remove(from).unwrap_or(Value::Null);
+                    fields.insert(to.into(), value);
+                }
+                if data["payload_available"] == false {
+                    data["raw"] = Value::Null;
+                }
+                Ok(data)
             }
             _ => bail!("unknown resource"),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evidence_pages_keep_one_verified_capture_and_expire_its_token() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let source = folder.path().join("evidence.log");
+        let text = format!("{}\u{1F6AA}tail", "甲".repeat(EVIDENCE_POSITION_STEP));
+        fs::write(&source, format!("{text}\n"))?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        let cancelled = AtomicBool::new(false);
+        ingest::import_with_cancel(
+            &mut conn,
+            std::slice::from_ref(&source),
+            &ingest::ImportOptions::default(),
+            &cancelled,
+        )?;
+
+        let mut pager = EvidencePager::default();
+        let first = pager.page(&conn, 1, 0, EVIDENCE_POSITION_STEP, None, &cancelled)?;
+        let token = first["snapshot"]
+            .as_str()
+            .context("snapshot token missing")?;
+        assert_eq!(first["verification_mode"], "fresh");
+        assert_eq!(first["next_offset"], EVIDENCE_POSITION_STEP);
+
+        let moved = source.with_extension("moved");
+        fs::rename(&source, &moved)?;
+        let next = pager.page(
+            &conn,
+            1,
+            EVIDENCE_POSITION_STEP,
+            EVIDENCE_POSITION_STEP,
+            Some(token),
+            &cancelled,
+        )?;
+        assert_eq!(next["raw_message"], "\u{1F6AA}tail");
+        assert_eq!(next["verification_mode"], "snapshot");
+        assert_eq!(next["verified_at"], first["verified_at"]);
+        assert_eq!(next["sha256"], first["sha256"]);
+        assert_eq!(
+            pager.page(&conn, 1, 0, EVIDENCE_POSITION_STEP, Some(token), &cancelled)?["raw_message"],
+            first["raw_message"]
+        );
+
+        let invalid = pager
+            .page(&conn, 1, text.len() + 2, 16, None, &cancelled)
+            .unwrap_err();
+        assert!(matches!(
+            invalid.downcast_ref::<EvidencePageError>(),
+            Some(EvidencePageError::InvalidOffset)
+        ));
+        pager.snapshot.as_mut().unwrap().expires_at = Instant::now();
+        let expired = pager
+            .page(&conn, 1, 0, 16, Some(token), &cancelled)
+            .unwrap_err();
+        assert!(matches!(
+            expired.downcast_ref::<EvidencePageError>(),
+            Some(EvidencePageError::SnapshotExpired)
+        ));
+        let fresh = pager.page(&conn, 1, 0, 16, None, &cancelled)?;
+        assert_eq!(fresh["original_status"], "missing");
+        assert_eq!(fresh["snapshot"], Value::Null);
+        Ok(())
+    }
 }

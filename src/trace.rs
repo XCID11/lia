@@ -230,6 +230,14 @@ pub fn list(path: &Path) -> Result<Value> {
     Ok(serde_json::to_value(runs)?)
 }
 
+pub fn latest_id(path: &Path) -> Result<Option<i64>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let db = open_reader(path)?;
+    Ok(db.query_row("SELECT max(id) FROM trace_runs", [], |row| row.get(0))?)
+}
+
 /// Write a versioned trace and its events as individually parseable JSON lines.
 ///
 /// The connection uses a read transaction so the header and events reflect the

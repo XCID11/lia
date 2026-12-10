@@ -577,7 +577,8 @@ QUALIFY row_number() OVER (PARTITION BY path ORDER BY id DESC) = 1
 ";
 
 /// File-level coverage for active originals, or one explicitly selected index.
-/// This checks live metadata without reading the contents of the originals.
+/// Identical-size metadata drift on a known file can be authenticated through
+/// the same reference reader used by text queries.
 pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
     let explicit = source_id.is_some();
     let (selection, join) = if explicit {
@@ -612,7 +613,8 @@ pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
          SELECT coalesce(s.path,i.path), s.id, s.byte_size, s.modified_unix_ns,
                 s.file_identity, s.sha256, s.options, coalesce(s.active,FALSE),
                 coalesce(s.archived,FALSE), i.options, i.inspected_sha256, i.byte_size,
-                i.modified_ns, i.file_identity, coalesce(i.present,FALSE), i.relocated_to
+                i.modified_ns, i.file_identity, coalesce(i.present,FALSE), i.relocated_to,
+                coalesce(s.compressed,FALSE)
          FROM selected s {join} registered i ON i.path=s.path",
     ))?;
     let mut rows = statement.query(duckdb::params_from_iter(source_id))?;
@@ -652,6 +654,10 @@ pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
             match original_metadata(Path::new(&path)) {
                 Ok(Some(meta)) => {
                     let identity = metadata_identity(&meta);
+                    let stored_size: Option<i64> = row.get(2)?;
+                    let stored_mtime: Option<i64> = row.get(3)?;
+                    let stored_identity: Option<String> = row.get(4)?;
+                    let stored_sha: Option<String> = row.get(5)?;
                     let observed_sha: Option<String> = row.get(10)?;
                     let known_hash_mismatch = observed_sha.is_some()
                         && metadata_matches(
@@ -661,16 +667,48 @@ pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
                             row.get(12)?,
                             row.get(13)?,
                         )
-                        && observed_sha != row.get::<_, Option<String>>(5)?;
-                    let status = if !matches_options
-                        || known_hash_mismatch
-                        || !metadata_matches(
-                            &meta,
-                            &identity,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ) {
+                        && observed_sha != stored_sha;
+                    let original_matches = if !matches_options || known_hash_mismatch {
+                        false
+                    } else if metadata_matches(
+                        &meta,
+                        &identity,
+                        stored_size,
+                        stored_mtime,
+                        stored_identity.clone(),
+                    ) {
+                        true
+                    } else if let (Some(size), Some(expected_id), Some(sha256)) = (
+                        stored_size,
+                        stored_identity.as_deref(),
+                        stored_sha.as_deref(),
+                    ) && source_active
+                        && !source_archived
+                        && i64::try_from(meta.len()).ok() == Some(size)
+                        && ingest::same_native_file(
+                            identity
+                                .or_else(|| {
+                                    File::open(&path)
+                                        .ok()
+                                        .and_then(|file| file_identity(&file).ok().flatten())
+                                })
+                                .as_deref(),
+                            Some(expected_id),
+                        )
+                    {
+                        verify_drifted_original(
+                            conn,
+                            &path,
+                            size,
+                            stored_mtime,
+                            row.get(16)?,
+                            sha256,
+                            expected_id,
+                        )?
+                    } else {
+                        false
+                    };
+                    let status = if !original_matches {
                         FileStatus::Stale
                     } else if intentionally_archived {
                         FileStatus::Archived
@@ -715,6 +753,26 @@ pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
         "stale_or_unavailable_current_indexes": stale_or_unavailable_current_indexes,
         "complete": complete,
     }))
+}
+
+fn verify_drifted_original(
+    conn: &Connection,
+    path: &str,
+    size: i64,
+    mtime: Option<i64>,
+    compressed: bool,
+    sha256: &str,
+    identity: &str,
+) -> Result<bool> {
+    // No payload is needed for coverage. The reference reader still checks
+    // the source SHA on metadata drift, or reuses its checked descriptor.
+    Ok(conn.query_row(
+        "SELECT lia_reference_preview(
+            ?, ?, ?, ?, 0::BIGINT, 0::BIGINT, 1::BIGINT, ?, ?, 1::BIGINT
+        ) IS NOT NULL",
+        params![path, size, compressed, mtime.unwrap_or(0), sha256, identity],
+        |row| row.get(0),
+    )?)
 }
 
 fn metadata_matches(
@@ -1079,6 +1137,7 @@ mod tests {
     fn database() -> Result<Connection> {
         let conn = Connection::open_in_memory()?;
         ingest::init(&conn)?;
+        crate::reference::register(&conn)?;
         init(&conn)?;
         Ok(conn)
     }
@@ -1564,6 +1623,48 @@ mod tests {
             search(&conn, 10, 0, None, None)?["items"][2]["status"],
             "missing"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coverage_authenticates_a_touch_but_rejects_a_same_size_rewrite() -> Result<()> {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir()?;
+        let touched = dir.path().join("a.log");
+        let rewritten = dir.path().join("b.log");
+        fs::write(&touched, "known text\n")?;
+        fs::write(&rewritten, "known text\n")?;
+        let conn = database()?;
+        let options = ImportOptions::default();
+        let cancelled = AtomicBool::new(false);
+        refresh(&conn, &[dir.path().to_owned()], &options, &cancelled)?;
+        ingest::import_with_cancel(
+            &mut conn.try_clone()?,
+            &[touched.clone(), rewritten.clone()],
+            &options,
+            &cancelled,
+        )?;
+        let prior_identity: Option<String> =
+            conn.query_row("SELECT file_identity FROM sources WHERE id=1", [], |row| {
+                row.get(0)
+            })?;
+        let file = File::open(&touched)?;
+        file.set_times(
+            fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1234567)),
+        )?;
+        if !ingest::same_native_file(prior_identity.as_deref(), file_identity(&file)?.as_deref()) {
+            return Ok(());
+        }
+        fs::write(&rewritten, "other text\n")?;
+
+        let covered = coverage(&conn, None)?;
+        assert_eq!(covered["indexed"], 1);
+        assert_eq!(covered["stale"], 1);
+        assert_eq!(covered["stale_or_unavailable_current_indexes"], 1);
+        assert_eq!(coverage(&conn, Some(1))?["complete"], true);
+        assert_eq!(coverage(&conn, Some(2))?["complete"], false);
         Ok(())
     }
 

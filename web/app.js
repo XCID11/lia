@@ -179,7 +179,9 @@ async function fetchJson(path, parameters = {}) {
   const response = await fetch(url);
   if (!response.ok) {
     const failure = await response.json().catch(() => null);
-    throw new Error(failure?.error || "Request failed (" + response.status + ").");
+    throw Object.assign(new Error(failure?.error || "Request failed (" + response.status + ")."), {
+      code: failure?.code,
+    });
   }
   return response.json();
 }
@@ -759,26 +761,40 @@ async function render(background = false) {
   }
 }
 
-async function showEvidence(id, offset = 0, previousOffsets = []) {
+async function showEvidence(id, offset = 0, previousOffsets = [], snapshotToken = null) {
   const token = ++evidenceGeneration;
   const moving = drawer.open;
   if (!drawer.open) drawer.showModal();
   drawerContent.replaceChildren(empty("Loading source evidence…"));
   try {
-    const data = await readLogs("evidence", { id, offset });
+    const data = await readLogs("evidence", { id, offset, snapshot: snapshotToken });
     if (token !== evidenceGeneration || !drawer.open) return;
+    const pageSnapshot = data.snapshot ?? null;
+    if (snapshotToken && pageSnapshot !== snapshotToken) {
+      throw Object.assign(new Error("This evidence snapshot is no longer available."), {
+        code: "evidence_snapshot_expired",
+      });
+    }
+    const statusLabel = pageSnapshot ? "Source status at capture" : "Source status";
     const rows = [
       ["Record", data.id ?? id], ["Source", data.path], ["Start line", data.start_line],
       ["End line", data.end_line], ["Byte offset", data.byte_offset], ["Byte length", data.byte_length],
-      ["Position space", data.offset_space], ["SHA-256", data.sha256], ["Source status", data.status],
+      ["Position space", data.offset_space], ["SHA-256", data.sha256], [statusLabel, data.status],
     ];
+    if (pageSnapshot) {
+      rows.push(["Evidence snapshot", data.verified_at
+        ? "Verified " + data.verified_at + " · Shared across pages"
+        : "Captured text · Shared across pages"]);
+    } else if (data.verified_at) {
+      rows.push(["Verified at", data.verified_at]);
+    }
     if (data.status === "verified_indexed") {
       rows.push(["Expected current SHA-256", data.current_sha256], ["Verified file size", data.verified_byte_size]);
     }
     const meta = element("dl", "evidence-meta");
     for (const [name, value] of rows) {
       if (value == null) continue;
-      meta.append(element("dt", "", name), element("dd", "", name === "Source status" ? pill(value) : value));
+      meta.append(element("dt", "", name), element("dd", "", name === statusLabel ? pill(value) : value));
     }
     const notice = data.original_record_truncated
       ? element("p", "query-notice", "The original record exceeded the import capture limit.")
@@ -791,10 +807,10 @@ async function showEvidence(id, offset = 0, previousOffsets = []) {
     let focusTarget;
     if (previousOffsets.length || next != null) {
       const previous = button("Previous excerpt", () => void showEvidence(
-        id, previousOffsets.at(-1), previousOffsets.slice(0, -1),
+        id, previousOffsets.at(-1), previousOffsets.slice(0, -1), pageSnapshot,
       ));
       previous.disabled = previousOffsets.length === 0;
-      const forward = button("Next excerpt", () => void showEvidence(id, next, previousOffsets.concat(start)));
+      const forward = button("Next excerpt", () => void showEvidence(id, next, previousOffsets.concat(start), pageSnapshot));
       forward.disabled = next == null;
       const end = readable ? next ?? start + Array.from(data.raw).length : start;
       const position = end > start ? element("span", "hint", "Characters " + count(start + 1) + "–" + count(end)) : null;
@@ -809,8 +825,11 @@ async function showEvidence(id, offset = 0, previousOffsets = []) {
     if (moving) focusTarget?.focus({ preventScroll: true });
   } catch (error) {
     if (token !== evidenceGeneration || !drawer.open) return;
-    drawerContent.replaceChildren(empty(error.message, true),
-      button("Retry", () => void showEvidence(id, offset, previousOffsets)));
+    const action = error.code === "evidence_snapshot_expired"
+      ? button("Verify source again", () => void showEvidence(id))
+      : button("Retry", () => void showEvidence(id, offset, previousOffsets, snapshotToken));
+    drawerContent.replaceChildren(empty(error.message, true), action);
+    action.focus();
   }
 }
 

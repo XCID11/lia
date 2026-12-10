@@ -2,11 +2,14 @@ use crate::{
     agent::{self, Agent, Tool},
     ingest, inventory, output,
     query::{self, GroupMode, GroupScope, Search},
-    runtime::{audited, evidence_excerpt, finding_scope, with_inventory_coverage},
+    runtime::{
+        EvidencePageError, EvidencePager, audited, evidence_page, finding_scope,
+        with_inventory_coverage,
+    },
     skills::SkillCatalog,
     state::{CaseStateQuery, State},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use duckdb::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -202,6 +205,8 @@ pub async fn model_turn(
         "inventory": inventory::scoped_stats(conn, &scope)?,
     });
     let tools = tools();
+    let mut evidence = EvidencePager::default();
+    let redact_activity = agent.audit_redactor();
     let result = agent
         .run(
             db,
@@ -212,9 +217,33 @@ pub async fn model_turn(
             resume_objective_sha256,
             &tools,
             cancelled,
-            |tool, args| {
-                audited(state, tool, &args, || {
-                    model_tool(conn, state, catalog, &scope, tool, &args, cancelled)
+            |tool, mut args| {
+                let safe_args = redact_activity(&args);
+                let saved_text: &[&str] = match tool {
+                    "finding" => &["title", "body"],
+                    "source_no_finding" => &["note"],
+                    _ => &[],
+                };
+                for field in saved_text {
+                    if let Some(value) = args.get_mut(*field) {
+                        *value = redact_activity(value);
+                    }
+                }
+                audited(state, tool, &safe_args, || {
+                    model_tool(
+                        conn,
+                        state,
+                        catalog,
+                        &scope,
+                        tool,
+                        &args,
+                        cancelled,
+                        &mut evidence,
+                    )
+                    .map_err(|error| {
+                        let safe_error = redact_activity(&json!(format!("{error:#}")));
+                        anyhow::anyhow!("{}", safe_error.as_str().unwrap_or("Model tool failed"))
+                    })
                 })
             },
             |chunk| {
@@ -228,6 +257,17 @@ pub async fn model_turn(
 }
 
 fn tools() -> Vec<Tool> {
+    let group_filters = json!({
+        "text":{"type":"string","description":"Case-insensitive literal text filter."},
+        "source":{"type":"integer","minimum":1,"description":"Indexed source ID."},
+        "from":{"type":"string","description":"Inclusive RFC3339 lower bound."},
+        "to":{"type":"string","description":"Exclusive RFC3339 upper bound."},
+        "field":{"type":"string","description":"Group by one top-level JSON field, preserving its type."},
+        "pattern":{"type":"string","description":"Group by the first non-empty match of a Rust regular expression."},
+        "exact":{"type":"boolean","description":"Set true to group by exact message text."}
+    });
+    let mut group_properties = group_filters.clone();
+    group_properties["offset"] = json!({"type":"integer","minimum":0});
     [
         ("overview", "Get indexed record counts, parsing counters and source inventory coverage.", json!({}), json!([])),
         ("inventory", "List discovered files, including files without a record index. Use inventory_id to inspect or index a file.", json!({
@@ -255,19 +295,20 @@ fn tools() -> Vec<Tool> {
             "body_offset":{"type":"integer","minimum":0,"description":"For one finding, pass its body_next_offset to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
-        ("query", "Search imported records with literal text and optional source, record ID or RFC3339 bounds. Returns at most 10 excerpts.", json!({
+        ("query", "Search imported records with literal text and optional source, record ID or RFC3339 bounds. To inspect a group, pass its key_sha256 as group and copy the group_scope from the group result. Returns at most 10 excerpts.", json!({
             "text":{"type":"string"}, "source":{"type":"integer"}, "id":{"type":"integer"},
-            "from":{"type":"string"}, "to":{"type":"string"}, "group":{"type":"string"},
+            "from":{"type":"string"}, "to":{"type":"string"},
+            "group":{"type":"string","description":"Bucket key_sha256. A digest without group_scope uses normalized grouping."},
+            "group_scope":{"type":"object","additionalProperties":false,"properties":group_filters,
+                "description":"Copy this object from the group result with the selected key_sha256. It supplies the grouping mode and all original filters."},
             "offset":{"type":"integer","minimum":0},
             "after_id":{"type":"integer","minimum":1,"description":"Use the previous result's next_after_id to continue with the same filters."}
         }), json!([])),
-        ("group", "Group imported records by normalized message. Optionally filter by source or literal text.", json!({
-            "text":{"type":"string"}, "source":{"type":"integer"},
-            "offset":{"type":"integer","minimum":0},
-        }), json!([])),
-        ("read", "Verify one or several evidence records. For one record, pass the returned next_offset to read its next page.", json!({
+        ("group", "Group imported records. Use one of field, pattern or exact to change the default normalized grouping. Filter by source, literal text or RFC3339 bounds.", group_properties, json!([])),
+        ("read", "Verify one or several evidence records. For one record, copy the returned snapshot and next_offset to continue the same verified capture. If it expires, restart without a snapshot.", json!({
             "id":{"type":"integer"},"ids":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"integer"}},
-            "offset":{"type":"integer","minimum":0,"description":"Character offset for a single record; starts at zero."}
+            "offset":{"type":"integer","minimum":0,"description":"Character offset for a single record; starts at zero."},
+            "snapshot":{"type":"string","description":"Opaque token from this run's last single-record page. Omit for a fresh verification."}
         }), json!([])),
         ("skill", "Read a trusted skill by its advertised name.", json!({"name":{"type":"string"}}), json!(["name"])),
         ("finding", "Record a supported observation or hypothesis locally. Supply existing record IDs.", json!({
@@ -301,6 +342,7 @@ struct ReadArgs {
     id: Option<i64>,
     ids: Option<Vec<i64>>,
     offset: Option<usize>,
+    snapshot: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -327,8 +369,44 @@ struct QueryArgs {
     from: Option<String>,
     to: Option<String>,
     group: Option<String>,
+    group_scope: Option<GroupArgs>,
     offset: Option<usize>,
     after_id: Option<i64>,
+}
+
+impl QueryArgs {
+    fn selector(self) -> Result<Search> {
+        let (mut search, mode) = if let Some(scope) = self.group_scope {
+            ensure!(
+                self.group.is_some(),
+                "group_scope requires a group key_sha256"
+            );
+            ensure!(
+                self.text.is_none()
+                    && self.source.is_none()
+                    && self.id.is_none()
+                    && self.from.is_none()
+                    && self.to.is_none()
+                    && scope.offset.is_none(),
+                "Use group_scope for the original mode and filters. Set only the group key and pagination alongside it."
+            );
+            scope.selector()?
+        } else {
+            (
+                Search {
+                    text: self.text,
+                    source: self.source,
+                    id: self.id,
+                    from: self.from,
+                    to: self.to,
+                    group: None,
+                },
+                GroupMode::Normalized,
+            )
+        };
+        search.group = self.group.map(|key_sha256| GroupScope { mode, key_sha256 });
+        Ok(search)
+    }
 }
 
 #[derive(Deserialize)]
@@ -336,7 +414,34 @@ struct QueryArgs {
 struct GroupArgs {
     text: Option<String>,
     source: Option<i64>,
+    from: Option<String>,
+    to: Option<String>,
+    field: Option<String>,
+    pattern: Option<String>,
+    exact: Option<bool>,
     offset: Option<usize>,
+}
+
+impl GroupArgs {
+    fn selector(self) -> Result<(Search, GroupMode)> {
+        let mode = match (self.field, self.pattern, self.exact.unwrap_or_default()) {
+            (Some(field), None, false) => GroupMode::Field { field },
+            (None, Some(pattern), false) => GroupMode::Pattern { pattern },
+            (None, None, true) => GroupMode::Exact,
+            (None, None, false) => GroupMode::Normalized,
+            _ => bail!("Use one of field, pattern or exact"),
+        };
+        Ok((
+            Search {
+                text: self.text,
+                source: self.source,
+                from: self.from,
+                to: self.to,
+                ..Default::default()
+            },
+            mode,
+        ))
+    }
 }
 
 #[derive(Deserialize)]
@@ -365,6 +470,7 @@ struct SourceReviewArgs {
     note: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn model_tool(
     conn: &Connection,
     state: &State,
@@ -373,7 +479,9 @@ fn model_tool(
     tool: &str,
     args: &Value,
     cancelled: &AtomicBool,
+    evidence: &mut EvidencePager,
 ) -> Result<Value> {
+    evidence.expire();
     match tool {
         "overview" => {
             let mut data = query::overview(conn)?;
@@ -423,25 +531,10 @@ fn model_tool(
         }
         "query" => {
             let query: QueryArgs = serde_json::from_value(args.clone())?;
-            let search = Search {
-                text: query.text,
-                source: query.source,
-                id: query.id,
-                from: query.from,
-                to: query.to,
-                group: query.group.map(|key_sha256| GroupScope {
-                    mode: GroupMode::Normalized,
-                    key_sha256,
-                }),
-            };
-            let mut result = query::records_page(
-                conn,
-                &search,
-                10,
-                query.offset.unwrap_or_default(),
-                false,
-                query.after_id,
-            )?;
+            let offset = query.offset.unwrap_or_default();
+            let after_id = query.after_id;
+            let search = query.selector()?;
+            let mut result = query::records_page(conn, &search, 10, offset, false, after_id)?;
             if let Some(items) = result["items"].as_array_mut() {
                 for item in items {
                     shorten(item, "raw", "raw_truncated", 256);
@@ -458,40 +551,53 @@ fn model_tool(
         }
         "group" => {
             let group: GroupArgs = serde_json::from_value(args.clone())?;
-            let search = Search {
-                text: group.text,
-                source: group.source,
-                ..Default::default()
-            };
-            with_inventory_coverage(
-                conn,
-                &search,
-                query::groups(
-                    conn,
-                    &search,
-                    &GroupMode::Normalized,
-                    10,
-                    group.offset.unwrap_or_default(),
-                )?,
-            )
+            let offset = group.offset.unwrap_or_default();
+            let (search, mode) = group.selector()?;
+            let mut result = query::groups(conn, &search, &mode, 10, offset)?;
+            if let Some(items) = result["items"].as_array_mut() {
+                for item in items {
+                    shorten(item, "key", "key_truncated", 128);
+                }
+            }
+            // All buckets share one replay scope, independent of the group page.
+            let mut replay = args.clone();
+            replay
+                .as_object_mut()
+                .context("Group arguments must be an object")?
+                .retain(|name, value| name != "offset" && !value.is_null());
+            let data = result
+                .as_object_mut()
+                .context("Group result must be an object")?;
+            data.remove("scope");
+            data.insert("group_scope".into(), replay);
+            with_inventory_coverage(conn, &search, result)
         }
         "read" => {
             let input: ReadArgs = serde_json::from_value(args.clone())?;
-            match (input.id, input.ids, input.offset) {
-                (Some(id), None, offset) => evidence_page(
-                    ingest::read_evidence_with_cancel(conn, id, cancelled)?,
-                    offset.unwrap_or_default(),
-                    1024,
-                ),
-                (None, Some(ids), None) => {
+            match (input.id, input.ids, input.offset, input.snapshot) {
+                (Some(id), None, offset, token) => {
+                    let page = evidence.page(
+                        conn,
+                        id,
+                        offset.unwrap_or_default(),
+                        1024,
+                        token.as_deref(),
+                        cancelled,
+                    );
+                    page.or_else(|error| match error.downcast_ref::<EvidencePageError>() {
+                        Some(page_error) => Ok(page_error.response()),
+                        None => Err(error),
+                    })
+                }
+                (None, Some(ids), None, None) => {
                     anyhow::ensure!((1..=8).contains(&ids.len()), "Use 1–8 evidence IDs");
                     let mut result = Vec::new();
                     for item in ingest::read_evidence_many(conn, &ids, cancelled)? {
-                        result.push(evidence_page(item, 0, 256)?);
+                        result.push(evidence_page(&item, 0, 256)?);
                     }
                     Ok(json!({"items":result}))
                 }
-                _ => bail!("Use id or ids for evidence reads; offset applies to one id"),
+                _ => bail!("Use id or ids for evidence reads; offset and snapshot apply to one id"),
             }
         }
         "skill" => {
@@ -518,29 +624,54 @@ fn model_tool(
     }
 }
 
-fn evidence_page(mut evidence: ingest::Evidence, offset: usize, limit: usize) -> Result<Value> {
-    let original_record_truncated = evidence.truncated;
-    let mut next_offset = None;
-    if evidence.payload_available {
-        let (page, next) = evidence_excerpt(&evidence.raw_message, offset, limit)?;
-        next_offset = next;
-        evidence.truncated |= next.is_some();
-        if page.len() != evidence.raw_message.len() {
-            evidence.raw_message = page.to_owned();
-        }
-    }
-    let mut value = serde_json::to_value(evidence)?;
-    value["original_record_truncated"] = json!(original_record_truncated);
-    value["offset"] = json!(offset);
-    value["next_offset"] = json!(next_offset);
-    Ok(value)
-}
-
 fn shorten(value: &mut Value, field: &str, flag: &str, max_chars: usize) {
     if let Some(text) = value[field].as_str()
         && let Some((end, _)) = text.char_indices().nth(max_chars)
     {
         value[field] = json!(&text[..end]);
         value[flag] = json!(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_replay_preserves_filters_and_rejects_ambiguous_modes() -> Result<()> {
+        let scope = json!({
+            "text": "sample", "source": 3,
+            "from": "2026-10-01T00:00:00Z", "to": "2026-10-02T00:00:00Z",
+            "field": "user"
+        });
+        let digest = "b".repeat(64);
+        let request: QueryArgs = serde_json::from_value(json!({
+            "group": digest, "group_scope": scope, "after_id": 7,
+        }))?;
+        assert_eq!(request.after_id, Some(7));
+        let search = request.selector()?;
+        assert_eq!(search.text.as_deref(), Some("sample"));
+        assert_eq!(search.source, Some(3));
+        assert_eq!(search.from.as_deref(), Some("2026-10-01T00:00:00Z"));
+        assert_eq!(search.to.as_deref(), Some("2026-10-02T00:00:00Z"));
+        let group = search.group.context("Group key was not preserved")?;
+        assert_eq!(group.key_sha256, digest);
+        assert!(matches!(group.mode, GroupMode::Field { field } if field == "user"));
+
+        for args in [
+            json!({"group_scope": scope}),
+            json!({"group": digest, "group_scope": scope, "source": 4}),
+            json!({"group": digest, "group_scope": {"field":"user", "exact":true}}),
+        ] {
+            let request: QueryArgs = serde_json::from_value(args)?;
+            assert!(request.selector().is_err());
+        }
+
+        let legacy: QueryArgs = serde_json::from_value(json!({"group": digest}))?;
+        assert!(matches!(
+            legacy.selector()?.group.unwrap().mode,
+            GroupMode::Normalized
+        ));
+        Ok(())
     }
 }
