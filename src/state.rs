@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -119,6 +120,12 @@ const EFFECTIVE_REVIEW_STATUS: &str = "coalesce((
 
 const REVIEW_COLUMNS: &str = "id,finding_id,action,actor,reason,created_at";
 const CLASSIFICATION_COLUMNS: &str = "id, scope, max_batch_id, record_count, status, reason, evidence, actor, created_at, revoked_at, revoked_by, replaces_id";
+const TODO_COLUMNS: &str =
+    "id,title,description,status,finding_id,completion_reason,created_at,updated_at";
+const ACTIVITY_COLUMNS: &str =
+    "id,tool,arguments,started_at,duration_ms,result_count,record_refs,truncated,error";
+const REPORT_METADATA_COLUMNS: &str = "id,title,created_at";
+const TODO_CHANGE_TOOL: &str = "todo_set";
 
 #[derive(Debug, Serialize)]
 pub struct Classification {
@@ -152,8 +159,26 @@ pub struct State {
     db: Connection,
 }
 
+#[derive(Debug)]
+pub enum StateItemNotFound {
+    Todo(i64),
+    Report(i64),
+}
+
+impl fmt::Display for StateItemNotFound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Todo(id) => write!(f, "To-do {id} does not exist"),
+            Self::Report(id) => write!(f, "Report {id} does not exist"),
+        }
+    }
+}
+
+impl std::error::Error for StateItemNotFound {}
+
 pub struct CaseStateQuery<'a> {
     pub finding_id: Option<i64>,
+    pub todo_id: Option<i64>,
     pub text: Option<&'a str>,
     pub offset: usize,
     pub before: Option<i64>,
@@ -166,6 +191,7 @@ impl Default for CaseStateQuery<'_> {
     fn default() -> Self {
         Self {
             finding_id: None,
+            todo_id: None,
             text: None,
             offset: 0,
             before: None,
@@ -524,6 +550,28 @@ impl State {
         evidence_ids: Option<&[i64]>,
         query: CaseStateQuery<'_>,
     ) -> Result<Value> {
+        if let Some(id) = query.todo_id {
+            ensure!(
+                evidence_ids.is_none()
+                    && query.finding_id.is_none()
+                    && query.text.is_none()
+                    && query.offset == 0
+                    && query.before.is_none()
+                    && query.todo_offset == 0
+                    && query.body_offset == 0,
+                "Exact to-do selection cannot be combined with other case state filters"
+            );
+            let mut todo = todo_by_id(&self.db, id)?;
+            for field in ["description", "completion_reason"] {
+                if let Some(text) = todo[field].as_str()
+                    && text.len() > FINDING_PREVIEW_BYTES
+                {
+                    todo[field] = json!(truncate(text, FINDING_PREVIEW_BYTES));
+                    todo[format!("{field}_truncated")] = json!(true);
+                }
+            }
+            return Ok(json!({"todo": todo}));
+        }
         ensure!(
             (1..=MAX_CASE_ITEMS).contains(&query.limit),
             "Case state limit must be 1–{MAX_CASE_ITEMS}"
@@ -660,16 +708,59 @@ impl State {
         Ok(self.db.last_insert_rowid())
     }
 
+    pub fn todo_page(
+        &self,
+        id: Option<i64>,
+        status: Option<&str>,
+        limit: usize,
+        before: Option<i64>,
+    ) -> Result<Value> {
+        validate_before_page(limit, before)?;
+        if let Some(id) = id {
+            ensure!(
+                status.is_none() && before.is_none(),
+                "Exact to-do selection cannot be combined with status or cursor"
+            );
+            return Ok(before_page(vec![todo_by_id(&self.db, id)?], limit));
+        }
+        Ok(before_page(
+            todo_rows(&self.db, status, before, limit + 1)?,
+            limit,
+        ))
+    }
+
+    pub fn todo_history(&self, id: i64, limit: usize, before: Option<i64>) -> Result<Value> {
+        ensure!(id > 0, "To-do ID must be positive");
+        validate_before_page(limit, before)?;
+        let db = self.db.unchecked_transaction()?;
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM todos WHERE id=?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        ensure!(exists, StateItemNotFound::Todo(id));
+        let cursor = if before.is_some() { "AND id<?3" } else { "" };
+        let rows = collect(
+            &db,
+            &format!(
+                "SELECT {ACTIVITY_COLUMNS} FROM activity
+                      WHERE tool=?1 AND json_extract(arguments,'$.id')=?2 {cursor}
+                      ORDER BY id DESC LIMIT ?4"
+            ),
+            params![TODO_CHANGE_TOOL, id, before, i64::try_from(limit + 1)?],
+            activity_row,
+        )?;
+        db.commit()?;
+        Ok(before_page(rows, limit))
+    }
+
     pub fn set_todo_status(
         &self,
         id: i64,
         status: &str,
         completion_reason: Option<&str>,
     ) -> Result<()> {
-        ensure!(
-            matches!(status, "pending" | "in_progress" | "completed" | "skipped"),
-            "To-do status must be pending, in_progress, completed, or skipped"
-        );
+        validate_todo_status(status)?;
         if matches!(status, "completed" | "skipped") {
             required(
                 completion_reason.unwrap_or_default(),
@@ -682,11 +773,34 @@ impl State {
                 "A completion reason requires completed or skipped status"
             );
         }
-        let updated = self.db.execute(
+        ensure!(id > 0, "To-do ID must be positive");
+        let db = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let (previous_status, previous_reason): (String, Option<String>) = db
+            .query_row(
+                "SELECT status,completion_reason FROM todos WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(StateItemNotFound::Todo(id))?;
+        db.execute(
             "UPDATE todos SET status=?2, completion_reason=?3, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
             params![id, status, completion_reason],
         )?;
-        ensure!(updated == 1, "To-do {id} does not exist");
+        // Task reasons are already bounded by the state field limit. Preserve the full text
+        // of both decisions even when JSON escaping makes it larger than generic tool arguments.
+        db.execute(
+            "INSERT INTO activity(tool,arguments,started_at,duration_ms,result_count,record_refs,truncated)
+             VALUES (?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'),0,1,'[]',0)",
+            params![TODO_CHANGE_TOOL, json!({
+                "id": id,
+                "previous_status": previous_status,
+                "previous_reason": previous_reason,
+                "status": status,
+                "reason": completion_reason,
+            }).to_string()],
+        )?;
+        db.commit()?;
         Ok(())
     }
 
@@ -724,13 +838,49 @@ impl State {
     }
 
     pub fn record_report(&self, title: &str, markdown: &str) -> Result<i64> {
-        required(title, "Title", 512)?;
-        required(markdown, "Report Markdown", MAX_REPORT_BYTES)?;
-        self.db.execute(
-            "INSERT INTO reports(title,markdown) VALUES (?1,?2)",
-            params![title, markdown],
+        insert_report(&self.db, title, markdown)
+    }
+
+    pub fn record_scan_report(&self, turn_id: i64, title: &str, markdown: &str) -> Result<i64> {
+        ensure!(turn_id > 0, "Scan turn ID must be positive");
+        let db = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let (status, pending, report_id): (String, bool, Option<i64>) = db
+            .query_row(
+                "SELECT t.status,
+                        coalesce(json_type(c.checkpoint,'$.scan_report_pending')='true',0),
+                        json_extract(c.checkpoint,'$.scan_report_id')
+                 FROM agent_turns AS t JOIN agent_checkpoints AS c ON c.turn_id=t.id WHERE t.id=?1",
+                [turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?
+            .with_context(|| format!("Scan turn {turn_id} does not exist"))?;
+        if status == "complete"
+            && !pending
+            && let Some(report_id) = report_id
+        {
+            db.commit()?;
+            return Ok(report_id);
+        }
+        ensure!(
+            status == "running" && pending && report_id.is_none(),
+            "Scan turn {turn_id} is not awaiting a report"
+        );
+
+        let report_id = insert_report(&db, title, markdown)?;
+        db.execute(
+            "UPDATE agent_checkpoints SET checkpoint=json_set(
+                json_remove(checkpoint,'$.scan_report_pending'),'$.scan_report_id',?2
+             ) WHERE turn_id=?1",
+            params![turn_id, report_id],
         )?;
-        Ok(self.db.last_insert_rowid())
+        db.execute(
+            "UPDATE agent_turns SET status='complete', error=NULL,
+                updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+            [turn_id],
+        )?;
+        db.commit()?;
+        Ok(report_id)
     }
 
     pub fn report_markdown(&self, id: i64) -> Result<String> {
@@ -741,7 +891,35 @@ impl State {
             .with_context(|| format!("Read report {id}"))
     }
 
+    pub fn report_page(&self, limit: usize, before: Option<i64>) -> Result<Value> {
+        validate_before_page(limit, before)?;
+        Ok(before_page(
+            report_rows(&self.db, false, before, limit + 1)?,
+            limit,
+        ))
+    }
+
+    pub fn report_by_id(&self, id: i64) -> Result<Value> {
+        ensure!(id > 0, "Report ID must be positive");
+        self.db
+            .query_row(
+                &format!("SELECT {REPORT_METADATA_COLUMNS},markdown FROM reports WHERE id=?1"),
+                [id],
+                |row| report_row(row, true),
+            )
+            .optional()?
+            .ok_or_else(|| StateItemNotFound::Report(id).into())
+    }
+
     pub fn snapshot(&self) -> Result<Value> {
+        self.snapshot_with_reports(true)
+    }
+
+    pub fn dashboard_snapshot(&self) -> Result<Value> {
+        self.snapshot_with_reports(false)
+    }
+
+    fn snapshot_with_reports(&self, include_markdown: bool) -> Result<Value> {
         let db = self.db.unchecked_transaction()?;
         let membership = membership_flag(&db)?;
         let classifications = collect(
@@ -772,53 +950,23 @@ impl State {
                 }))
             },
         )?;
-        let todos = collect(
-            &db,
-            "SELECT id,title,description,status,finding_id,completion_reason,created_at,updated_at
-             FROM todos ORDER BY id DESC LIMIT ?1",
-            [MAX_SNAPSHOT_ITEMS],
-            |row| {
-                Ok(json!({
-                    "id": row.get::<_, i64>(0)?,
-                    "title": row.get::<_, String>(1)?,
-                    "description": row.get::<_, String>(2)?,
-                    "status": row.get::<_, String>(3)?,
-                    "finding_id": row.get::<_, Option<i64>>(4)?,
-                    "completion_reason": row.get::<_, Option<String>>(5)?,
-                    "created_at": row.get::<_, String>(6)?,
-                    "updated_at": row.get::<_, String>(7)?,
-                }))
-            },
-        )?;
+        let todos = todo_rows(&db, None, None, usize::try_from(MAX_SNAPSHOT_ITEMS)?)?;
+        let open_todos = if include_markdown {
+            None
+        } else {
+            Some(todo_rows(&db, Some("open"), None, 5)?)
+        };
         let activity = collect(
             &db,
-            "SELECT id,tool,arguments,started_at,duration_ms,result_count,record_refs,truncated,error
-             FROM activity ORDER BY id DESC LIMIT ?1",
+            &format!("SELECT {ACTIVITY_COLUMNS} FROM activity ORDER BY id DESC LIMIT ?1"),
             [MAX_SNAPSHOT_ITEMS],
-            |row| Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "tool": row.get::<_, String>(1)?,
-                "arguments": read_json::<Value>(row, 2)?,
-                "started_at": row.get::<_, String>(3)?,
-                "duration_ms": row.get::<_, i64>(4)?,
-                "result_count": row.get::<_, Option<i64>>(5)?,
-                "references": read_json::<Vec<i64>>(row, 6)?,
-                "truncated": row.get::<_, bool>(7)?,
-                "error": row.get::<_, Option<String>>(8)?,
-            })),
+            activity_row,
         )?;
-        let reports = collect(
+        let reports = report_rows(
             &db,
-            "SELECT id,title,markdown,created_at FROM reports ORDER BY id DESC LIMIT ?1",
-            [MAX_SNAPSHOT_REPORTS],
-            |row| {
-                Ok(json!({
-                    "id": row.get::<_, i64>(0)?,
-                    "title": row.get::<_, String>(1)?,
-                    "markdown": row.get::<_, String>(2)?,
-                    "created_at": row.get::<_, String>(3)?,
-                }))
-            },
+            include_markdown,
+            None,
+            usize::try_from(MAX_SNAPSHOT_REPORTS)?,
         )?;
         let review_count = if schema_version(&db)? >= 3 {
             "(SELECT count(*) FROM finding_reviews)"
@@ -854,7 +1002,7 @@ impl State {
             },
         )?;
         db.commit()?;
-        Ok(json!({
+        let mut snapshot = json!({
             "counts": counts,
             "classifications": classifications,
             "findings": findings,
@@ -863,8 +1011,142 @@ impl State {
             "todos": todos,
             "activity": activity,
             "reports": reports,
-        }))
+        });
+        if let Some(open_todos) = open_todos {
+            snapshot["open_todos"] = json!(open_todos);
+        }
+        Ok(snapshot)
     }
+}
+
+fn validate_todo_status(status: &str) -> Result<()> {
+    ensure!(
+        matches!(status, "pending" | "in_progress" | "completed" | "skipped"),
+        "To-do status must be pending, in_progress, completed, or skipped"
+    );
+    Ok(())
+}
+
+fn todo_rows(
+    db: &Connection,
+    status: Option<&str>,
+    before: Option<i64>,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let filter = match status {
+        None => "",
+        Some("open") => "AND status IN ('pending','in_progress')",
+        Some(status) => {
+            validate_todo_status(status)?;
+            "AND status=?2"
+        }
+    };
+    let cursor = if before.is_some() { "AND id<?1" } else { "" };
+    collect(
+        db,
+        &format!(
+            "SELECT {TODO_COLUMNS} FROM todos WHERE true {cursor} {filter} ORDER BY id DESC LIMIT ?3"
+        ),
+        params![before, status, i64::try_from(limit)?],
+        todo_row,
+    )
+}
+
+fn todo_by_id(db: &Connection, id: i64) -> Result<Value> {
+    ensure!(id > 0, "To-do ID must be positive");
+    db.query_row(
+        &format!("SELECT {TODO_COLUMNS} FROM todos WHERE id=?1"),
+        [id],
+        todo_row,
+    )
+    .optional()?
+    .ok_or_else(|| StateItemNotFound::Todo(id).into())
+}
+
+fn todo_row(row: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": row.get::<_, i64>(0)?,
+        "title": row.get::<_, String>(1)?,
+        "description": row.get::<_, String>(2)?,
+        "status": row.get::<_, String>(3)?,
+        "finding_id": row.get::<_, Option<i64>>(4)?,
+        "completion_reason": row.get::<_, Option<String>>(5)?,
+        "created_at": row.get::<_, String>(6)?,
+        "updated_at": row.get::<_, String>(7)?,
+    }))
+}
+
+fn activity_row(row: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": row.get::<_, i64>(0)?,
+        "tool": row.get::<_, String>(1)?,
+        "arguments": read_json::<Value>(row, 2)?,
+        "started_at": row.get::<_, String>(3)?,
+        "duration_ms": row.get::<_, i64>(4)?,
+        "result_count": row.get::<_, Option<i64>>(5)?,
+        "references": read_json::<Vec<i64>>(row, 6)?,
+        "truncated": row.get::<_, bool>(7)?,
+        "error": row.get::<_, Option<String>>(8)?,
+    }))
+}
+
+fn report_rows(
+    db: &Connection,
+    include_markdown: bool,
+    before: Option<i64>,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let markdown = if include_markdown { ",markdown" } else { "" };
+    let cursor = if before.is_some() { "WHERE id<?1" } else { "" };
+    collect(
+        db,
+        &format!(
+            "SELECT {REPORT_METADATA_COLUMNS}{markdown} FROM reports {cursor} ORDER BY id DESC LIMIT ?2"
+        ),
+        params![before, i64::try_from(limit)?],
+        |row| report_row(row, include_markdown),
+    )
+}
+
+fn report_row(row: &Row<'_>, include_markdown: bool) -> rusqlite::Result<Value> {
+    let mut report = json!({
+        "id": row.get::<_, i64>(0)?,
+        "title": row.get::<_, String>(1)?,
+        "created_at": row.get::<_, String>(2)?,
+    });
+    if include_markdown {
+        report["markdown"] = json!(row.get::<_, String>(3)?);
+    }
+    Ok(report)
+}
+
+fn validate_before_page(limit: usize, before: Option<i64>) -> Result<()> {
+    ensure!((1..=100).contains(&limit), "Page limit must be 1–100");
+    ensure!(
+        before.is_none_or(|id| id > 0),
+        "Page cursor must be positive"
+    );
+    Ok(())
+}
+
+fn before_page(mut items: Vec<Value>, limit: usize) -> Value {
+    let truncated = items.len() > limit;
+    items.truncate(limit);
+    let next_before = items
+        .last()
+        .filter(|_| truncated)
+        .and_then(|item| item["id"].as_i64());
+    json!({"items": items, "truncated": truncated, "next_before": next_before})
+}
+
+fn insert_report(db: &Connection, title: &str, markdown: &str) -> Result<i64> {
+    required(title, "Title", 512)?;
+    required(markdown, "Report Markdown", MAX_REPORT_BYTES)?;
+    db.execute(
+        "INSERT INTO reports(title,markdown) VALUES (?1,?2)",
+        params![title, markdown],
+    )?;
+    Ok(db.last_insert_rowid())
 }
 
 fn schema_version(db: &Connection) -> Result<i64> {
@@ -1218,6 +1500,199 @@ mod tests {
         db.execute_batch(ADD_FINDING_REVIEWS)?;
         db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(State { db })
+    }
+
+    #[test]
+    fn task_pages_and_dashboard_find_old_open_tasks_and_exact_model_detail() -> Result<()> {
+        let state = in_memory()?;
+        let description = "作".repeat(500);
+        let first = state.record_todo("Check historical window", &description, None)?;
+        let second = state.record_todo("Verify matching record", "", None)?;
+        state.set_todo_status(second, "in_progress", None)?;
+        for id in 0..MAX_SNAPSHOT_ITEMS {
+            let task = state.record_todo(&format!("Closed {id}"), "", None)?;
+            state.set_todo_status(task, "completed", Some("Checked"))?;
+        }
+
+        let snapshot = state.snapshot()?;
+        assert!(snapshot.get("open_todos").is_none());
+        assert_eq!(snapshot["counts"]["todos"], 102);
+        assert!(
+            snapshot["todos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|todo| todo["status"] == "completed")
+        );
+        let browser = state.dashboard_snapshot()?;
+        assert_eq!(browser["open_todos"][0]["id"], second);
+        assert_eq!(browser["open_todos"][1]["id"], first);
+
+        let page = state.todo_page(None, Some("open"), 1, None)?;
+        assert_eq!(page["items"][0]["id"], second);
+        assert_eq!(page["next_before"], second);
+        state.record_todo("Newly opened", "", None)?;
+        let tail = state.todo_page(None, Some("open"), 1, page["next_before"].as_i64())?;
+        assert_eq!(tail["items"][0]["id"], first);
+        assert_eq!(tail["next_before"], Value::Null);
+        assert_eq!(
+            state.todo_page(Some(first), None, 1, None)?["items"][0]["description"],
+            description
+        );
+        assert!(state.todo_page(Some(first), Some("open"), 1, None).is_err());
+        assert!(state.todo_page(None, Some("unknown"), 1, None).is_err());
+        assert!(
+            state
+                .todo_page(Some(i64::MAX), None, 1, None)
+                .unwrap_err()
+                .is::<StateItemNotFound>()
+        );
+
+        let exact = state.case_state(
+            None,
+            CaseStateQuery {
+                todo_id: Some(first),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(exact["todo"]["description"], "作".repeat(341));
+        assert_eq!(exact["todo"]["description_truncated"], true);
+        assert!(exact.get("findings").is_none());
+        assert!(
+            state
+                .case_state(
+                    Some(&[1]),
+                    CaseStateQuery {
+                        todo_id: Some(first),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn task_status_and_full_reasons_commit_with_history() -> Result<()> {
+        let state = in_memory()?;
+        let first = state.record_todo("Recheck an earlier decision", "", None)?;
+        let reason = "\u{0001}".repeat(8192);
+        state.set_todo_status(first, "skipped", Some(&reason))?;
+        let second = state.record_todo("Independent task", "", None)?;
+        state.set_todo_status(second, "completed", Some("Unrelated"))?;
+        state.set_todo_status(first, "pending", None)?;
+        let page = state.todo_history(first, 1, None)?;
+        assert_eq!(page["items"][0]["arguments"]["previous_reason"], reason);
+        assert_eq!(page["items"][0]["arguments"]["status"], "pending");
+        assert_eq!(page["items"][0]["truncated"], false);
+        let tail = state.todo_history(first, 1, page["next_before"].as_i64())?;
+        assert_eq!(tail["items"][0]["arguments"]["reason"], reason);
+        assert_eq!(tail["items"][0]["arguments"]["status"], "skipped");
+        assert_eq!(tail["next_before"], Value::Null);
+
+        state.db.execute_batch(
+            "CREATE TRIGGER reject_audit BEFORE INSERT ON activity
+             BEGIN SELECT RAISE(ABORT,'audit failed'); END;",
+        )?;
+        assert!(
+            state
+                .set_todo_status(first, "completed", Some("Evidence checked"))
+                .is_err()
+        );
+        assert_eq!(
+            state.todo_page(Some(first), None, 1, None)?["items"][0]["status"],
+            "pending"
+        );
+        assert_eq!(
+            state.todo_history(first, 10, None)?["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn report_listing_and_dashboard_omit_markdown_and_preserve_old_report_lookup() -> Result<()> {
+        let state = in_memory()?;
+        let old = state.record_report("Original", "Original body")?;
+        for i in 0..MAX_SNAPSHOT_REPORTS {
+            state.record_report(&format!("Progress {i}"), "Progress body")?;
+        }
+        let snapshot = state.snapshot()?;
+        assert_eq!(snapshot["reports"][0]["markdown"], "Progress body");
+        let browser = state.dashboard_snapshot()?;
+        assert_eq!(browser["counts"]["reports"], MAX_SNAPSHOT_REPORTS + 1);
+        assert!(browser["reports"][0].get("markdown").is_none());
+        let first_page = state.report_page(usize::try_from(MAX_SNAPSHOT_REPORTS)?, None)?;
+        assert!(first_page["items"][0].get("markdown").is_none());
+        assert_eq!(
+            state.report_page(1, first_page["next_before"].as_i64())?["items"][0]["id"],
+            old
+        );
+        assert_eq!(state.report_by_id(old)?["markdown"], "Original body");
+        assert_eq!(state.report_markdown(old)?, "Original body");
+        assert!(
+            state
+                .report_by_id(i64::MAX)
+                .unwrap_err()
+                .is::<StateItemNotFound>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scan_report_and_turn_finalize_atomically_and_idempotently() -> Result<()> {
+        let state = in_memory()?;
+        state.db.execute_batch(
+            "CREATE TABLE agent_turns (id INTEGER PRIMARY KEY, status TEXT, error TEXT, updated_at TEXT);
+             CREATE TABLE agent_checkpoints (turn_id INTEGER PRIMARY KEY REFERENCES agent_turns(id), checkpoint TEXT);
+             INSERT INTO agent_turns(id,status) VALUES (1,'running'),(2,'running'),(3,'failed');
+             INSERT INTO agent_checkpoints VALUES
+                (1,'{\"scan_report_pending\":true,\"scan_answer_trace_id\":8}'),(2,'{}'),
+                (3,'{\"scan_report_pending\":true}');
+             CREATE TRIGGER reject_turn BEFORE UPDATE ON agent_turns
+             BEGIN SELECT RAISE(ABORT,'finish failed'); END;"
+        )?;
+        assert!(
+            state
+                .record_scan_report(1, "Triage", "Completed model answer")
+                .is_err()
+        );
+        assert_eq!(state.snapshot()?["counts"]["reports"], 0);
+        let pending: i64 = state.db.query_row(
+            "SELECT json_extract(checkpoint,'$.scan_report_pending') FROM agent_checkpoints WHERE turn_id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(pending, 1);
+        state.db.execute_batch("DROP TRIGGER reject_turn")?;
+        assert!(
+            state
+                .record_scan_report(2, "Invalid", "No pending answer")
+                .is_err()
+        );
+        assert!(
+            state
+                .record_scan_report(3, "Invalid", "Invalid phase")
+                .is_err()
+        );
+        let id = state.record_scan_report(1, "Triage", "Completed model answer")?;
+        assert_eq!(
+            state.record_scan_report(1, "Duplicate", "Another body")?,
+            id
+        );
+        assert_eq!(state.report_markdown(id)?, "Completed model answer");
+        assert_eq!(state.snapshot()?["counts"]["reports"], 1);
+        let (status, pending, trace_id): (String, Option<i64>, i64) = state.db.query_row(
+            "SELECT status,json_extract(checkpoint,'$.scan_report_pending'),json_extract(checkpoint,'$.scan_answer_trace_id')
+             FROM agent_turns JOIN agent_checkpoints ON turn_id=id WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!((status.as_str(), pending, trace_id), ("complete", None, 8));
+        Ok(())
     }
 
     #[test]

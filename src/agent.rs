@@ -73,6 +73,20 @@ pub struct Agent {
     client: Client,
 }
 
+#[derive(Debug)]
+pub struct ScanAnswer {
+    pub answer: String,
+    pub turn_id: i64,
+    /// The trace that first produced the final answer.
+    pub source_trace_id: i64,
+}
+
+#[derive(Clone, Copy)]
+enum RunMode {
+    Chat,
+    Scan,
+}
+
 impl Agent {
     pub fn new(config: AgentConfig) -> Result<Self> {
         ensure!(!config.model.trim().is_empty(), "model is required");
@@ -130,9 +144,72 @@ impl Agent {
         resume_objective_sha256: Option<&str>,
         tools: &[Tool],
         cancelled: &AtomicBool,
+        execute: impl FnMut(&str, Value) -> Result<Value>,
+        on_delta: impl FnMut(&str),
+    ) -> Result<String> {
+        self.run_answer(
+            RunMode::Chat,
+            history_db,
+            session,
+            system,
+            trace_context,
+            prompt,
+            resume_objective_sha256,
+            tools,
+            cancelled,
+            execute,
+            on_delta,
+        )
+        .await
+        .map(|answer| answer.answer)
+    }
+
+    /// Retain the final answer as an unfinished turn until its report is committed.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_for_scan(
+        &self,
+        history_db: &Path,
+        session: &str,
+        system: &str,
+        trace_context: &Value,
+        prompt: &str,
+        resume_objective_sha256: Option<&str>,
+        tools: &[Tool],
+        cancelled: &AtomicBool,
+        execute: impl FnMut(&str, Value) -> Result<Value>,
+        on_delta: impl FnMut(&str),
+    ) -> Result<ScanAnswer> {
+        self.run_answer(
+            RunMode::Scan,
+            history_db,
+            session,
+            system,
+            trace_context,
+            prompt,
+            resume_objective_sha256,
+            tools,
+            cancelled,
+            execute,
+            on_delta,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_answer(
+        &self,
+        mode: RunMode,
+        history_db: &Path,
+        session: &str,
+        system: &str,
+        trace_context: &Value,
+        prompt: &str,
+        resume_objective_sha256: Option<&str>,
+        tools: &[Tool],
+        cancelled: &AtomicBool,
         mut execute: impl FnMut(&str, Value) -> Result<Value>,
         mut on_delta: impl FnMut(&str),
-    ) -> Result<String> {
+    ) -> Result<ScanAnswer> {
         ensure!(
             (1..=128).contains(&session.len()),
             "invalid model session name"
@@ -197,12 +274,14 @@ impl Agent {
             )?;
             ensure!(!prompt.trim().is_empty(), "investigation prompt is empty");
             check_cancelled(cancelled)?;
-            let key = key?;
-            let allowed = validate_tools(tools)?;
             let history = History::open(history_db)?;
             let pending = history.pending_with_recovery(&safe_session, &objective, &trace_path)?;
             let (turn, mut prior, resume) = match pending {
                 Some(mut turn) => {
+                    ensure!(
+                        !turn.checkpoint.scan_report_pending || matches!(mode, RunMode::Scan),
+                        "this answer is waiting for a scan report. Resume the investigation with lia scan"
+                    );
                     let prior = history.selected(&safe_session, &turn.checkpoint.prior_turn_ids)?;
                     let previous = turn.checkpoint.trace_id;
                     audit.record(
@@ -250,9 +329,20 @@ impl Agent {
             let (history, turn) = active.as_mut().context("missing model transcript")?;
 
             if let Some(answer) = turn.completed_answer() {
-                display.push(answer, &mut on_delta);
-                return Ok(answer.to_owned());
+                let answer = audit.redact.text(answer).into_owned();
+                let source_trace_id = turn.checkpoint.scan_answer_trace_id
+                    .or(resume)
+                    .unwrap_or(audit.run.id());
+                let saved = turn.prepare_answer(mode, answer, source_trace_id);
+                display.push(&saved.answer, &mut on_delta);
+                return Ok(saved);
             }
+            ensure!(
+                !turn.checkpoint.scan_report_pending,
+                "the pending scan report is missing its recorded model answer"
+            );
+            let key = key?;
+            let allowed = validate_tools(tools)?;
 
             let mut rounds = 0;
             let mut remaining_tokens = self.config.limits.max_output_tokens;
@@ -342,6 +432,7 @@ impl Agent {
                 turn.checkpoint.round = round;
                 turn.checkpoint.redacted_tool_arguments = Some(redacted_tool_arguments);
                 turn.restored_arguments = false;
+                let completed = calls.is_empty().then(|| turn.prepare_answer(mode, answer, audit.run.id()));
                 history.save(turn, &audit, "running", None)?;
                 audit.record(
                     "run.checkpoint",
@@ -352,9 +443,10 @@ impl Agent {
                         "message_count": turn.messages.len(),
                         "pending_tool_count": calls.len(),
                         "redacted_tool_argument_count": redacted_tool_count,
+                        "scan_report_pending": turn.checkpoint.scan_report_pending,
                     }),
                 )?;
-                if calls.is_empty() {
+                if let Some(answer) = completed {
                     return Ok(answer);
                 }
             }
@@ -365,7 +457,13 @@ impl Agent {
             && let Err(history_error) = history.save(
                 &turn,
                 &audit,
-                if result.is_ok() { "complete" } else { "failed" },
+                if turn.checkpoint.scan_report_pending {
+                    "running"
+                } else if result.is_ok() {
+                    "complete"
+                } else {
+                    "failed"
+                },
                 error.as_deref(),
             )
         {
@@ -1122,6 +1220,10 @@ struct Checkpoint {
     // Ordinals within the assistant message at `round`. None is a pre-mask checkpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     redacted_tool_arguments: Option<Vec<usize>>,
+    #[serde(default)]
+    scan_report_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scan_answer_trace_id: Option<i64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1190,6 +1292,23 @@ impl PendingTurn {
         message["content"]
             .as_str()
             .filter(|text| !text.trim().is_empty())
+    }
+
+    fn prepare_answer(
+        &mut self,
+        mode: RunMode,
+        answer: String,
+        source_trace_id: i64,
+    ) -> ScanAnswer {
+        if matches!(mode, RunMode::Scan) {
+            self.checkpoint.scan_report_pending = true;
+            self.checkpoint.scan_answer_trace_id = Some(source_trace_id);
+        }
+        ScanAnswer {
+            answer,
+            turn_id: self.id,
+            source_trace_id,
+        }
     }
 }
 
@@ -1422,6 +1541,8 @@ impl History {
             prior_turn_ids,
             in_flight: None,
             redacted_tool_arguments: None,
+            scan_report_pending: false,
+            scan_answer_trace_id: None,
         };
         let transaction = self.0.unchecked_transaction()?;
         let id = self.start(session, system, &messages)?;
@@ -3245,6 +3366,8 @@ mod tests {
                 prior_turn_ids: Vec::new(),
                 in_flight: None,
                 redacted_tool_arguments: None,
+                scan_report_pending: false,
+                scan_answer_trace_id: None,
             },
             restored_arguments: true,
         };
@@ -3253,6 +3376,138 @@ mod tests {
         let calls = turn.outstanding_calls().unwrap();
         assert!(!calls[0].arguments_withheld);
         assert_eq!(calls[0].arguments, json!({"note":REDACTED}));
+    }
+
+    #[tokio::test]
+    async fn unfinished_scan_report_reuses_final_answer_without_provider_or_tool_calls() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        async fn reply(
+            State(requests): State<Arc<Mutex<Vec<Value>>>>,
+            Json(request): Json<Value>,
+        ) -> Json<Value> {
+            let mut requests = requests.lock().unwrap();
+            requests.push(request);
+            let choice = if requests.len() == 1 {
+                json!({"message":{"tool_calls":[fixture_call("saved-finding")]},"finish_reason":"tool_calls"})
+            } else {
+                json!({"message":{"content":"Review complete."},"finish_reason":"stop"})
+            };
+            Json(json!({"choices":[choice]}))
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("investigation.sqlite");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let router = Router::new()
+            .route("/v1/chat/completions", post(reply))
+            .with_state(requests.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let mut config = AgentConfig {
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+            model: "fixture".into(),
+            api_key_env: None,
+            allow_external: false,
+            temperature: None,
+            limits: Limits::default(),
+        };
+        let online = Agent::new(config.clone()).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let cancelled = AtomicBool::new(false);
+        let tools = [fixture_tool()];
+        let mut observed = 0;
+        let prepared = online
+            .run_for_scan(
+                &database,
+                "fixture",
+                "System",
+                &Value::Null,
+                "Review fixture",
+                None,
+                &tools,
+                &cancelled,
+                |name, args| {
+                    assert_eq!(name, "finding");
+                    assert_eq!(args, json!({"note":"saved-finding"}));
+                    observed += 1;
+                    Ok(json!({"id":42}))
+                },
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared.answer, "Review complete.");
+        assert_eq!(prepared.source_trace_id, 1);
+        assert_eq!(observed, 1);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        server.abort();
+
+        // Leave the prepared answer unacknowledged, as when inserting its report fails.
+        let pending = pending_prompt(&database, "fixture").unwrap().unwrap();
+        config.api_key_env = Some("LIA_AGENT_FIXTURE_MISSING_REPORT_RETRY_KEY".into());
+        let offline = Agent::new(config).unwrap();
+        let rejected_chat = offline
+            .run(
+                &database,
+                "fixture",
+                "System",
+                &Value::Null,
+                &pending.prompt,
+                Some(&pending.objective_sha256),
+                &tools,
+                &cancelled,
+                |_, _| panic!("chat cannot publish a pending scan report"),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            rejected_chat
+                .to_string()
+                .contains("waiting for a scan report")
+        );
+        for _ in 0..2 {
+            let retry = offline
+                .run_for_scan(
+                    &database,
+                    "fixture",
+                    "System",
+                    &Value::Null,
+                    &pending.prompt,
+                    Some(&pending.objective_sha256),
+                    &tools,
+                    &cancelled,
+                    |_, _| panic!("scan already has a final answer"),
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            assert_eq!(retry.answer, prepared.answer);
+            assert_eq!(retry.turn_id, prepared.turn_id);
+            assert_eq!(retry.source_trace_id, prepared.source_trace_id);
+        }
+
+        let history = History::open(&database).unwrap();
+        let (status, checkpoint): (String, String) = history
+            .0
+            .query_row(
+                "SELECT t.status,c.checkpoint FROM agent_turns t
+             JOIN agent_checkpoints c ON c.turn_id=t.id WHERE t.id=?1",
+                [prepared.turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let checkpoint: Checkpoint = serde_json::from_str(&checkpoint).unwrap();
+        assert_eq!(status, "running");
+        assert!(checkpoint.scan_report_pending);
+        assert_eq!(
+            checkpoint.scan_answer_trace_id,
+            Some(prepared.source_trace_id)
+        );
+        assert_eq!(checkpoint.trace_id, 4);
     }
 
     fn fixture_tool() -> Tool {

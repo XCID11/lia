@@ -2689,10 +2689,13 @@ impl ReferenceParser {
     }
 
     pub(crate) fn fields(&self, raw: &str, unreadable: bool) -> Result<String> {
-        let parsed = self
-            .parser
-            .parse(raw, self.format, self.headers.as_deref(), unreadable);
-        Ok(serde_json::to_string(&parsed.fields)?)
+        Ok(serde_json::to_string(&self.fields_value(raw, unreadable))?)
+    }
+
+    pub(crate) fn fields_value(&self, raw: &str, unreadable: bool) -> Value {
+        self.parser
+            .parse(raw, self.format, self.headers.as_deref(), unreadable)
+            .fields
     }
 
     pub(crate) fn normalize(&self, raw: &str) -> String {

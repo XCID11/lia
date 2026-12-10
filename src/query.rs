@@ -61,11 +61,8 @@ fn unavailable_error(require_original: bool) -> String {
     }
 }
 
-fn raw(required: bool) -> String {
-    format!(
-        "coalesce(records.raw_message, lia_reference_raw({REFERENCE_ARGS}){})",
-        unavailable_error(required)
-    )
+fn raw() -> String {
+    format!("coalesce(records.raw_message, lia_reference_raw({REFERENCE_ARGS}))")
 }
 
 pub(crate) fn referenced_fields(raw: &str) -> String {
@@ -75,10 +72,10 @@ pub(crate) fn referenced_fields(raw: &str) -> String {
     )
 }
 
-fn fields(required: bool) -> String {
+fn fields() -> String {
     format!(
         "CASE WHEN NOT {KNOWN_UNPARSED} THEN coalesce(records.parsed_fields, {}) END",
-        referenced_fields(&raw(required))
+        referenced_fields(&raw())
     )
 }
 
@@ -116,16 +113,32 @@ pub enum GroupMode {
     },
 }
 
-fn field_value(field: &str, params: &mut Vec<Param>, required: bool) -> Result<String> {
+fn field_result(
+    field: &str,
+    params: &mut Vec<Param>,
+    function: &str,
+    required: bool,
+) -> Result<String> {
     ensure!(
         !field.is_empty() && field.len() <= 256,
         "field must be 1–256 bytes"
     );
-    // Treat the name as one top-level JSON key, including any literal dots.
-    params.push(Param::Text(format!("$.{}", serde_json::to_string(field)?)));
+    params.extend([Param::Text(field.to_owned()), Param::Text(field.to_owned())]);
+    let parser_args = "sources.format, sources.options, coalesce(sources.headers, ''), ?";
+    let referenced = format!("lia_reference_field_{function}({REFERENCE_ARGS}, {parser_args})");
+    let referenced = if required {
+        format!("coalesce({referenced}{})", unavailable_error(true))
+    } else {
+        referenced
+    };
+    // The no-match sentinel becomes NULL after checking for unavailable text.
     Ok(format!(
-        "CAST(json_extract({}, ?) AS VARCHAR)",
-        fields(required)
+        "CASE WHEN NOT {KNOWN_UNPARSED} AND NOT records.truncated THEN
+            nullif(CASE WHEN records.parsed_fields IS NOT NULL OR records.raw_message IS NOT NULL
+                THEN lia_cached_field_{function}(coalesce(records.parsed_fields, records.raw_message),
+                        records.parsed_fields IS NOT NULL, {parser_args})
+                ELSE {referenced}
+            END, '') END"
     ))
 }
 
@@ -168,10 +181,7 @@ impl GroupMode {
                     unavailable_error(required)
                 )
             }
-            Self::Field { field } => format!(
-                "sha256('lia:field-json:v1:' || {})",
-                field_value(field, params, required)?
-            ),
+            Self::Field { field } => field_result(field, params, "sha256", required)?,
             Self::Pattern { pattern } => {
                 bind_pattern(pattern, params)?;
                 let reference_digest = format!("lia_reference_pattern_sha256({REFERENCE_ARGS}, ?)");
@@ -215,10 +225,7 @@ impl GroupMode {
                 preview(520)
             ),
             Self::Exact => preview(513),
-            Self::Field { field } => format!(
-                "CASE WHEN records.byte_length <= {FIELD_PREVIEW_BYTES} THEN {} END",
-                field_value(field, params, false)?
-            ),
+            Self::Field { field } => field_result(field, params, "preview", false)?,
             Self::Pattern { pattern } => {
                 bind_pattern(pattern, params)?;
                 format!(
@@ -794,7 +801,7 @@ fn records_page_inner(
     let raw = preview(2049);
     let timestamp = timestamp_label("normalized_timestamp", "normalized_submicro_ns");
     let (fields, fields_deferred) = if search.id.is_some() {
-        (fields(false), "false".to_owned())
+        (fields(), "false".to_owned())
     } else {
         let preview_fields = referenced_fields(&preview(FIELD_PREVIEW_BYTES));
         (
@@ -854,6 +861,7 @@ fn records_page_inner(
     };
     let (from, to) = search.date_bounds()?;
     let mut result = page(&mut rows, limit, offset);
+    result["preview_coverage"] = preview_coverage(&rows, "raw_available");
     if after_id.is_some() || offset + limit > MAX_OFFSET {
         result["next_offset"] = Value::Null;
     }
@@ -937,6 +945,7 @@ pub fn groups(
             .as_i64()
             .and_then(|id| previews.remove(&id))
             .unwrap_or_default();
+        row["key_available"] = json!(preview.label.is_some());
         row["key"] = json!(preview.label);
         row["key_truncated"] = json!(preview.truncated);
         if matches!(mode, GroupMode::Field { .. }) {
@@ -963,6 +972,7 @@ pub fn groups(
             imprecise_timestamps: search.imprecise_timestamp_candidates(conn, from, to)?,
         },
     )?;
+    result["preview_coverage"] = preview_coverage(&rows, "key_available");
     result["grouping"] = serde_json::to_value(mode)?;
     // Replaying a key also requires the source, text, and dates used to form it.
     // A nested group additionally requires the existing group predicate.
@@ -990,11 +1000,11 @@ fn group_previews(
     let display = mode.preview_expression(&mut params)?;
     let placeholders: Vec<_> = ids.iter().map(|_| "?").collect();
     params.extend(ids.iter().copied().map(Param::BigInt));
-    let label = if matches!(mode, GroupMode::Field { .. }) {
-        "LEFT(coalesce(json_extract_string(preview_value, '$'), preview_value), 513),
-         json_type(preview_value)"
+    let field = matches!(mode, GroupMode::Field { .. });
+    let label = if field {
+        "preview_value"
     } else {
-        "LEFT(preview_value, 513), NULL::VARCHAR"
+        "LEFT(preview_value, 513)"
     };
     let mut statement = conn.prepare(&format!(
         "WITH previews AS MATERIALIZED (
@@ -1004,20 +1014,48 @@ fn group_previews(
          SELECT id, {label}, byte_length FROM previews ORDER BY id",
         placeholders.join(", ")
     ))?;
-    Ok(statement
-        .query_map(params_from_iter(params), |row| {
-            let (label, clipped) = bounded(row.get(1)?, 512);
-            let prefix_only = matches!(mode, GroupMode::Normalized) && row.get::<_, i64>(3)? > 520;
-            Ok((
-                row.get(0)?,
+    let data = statement.query_map(params_from_iter(params), |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut previews = HashMap::new();
+    for row in data {
+        let (id, label, byte_length) = row?;
+        let preview = if field {
+            if let Some(label) = label {
+                let field: reference::FieldPreview = serde_json::from_str(&label)?;
                 GroupPreview {
-                    label,
-                    truncated: clipped || prefix_only,
-                    field_type: row.get(2)?,
-                },
-            ))
-        })?
-        .collect::<duckdb::Result<_>>()?)
+                    label: Some(field.label),
+                    truncated: field.truncated,
+                    field_type: Some(field.field_type),
+                }
+            } else {
+                GroupPreview::default()
+            }
+        } else {
+            let (label, clipped) = bounded(label, 512);
+            let prefix_only = matches!(mode, GroupMode::Normalized) && byte_length > 520;
+            GroupPreview {
+                label,
+                truncated: clipped || prefix_only,
+                field_type: None,
+            }
+        };
+        previews.insert(id, preview);
+    }
+    Ok(previews)
+}
+
+fn preview_coverage(items: &[Value], available_key: &str) -> Value {
+    let available = items
+        .iter()
+        .filter(|item| item[available_key] == true)
+        .count();
+    let unavailable = items.len() - available;
+    json!({"complete": unavailable == 0, "available": available, "unavailable": unavailable})
 }
 
 fn bounded(text: Option<String>, max_chars: usize) -> (Option<String>, bool) {
@@ -1358,6 +1396,143 @@ mod tests {
             classification_scope(&conn, &typed, false)?.members,
             vec![(1, 1)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wide_field_groups_keep_labels_and_per_record_memory() -> Result<()> {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("wide.jsonl");
+        let mut file = fs::File::create(&source)?;
+        let padding = "x".repeat(10 * 1024 * 1024);
+        for _ in 0..7 {
+            writeln!(file, r#"{{"action":"opened","padding":"{padding}"}}"#)?;
+        }
+        drop(file);
+        let options = ingest::ImportOptions {
+            max_record_bytes: ingest::MAX_RECORD_BYTES,
+            ..Default::default()
+        };
+        let conn = import(&source, options)?;
+        let mode = GroupMode::Field {
+            field: "action".into(),
+        };
+        let grouped = groups(&conn, &Search::default(), &mode, 1, 0)?;
+        let item = &grouped["items"][0];
+        assert_eq!(grouped["complete"], true);
+        assert_eq!(grouped["preview_coverage"]["complete"], true);
+        assert_eq!(item["count"], 7);
+        assert_eq!(item["representative_id"], 1);
+        assert_eq!(item["key"], "opened");
+        assert_eq!(item["key_type"], "VARCHAR");
+        assert_eq!(item["key_truncated"], false);
+        let selected = Search {
+            group: Some(GroupScope {
+                mode,
+                key_sha256: item["key_sha256"].as_str().unwrap().to_owned(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            classification_scope(&conn, &selected, false)?.members,
+            vec![(1, 7)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn literal_field_keys_and_float_groups_survive_partial_materialization() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("values.jsonl");
+        fs::write(
+            &source,
+            concat!(
+                "{\"timestamp\":\"2026-12-10T00:00:00Z\",\"a\\tb\":2.948412878275928e-227}\n",
+                "{\"timestamp\":\"2026-12-11T00:00:00Z\",\"a\\tb\":2.948412878275928e-227}\n",
+                "{}\n",
+            ),
+        )?;
+        let mut conn = import(&source, ingest::ImportOptions::default())?;
+        let mode = GroupMode::Field {
+            field: "a\tb".into(),
+        };
+        let search = Search::default();
+        let before = groups(&conn, &search, &mode, 5, 0)?;
+        assert_eq!(before["items"].as_array().unwrap().len(), 1);
+        assert_eq!(before["items"][0]["count"], 2);
+        assert_eq!(before["items"][0]["key_type"], "DOUBLE");
+        assert_eq!(before["items"][0]["key"], "2.9484128782759277e-227");
+
+        let cached = crate::materialize::materialize(
+            &mut conn,
+            1,
+            "2026-12-10T00:00:00Z".parse()?,
+            "2026-12-11T00:00:00Z".parse()?,
+            4096,
+            4096,
+            &AtomicBool::new(false),
+        )?;
+        assert_eq!(cached["cached_now"], 1);
+        assert_eq!(groups(&conn, &search, &mode, 5, 0)?, before);
+
+        // Old materialized rows can retain only the decoded raw message.
+        conn.execute("UPDATE records SET parsed_fields = NULL WHERE id = 1", [])?;
+        assert_eq!(groups(&conn, &search, &mode, 5, 0)?, before);
+        let selected = Search {
+            group: Some(GroupScope {
+                mode,
+                key_sha256: before["items"][0]["key_sha256"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            classification_scope(&conn, &selected, false)?.members,
+            vec![(1, 2)]
+        );
+        fs::remove_file(source)?;
+        let partial = records(&conn, &selected, 5, 0, false)?;
+        assert_eq!(partial["items"][0]["id"], 1);
+        assert_eq!(partial["omitted"]["unavailable_records"], 2);
+        assert_eq!(partial["complete"], false);
+        let missing = classification_scope(&conn, &selected, false).unwrap_err();
+        assert!(missing.to_string().contains(CONTENT_UNAVAILABLE));
+        Ok(())
+    }
+
+    #[test]
+    fn unrenderable_text_keeps_page_metadata_and_reports_preview_coverage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("original.log");
+        fs::write(&source, "First row\n")?;
+        let options = ingest::ImportOptions {
+            group_index: true,
+            ..Default::default()
+        };
+        let conn = import(&source, options)?;
+        let explicit = Search {
+            id: Some(1),
+            ..Default::default()
+        };
+        fs::write(source, "Other row\n")?;
+
+        let query = records(&conn, &explicit, 5, 0, false)?;
+        assert_eq!(query["complete"], true);
+        assert_eq!(query["items"][0]["raw_available"], false);
+        assert_eq!(
+            query["preview_coverage"],
+            json!({"complete":false,"available":0,"unavailable":1})
+        );
+
+        let grouped = groups(&conn, &explicit, &GroupMode::Normalized, 5, 0)?;
+        assert_eq!(grouped["complete"], true);
+        assert_eq!(grouped["items"][0]["count"], 1);
+        assert_eq!(grouped["items"][0]["key_available"], false);
+        assert_eq!(grouped["preview_coverage"], query["preview_coverage"]);
         Ok(())
     }
 

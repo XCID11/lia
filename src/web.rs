@@ -107,6 +107,7 @@ fn router(workspace: PathBuf, logs: LogReader, cancel: Option<CancelScan>) -> Ro
         )
         .route("/api/state", get(investigation_state))
         .route("/api/findings", get(findings))
+        .route("/api/case/{resource}", get(case_page))
         .route("/api/logs/{resource}", get(log_data))
         .route("/api/scan/cancel", post(cancel_scan))
         .layer(middleware::from_fn(local_only))
@@ -157,7 +158,7 @@ async fn local_only(request: Request, next: Next) -> Response {
 async fn investigation_state(State(state): State<WebState>) -> Response {
     let result = spawn_blocking(move || {
         let database = state.workspace.join("investigation.sqlite");
-        let mut snapshot = crate::state::State::open_read_only(&database)?.snapshot()?;
+        let mut snapshot = crate::state::State::open_read_only(&database)?.dashboard_snapshot()?;
         snapshot["workspace"] = json!(
             state
                 .workspace
@@ -202,6 +203,55 @@ async fn findings(State(state): State<WebState>, Query(query): Query<FindingsQue
             state.finding_page_by_id(id)
         } else {
             state.findings(None, limit, offset, query.before)
+        }
+    })
+    .await;
+    data_response(result)
+}
+
+#[derive(Deserialize)]
+struct CasePage {
+    id: Option<i64>,
+    status: Option<String>,
+    limit: Option<usize>,
+    before: Option<i64>,
+}
+
+async fn case_page(
+    State(state): State<WebState>,
+    Path(resource): Path<String>,
+    Query(query): Query<CasePage>,
+) -> Response {
+    if !matches!(resource.as_str(), "todos" | "todo-history" | "reports") {
+        return error(StatusCode::NOT_FOUND, "Unknown case resource.");
+    }
+    let limit = query.limit.unwrap_or(40);
+    if query.id.is_some_and(|id| id < 1)
+        || query.before.is_some_and(|id| id < 1)
+        || !(1..=100).contains(&limit)
+        || query.status.as_deref().is_some_and(|status| {
+            resource != "todos"
+                || query.id.is_some()
+                || !matches!(
+                    status,
+                    "open" | "pending" | "in_progress" | "completed" | "skipped"
+                )
+        })
+        || (resource == "todo-history" && query.id.is_none())
+        || (resource != "todo-history" && query.id.is_some() && query.before.is_some())
+    {
+        return error(StatusCode::BAD_REQUEST, "Invalid case filters.");
+    }
+
+    let result = spawn_blocking(move || {
+        let database = state.workspace.join("investigation.sqlite");
+        let state = crate::state::State::open_read_only(&database)?;
+        match (resource.as_str(), query.id) {
+            ("todos", id) => state.todo_page(id, query.status.as_deref(), limit, query.before),
+            ("todo-history", Some(id)) => state.todo_history(id, limit, query.before),
+            ("reports", Some(id)) => state.report_by_id(id),
+            ("reports", None) => state.report_page(limit, query.before),
+            _ => unreachable!("case page was validated"),
         }
     })
     .await;
@@ -339,6 +389,9 @@ fn data_response(result: std::result::Result<Result<Value>, tokio::task::JoinErr
             )
         }
         Ok(Err(err)) => {
+            if let Some(missing) = err.downcast_ref::<crate::state::StateItemNotFound>() {
+                return error(StatusCode::NOT_FOUND, &missing.to_string());
+            }
             if let Some(evidence) = err.downcast_ref::<crate::runtime::EvidencePageError>() {
                 let status = match evidence {
                     crate::runtime::EvidencePageError::SnapshotExpired => StatusCode::CONFLICT,

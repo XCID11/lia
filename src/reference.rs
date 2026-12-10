@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     fs::{File, Metadata},
-    io::{self, BufReader, Read, Seek, SeekFrom},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
@@ -24,6 +24,8 @@ use duckdb::{
     vscalar::{ArrowFunctionSignature, VArrowScalar},
 };
 use flate2::bufread::MultiGzDecoder;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 
 use crate::ingest::{ReferenceParser, decode_message};
@@ -37,6 +39,8 @@ const MAX_READERS: usize = 8;
 static READ_GENERATION: AtomicU64 = AtomicU64::new(0);
 static DUCKDB_LOWERCASE: OnceLock<Result<HashMap<char, char>, String>> = OnceLock::new();
 const PATTERN_DIGEST_DOMAIN: &[u8] = b"lia:pattern-rust:v1:";
+const FIELD_DIGEST_DOMAIN: &[u8] = b"lia:field-json:v2:";
+const FIELD_PREVIEW_CHARS: usize = 512;
 
 type ScalarResult = Result<Arc<dyn Array>, Box<dyn std::error::Error>>;
 type GzipDecoder = MultiGzDecoder<BufReader<File>>;
@@ -62,6 +66,16 @@ pub(crate) fn register(conn: &Connection) -> Result<()> {
     )?;
     conn.register_scalar_function::<PatternText<false>>("lia_pattern_sha256")?;
     conn.register_scalar_function::<PatternText<true>>("lia_pattern_preview")?;
+    conn.register_scalar_function_with_state::<ReferenceField<false>>(
+        "lia_reference_field_sha256",
+        &cache,
+    )?;
+    conn.register_scalar_function_with_state::<ReferenceField<true>>(
+        "lia_reference_field_preview",
+        &cache,
+    )?;
+    conn.register_scalar_function::<CachedField<false>>("lia_cached_field_sha256")?;
+    conn.register_scalar_function::<CachedField<true>>("lia_cached_field_preview")?;
     conn.register_scalar_function::<ParsedFields>("lia_reference_fields")?;
     conn.register_scalar_function::<Normalized>("lia_reference_normalize")?;
     Ok(())
@@ -1089,6 +1103,202 @@ impl<const PREVIEW: bool> VArrowScalar for PatternText<PREVIEW> {
     }
 }
 
+struct ParserArguments<'a> {
+    format: &'a StringArray,
+    options: &'a StringArray,
+    headers: &'a StringArray,
+    loaded: Option<((&'a str, &'a str, &'a str), ReferenceParser)>,
+}
+
+impl<'a> ParserArguments<'a> {
+    fn new(input: &'a RecordBatch, start: usize) -> Result<Self> {
+        Ok(Self {
+            format: column(input, start)?,
+            options: column(input, start + 1)?,
+            headers: column(input, start + 2)?,
+            loaded: None,
+        })
+    }
+
+    fn at(&mut self, row: usize) -> Result<&ReferenceParser> {
+        let source = (
+            self.options.value(row),
+            self.format.value(row),
+            self.headers.value(row),
+        );
+        if !self.loaded.as_ref().is_some_and(|(key, _)| *key == source) {
+            let parser = ReferenceParser::new(source.0, source.1, source.2)?;
+            self.loaded = Some((source, parser));
+        }
+        Ok(&self.loaded.as_ref().expect("parser loaded").1)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct FieldPreview {
+    pub(crate) label: String,
+    pub(crate) truncated: bool,
+    pub(crate) field_type: String,
+}
+
+impl FieldPreview {
+    fn encode(label: &str, field_type: &str) -> serde_json::Result<String> {
+        let clipped_at = label.char_indices().nth(FIELD_PREVIEW_CHARS);
+        let end = clipped_at.map_or(label.len(), |(end, _)| end);
+        serde_json::to_string(&Self {
+            label: label[..end].to_owned(),
+            truncated: clipped_at.is_some(),
+            field_type: field_type.to_owned(),
+        })
+    }
+}
+
+// Keep enough bytes to resolve whether the first 512 characters exhaust the
+// serialized value. A split UTF-8 character can only occur past this prefix.
+#[derive(Default)]
+struct JsonPrefix(Vec<u8>);
+
+impl Write for JsonPrefix {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let limit = FIELD_PREVIEW_CHARS * 4 + 1;
+        let count = bytes.len().min(limit - self.0.len());
+        self.0.extend_from_slice(&bytes[..count]);
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn field_preview(value: &Value) -> serde_json::Result<String> {
+    let kind = match value {
+        Value::Null => "NULL",
+        Value::Bool(_) => "BOOLEAN",
+        Value::Number(number) if number.is_u64() => "UBIGINT",
+        Value::Number(number) if number.is_i64() => "BIGINT",
+        Value::Number(_) => "DOUBLE",
+        Value::String(text) => return FieldPreview::encode(text, "VARCHAR"),
+        Value::Array(_) => "ARRAY",
+        Value::Object(_) => "OBJECT",
+    };
+    let mut prefix = JsonPrefix::default();
+    if let Err(error) = serde_json::to_writer(&mut prefix, value)
+        && error.io_error_kind() != Some(io::ErrorKind::WriteZero)
+    {
+        return Err(error);
+    }
+    FieldPreview::encode(&String::from_utf8_lossy(&prefix.0), kind)
+}
+
+fn field_hasher() -> Sha256 {
+    let mut digest = Sha256::new();
+    digest.update(FIELD_DIGEST_DOMAIN);
+    digest
+}
+
+fn encode_field<const PREVIEW: bool>(value: Option<&Value>) -> serde_json::Result<String> {
+    let Some(value) = value else {
+        // An empty result means a verified record does not contain this key.
+        // SQL NULL has a separate meaning for an unavailable original.
+        return Ok(String::new());
+    };
+    if PREVIEW {
+        return field_preview(value);
+    }
+    let mut digest = field_hasher();
+    serde_json::to_writer(&mut digest, value)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+fn encode_cached_field<const PREVIEW: bool>(json: &str, field: &str) -> serde_json::Result<String> {
+    if !json.trim_start().starts_with('{') {
+        return Ok(String::new());
+    }
+    // Materialization stores the parser's serialized fields. Borrow the
+    // selected member verbatim: parsing a float a second time can change it.
+    let fields: HashMap<String, &RawValue> = serde_json::from_str(json)?;
+    let Some(value) = fields.get(field).map(|value| value.get()) else {
+        return Ok(String::new());
+    };
+    if !PREVIEW {
+        let mut digest = field_hasher();
+        digest.update(value.as_bytes());
+        return Ok(format!("{:x}", digest.finalize()));
+    }
+    let kind = match value.as_bytes()[0] {
+        b'n' => "NULL",
+        b't' | b'f' => "BOOLEAN",
+        b'"' => return FieldPreview::encode(&serde_json::from_str::<String>(value)?, "VARCHAR"),
+        b'[' => "ARRAY",
+        b'{' => "OBJECT",
+        _ if value.contains(['.', 'e', 'E']) => "DOUBLE",
+        b'-' => "BIGINT",
+        _ => "UBIGINT",
+    };
+    FieldPreview::encode(value, kind)
+}
+
+struct ReferenceField<const PREVIEW: bool>;
+
+impl<const PREVIEW: bool> VArrowScalar for ReferenceField<PREVIEW> {
+    type State = ReaderCache;
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        range_signature([const { DataType::Utf8 }; 4], DataType::Utf8)
+    }
+
+    fn volatile() -> bool {
+        true
+    }
+
+    fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
+        let mut parsers = ParserArguments::new(&input, 9)?;
+        let field = column::<StringArray>(&input, 12)?;
+        text_records(state, &input, |reader, range, row, generation| {
+            let parser = parsers.at(row).map_err(io::Error::other)?;
+            reader
+                .with_bytes(range.offset, range.captured, generation, |bytes| {
+                    let message = decode_message(bytes, range.truncated);
+                    let fields = parser.fields_value(&message, range.truncated);
+                    encode_field::<PREVIEW>(fields.get(field.value(row)))
+                })?
+                .map_err(io::Error::other)
+        })
+    }
+}
+
+struct CachedField<const PREVIEW: bool>;
+
+impl<const PREVIEW: bool> VArrowScalar for CachedField<PREVIEW> {
+    type State = ();
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        let mut parameters = vec![DataType::Utf8, DataType::Boolean];
+        parameters.extend([const { DataType::Utf8 }; 4]);
+        vec![ArrowFunctionSignature::exact(parameters, DataType::Utf8)]
+    }
+
+    fn invoke(_: &(), input: RecordBatch) -> ScalarResult {
+        let payload = column::<StringArray>(&input, 0)?;
+        let parsed = column::<BooleanArray>(&input, 1)?;
+        let mut parsers = ParserArguments::new(&input, 2)?;
+        let field = column::<StringArray>(&input, 5)?;
+        strings(input.num_rows(), |row| {
+            if input.columns().iter().any(|column| column.is_null(row)) {
+                return Ok(None);
+            }
+            let name = field.value(row);
+            let bytes = payload.value(row);
+            if parsed.value(row) {
+                return Ok(Some(encode_cached_field::<PREVIEW>(bytes, name)?));
+            }
+            let fields = parsers.at(row)?.fields_value(bytes, false);
+            Ok(Some(encode_field::<PREVIEW>(fields.get(name))?))
+        })
+    }
+}
+
 fn text_records(
     state: &ReaderCache,
     input: &RecordBatch,
@@ -1277,25 +1487,15 @@ impl VArrowScalar for ParsedFields {
 
     fn invoke(_: &(), input: RecordBatch) -> ScalarResult {
         let raw = column::<StringArray>(&input, 0)?;
-        let formats = column::<StringArray>(&input, 1)?;
-        let options = column::<StringArray>(&input, 2)?;
-        let headers = column::<StringArray>(&input, 3)?;
+        let mut parsers = ParserArguments::new(&input, 1)?;
         let unreadable = column::<BooleanArray>(&input, 4)?;
-        let mut current = None;
-        let mut parser = None;
         strings(input.num_rows(), |row| {
             if input.columns().iter().any(|column| column.is_null(row)) {
                 return Ok(None);
             }
-            let source = (options.value(row), formats.value(row), headers.value(row));
-            if current != Some(source) {
-                parser = Some(ReferenceParser::new(source.0, source.1, source.2)?);
-                current = Some(source);
-            }
             Ok(Some(
-                parser
-                    .as_ref()
-                    .expect("parser loaded")
+                parsers
+                    .at(row)?
                     .fields(raw.value(row), unreadable.value(row))?,
             ))
         })

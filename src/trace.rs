@@ -230,14 +230,6 @@ pub fn list(path: &Path) -> Result<Value> {
     Ok(serde_json::to_value(runs)?)
 }
 
-pub fn latest_id(path: &Path) -> Result<Option<i64>> {
-    if !path.try_exists()? {
-        return Ok(None);
-    }
-    let db = open_reader(path)?;
-    Ok(db.query_row("SELECT max(id) FROM trace_runs", [], |row| row.get(0))?)
-}
-
 /// Recover the original scan scope for a legacy checkpoint that retained only
 /// the redacted prompt. Resume events may carry the already altered scope.
 pub(crate) fn original_inventory_objective_sha256(

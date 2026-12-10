@@ -1,5 +1,5 @@
 use crate::{
-    agent::{self, Agent, Tool},
+    agent::{self, Agent, ScanAnswer, Tool},
     ingest, inventory, output,
     query::{self, GroupMode, GroupScope, Search},
     runtime::{
@@ -146,6 +146,7 @@ pub async fn chat_loop(
                         conn,
                         state,
                         cancelled,
+                        false,
                     )
                     .await
                     {
@@ -179,7 +180,8 @@ pub async fn model_turn(
     conn: &Connection,
     state: &State,
     cancelled: &AtomicBool,
-) -> Result<String> {
+    save_scan_report: bool,
+) -> Result<Option<ScanAnswer>> {
     let document = catalog.system()?;
     let skills = catalog.list();
     let system = format!(
@@ -207,51 +209,72 @@ pub async fn model_turn(
     let tools = tools();
     let mut evidence = EvidencePager::default();
     let redact_activity = agent.audit_redactor();
-    let result = agent
-        .run(
-            db,
-            session,
-            &system,
-            &trace_context,
-            prompt,
-            resume_objective_sha256,
-            &tools,
-            cancelled,
-            |tool, mut args| {
-                let safe_args = redact_activity(&args);
-                let saved_text: &[&str] = match tool {
-                    "finding" => &["title", "body"],
-                    "source_no_finding" => &["note"],
-                    _ => &[],
-                };
-                for field in saved_text {
-                    if let Some(value) = args.get_mut(*field) {
-                        *value = redact_activity(value);
-                    }
-                }
-                audited(state, tool, &safe_args, || {
-                    model_tool(
-                        conn,
-                        state,
-                        catalog,
-                        &scope,
-                        tool,
-                        &args,
-                        cancelled,
-                        &mut evidence,
-                    )
-                    .map_err(|error| {
-                        let safe_error = redact_activity(&json!(format!("{error:#}")));
-                        anyhow::anyhow!("{}", safe_error.as_str().unwrap_or("Model tool failed"))
-                    })
-                })
-            },
-            |chunk| {
-                eprint!("{}", terminal_text(chunk));
-                let _ = io::stderr().flush();
-            },
-        )
-        .await;
+    let execute = |tool: &str, mut args: Value| {
+        let safe_args = redact_activity(&args);
+        let saved_text: &[&str] = match tool {
+            "finding" => &["title", "body"],
+            "source_no_finding" => &["note"],
+            _ => &[],
+        };
+        for field in saved_text {
+            if let Some(value) = args.get_mut(*field) {
+                *value = redact_activity(value);
+            }
+        }
+        audited(state, tool, &safe_args, || {
+            model_tool(
+                conn,
+                state,
+                catalog,
+                &scope,
+                tool,
+                &args,
+                cancelled,
+                &mut evidence,
+            )
+            .map_err(|error| {
+                let safe_error = redact_activity(&json!(format!("{error:#}")));
+                anyhow::anyhow!("{}", safe_error.as_str().unwrap_or("Model tool failed"))
+            })
+        })
+    };
+    let display = |chunk: &str| {
+        eprint!("{}", terminal_text(chunk));
+        let _ = io::stderr().flush();
+    };
+    let result = if save_scan_report {
+        agent
+            .run_for_scan(
+                db,
+                session,
+                &system,
+                &trace_context,
+                prompt,
+                resume_objective_sha256,
+                &tools,
+                cancelled,
+                execute,
+                display,
+            )
+            .await
+            .map(Some)
+    } else {
+        agent
+            .run(
+                db,
+                session,
+                &system,
+                &trace_context,
+                prompt,
+                resume_objective_sha256,
+                &tools,
+                cancelled,
+                execute,
+                display,
+            )
+            .await
+            .map(|_| None)
+    };
     eprintln!();
     result
 }
@@ -286,9 +309,10 @@ fn tools() -> Vec<Tool> {
         ("sources", "List indexed source revisions and parser counters, paginated.", json!({
             "offset":{"type":"integer","minimum":0}
         }), json!([])),
-        ("case_state", "Read saved findings and open tasks. Use text to find earlier findings, or finding_id for a finding's body and citations.", json!({
+        ("case_state", "Read saved findings and open tasks. Use text to find earlier findings, finding_id for a finding's body and citations, or todo_id alone for a task's details.", json!({
             "source":{"type":"integer","description":"Optional indexed source ID filtering findings."},
             "finding_id":{"type":"integer","minimum":1},
+            "todo_id":{"type":"integer","minimum":1,"description":"Read one task's description, status, and resolution without other filters."},
             "text":{"type":"string","description":"Literal search for findings by title and body."},
             "offset":{"type":"integer","minimum":0,"description":"Finding list offset."},
             "before":{"type":"integer","minimum":1,"description":"Use the finding list's next_before to continue with the same filters."},
@@ -456,6 +480,7 @@ struct OffsetArgs {
 struct ScopeArgs {
     source: Option<i64>,
     finding_id: Option<i64>,
+    todo_id: Option<i64>,
     text: Option<String>,
     offset: Option<usize>,
     before: Option<i64>,
@@ -523,6 +548,7 @@ fn model_tool(
                 evidence.as_deref(),
                 CaseStateQuery {
                     finding_id: input.finding_id,
+                    todo_id: input.todo_id,
                     text: input.text.as_deref(),
                     offset: input.offset.unwrap_or_default(),
                     before: input.before,

@@ -37,6 +37,7 @@ let evidenceGeneration = 0;
 let cleanupGraph;
 let activeView = "overview";
 let findingId = null;
+let caseItemId = null;
 let pageOffset = 0;
 const pageCursors = [null];
 let overviewCounts;
@@ -50,6 +51,7 @@ let coverageError;
 let coverageLoading = false;
 let cancellationRequested = false;
 let inventoryFilter = "";
+let todoStatus = "";
 let recordFilter = { q: "", source: null, group: null, timeline: false, day: "" };
 
 function element(tag, className = "", ...children) {
@@ -475,14 +477,36 @@ function listPanel(items, renderItem, emptyText) {
     : empty(emptyText);
 }
 
-function todos(items, compact = false) {
+function todos(items, selected = false) {
   return listPanel(items, (todo) => [
-    element("div", "item-title", todo.title),
+    element("div", "item-title", selected ? todo.title : link(todo.title, "todos/" + todo.id)),
     element("div", "item-meta", pill(todo.status), todo.updated_at),
-    !compact && todo.description ? element("p", "item-body", todo.description) : null,
-    !compact && todo.completion_reason ? element("p", "item-body", todo.completion_reason) : null,
-    !compact && todo.finding_id ? link("Finding #" + todo.finding_id, "findings/" + todo.finding_id) : null,
-  ], compact ? "No open tasks." : "No tasks have been recorded.");
+    selected && todo.description ? element("p", "item-body", todo.description) : null,
+    selected && todo.completion_reason ? element("p", "item-body", todo.completion_reason) : null,
+    selected && todo.finding_id ? link("Finding #" + todo.finding_id, "findings/" + todo.finding_id) : null,
+  ], todoStatus ? "No tasks match this status." : "No tasks have been recorded.");
+}
+
+function todoFilters() {
+  const select = element("select", "", [
+    ["", "All tasks"], ["open", "Open"], ["pending", "Pending"], ["in_progress", "In progress"],
+    ["completed", "Completed"], ["skipped", "Skipped"],
+  ].map(([value, text]) => Object.assign(element("option", "", text), { value })));
+  select.value = todoStatus;
+  select.addEventListener("change", () => {
+    todoStatus = select.value;
+    resetPagination();
+    void render();
+  });
+  return element("div", "filter-bar", element("label", "", "Status ", select));
+}
+
+function todoHistory(items) {
+  return listPanel(items, ({ arguments: change, started_at: at }) => [
+    element("div", "item-meta", pill(change.previous_status), "→", pill(change.status), at),
+    change.reason ? element("p", "item-body", change.reason) : null,
+    !change.reason && change.previous_reason ? description("Previous reason", change.previous_reason) : null,
+  ], "No status changes have been recorded.");
 }
 
 function findings(items, selected = null) {
@@ -551,17 +575,42 @@ function reportView(markdown) {
 }
 
 function reports(items) {
-  return listPanel(items, (report) => {
-    const details = element("details", "", element("summary", "", "Read report"), reportView(report.markdown));
-    return [
-      element("div", "item-title", report.title), element("div", "item-meta", report.created_at), details,
-    ];
-  }, "No reports have been saved.");
+  return listPanel(items, (report) => [
+    element("div", "item-title", link(report.title, "reports/" + report.id)),
+    element("div", "item-meta", report.created_at),
+  ], "No reports have been saved.");
+}
+
+async function caseView(view, id) {
+  const before = pageCursors[Math.floor(pageOffset / pageSize)];
+  const params = { limit: pageSize, before };
+  if (view === "reports" && id != null) {
+    const report = await fetchJson("/api/case/reports", { id });
+    return panel(report.title, [element("p", "item-meta", report.created_at), reportView(report.markdown)], "reports");
+  }
+  if (view === "todos" && id != null) {
+    const [task, history] = await Promise.all([
+      fetchJson("/api/case/todos", { id }),
+      fetchJson("/api/case/todo-history", { ...params, id }),
+    ]);
+    const entries = list(history.items);
+    return element("div", "overview-grid",
+      panel("Task #" + id, todos(list(task.items), true), "todos", true),
+      panel("Status history", [todoHistory(entries), pager(entries.length, history, history.next_before)], null, true));
+  }
+  const tasks = view === "todos";
+  const data = await fetchJson("/api/case/" + view, { ...params, status: tasks ? todoStatus : null });
+  const entries = list(data.items);
+  return panel(tasks ? "Investigation tasks" : "Saved reports", [
+    tasks ? todoFilters() : null,
+    tasks ? todos(entries) : reports(entries),
+    pager(entries.length, data, data.next_before),
+  ], null, true);
 }
 
 function stateData() {
   const entries = list(snapshot[activeView]);
-  const renderers = { classifications, todos, activity, reports };
+  const renderers = { classifications, activity };
   if (activeView === "graph") {
     const target = element("div");
     content.replaceChildren(target);
@@ -659,13 +708,13 @@ function updateOverview() {
   openGroups.className = "quiet-button";
   const groupPanel = panel("Event groups", element("div", "coverage-header",
     element("p", "hint", "Explore recurring patterns and representative records."), openGroups));
-  const open = list(snapshot.todos).filter((todo) => ["pending", "in_progress"].includes(todo.status)).slice(0, 5);
+  const open = list(snapshot.open_todos);
   const history = panel("Recent activity", activity(list(snapshot.activity).slice(0, 4), true), "activity", true);
   history.classList.add("wide");
   const coverage = coveragePanel();
   coverage.classList.add("wide");
   content.replaceChildren(overviewMetrics(), element("div", "overview-grid", groupPanel,
-    panel("Open tasks", todos(open, true), "todos", true),
+    panel("Open tasks", open.length ? todos(open) : empty("No open tasks."), "todos", true),
     overviewCounts?.inventory ? inventoryPanel(overviewCounts.inventory) : null, coverage, history));
   if (overviewError) content.prepend(element("p", "empty error state-message", overviewError));
   if (stateError) content.prepend(element("p", "empty error state-message", stateError));
@@ -690,6 +739,12 @@ async function render(background = false) {
       overviewCounts = logs;
       overviewError = null;
       renderedMetadataRevision = revision;
+      return;
+    }
+    if (["todos", "reports"].includes(activeView)) {
+      if (!background) content.replaceChildren(empty("Loading…"));
+      const section = await caseView(activeView, caseItemId);
+      if (token === generation) content.replaceChildren(section);
       return;
     }
     if (["inventory", "sources", "groups", "timeline", "findings"].includes(activeView)) {
@@ -861,7 +916,9 @@ function navigate() {
   const route = location.hash.slice(1);
   if (route === "main") return;
   findingId = /^findings\/([1-9]\d*)$/.exec(route)?.[1] ?? null;
-  activeView = findingId ? "findings" : Object.hasOwn(views, route) ? route : "overview";
+  const item = /^(todos|reports)\/([1-9]\d*)$/.exec(route);
+  caseItemId = item?.[2] ?? null;
+  activeView = findingId ? "findings" : item?.[1] ?? (Object.hasOwn(views, route) ? route : "overview");
   resetPagination();
   renderedMetadataRevision = undefined;
   renderedFindingsCount = undefined;
@@ -901,7 +958,9 @@ window.setInterval(async () => {
   }
   if (!changed) return;
   if (activeView === "overview") updateOverview();
-  if (["activity", "classifications", "todos", "reports"].includes(activeView) && !readingDetails) {
+  if (["activity", "classifications"].includes(activeView) && !readingDetails) {
     stateData();
+  } else if (["todos", "reports"].includes(activeView) && caseItemId == null && pageOffset === 0 && !readingDetails) {
+    void render(true);
   }
 }, 4000);

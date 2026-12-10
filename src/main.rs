@@ -172,7 +172,7 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         evidence: Vec<i64>,
     },
-    /// Add or update an investigation task.
+    /// Add, update, or browse investigation tasks.
     Todo {
         #[command(subcommand)]
         command: Todo,
@@ -183,6 +183,8 @@ enum Command {
     State,
     /// Save a Markdown report from an explicitly selected file.
     Report { title: String, file: PathBuf },
+    /// List saved report IDs and titles, newest first.
+    Reports(CursorPage),
     /// Write a saved Markdown report to stdout.
     ExportReport { id: i64 },
     /// List model runs and export diagnostic traces.
@@ -390,6 +392,15 @@ struct Page {
     offset: usize,
 }
 
+#[derive(Args)]
+struct CursorPage {
+    #[arg(long, default_value_t = 25)]
+    limit: usize,
+    /// Continue with IDs older than the returned next_before value.
+    #[arg(long)]
+    before: Option<i64>,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum FindingReview {
     Confirm,
@@ -484,6 +495,22 @@ enum Todo {
         status: String,
         #[arg(long)]
         reason: Option<String>,
+    },
+    /// List tasks, optionally restricted to a status.
+    List {
+        /// Open tasks include pending and in_progress.
+        #[arg(long, value_parser = ["open", "pending", "in_progress", "completed", "skipped"])]
+        status: Option<String>,
+        #[command(flatten)]
+        page: CursorPage,
+    },
+    /// Read one task and its current details.
+    Show { id: i64 },
+    /// Read saved status changes for one task, newest first.
+    History {
+        id: i64,
+        #[command(flatten)]
+        page: CursorPage,
     },
 }
 
@@ -627,7 +654,11 @@ async fn main() -> Result<()> {
             return output(&result);
         }
         Command::Todo { command } => {
-            let state = open_workspace_state(&workspace, false)?;
+            let read_only = matches!(
+                command,
+                Todo::List { .. } | Todo::Show { .. } | Todo::History { .. }
+            );
+            let state = open_workspace_state(&workspace, read_only)?;
             let result = match command {
                 Todo::Add {
                     title,
@@ -640,6 +671,11 @@ async fn main() -> Result<()> {
                     state.set_todo_status(*id, status, reason.as_deref())?;
                     json!({"id": id, "status": status})
                 }
+                Todo::List { status, page } => {
+                    state.todo_page(None, status.as_deref(), page.limit, page.before)?
+                }
+                Todo::Show { id } => state.todo_page(Some(*id), None, 1, None)?["items"][0].take(),
+                Todo::History { id, page } => state.todo_history(*id, page.limit, page.before)?,
             };
             return output(&result);
         }
@@ -648,6 +684,10 @@ async fn main() -> Result<()> {
             return output(
                 &json!({"id": state.record_report(title, &read_text(file, MAX_REPORT_BYTES)?)?}),
             );
+        }
+        Command::Reports(page) => {
+            let state = open_workspace_state(&workspace, true)?;
+            return output(&state.report_page(page.limit, page.before)?);
         }
         Command::ExportReport { id } => {
             let state = open_workspace_state(&workspace, true)?;
@@ -950,8 +990,8 @@ async fn main() -> Result<()> {
                 let mut answer = None;
                 let mut model_error = None;
                 if status == "completed" && let Some(agent) = &agent {
-                    match model_turn(agent, &state_path, &model.session, &catalog, question, resume_sha256, &conn, &state, &cancelled).await {
-                        Ok(response) => answer = Some(response),
+                    match model_turn(agent, &state_path, &model.session, &catalog, question, resume_sha256, &conn, &state, &cancelled, true).await {
+                        Ok(response) => answer = response,
                         Err(error) => {
                             status = if cancelled.load(Ordering::Relaxed) { "cancelled" } else { "partial" };
                             model_error = Some(terminal_text(&format!("{error:#}")));
@@ -964,9 +1004,9 @@ async fn main() -> Result<()> {
                 let overview = query::overview(&conn)?;
                 let progress = state.shortlist(None)?;
                 let mut report = triage_report(&inventory, &overview, &progress);
-                if let Some(answer) = answer {
+                if let Some(answer) = &answer {
                     report.push_str("\n## Model-assisted investigation\n\n");
-                    report.push_str(&answer);
+                    report.push_str(&answer.answer);
                 }
                 if let Some(error) = &inventory_error {
                     eprintln!("Inventory stopped: {error}");
@@ -977,9 +1017,15 @@ async fn main() -> Result<()> {
                 } else if status == "cancelled" {
                     report.push_str("\n## Partial result\n\nThe scan stopped after updating the file inventory. The workspace contains its committed state.\n");
                 }
-                let report_truncated =
-                    fit_generated_report(&mut report, &workspace.root.join(trace::FILE_NAME));
-                let report_id = state.record_report("Log triage", &report)?;
+                let report_truncated = fit_generated_report(
+                    &mut report,
+                    answer.as_ref().map(|answer| answer.source_trace_id),
+                );
+                let report_id = if let Some(answer) = answer {
+                    state.record_scan_report(answer.turn_id, "Log triage", &report)?
+                } else {
+                    state.record_report("Log triage", &report)?
+                };
                 Ok::<Value, anyhow::Error>(json!({
                     "status": status, "discovered": discovered, "inventory": inventory,
                     "overview": overview, "progress": progress, "report_id": report_id,
@@ -1203,13 +1249,10 @@ The current index holds {} records across {} sources.\n",
     report
 }
 
-fn fit_generated_report(report: &mut String, trace_path: &Path) -> bool {
+fn fit_generated_report(report: &mut String, run_id: Option<i64>) -> bool {
     if report.len() <= MAX_REPORT_BYTES {
         return false;
     }
-    // A completed model turn writes its trace before returning while the scan
-    // exclusively owns the workspace. Only lookup the run for an oversized report.
-    let run_id = trace::latest_id(trace_path).ok().flatten();
     let mut suffix = String::from(
         "\n\n## Report shortened\n\nThe model answer exceeded the saved report size limit.",
     );
