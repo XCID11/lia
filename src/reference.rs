@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     collections::{HashMap, VecDeque},
     fs::{File, Metadata},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
@@ -28,7 +29,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 
-use crate::ingest::{ReferenceParser, decode_message};
+use crate::{
+    ingest::{ReferenceParser, decode_message},
+    query::Predicate,
+};
 
 const READ_AHEAD: usize = 2 * 1024 * 1024;
 const READ_CHUNK: usize = 128 * 1024;
@@ -51,6 +55,18 @@ pub(crate) fn register(conn: &Connection) -> Result<()> {
     conn.register_scalar_function_with_state::<RawRecord>("lia_reference_raw", &cache)?;
     conn.register_scalar_function_with_state::<Preview>("lia_reference_preview", &cache)?;
     conn.register_scalar_function_with_state::<Contains>("lia_reference_contains", &cache)?;
+    let predicate = Arc::new(PredicateState {
+        readers: cache.clone(),
+        compiled: Mutex::new(None),
+    });
+    conn.register_scalar_function_with_state::<ReferencePredicate>(
+        "lia_reference_predicate",
+        &predicate,
+    )?;
+    conn.register_scalar_function_with_state::<CachedPredicate>(
+        "lia_cached_predicate",
+        &predicate,
+    )?;
     conn.register_scalar_function_with_state::<ExactDigest>("lia_reference_exact_sha256", &cache)?;
     conn.register_scalar_function_with_state::<NormalizedDigest>(
         "lia_reference_normalized_sha256",
@@ -797,6 +813,21 @@ impl LiteralNeedle {
             }),
         }
     }
+
+    fn matches_text(&self, text: &str, folded: &mut Option<String>) -> bool {
+        match self {
+            Self::Ascii(needle) => needle.pattern.is_match(text.as_bytes()),
+            Self::Unicode {
+                lowercase: needle,
+                mapping,
+            } => {
+                !text.is_ascii()
+                    && folded
+                        .get_or_insert_with(|| lowercase(text, mapping))
+                        .contains(needle)
+            }
+        }
+    }
 }
 
 fn range_signature(
@@ -899,6 +930,368 @@ impl VArrowScalar for Contains {
                 Ok(())
             },
         )?;
+        Ok(Arc::new(result.finish()))
+    }
+}
+
+const MAX_PREDICATE_NODES: usize = 32;
+const MAX_PREDICATE_DEPTH: usize = 6;
+const MAX_PREDICATE_REGEX_CACHE: usize = 512 * 1024;
+
+enum CompiledExpr {
+    Text(LiteralNeedle),
+    Regex(regex::Regex),
+    Field { field: String, expected: String },
+    And(Vec<Self>),
+    Or(Vec<Self>),
+    Not(Box<Self>),
+}
+
+impl CompiledExpr {
+    fn new<T>(predicate: &Predicate<T>, canonical: fn(&T) -> Result<String>) -> Result<Self> {
+        let mut remaining = MAX_PREDICATE_NODES;
+        Self::build(predicate, 1, &mut remaining, canonical)
+    }
+
+    fn build<T>(
+        predicate: &Predicate<T>,
+        depth: usize,
+        remaining: &mut usize,
+        canonical: fn(&T) -> Result<String>,
+    ) -> Result<Self> {
+        ensure!(
+            depth <= MAX_PREDICATE_DEPTH && *remaining > 0,
+            "Compound selector supports at most {MAX_PREDICATE_NODES} terms and depth {MAX_PREDICATE_DEPTH}"
+        );
+        *remaining -= 1;
+        Ok(match predicate {
+            Predicate::Text { text } => {
+                ensure!(
+                    (1..=4096).contains(&text.len()),
+                    "Search text must be 1–4096 bytes"
+                );
+                Self::Text(LiteralNeedle::new(text)?)
+            }
+            Predicate::Regex { pattern } => {
+                ensure!(
+                    (1..=512).contains(&pattern.len()),
+                    "Search pattern must be 1–512 bytes"
+                );
+                let regex = regex::RegexBuilder::new(pattern)
+                    .size_limit(MAX_PREDICATE_REGEX_CACHE)
+                    .dfa_size_limit(MAX_PREDICATE_REGEX_CACHE)
+                    .build()?;
+                Self::Regex(regex)
+            }
+            Predicate::Field { field, value } => {
+                ensure!(
+                    (1..=256).contains(&field.len()),
+                    "Field name must be 1–256 bytes"
+                );
+                let expected = canonical(value)?;
+                ensure!(
+                    expected.len() <= 4096,
+                    "Field match value exceeds 4096 bytes"
+                );
+                Self::Field {
+                    field: field.clone(),
+                    expected,
+                }
+            }
+            Predicate::And { terms } | Predicate::Or { terms } => {
+                ensure!(
+                    (1..=16).contains(&terms.len()),
+                    "AND and OR require 1–16 terms"
+                );
+                let compiled = terms
+                    .iter()
+                    .map(|term| Self::build(term, depth + 1, remaining, canonical))
+                    .collect::<Result<_>>()?;
+                if matches!(predicate, Predicate::And { .. }) {
+                    Self::And(compiled)
+                } else {
+                    Self::Or(compiled)
+                }
+            }
+            Predicate::Not { term } => Self::Not(Box::new(Self::build(
+                term,
+                depth + 1,
+                remaining,
+                canonical,
+            )?)),
+        })
+    }
+
+    fn evaluate(&self, row: &mut PredicateRow<'_>) -> Option<bool> {
+        match self {
+            Self::Text(needle) => row
+                .text
+                .map(|text| needle.matches_text(text, &mut row.folded)),
+            Self::Regex(regex) => row.text.map(|text| regex.is_match(text)),
+            Self::Field { field, expected } => row.field_matches(field, expected),
+            Self::And(terms) => Self::combine(terms, row, false),
+            Self::Or(terms) => Self::combine(terms, row, true),
+            Self::Not(term) => term.evaluate(row).map(|value| !value),
+        }
+    }
+
+    fn combine(terms: &[Self], row: &mut PredicateRow<'_>, decisive: bool) -> Option<bool> {
+        let mut unknown = false;
+        for term in terms {
+            match term.evaluate(row) {
+                Some(value) if value == decisive => return Some(value),
+                None => unknown = true,
+                Some(_) => {}
+            }
+        }
+        (!unknown).then_some(!decisive)
+    }
+}
+
+pub(crate) fn validate_predicate(predicate: &Predicate) -> Result<()> {
+    CompiledExpr::new(predicate, |value| Ok(serde_json::to_string(value)?)).map(|_| ())
+}
+
+struct CompiledPredicate {
+    expr: CompiledExpr,
+    uses_fields: bool,
+}
+
+#[derive(Default)]
+struct PredicateState {
+    readers: ReaderCache,
+    compiled: Mutex<Option<(String, Arc<CompiledPredicate>)>>,
+}
+
+impl PredicateState {
+    fn compile(&self, spec: &str) -> Result<Arc<CompiledPredicate>> {
+        ensure!(spec.len() <= 8192, "Compound selector exceeds 8192 bytes");
+        let mut compiled = self
+            .compiled
+            .lock()
+            .map_err(|_| anyhow!("Compound selector cache was poisoned"))?;
+        if let Some((current, predicate)) = compiled.as_ref()
+            && current == spec
+        {
+            return Ok(predicate.clone());
+        }
+        // A canonical floating-point value must not be rounded a second time
+        // while forwarding the bound selector to the batch evaluator.
+        let predicate: Predicate<String> = serde_json::from_str(spec)?;
+        let result = Arc::new(CompiledPredicate {
+            expr: CompiledExpr::new(&predicate, |value| Ok(value.clone()))?,
+            uses_fields: predicate.uses_fields(),
+        });
+        *compiled = Some((spec.to_owned(), result.clone()));
+        Ok(result)
+    }
+}
+
+struct PredicateArguments<'a> {
+    specs: &'a StringArray,
+    loaded: Option<(&'a str, Arc<CompiledPredicate>)>,
+}
+
+impl<'a> PredicateArguments<'a> {
+    fn new(input: &'a RecordBatch, index: usize) -> Result<Self> {
+        Ok(Self {
+            specs: column(input, index)?,
+            loaded: None,
+        })
+    }
+
+    fn at(&mut self, row: usize, state: &PredicateState) -> Result<&CompiledPredicate> {
+        let spec = self.specs.value(row);
+        if self
+            .loaded
+            .as_ref()
+            .is_none_or(|(loaded, _)| *loaded != spec)
+        {
+            self.loaded = Some((spec, state.compile(spec)?));
+        }
+        Ok(&self.loaded.as_ref().expect("compound selector loaded").1)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FieldSource<'a> {
+    Unknown,
+    FromRecord(&'a ReferenceParser),
+    Cached(&'a str),
+}
+
+enum PredicateFields<'a> {
+    Parsed(Value),
+    Cached(HashMap<String, &'a RawValue>),
+}
+
+struct PredicateRow<'a> {
+    text: Option<&'a str>,
+    fields: FieldSource<'a>,
+    folded: Option<String>,
+    parsed: OnceCell<Option<PredicateFields<'a>>>,
+}
+
+impl<'a> PredicateRow<'a> {
+    fn new(text: Option<&'a str>, fields: FieldSource<'a>) -> Self {
+        Self {
+            text,
+            fields,
+            folded: None,
+            parsed: OnceCell::new(),
+        }
+    }
+
+    fn field_matches(&self, field: &str, expected: &str) -> Option<bool> {
+        let fields = self.parsed.get_or_init(|| match self.fields {
+            FieldSource::Unknown => None,
+            FieldSource::FromRecord(parser) => self
+                .text
+                .map(|text| PredicateFields::Parsed(parser.fields_value(text, false))),
+            FieldSource::Cached(json) if json.trim_start().starts_with('{') => {
+                serde_json::from_str(json).ok().map(PredicateFields::Cached)
+            }
+            FieldSource::Cached(_) => Some(PredicateFields::Parsed(Value::Null)),
+        });
+        fields.as_ref().map(|fields| match fields {
+            PredicateFields::Cached(values) => values
+                .get(field)
+                .is_some_and(|value| value.get() == expected),
+            PredicateFields::Parsed(values) => values.get(field).is_some_and(|value| {
+                let mut comparator = JsonComparator(expected.as_bytes());
+                serde_json::to_writer(&mut comparator, value).is_ok() && comparator.0.is_empty()
+            }),
+        })
+    }
+}
+
+// Compare the parser's canonical value with the selector without hashing the
+// record body or allocating a second copy of a long field.
+struct JsonComparator<'a>(&'a [u8]);
+
+impl Write for JsonComparator<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .strip_prefix(bytes)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::WriteZero))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ReferencePredicate;
+
+impl VArrowScalar for ReferencePredicate {
+    type State = Arc<PredicateState>;
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        range_signature(
+            [
+                DataType::Boolean,
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Utf8,
+            ],
+            DataType::Boolean,
+        )
+    }
+
+    fn volatile() -> bool {
+        true
+    }
+
+    fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
+        let known_fields = column::<BooleanArray>(&input, 9)?;
+        let mut parsers = ParserArguments::new(&input, 10)?;
+        let mut predicates = PredicateArguments::new(&input, 13)?;
+        let mut result = BooleanBuilder::new();
+        visit_records(
+            &state.readers,
+            &input,
+            |reader, range, row, generation| {
+                if range.truncated {
+                    return Ok(None);
+                }
+                let predicate = predicates.at(row, state).map_err(io::Error::other)?;
+                let fields = if predicate.uses_fields && known_fields.value(row) {
+                    FieldSource::FromRecord(parsers.at(row).map_err(io::Error::other)?)
+                } else {
+                    FieldSource::Unknown
+                };
+                reader.with_bytes(range.offset, range.captured, generation, |bytes| {
+                    let message = decode_message(bytes, false);
+                    predicate
+                        .expr
+                        .evaluate(&mut PredicateRow::new(Some(&message), fields))
+                })
+            },
+            |value| {
+                result.append_option(value.flatten());
+                Ok(())
+            },
+        )?;
+        Ok(Arc::new(result.finish()))
+    }
+}
+
+struct CachedPredicate;
+
+impl VArrowScalar for CachedPredicate {
+    type State = Arc<PredicateState>;
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![
+                DataType::Utf8,
+                DataType::Boolean,
+                DataType::Utf8,
+                DataType::Boolean,
+                DataType::Boolean,
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Utf8,
+                DataType::Utf8,
+            ],
+            DataType::Boolean,
+        )]
+    }
+
+    fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
+        let text = column::<StringArray>(&input, 0)?;
+        let text_present = column::<BooleanArray>(&input, 1)?;
+        let parsed = column::<StringArray>(&input, 2)?;
+        let parsed_present = column::<BooleanArray>(&input, 3)?;
+        let known_fields = column::<BooleanArray>(&input, 4)?;
+        let mut parsers = ParserArguments::new(&input, 5)?;
+        let mut predicates = PredicateArguments::new(&input, 8)?;
+        let generation = read_generation();
+        let mut result = BooleanBuilder::new();
+        for row in 0..input.num_rows() {
+            check_interrupted(generation)?;
+            if input.columns().iter().any(|column| column.is_null(row)) {
+                result.append_null();
+                continue;
+            }
+            let predicate = predicates.at(row, state)?;
+            let raw = text_present.value(row).then(|| text.value(row));
+            let fields = if predicate.uses_fields && known_fields.value(row) {
+                if parsed_present.value(row) {
+                    FieldSource::Cached(parsed.value(row))
+                } else if raw.is_some() {
+                    FieldSource::FromRecord(parsers.at(row)?)
+                } else {
+                    FieldSource::Unknown
+                }
+            } else {
+                FieldSource::Unknown
+            };
+            result.append_option(predicate.expr.evaluate(&mut PredicateRow::new(raw, fields)));
+        }
         Ok(Arc::new(result.finish()))
     }
 }

@@ -88,6 +88,109 @@ pub struct Search {
     pub from: Option<String>,
     pub to: Option<String>,
     pub group: Option<GroupScope>,
+    #[serde(rename = "where", default, skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<Predicate>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Predicate<T = Value> {
+    Text { text: String },
+    Regex { pattern: String },
+    Field { field: String, value: T },
+    And { terms: Vec<Self> },
+    Or { terms: Vec<Self> },
+    Not { term: Box<Self> },
+}
+
+impl<T> Predicate<T> {
+    fn uses(&self, matches: fn(&Self) -> bool) -> bool {
+        matches(self)
+            || match self {
+                Self::And { terms } | Self::Or { terms } => {
+                    terms.iter().any(|term| term.uses(matches))
+                }
+                Self::Not { term } => term.uses(matches),
+                _ => false,
+            }
+    }
+
+    fn uses_text(&self) -> bool {
+        self.uses(|term| matches!(term, Self::Text { .. } | Self::Regex { .. }))
+    }
+
+    pub(crate) fn uses_fields(&self) -> bool {
+        self.uses(|term| matches!(term, Self::Field { .. }))
+    }
+}
+
+impl Predicate {
+    fn canonical_values(&self) -> Result<Predicate<String>> {
+        Ok(match self {
+            Self::Text { text } => Predicate::Text { text: text.clone() },
+            Self::Regex { pattern } => Predicate::Regex {
+                pattern: pattern.clone(),
+            },
+            Self::Field { field, value } => Predicate::Field {
+                field: field.clone(),
+                value: serde_json::to_string(value)?,
+            },
+            Self::And { terms } => Predicate::And {
+                terms: terms
+                    .iter()
+                    .map(Self::canonical_values)
+                    .collect::<Result<_>>()?,
+            },
+            Self::Or { terms } => Predicate::Or {
+                terms: terms
+                    .iter()
+                    .map(Self::canonical_values)
+                    .collect::<Result<_>>()?,
+            },
+            Self::Not { term } => Predicate::Not {
+                term: Box::new(term.canonical_values()?),
+            },
+        })
+    }
+
+    fn sql(&self, params: &mut Vec<Param>, require_original: bool) -> Result<String> {
+        reference::validate_predicate(self)?;
+        let spec = serde_json::to_string(&self.canonical_values()?)?;
+        ensure!(spec.len() <= 8192, "Compound selector exceeds 8192 bytes");
+        params.extend([Param::Text(spec.clone()), Param::Text(spec)]);
+        let cached_present = if self.uses_text() {
+            "records.raw_message IS NOT NULL"
+        } else {
+            "(records.raw_message IS NOT NULL OR records.parsed_fields IS NOT NULL)"
+        };
+        let parser = "sources.format, sources.options, coalesce(sources.headers, '')";
+        let known_fields = "NOT (records.malformed OR records.parse_failed IS TRUE
+            OR (records.parse_failed IS NULL AND sources.parse_failures > 0))";
+        let evaluate = format!(
+            "CASE WHEN NOT records.truncated THEN CASE WHEN {cached_present}
+                 THEN lia_cached_predicate(coalesce(records.raw_message, ''), records.raw_message IS NOT NULL,
+                     coalesce(records.parsed_fields, ''), records.parsed_fields IS NOT NULL, {known_fields}, {parser}, ?)
+                 ELSE lia_reference_predicate({REFERENCE_ARGS}, {known_fields}, {parser}, ?)
+                 END END"
+        );
+        if require_original {
+            Ok(format!(
+                "coalesce({evaluate}, error('{CONTENT_UNAVAILABLE}'))"
+            ))
+        } else {
+            Ok(evaluate)
+        }
+    }
+
+    fn needs_original(&self) -> &'static str {
+        if self.uses_text() {
+            "(records.raw_message IS NULL AND NOT records.truncated)"
+        } else {
+            "(records.raw_message IS NULL AND records.parsed_fields IS NULL AND NOT records.truncated
+              AND NOT records.malformed AND records.parse_failed IS NOT TRUE
+              AND NOT (records.parse_failed IS NULL AND sources.parse_failures > 0))"
+        }
+    }
 }
 
 type DateBounds = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
@@ -247,16 +350,18 @@ impl Search {
             && self.from.is_none()
             && self.to.is_none()
             && self.group.is_none()
+            && self.predicate.is_none()
     }
 
     fn uses_content(&self) -> bool {
-        self.text.is_some() || self.group.is_some()
+        self.text.is_some() || self.group.is_some() || self.predicate.is_some()
     }
 
     fn uses_fields(&self) -> bool {
         self.group
             .as_ref()
             .is_some_and(|scope| matches!(scope.mode, GroupMode::Field { .. }))
+            || self.predicate.as_ref().is_some_and(Predicate::uses_fields)
     }
 
     pub(crate) fn uses_versioned_group_keys(&self) -> bool {
@@ -365,6 +470,9 @@ impl Search {
             ));
             params.push(Param::Text(group.key_sha256.to_ascii_lowercase()));
         }
+        if let Some(predicate) = &self.predicate {
+            content.push(predicate.sql(params, require_original)?);
+        }
         // The content reader must never see rows outside the indexed scope.
         if !content.is_empty() {
             return Ok(format!(
@@ -426,6 +534,11 @@ impl Search {
         if self.text.is_some() {
             required.push("records.raw_message IS NULL".to_owned());
         }
+        required.extend(
+            self.predicate
+                .as_ref()
+                .map(|predicate| predicate.needs_original().to_owned()),
+        );
         required.extend(
             self.group
                 .as_ref()
@@ -720,7 +833,7 @@ pub fn records_page(
     timeline: bool,
     after_id: Option<i64>,
 ) -> Result<Value> {
-    if search.text.is_some() {
+    if search.text.is_some() || search.predicate.is_some() {
         let generation = reference::read_generation();
         // The probes, projected rows and scope counters must see the same
         // index even if a source refresh commits on another connection.
@@ -1401,6 +1514,120 @@ mod tests {
             &AtomicBool::new(false),
         )?;
         Ok(conn)
+    }
+
+    #[test]
+    fn compounds_share_typed_fields_regex_and_boolean_selection_across_query_paths() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("auth.jsonl");
+        fs::write(
+            &source,
+            concat!(
+                "{\"action\":\"login_failed\",\"target\":\"edge\",\"code\":1,\"message\":\"AUTH denied\"}\n",
+                "{\"action\":\"login_failed\",\"target\":\"edge\",\"code\":\"1\",\"message\":\"AUTH denied\"}\n",
+                "{\"action\":\"login_failed\",\"target\":\"edge\",\"code\":1,\"message\":\"remote timeout\"}\n",
+                "{\"action\":\"login_failed\",\"target\":\"edge\",\"code\":1,\"message\":\"AUTH denied synthetic HEALTHCHECK\"}\n",
+                "{\"action\":\"login_ok\",\"target\":\"edge\",\"code\":1,\"message\":\"AUTH denied synthetic sample\"}\n",
+            ),
+        )?;
+        let conn = import(&source, Default::default())?;
+        let search: Search = serde_json::from_value(json!({"where":{"op":"and","terms":[
+            {"op":"field","field":"action","value":"login_failed"},
+            {"op":"field","field":"code","value":1},
+            {"op":"or","terms":[{"op":"regex","pattern":"AUTH d[a-z]+"},{"op":"text","text":"REMOTE TIMEOUT"}]},
+            {"op":"not","term":{"op":"text","text":"healthcheck"}}
+        ]}}))?;
+        let first = records_page(&conn, &search, 1, 0, false, None)?;
+        assert_eq!(first["items"][0]["id"], 1);
+        assert_eq!(first["next_after_id"], 1);
+        let next = records_page(&conn, &search, 1, 0, false, Some(1))?;
+        assert_eq!(next["items"][0]["id"], 3);
+        assert_eq!(next["next_after_id"], Value::Null);
+        assert_eq!(count_records(&conn, &search)?["records"], 2);
+        let groups = groups(
+            &conn,
+            &search,
+            &GroupMode::Field {
+                field: "target".into(),
+            },
+            10,
+            0,
+        )?;
+        assert_eq!(groups["items"][0]["key"], "edge");
+        assert_eq!(groups["items"][0]["count"], 2);
+        assert_eq!(
+            classification_scope(&conn, &search, false)?.members,
+            vec![(1, 1), (3, 3)]
+        );
+        assert!(
+            serde_json::to_value(Search::default())?
+                .get("where")
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn negation_does_not_convert_incomplete_payloads_or_failed_parses_to_hits() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("events.jsonl");
+        fs::write(
+            &source,
+            format!(
+                "{{\"flag\":null}}\n{{\"message\":\"independent hit\"}}\nparser failure with independent hit\n{{\"message\":\"{}\"}}\n",
+                "x".repeat(500)
+            ),
+        )?;
+        let conn = import(
+            &source,
+            ingest::ImportOptions {
+                max_record_bytes: 128,
+                ..Default::default()
+            },
+        )?;
+        let search: Search = serde_json::from_value(
+            json!({"where":{"op":"not","term":{"op":"field","field":"flag","value":null}}}),
+        )?;
+        let list = records(&conn, &search, 10, 0, false)?;
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list["items"][0]["id"], 2);
+        assert_eq!(list["complete"], false);
+        assert_eq!(list["omitted"]["truncated_candidates"], 1);
+        assert_eq!(list["omitted"]["unparsed_candidates"], 1);
+        assert!(classification_scope(&conn, &search, false).is_err());
+        let or: Search = serde_json::from_value(json!({"where":{"op":"or","terms":[
+            {"op":"field","field":"flag","value":null},
+            {"op":"text","text":"independent hit"}
+        ]}}))?;
+        assert_eq!(count_records(&conn, &or)?["records"], 3);
+
+        fs::remove_file(&source)?;
+        let missing = records(&conn, &search, 10, 0, false)?;
+        assert_eq!(missing["items"], json!([]));
+        assert_eq!(missing["complete"], false);
+        assert_eq!(missing["omitted"]["unavailable_records"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn compound_field_comparison_is_stable_between_reference_and_cached_values() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("sample.jsonl");
+        let message = "{\"latency\":2.948412878275928e-227,\"message\":\"İnteractive Key\"}";
+        fs::write(&source, format!("{message}\n"))?;
+        let conn = import(&source, Default::default())?;
+        let parsed: Value = serde_json::from_str(message)?;
+        let search: Search = serde_json::from_value(json!({"where":{"op":"and","terms":[
+            {"op":"field","field":"latency","value":parsed["latency"]},
+            {"op":"text","text":"interactive key"}
+        ]}}))?;
+        assert_eq!(count_records(&conn, &search)?["records"], 1);
+        conn.execute(
+            "UPDATE records SET raw_message=?, parsed_fields=? WHERE id=1",
+            duckdb::params![message, serde_json::to_string(&parsed)?],
+        )?;
+        assert_eq!(count_records(&conn, &search)?["records"], 1);
+        Ok(())
     }
 
     #[test]

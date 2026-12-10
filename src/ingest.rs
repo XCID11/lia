@@ -113,6 +113,8 @@ pub struct ImportOptions {
     pub group_index: bool,
     #[serde(skip)]
     pub excluded_directory: Option<PathBuf>,
+    #[serde(skip)]
+    pub replace_scope: bool,
 }
 
 impl Default for ImportOptions {
@@ -128,6 +130,7 @@ impl Default for ImportOptions {
             max_record_bytes: 1024 * 1024,
             group_index: false,
             excluded_directory: None,
+            replace_scope: false,
         }
     }
 }
@@ -135,15 +138,66 @@ impl Default for ImportOptions {
 pub(crate) fn source_options_match(stored: &str, requested: &ImportOptions) -> Result<bool> {
     let stored: ImportOptions =
         serde_json::from_str(stored).context("Reading stored import options")?;
-    // Source discovery and the optional group accelerator do not select records
-    // within a source.
-    Ok(stored.format == requested.format
+    Ok(parsing_matches(&stored, requested)
         && stored.contains == requested.contains
         && stored.regex == requested.regex
         && stored.since == requested.since
-        && stored.until == requested.until
+        && stored.until == requested.until)
+}
+
+pub(crate) fn source_parsing_matches(stored: &str, requested: &ImportOptions) -> Result<bool> {
+    let stored: ImportOptions =
+        serde_json::from_str(stored).context("Reading stored import options")?;
+    Ok(parsing_matches(&stored, requested))
+}
+
+fn parsing_matches(stored: &ImportOptions, requested: &ImportOptions) -> bool {
+    stored.format == requested.format
         && stored.parser == requested.parser
-        && stored.max_record_bytes == requested.max_record_bytes)
+        && stored.max_record_bytes == requested.max_record_bytes
+}
+
+fn selection_key(options: &ImportOptions) -> String {
+    json!({"contains": options.contains, "regex": options.regex,
+           "since": options.since, "until": options.until})
+    .to_string()
+}
+
+fn selection_covered(
+    conn: &Connection,
+    source: &IndexedSource,
+    options: &ImportOptions,
+    selector: &str,
+) -> Result<bool> {
+    if source.filtered == 0 || source_options_match(&source.options, options)? {
+        return Ok(true);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM source_import_scopes scope JOIN source_revisions rev
+            ON rev.source_id=scope.source_id AND rev.batch_id=scope.revision_batch
+         WHERE scope.source_id=? AND scope.selector=? AND rev.sha256=? AND rev.byte_size=?)",
+        params![
+            source.id,
+            selector,
+            source.sha256,
+            i64::try_from(source.byte_size)?
+        ],
+        |row| row.get(0),
+    )?)
+}
+
+fn remember_selection(conn: &Connection, source: i64, selector: &str, batch: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO source_import_scopes VALUES (?, ?, ?)
+         ON CONFLICT (source_id, selector) DO UPDATE SET revision_batch=excluded.revision_batch",
+        params![source, selector, batch],
+    )?;
+    Ok(())
+}
+
+fn remember_previous_selection(conn: &Connection, source: &IndexedSource) -> Result<()> {
+    let options = serde_json::from_str(&source.options).context("Reading stored import options")?;
+    remember_selection(conn, source.id, &selection_key(&options), source.batch_id)
 }
 
 #[derive(Debug, Serialize)]
@@ -168,7 +222,11 @@ pub struct ImportSummary {
     pub skipped_sources: i64,
     pub refreshed_sources: i64,
     pub appended_sources: i64,
+    pub extended_sources: i64,
+    pub retained_records: i64,
+    pub overlapping_records: i64,
     pub replaced_sources: i64,
+    pub scope_replacements: Vec<ScopeReplacement>,
     pub relocated_sources: i64,
     pub archived_sources: Vec<i64>,
     pub backfilled_group_keys: i64,
@@ -178,6 +236,13 @@ pub struct ImportSummary {
     pub parse_failures: i64,
     pub unknown_timestamps: i64,
     pub oversized_records: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ScopeReplacement {
+    pub previous_source_id: i64,
+    pub source_id: i64,
+    pub reason: &'static str,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -229,6 +294,10 @@ pub fn init(conn: &Connection) -> Result<()> {
             batch_id BIGINT NOT NULL, normalized_message VARCHAR,
             truncated BOOLEAN NOT NULL, malformed BOOLEAN NOT NULL DEFAULT FALSE,
             normalized_sha256 VARCHAR, parse_failed BOOLEAN
+        );
+        CREATE TABLE IF NOT EXISTS source_import_scopes (
+            source_id BIGINT NOT NULL, selector VARCHAR NOT NULL, revision_batch BIGINT NOT NULL,
+            PRIMARY KEY (source_id, selector)
         );
         CREATE TABLE IF NOT EXISTS log_index_migrations (name VARCHAR PRIMARY KEY);",
     )?;
@@ -295,6 +364,7 @@ pub fn needs_migration(conn: &Connection) -> Result<bool> {
     );
     Ok(!has_column(conn, "records", "normalized_sha256")?
         || !has_table(conn, "source_revisions")?
+        || !has_table(conn, "source_import_scopes")?
         || !has_column(conn, "records", "parse_failed")?
         || !has_column(conn, "sources", "file_identity")?
         || !has_column(conn, "sources", "location_order")?
@@ -796,6 +866,7 @@ pub(crate) fn import_discovered_file(
     check_cancelled(cancelled)?;
     let path_str = path.to_str().context("Source path is not UTF-8")?;
     if !options.group_index
+        && !options.replace_scope
         && let Some(prior) = latest_source(conn, path_str)?
         && (prior.active || prior.archived)
         && source_options_match(&prior.options, options)?
@@ -842,6 +913,8 @@ enum ImportPaths<'a> {
 pub(crate) struct IndexedInventorySource {
     pub(crate) source_id: i64,
     pub(crate) active: bool,
+    pub(crate) records: i64,
+    pub(crate) filtered: i64,
 }
 
 struct InventorySelection<'a> {
@@ -894,6 +967,7 @@ fn import_selected(
         }
     };
     let option_key = serde_json::to_string(options)?;
+    let selector = selection_key(options);
     let tx = conn.transaction()?;
     let update_inventory = inventory_present(&tx)?;
     let batch_id = tx.query_row(
@@ -936,16 +1010,19 @@ fn import_selected(
             None => None,
         };
         let mut retired_location = false;
+        let mut retired_original = None;
+        let mut exact_relocation = None;
         let mut append_relocation = None;
         if may_have_relocations
             && (previous.is_none() || replaced_identity.is_some())
             && let Some(relocation) = relocation_candidate(&tx, &file)?
         {
             let prior = &relocation.source;
-            let compatible_scope = source_options_match(&prior.options, options)?;
+            let compatible_parser =
+                !options.replace_scope && source_parsing_matches(&prior.options, options)?;
             if let Some(fingerprint) = exact_relocation_fingerprint(&mut file, prior, cancelled)? {
                 let compatible =
-                    compatible_scope && matches_source_format(&mut file, path, &parser, prior)?;
+                    compatible_parser && matches_source_format(&mut file, path, &parser, prior)?;
                 let origin = check_relocated_original(&relocation, path, &fingerprint)?;
                 if previous.is_some() {
                     retire_current_sources(&tx, path_str)?;
@@ -972,7 +1049,13 @@ fn import_selected(
                     relocation.move_inventory(&tx, origin, path_str)?;
                 }
                 summary.relocated_sources += 1;
-                if compatible {
+                if compatible && selection_covered(&tx, prior, options, &selector)? {
+                    remember_previous_selection(&tx, prior)?;
+                    remember_selection(&tx, prior.id, &selector, prior.batch_id)?;
+                    tx.execute(
+                        "UPDATE sources SET options=? WHERE id=?",
+                        params![option_key, prior.id],
+                    )?;
                     if options.group_index {
                         summary.backfilled_group_keys += backfill_group_index(
                             &tx,
@@ -998,24 +1081,32 @@ fn import_selected(
                     }
                     continue;
                 }
-                retired_location = true;
-                location_order = location_order
-                    .checked_add(1)
-                    .context("Source path revision limit reached")?;
-            } else if compatible_scope && file.metadata()?.len() > prior.byte_size {
+                if compatible {
+                    exact_relocation = Some(relocation.source);
+                } else {
+                    retired_location = true;
+                    retired_original = Some(relocation.source.id);
+                    location_order = location_order
+                        .checked_add(1)
+                        .context("Source path revision limit reached")?;
+                }
+            } else if compatible_parser && file.metadata()?.len() > prior.byte_size {
                 append_relocation = Some(relocation);
             }
         }
-        let same_scope = match previous.as_ref() {
+        let same_parser = match previous.as_ref() {
             Some(source)
-                if !retired_location && source_options_match(&source.options, options)? =>
+                if !options.replace_scope
+                    && !retired_location
+                    && (source.active || source.archived)
+                    && source_parsing_matches(&source.options, options)? =>
             {
                 Some(source)
             }
             _ => None,
         };
-        let byte_size = file.metadata()?.len();
-        let same_length = same_scope.filter(|source| source.byte_size == byte_size);
+        let metadata = file.metadata()?;
+        let same_length = same_parser.filter(|source| source.byte_size == metadata.len());
         let mut original_elsewhere = false;
         if same_length.is_some()
             && let Some(prefix) = replaced_identity
@@ -1031,13 +1122,25 @@ fn import_selected(
                     && registered_original_elsewhere(&tx, path_str, prefix, cancelled)?);
         }
         let mut preflight = None;
-        if let Some(previous) = same_length.filter(|_| !original_elsewhere) {
-            let fingerprint = hash_file(&mut file, cancelled)?;
-            if previous.sha256 == fingerprint.sha256 {
-                if previous.modified_ns != fingerprint.modified_ns
-                    || previous.file_identity != fingerprint.file_identity
-                {
-                    tx.execute(
+        let mut exact_extension = exact_relocation.as_ref();
+        if let Some(moved) = exact_extension {
+            preflight = Some(moved.sha256.clone());
+        } else if let Some(previous) = same_length.filter(|_| !original_elsewhere) {
+            let covered = selection_covered(&tx, previous, options, &selector)?;
+            if !covered
+                && previous.file_identity.is_some()
+                && previous.file_identity == file_identity(&file)?
+                && previous.modified_ns == modified_unix_ns(&metadata)
+            {
+                exact_extension = Some(previous);
+                preflight = Some(previous.sha256.clone());
+            } else {
+                let fingerprint = hash_file(&mut file, cancelled)?;
+                if previous.sha256 == fingerprint.sha256 && covered {
+                    if previous.modified_ns != fingerprint.modified_ns
+                        || previous.file_identity != fingerprint.file_identity
+                    {
+                        tx.execute(
                         "UPDATE sources SET modified_unix_ns = ?, file_identity = ? WHERE id = ?",
                         params![
                             fingerprint.modified_ns,
@@ -1045,54 +1148,87 @@ fn import_selected(
                             previous.id
                         ],
                     )?;
-                    summary.refreshed_sources += 1;
-                }
-                if previous.archived {
-                    summary.archived_sources.push(previous.id);
-                }
-                if options.group_index {
-                    summary.backfilled_group_keys += backfill_group_index(
-                        &tx,
-                        previous.id,
-                        path,
-                        &parser,
-                        &fingerprint.sha256,
-                        cancelled,
+                        summary.refreshed_sources += 1;
+                    }
+                    remember_previous_selection(&tx, previous)?;
+                    remember_selection(&tx, previous.id, &selector, previous.batch_id)?;
+                    tx.execute(
+                        "UPDATE sources SET options=? WHERE id=?",
+                        params![option_key, previous.id],
                     )?;
+                    if previous.archived {
+                        summary.archived_sources.push(previous.id);
+                    }
+                    if options.group_index {
+                        summary.backfilled_group_keys += backfill_group_index(
+                            &tx,
+                            previous.id,
+                            path,
+                            &parser,
+                            &fingerprint.sha256,
+                            cancelled,
+                        )?;
+                    }
+                    if update_inventory {
+                        observe_indexed_revision(
+                            &tx,
+                            path_str,
+                            i64::try_from(fingerprint.byte_size)?,
+                            fingerprint.modified_ns,
+                            &fingerprint.sha256,
+                            fingerprint.file_identity.as_deref(),
+                        )?;
+                    }
+                    summary.skipped_sources += 1;
+                    continue;
                 }
-                if update_inventory {
-                    observe_indexed_revision(
-                        &tx,
-                        path_str,
-                        i64::try_from(fingerprint.byte_size)?,
-                        fingerprint.modified_ns,
-                        &fingerprint.sha256,
-                        fingerprint.file_identity.as_deref(),
-                    )?;
+                if previous.sha256 == fingerprint.sha256 {
+                    exact_extension = Some(previous);
                 }
-                summary.skipped_sources += 1;
-                continue;
+                file.rewind()?;
+                preflight = Some(fingerprint.sha256);
             }
-            file.rewind()?;
-            preflight = Some(fingerprint.sha256);
         }
-        let append_scope = same_scope
-            .filter(|prior| replaced_identity.is_none() && (prior.active || prior.archived))
+        let append_scope = same_parser
+            .filter(|prior| replaced_identity.is_none() && metadata.len() > prior.byte_size)
             .or_else(|| {
                 append_relocation
                     .as_ref()
                     .map(|candidate| &candidate.source)
             });
-        let (mut source, appended) = prepare_source(file, path, &parser, append_scope, cancelled)
-            .with_context(|| format!("Reading {path_str}"))?;
-        let target_id = if appended {
-            append_scope
-                .context("No prior source for appended records")?
-                .id
+        let scan_entire_append = append_scope
+            .map(|prior| selection_covered(&tx, prior, options, &selector))
+            .transpose()?
+            .is_some_and(|covered| !covered);
+        let (mut source, appended) = prepare_source(
+            file,
+            path,
+            &parser,
+            append_scope,
+            scan_entire_append,
+            cancelled,
+        )
+        .with_context(|| format!("Reading {path_str}"))?;
+        let existing = if appended {
+            Some(append_scope.context("No prior source for appended records")?)
         } else {
-            source_id
+            exact_extension
         };
-        let counts = {
+        let extended = exact_extension.is_some() || (appended && scan_entire_append);
+        let target_id = existing.map_or(source_id, |source| source.id);
+        let mut overlapping = 0i64;
+        let mut counts = {
+            // Keep one metadata cursor ordered by original byte offset. The
+            // appender writes only the new coordinates in the requested scope.
+            let reader = extended.then(|| tx.try_clone()).transpose()?;
+            let mut statement = reader.as_ref().map(|reader| reader.prepare(
+                "SELECT byte_offset, byte_length FROM records WHERE source_id=? ORDER BY byte_offset",
+            )).transpose()?;
+            let mut prior_rows = statement
+                .as_mut()
+                .map(|statement| statement.query([target_id]))
+                .transpose()?;
+            let mut prior_span = next_indexed_span(prior_rows.as_mut())?;
             let mut appender = tx.appender_with_columns(
                 "records",
                 &[
@@ -1114,6 +1250,20 @@ fn import_selected(
             )?;
             let counts = source
                 .visit(&parser, cancelled, |frame, message, parsed| {
+                    while prior_span.is_some_and(|(offset, _)| offset < frame.byte_offset) {
+                        prior_span = next_indexed_span(prior_rows.as_mut())?;
+                    }
+                    if let Some((offset, length)) = prior_span
+                        && offset == frame.byte_offset
+                    {
+                        ensure!(
+                            length == frame.byte_length,
+                            "Original indexed coordinates have changed"
+                        );
+                        overlapping += 1;
+                        prior_span = next_indexed_span(prior_rows.as_mut())?;
+                        return Ok(());
+                    }
                     let timestamp = parsed.normalized_timestamp.map(|value| {
                         DatabaseValue::Timestamp(TimeUnit::Microsecond, value.timestamp_micros())
                     });
@@ -1143,6 +1293,7 @@ fn import_selected(
             appender.flush()?;
             counts
         };
+        counts.records -= overlapping;
         let format = source.frames.format;
         let indexed_lines = source.frames.line - 1;
         let headers = source
@@ -1158,7 +1309,7 @@ fn import_selected(
             );
         }
         let byte_size = i64::try_from(fingerprint.byte_size)?;
-        if appended {
+        if let Some(prior) = existing {
             if let Some(relocation) = &append_relocation {
                 let origin = check_relocated_original(relocation, path, &fingerprint)?;
                 if previous.is_some() {
@@ -1175,11 +1326,22 @@ fn import_selected(
                 }
                 summary.relocated_sources += 1;
             }
+            remember_previous_selection(&tx, prior)?;
+            let filtered = if extended {
+                counts.filtered + overlapping - prior.records
+            } else {
+                prior.filtered + counts.filtered
+            };
+            ensure!(
+                filtered >= 0,
+                "Indexed coverage exceeds original record count"
+            );
             tx.execute(
                 "UPDATE sources SET path = ?, sha256 = ?, byte_size = ?, batch_id = ?, modified_unix_ns = ?, file_identity = ?,
-                    indexed_lines = ?, records = records + ?, filtered = filtered + ?,
-                    parse_failures = parse_failures + ?, unknown_timestamps = unknown_timestamps + ?,
-                    oversized_records = oversized_records + ?,
+                    options = ?, indexed_lines = ?, records = records + ?, filtered = ?,
+                    parse_failures = ? + CASE WHEN ? THEN 0 ELSE parse_failures END,
+                    unknown_timestamps = ? + CASE WHEN ? THEN 0 ELSE unknown_timestamps END,
+                    oversized_records = ? + CASE WHEN ? THEN 0 ELSE oversized_records END,
                     cached_records = CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
                     materialized = materialized AND ? = 0,
                     active = CASE WHEN ? THEN NOT archived ELSE active END,
@@ -1187,14 +1349,17 @@ fn import_selected(
                  WHERE id = ?",
                 params![
                     path_str, fingerprint.sha256, byte_size, batch_id, fingerprint.modified_ns, fingerprint.file_identity,
-                    indexed_lines, counts.records,
-                    counts.filtered, counts.parse_failures, counts.unknown_timestamps,
-                    counts.oversized_records, counts.records, append_relocation.is_some(),
+                    option_key, indexed_lines, counts.records, filtered,
+                    counts.parse_failures, extended, counts.unknown_timestamps, extended,
+                    counts.oversized_records, extended, counts.records, append_relocation.is_some(),
                     append_relocation.is_some().then_some(location_order), target_id,
                 ],
             )?;
-            summary.appended_sources += 1;
-            if append_scope.is_some_and(|source| source.archived) {
+            summary.appended_sources += i64::from(appended);
+            summary.extended_sources += i64::from(extended);
+            summary.retained_records += prior.records;
+            summary.overlapping_records += overlapping;
+            if prior.archived {
                 summary.archived_sources.push(target_id);
             }
             if options.group_index {
@@ -1211,6 +1376,31 @@ fn import_selected(
             if previous.is_some() || retired_location {
                 retire_current_sources(&tx, path_str)?;
                 summary.replaced_sources += 1;
+            }
+            if let Some(previous) = &previous {
+                let reason = if options.replace_scope {
+                    "explicit"
+                } else if !source_parsing_matches(&previous.options, options)? {
+                    "parser_changed"
+                } else {
+                    "original_changed"
+                };
+                summary.scope_replacements.push(ScopeReplacement {
+                    previous_source_id: previous.id,
+                    source_id: target_id,
+                    reason,
+                });
+            }
+            if let Some(previous_source_id) = retired_original {
+                summary.scope_replacements.push(ScopeReplacement {
+                    previous_source_id,
+                    source_id: target_id,
+                    reason: if options.replace_scope {
+                        "explicit"
+                    } else {
+                        "parser_changed"
+                    },
+                });
             }
             tx.execute(
                 "INSERT INTO sources (
@@ -1233,6 +1423,7 @@ fn import_selected(
              SELECT id, batch_id, sha256, byte_size, modified_unix_ns, records FROM sources WHERE id = ?",
             [target_id],
         )?;
+        remember_selection(&tx, target_id, &selector, batch_id)?;
         if update_inventory {
             observe_indexed_revision(
                 &tx,
@@ -1278,18 +1469,27 @@ fn import_selected(
             ensure!(count == 1, "Inventory source changed while indexing");
         }
         let archived = summary.archived_sources.first().copied();
-        let (source_id, indexed_options, active): (i64, String, bool) = tx.query_row(
-            "SELECT id, options, active
+        let (source_id, indexed_options, active, records, filtered): (i64, String, bool, i64, i64) = tx.query_row(
+            "SELECT id, options, active, records, filtered
              FROM sources WHERE path=? AND ((? IS NULL AND active) OR id=?)",
             params![path, archived, archived],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )?;
         ensure!(source_options_match(&indexed_options, options)?, "Indexed source options do not match the requested inventory scope");
-        Ok(IndexedInventorySource { source_id, active })
+        Ok(IndexedInventorySource { source_id, active, records, filtered })
     }).transpose()?;
     check_cancelled(cancelled)?;
     tx.commit()?;
     Ok((summary, indexed))
+}
+
+fn next_indexed_span(rows: Option<&mut duckdb::Rows<'_>>) -> duckdb::Result<Option<(i64, i64)>> {
+    let Some(rows) = rows else {
+        return Ok(None);
+    };
+    rows.next()?
+        .map(|row| Ok((row.get(0)?, row.get(1)?)))
+        .transpose()
 }
 
 fn backfill_group_index(
@@ -1377,6 +1577,9 @@ fn backfill_group_index(
 struct IndexedSource {
     id: i64,
     location_order: i64,
+    batch_id: i64,
+    records: i64,
+    filtered: i64,
     sha256: String,
     byte_size: u64,
     modified_ns: Option<i64>,
@@ -1395,6 +1598,9 @@ impl IndexedSource {
         Ok(Self {
             id,
             location_order: row.get::<_, Option<i64>>("location_order")?.unwrap_or(id),
+            batch_id: row.get("batch_id")?,
+            records: row.get("records")?,
+            filtered: row.get("filtered")?,
             sha256: row.get("sha256")?,
             byte_size: row.get("byte_size")?,
             modified_ns: row.get("modified_unix_ns")?,
@@ -1667,6 +1873,7 @@ fn prepare_source(
     path: &Path,
     parser: &Parser,
     prior: Option<&IndexedSource>,
+    include_prefix: bool,
     cancelled: &AtomicBool,
 ) -> Result<(ParsedSource, bool)> {
     if let Some(prior) = prior.filter(|prior| {
@@ -1681,6 +1888,17 @@ fn prepare_source(
             && let Some((format, line)) =
                 verified_append_boundary(&mut hash, prior, path, parser, cancelled)?
         {
+            if include_prefix {
+                // This selector has only been proved for an earlier version,
+                // or has no proof yet. Visit old offsets as well as the suffix.
+                hash.file.rewind()?;
+                hash.hasher = Sha256::new();
+                hash.bytes_read = 0;
+                return Ok((
+                    ParsedSource::open_hashed(hash, path, parser, cancelled)?,
+                    true,
+                ));
+            }
             let frames = Frames::new(
                 SourceStream::Plain(BufReader::with_capacity(INPUT_BUFFER, hash)),
                 format,
@@ -1874,9 +2092,13 @@ fn stream_payloads(
         hash.indexed_extent = Some(prefix.byte_size);
     }
     let mut source = ParsedSource::open_hashed(hash, path, parser, cancelled)?;
-    source.visit(parser, cancelled, |frame, message, _| {
-        visit(frame.byte_offset, frame.byte_length, message)
-    })?;
+    let mut frame = Frame::default();
+    while source.frames.next(&mut frame, cancelled)? {
+        // Stored byte coordinates select the indexed records across all scopes.
+        // The most recent selector has no bearing on reconstruction.
+        let message = decode_message(&frame.bytes, frame.truncated);
+        visit(frame.byte_offset, frame.byte_length, &message)?;
+    }
     let fingerprint = source.frames.reader.finish()?;
     if let Some(prefix) = known_prefix {
         ensure!(
@@ -4310,6 +4532,196 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn additive_windows_keep_their_overlap_ids_and_report_verified_union_coverage() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("app.log");
+        let files = std::slice::from_ref(&source);
+        fs::write(
+            &source,
+            concat!(
+                "2026-12-01T11:00:00Z first event\n",
+                "2026-12-02T11:00:00Z overlap event\n",
+                "2026-12-03T11:00:00Z selected later\n",
+                "2026-12-04T11:00:00Z outside windows\n",
+            ),
+        )?;
+        let from = "2026-12-01T00:00:00Z".parse()?;
+        let middle = "2026-12-02T00:00:00Z".parse()?;
+        let overlap_end = "2026-12-03T00:00:00Z".parse()?;
+        let last = "2026-12-04T00:00:00Z".parse()?;
+        let first = ImportOptions {
+            since: Some(from),
+            until: Some(overlap_end),
+            ..ImportOptions::default()
+        };
+        let second = ImportOptions {
+            since: Some(middle),
+            until: Some(last),
+            ..ImportOptions::default()
+        };
+        let cancelled = AtomicBool::new(false);
+        let mut conn = database()?;
+        crate::inventory::init(&conn)?;
+        crate::inventory::refresh(&conn, files, &first, &cancelled)?;
+        assert_eq!(import(&mut conn, files, &first)?.records, 2);
+        let earlier = read_evidence(&conn, 2)?;
+
+        let extension = import(&mut conn, files, &second)?;
+        assert_eq!(
+            (
+                extension.records,
+                extension.extended_sources,
+                extension.retained_records,
+                extension.overlapping_records
+            ),
+            (1, 1, 2, 1)
+        );
+        let scope = crate::query::source_scope(&conn, &crate::query::Search::default())?;
+        assert_eq!(scope["sources"], 1);
+        assert_eq!(scope["filtered_records"], 1);
+        assert_eq!(scope["complete"], false);
+        let record_count: i64 = conn.query_row(
+            "SELECT count(*) FROM records WHERE source_id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(record_count, 3);
+        assert_eq!(read_evidence(&conn, 2)?.raw_message, earlier.raw_message);
+        assert_eq!(read_evidence(&conn, 3)?.source_id, 1);
+        let entries = crate::inventory::search(&conn, 10, 0, None, None)?;
+        assert_eq!(entries["items"][0]["source_id"], 1);
+
+        let repeated = import(
+            &mut conn,
+            files,
+            &ImportOptions {
+                group_index: true,
+                ..first
+            },
+        )?;
+        assert_eq!(
+            (
+                repeated.skipped_sources,
+                repeated.batch_id,
+                repeated.backfilled_group_keys
+            ),
+            (1, None, 3)
+        );
+        let cached = crate::materialize::materialize(
+            &mut conn,
+            1,
+            overlap_end,
+            last,
+            1024,
+            1024,
+            &cancelled,
+        )?;
+        assert_eq!(cached["cached_now"], 1);
+        assert!(read_evidence(&conn, 3)?.materialized);
+
+        let whole = import(&mut conn, files, &ImportOptions::default())?;
+        assert_eq!(
+            (
+                whole.records,
+                whole.retained_records,
+                whole.overlapping_records
+            ),
+            (1, 3, 3)
+        );
+        assert_eq!(
+            crate::query::source_scope(&conn, &crate::query::Search::default())?["complete"],
+            true
+        );
+        let replacement = import(
+            &mut conn,
+            files,
+            &ImportOptions {
+                since: Some(last),
+                replace_scope: true,
+                ..ImportOptions::default()
+            },
+        )?;
+        assert_eq!(replacement.scope_replacements[0].previous_source_id, 1);
+        assert_eq!(replacement.scope_replacements[0].source_id, 2);
+        assert_eq!(replacement.scope_replacements[0].reason, "explicit");
+        assert_eq!(read_evidence(&conn, 2)?.source_id, 1);
+        let current = latest_source(&conn, &source.canonicalize()?.to_string_lossy())?.unwrap();
+        assert_eq!((current.id, current.records, current.filtered), (2, 1, 3));
+
+        let parser_update = import(
+            &mut conn,
+            files,
+            &ImportOptions {
+                format: Some(LogFormat::Text),
+                ..ImportOptions::default()
+            },
+        )?;
+        assert_eq!(parser_update.scope_replacements[0].reason, "parser_changed");
+        assert_eq!(parser_update.scope_replacements[0].previous_source_id, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_selector_after_verified_append_reads_old_and_new_offsets_on_the_same_source()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("app.log");
+        let files = std::slice::from_ref(&source);
+        let mut conn = database()?;
+        let alpha = ImportOptions {
+            contains: Some("alpha".into()),
+            ..ImportOptions::default()
+        };
+        let beta = ImportOptions {
+            contains: Some("beta".into()),
+            ..ImportOptions::default()
+        };
+        let original = "alpha first\nbeta earlier\n";
+        fs::write(&source, original)?;
+        import(&mut conn, files, &alpha)?;
+        archive_source(&conn, 1)?;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&source)?
+            .write_all(b"beta now\noutside\n")?;
+        let outcome = import(&mut conn, files, &beta)?;
+        assert_eq!(
+            (
+                outcome.records,
+                outcome.appended_sources,
+                outcome.extended_sources,
+                outcome.retained_records
+            ),
+            (2, 1, 1, 1)
+        );
+        assert_eq!(outcome.archived_sources, [1]);
+        let current = latest_source(&conn, &source.canonicalize()?.to_string_lossy())?.unwrap();
+        assert_eq!(
+            (
+                current.id,
+                current.records,
+                current.filtered,
+                current.active
+            ),
+            (1, 3, 1, false)
+        );
+        assert_eq!(read_evidence(&conn, 1)?.raw_message, "alpha first");
+        assert_eq!(read_evidence(&conn, 2)?.raw_message, "beta earlier");
+        assert_eq!(read_evidence(&conn, 3)?.raw_message, "beta now");
+
+        fs::write(
+            &source,
+            format!("{}beta now\noutside\n", original.replace("alpha", "other")),
+        )?;
+        let rewrite = import(&mut conn, files, &ImportOptions::default())?;
+        assert_eq!(rewrite.scope_replacements[0].reason, "original_changed");
+        assert_eq!(rewrite.scope_replacements[0].previous_source_id, 1);
+        assert!(!read_evidence(&conn, 1)?.payload_available);
+        assert_eq!(read_evidence(&conn, 4)?.source_id, 2);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_inventoried_rotation_keeps_its_identity_when_indexing_the_copy_first() -> Result<()> {
@@ -4438,7 +4850,14 @@ mod tests {
             }
             import(&mut conn, std::slice::from_ref(&destination), &default)?;
             import(&mut conn, paths, &default)?;
-            import(&mut conn, paths, &filtered)?;
+            import(
+                &mut conn,
+                paths,
+                &ImportOptions {
+                    replace_scope: true,
+                    ..filtered.clone()
+                },
+            )?;
             archive_source(&conn, 2)?;
             if archived {
                 archive_source(&conn, 3)?;
@@ -4544,7 +4963,14 @@ mod tests {
             contains: Some("same".into()),
             ..ImportOptions::default()
         };
-        import(&mut conn, paths, &filtered)?;
+        import(
+            &mut conn,
+            paths,
+            &ImportOptions {
+                replace_scope: true,
+                ..filtered.clone()
+            },
+        )?;
         fs::rename(&origin, &moved)?;
         fs::copy(&moved, &copy)?;
 

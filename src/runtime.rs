@@ -565,6 +565,7 @@ pub fn web_reader(
                 mode: query::GroupMode::Normalized,
                 key_sha256,
             }),
+            ..Default::default()
         };
         let limit = input.limit.clamp(1, 100);
         let scope = review

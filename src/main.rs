@@ -90,7 +90,12 @@ enum Command {
     /// Read and fingerprint a small file selected by inventory ID.
     InspectSource { inventory_id: i64 },
     /// Index a selected inventoried file or refresh its revision.
-    IndexSource { inventory_id: i64 },
+    IndexSource {
+        inventory_id: i64,
+        /// Replace the active index instead of adding a compatible scope.
+        #[arg(long)]
+        replace_scope: bool,
+    },
     /// Exclude or restore an indexed source from the current investigation.
     Source {
         #[command(subcommand)]
@@ -287,6 +292,9 @@ struct Input {
     /// Precompute normalized group keys for the indexed records.
     #[arg(long)]
     group_index: bool,
+    /// Replace the active index instead of adding a compatible scope.
+    #[arg(long)]
+    replace_scope: bool,
 }
 
 impl Input {
@@ -309,6 +317,7 @@ impl Input {
             max_record_bytes: self.max_record_bytes,
             group_index: self.group_index,
             excluded_directory,
+            replace_scope: self.replace_scope,
         })
     }
 }
@@ -353,6 +362,9 @@ struct SearchArgs {
     from: Option<String>,
     #[arg(long)]
     to: Option<String>,
+    /// Structured Boolean predicate as JSON.
+    #[arg(long = "where", value_name = "JSON", value_parser = parse_search_predicate)]
+    predicate: Option<Box<query::Predicate>>,
     /// SHA-256 group key from the group command.
     #[arg(long)]
     group: Option<String>,
@@ -362,6 +374,10 @@ struct SearchArgs {
     field: Option<String>,
     #[arg(long)]
     pattern: Option<String>,
+}
+
+fn parse_search_predicate(text: &str) -> Result<Box<query::Predicate>, serde_json::Error> {
+    serde_json::from_str(text).map(Box::new)
 }
 
 impl SearchArgs {
@@ -392,6 +408,7 @@ impl SearchArgs {
                 mode: self.mode(),
                 key_sha256: digest.clone(),
             }),
+            predicate: self.predicate.as_deref().cloned(),
         }
     }
 
@@ -567,6 +584,7 @@ async fn main() -> Result<()> {
             };
         }
         Command::Inspect(input) => {
+            ensure!(!input.replace_scope, "--replace-scope requires indexing");
             let options = input.options(workspace.canonicalize().ok())?;
             return output(&serde_json::to_value(ingest::inspect(
                 &input.paths,
@@ -844,11 +862,14 @@ async fn main() -> Result<()> {
             &json!({"inventory_id": inventory_id}),
             || inventory::inspect_small(&conn, inventory_id),
         )?,
-        Command::IndexSource { inventory_id } => audited(
+        Command::IndexSource {
+            inventory_id,
+            replace_scope,
+        } => audited(
             &state,
             "index_source",
-            &json!({"inventory_id": inventory_id}),
-            || inventory::index(&conn, inventory_id, &cancelled),
+            &json!({"inventory_id": inventory_id,"replace_scope":replace_scope}),
+            || inventory::index_with_options(&conn, inventory_id, None, replace_scope, &cancelled),
         )?,
         Command::Source { command } => {
             let (source_id, active) = match command {
@@ -983,6 +1004,10 @@ async fn main() -> Result<()> {
             web,
             port,
         } => {
+            ensure!(
+                index || !input.replace_scope,
+                "--replace-scope requires scan --index"
+            );
             let dashboard = if web {
                 let flag = cancelled.clone();
                 let interrupt = conn.interrupt_handle();
@@ -1139,6 +1164,7 @@ struct ScanIndex {
     missing_files: usize,
     fingerprint_skips: usize,
     archived_total: usize,
+    scope_replacements_total: usize,
     committed_batches: usize,
     failures: Vec<Value>,
     cancelled_error: Option<String>,
@@ -1150,6 +1176,7 @@ impl ScanIndex {
         self.completed_files += 1;
         self.fingerprint_skips += usize::from(fingerprint_skipped);
         self.archived_total += summary.archived_sources.len();
+        self.scope_replacements_total += summary.scope_replacements.len();
         if let Some(batch) = summary.batch_id {
             self.committed_batches += 1;
             self.total.batch_id = Some(batch);
@@ -1158,10 +1185,17 @@ impl ScanIndex {
         self.total
             .archived_sources
             .extend(summary.archived_sources.into_iter().take(remaining));
+        let remaining = SCAN_ARCHIVED_SAMPLES - self.total.scope_replacements.len();
+        self.total
+            .scope_replacements
+            .extend(summary.scope_replacements.into_iter().take(remaining));
         self.total.sources += summary.sources;
         self.total.skipped_sources += summary.skipped_sources;
         self.total.refreshed_sources += summary.refreshed_sources;
         self.total.appended_sources += summary.appended_sources;
+        self.total.extended_sources += summary.extended_sources;
+        self.total.retained_records += summary.retained_records;
+        self.total.overlapping_records += summary.overlapping_records;
         self.total.replaced_sources += summary.replaced_sources;
         self.total.relocated_sources += summary.relocated_sources;
         self.total.backfilled_group_keys += summary.backfilled_group_keys;
@@ -1208,6 +1242,7 @@ impl ScanIndex {
         result["committed_batches"] = json!(self.committed_batches);
         result["unchanged_fingerprint_skips"] = json!(self.fingerprint_skips);
         result["archived_sources_total"] = json!(self.archived_total);
+        result["scope_replacements_total"] = json!(self.scope_replacements_total);
         result["failures"] = json!(self.failures);
         result["failures_truncated"] =
             json!(self.failed_files + self.missing_files > SCAN_ERROR_SAMPLES);
@@ -1246,7 +1281,7 @@ fn scan_index_files(
         let indexed = audited(
             state,
             "import",
-            &json!({"paths":[path],"options":options}),
+            &json!({"paths":[path],"options":options,"replace_scope":options.replace_scope}),
             || {
                 let (summary, fingerprint) =
                     ingest::import_discovered_file(conn, path, options, cancelled)?;
@@ -1287,7 +1322,7 @@ fn import_logs(
     audited(
         state,
         "import",
-        &json!({"paths": paths, "options": options}),
+        &json!({"paths": paths, "options": options,"replace_scope":options.replace_scope}),
         || {
             Ok(serde_json::to_value(ingest::import_with_cancel(
                 conn, paths, options, cancelled,

@@ -196,6 +196,56 @@ fn references_resolve_originals_and_materialize_without_moving_evidence_ids() ->
 }
 
 #[test]
+fn repeated_scope_imports_preserve_records_and_accept_compound_cli_filters() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let case = dir.path().join("case");
+    let path = dir.path().join("events.jsonl");
+    let input = path.to_str().context("UTF-8 source path")?;
+    fs::write(
+        &path,
+        concat!(
+            "{\"timestamp\":\"2026-12-01T01:00:00Z\",\"action\":\"login_failed\",\"user\":\"alice\"}\n",
+            "{\"timestamp\":\"2026-12-02T01:00:00Z\",\"action\":\"login_failed\",\"user\":\"bob\"}\n",
+            "{\"timestamp\":\"2026-12-03T01:00:00Z\",\"action\":\"login_accepted\",\"user\":\"alice\"}\n",
+        ),
+    )?;
+    invoke(&case, &["import", input, "--until", "2026-12-03T00:00:00Z"])?;
+    let extended = invoke(&case, &["import", input, "--since", "2026-12-02T00:00:00Z"])?;
+    assert_eq!(extended["extended_sources"], 1);
+    assert_eq!(extended["overlapping_records"], 1);
+    assert_eq!(extended["records"], 1);
+    let predicate = r#"{"op":"and","terms":[{"op":"regex","pattern":"login_(failed|accepted)"},{"op":"field","field":"action","value":"login_failed"},{"op":"not","term":{"op":"field","field":"user","value":"bob"}}]}"#;
+    let matches = invoke(&case, &["query", "--where", predicate])?;
+    assert_eq!(matches["items"].as_array().context("matches")?.len(), 1);
+    assert_eq!(matches["items"][0]["id"], 1);
+    assert_eq!(matches["complete"], true);
+    let replacement = invoke(
+        &case,
+        &[
+            "import",
+            input,
+            "--since",
+            "2026-12-03T00:00:00Z",
+            "--replace-scope",
+        ],
+    )?;
+    assert_eq!(replacement["scope_replacements"][0]["reason"], "explicit");
+    assert_eq!(
+        replacement["scope_replacements"][0]["previous_source_id"],
+        1
+    );
+    assert_eq!(
+        invoke(&case, &["query", "--where", predicate])?["items"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        invoke(&case, &["read", "1"])?["original_status"],
+        "verified"
+    );
+    Ok(())
+}
+
+#[test]
 fn offline_scan_indexes_selected_inputs_after_a_known_input_disappears() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let case = dir.path().join("case");

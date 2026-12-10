@@ -2,7 +2,7 @@ use crate::{
     case_files::CaseFiles,
     ingest::{self, ImportOptions, LogFormat, ParserDefinition, ParserRule},
     inventory, materialize,
-    query::{self, GroupMode, GroupScope, Search},
+    query::{self, GroupMode, GroupScope, Predicate, Search},
     report::{Citations, FOOTER_PREFIX, FOOTER_SUFFIX, FOOTER_VERSION},
     runtime::{
         EvidencePageError, EvidencePager, evidence_page, finding_scope, utc_day_window,
@@ -293,8 +293,22 @@ impl Context<'_> {
 
 pub(crate) fn tools() -> Vec<Tool> {
     let evidence_ids = json!({"type":"array","maxItems":20,"items":{"type":"integer","minimum":1}});
+    let compound = json!({
+        "type":"object","additionalProperties":false,"required":["op"],
+        "description":"Compose content and typed field filters. Each node uses its op's operand: text, pattern, field and value, terms, or term.",
+        "properties":{
+            "op":{"type":"string","enum":["text","regex","field","and","or","not"]},
+            "text":{"type":"string","description":"Case-insensitive literal for op text."},
+            "pattern":{"type":"string","description":"Rust regular expression for op regex."},
+            "field":{"type":"string","description":"Literal top-level field name for op field."},
+            "value":{"description":"Exact typed JSON value for op field, including null."},
+            "terms":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","description":"Child predicate node."}},
+            "term":{"type":"object","description":"Child predicate for op not."}
+        }
+    });
     let group_filters = json!({
         "text":{"type":"string","description":"Case-insensitive literal text filter."},
+        "where":compound,
         "source":{"type":"integer","minimum":1,"description":"Indexed source ID."},
         "from":{"type":"string","description":"Inclusive RFC3339 lower bound."},
         "to":{"type":"string","description":"Exclusive RFC3339 upper bound."},
@@ -326,7 +340,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         }
     });
     let mut query_properties = json!({
-        "text":{"type":"string"}, "source":{"type":"integer","minimum":1}, "id":{"type":"integer","minimum":1},
+        "text":{"type":"string"}, "where":compound, "source":{"type":"integer","minimum":1}, "id":{"type":"integer","minimum":1},
         "from":{"type":"string"}, "to":{"type":"string"},
         "group":{"type":"string","description":"Bucket key_sha256. A digest without group_scope uses normalized grouping."},
         "group_scope":{"type":"object","additionalProperties":false,"properties":group_filters,
@@ -372,8 +386,9 @@ pub(crate) fn tools() -> Vec<Tool> {
         ("preview_import", "Try parser and filter settings on a bounded prefix before indexing; sample counters describe only the sampled records.", json!({
             "id":{"type":"integer","minimum":1}, "options":options
         }), json!(["id"])),
-        ("index_source", "Index or refresh one selected inventory file. Review preview_import first when supplying options.", json!({
-            "id":{"type":"integer","minimum":1}, "options":options
+        ("index_source", "Index or refresh one selected inventory file. Compatible scopes on a verified original are additive. Review preview_import first when supplying options.", json!({
+            "id":{"type":"integer","minimum":1}, "options":options,
+            "replace_scope":{"type":"boolean","description":"Replace the current index scope and retain the previous one for exact historical citations."}
         }), json!(["id"])),
         ("source_no_finding", "Record no relevant finding for one objective. Use the exact objective and SHA-256 from a complete inspect_source result in this session, and provide a reason.", json!({
             "id":{"type":"integer","minimum":1},"objective":{"type":"string"},"sha256":{"type":"string"},"note":{"type":"string"}
@@ -392,7 +407,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "body_offset":{"type":"integer","minimum":0,"description":"For one finding, pass its body_next_offset to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
-        ("query", "Search indexed records by literal text, source, ID, time, a field value or a group. Returns at most 10 excerpts and a continuation.", query_properties, json!([])),
+        ("query", "Search indexed records with optional Boolean filters, source, record, time, field or group selection. Returns at most 10 excerpts and a continuation.", query_properties, json!([])),
         ("count", "Count records matching a selector without loading excerpts. Inspect completeness and omissions before treating a result as exact for the original inputs.", json!({
             "selector":selector
         }), json!([])),
@@ -514,6 +529,8 @@ struct SampleArgs {
 struct ImportArgs {
     id: i64,
     options: Option<ImportConfig>,
+    #[serde(default)]
+    replace_scope: bool,
 }
 
 #[derive(Deserialize)]
@@ -858,6 +875,8 @@ struct CountArgs {
 #[serde(deny_unknown_fields)]
 struct QueryArgs {
     text: Option<String>,
+    #[serde(rename = "where")]
+    predicate: Option<Predicate>,
     source: Option<i64>,
     id: Option<i64>,
     from: Option<String>,
@@ -907,7 +926,7 @@ impl QueryArgs {
                     id: self.id,
                     from: self.from,
                     to: self.to,
-                    group: None,
+                    ..Default::default()
                 },
                 GroupMode::Normalized,
             )
@@ -923,6 +942,14 @@ impl QueryArgs {
                 key_sha256: crate::reference::field_key(&value)?,
             });
         }
+        if let Some(extra) = self.predicate {
+            search.predicate = Some(match search.predicate.take() {
+                Some(prior) => Predicate::And {
+                    terms: vec![prior, extra],
+                },
+                None => extra,
+            });
+        }
         Ok(search)
     }
 }
@@ -931,6 +958,8 @@ impl QueryArgs {
 #[serde(deny_unknown_fields)]
 struct GroupArgs {
     text: Option<String>,
+    #[serde(rename = "where")]
+    predicate: Option<Predicate>,
     source: Option<i64>,
     from: Option<String>,
     to: Option<String>,
@@ -952,6 +981,7 @@ impl GroupArgs {
         Ok((
             Search {
                 text: self.text,
+                predicate: self.predicate,
                 source: self.source,
                 from: self.from,
                 to: self.to,
@@ -1072,6 +1102,10 @@ fn execute(
         }
         "preview_import" => {
             let input: ImportArgs = serde_json::from_value(args.clone())?;
+            ensure!(
+                !input.replace_scope,
+                "replace_scope applies only to index_source"
+            );
             let (path, stored) = inventory::file_entry(conn, input.id)?;
             let options = if let Some(options) = input.options {
                 options.try_into()?
@@ -1088,6 +1122,7 @@ fn execute(
                 conn,
                 input.id,
                 input.options.map(TryInto::try_into).transpose()?,
+                input.replace_scope,
                 cancelled,
             )
         }

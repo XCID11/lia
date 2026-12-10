@@ -415,9 +415,9 @@ fn inventory_stats(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result
              SELECT count(*), count(*) FILTER (WHERE present AND fully_read),
                     count(*) FILTER (WHERE present AND review_note IS NOT NULL),
                     present, requested_options, indexed_options, matches_revision, archived,
-                    relocated_to IS NOT NULL
+                    relocated_to IS NOT NULL, selection_covered
              FROM inventory GROUP BY present, requested_options, indexed_options, matches_revision,
-                                     archived, (relocated_to IS NOT NULL)",
+                                     archived, (relocated_to IS NOT NULL), selection_covered",
         ))?;
         let mut counts = statement.query(params![
             scope.map(|scope| scope.session),
@@ -438,6 +438,7 @@ fn inventory_stats(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result
                     row.get(6)?,
                     row.get(7)?,
                     row.get(8)?,
+                    row.get(9)?,
                 )?,
                 count,
             );
@@ -471,7 +472,7 @@ pub fn search(
         let mut statement = conn.prepare(&format!(
             "{rows} SELECT id, path, byte_size, present, source_id, sha256, fully_read,
                             review_note, requested_options, indexed_options, matches_revision, archived,
-                            relocated_to, relocated_to_path, historical_review_note
+                            relocated_to, relocated_to_path, historical_review_note, selection_covered
              FROM inventory WHERE CAST(? AS VARCHAR) IS NULL OR contains(lower(path),lower(?))
              ORDER BY id LIMIT ? OFFSET ?",
         ))?;
@@ -493,6 +494,7 @@ pub fn search(
                 row.get(10)?,
                 row.get(11)?,
                 relocated_to.is_some(),
+                row.get(15)?,
             )?;
             entries.push(InventoryEntry {
                 inventory_id: row.get(0)?,
@@ -545,9 +547,13 @@ struct InventoryEntry {
     historical_review_note: Option<String>,
 }
 
-fn matching_options(stored: &str, requested: &str) -> Result<bool> {
-    Ok(stored == requested
-        || ingest::source_options_match(stored, &serde_json::from_str(requested)?)?)
+fn matching_options(stored: &str, requested: &str, selection_covered: bool) -> Result<bool> {
+    if stored == requested {
+        return Ok(true);
+    }
+    let options = serde_json::from_str(requested)?;
+    Ok(ingest::source_options_match(stored, &options)?
+        || (selection_covered && ingest::source_parsing_matches(stored, &options)?))
 }
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize)]
@@ -595,15 +601,20 @@ fn recorded_status(
     matches_revision: bool,
     archived: bool,
     relocated: bool,
+    selection_covered: bool,
 ) -> Result<FileStatus> {
     Ok(match indexed {
         _ if relocated => FileStatus::Relocated,
-        Some(stored) if !present && archived && matching_options(stored, requested)? => {
+        Some(stored)
+            if !present && archived && matching_options(stored, requested, selection_covered)? =>
+        {
             FileStatus::Archived
         }
         _ if !present => FileStatus::Missing,
         None => FileStatus::Unindexed,
-        Some(stored) if matches_revision && matching_options(stored, requested)? => {
+        Some(stored)
+            if matches_revision && matching_options(stored, requested, selection_covered)? =>
+        {
             if archived {
                 FileStatus::Archived
             } else {
@@ -620,6 +631,21 @@ SELECT * FROM (
     QUALIFY row_number() OVER (PARTITION BY path ORDER BY coalesce(location_order, id) DESC) = 1
 ) WHERE active OR archived
 ";
+
+fn selection_covered_sql(conn: &Connection) -> Result<&'static str> {
+    if !exists(conn, "source_import_scopes")? {
+        return Ok("coalesce(s.filtered=0,FALSE)");
+    }
+    Ok("(coalesce(s.filtered=0,FALSE) OR EXISTS (
+        SELECT 1 FROM source_import_scopes scope JOIN source_revisions rev
+            ON rev.source_id=scope.source_id AND rev.batch_id=scope.revision_batch
+        WHERE scope.source_id=s.id AND rev.sha256=s.sha256 AND rev.byte_size=s.byte_size
+          AND json_extract_string(scope.selector,'$.contains') IS NOT DISTINCT FROM json_extract_string(i.options,'$.contains')
+          AND json_extract_string(scope.selector,'$.regex') IS NOT DISTINCT FROM json_extract_string(i.options,'$.regex')
+          AND json_extract_string(scope.selector,'$.since') IS NOT DISTINCT FROM json_extract_string(i.options,'$.since')
+          AND json_extract_string(scope.selector,'$.until') IS NOT DISTINCT FROM json_extract_string(i.options,'$.until')
+    ))")
+}
 
 /// File-level coverage for active originals, or one explicitly selected index.
 /// Identical-size metadata drift on a known file can be authenticated through
@@ -653,13 +679,14 @@ pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
                 NULL::VARCHAR AS file_identity, NULL::BIGINT AS relocated_to WHERE FALSE"
             .to_owned()
     };
+    let selection_covered = selection_covered_sql(conn)?;
     let mut statement = conn.prepare(&format!(
         "WITH selected AS ({selection}), registered AS ({registered})
          SELECT coalesce(s.path,i.path), s.id, s.byte_size, s.modified_unix_ns,
                 s.file_identity, s.sha256, s.options, coalesce(s.active,FALSE),
                 coalesce(s.archived,FALSE), i.options, i.inspected_sha256, i.byte_size,
                 i.modified_ns, i.file_identity, coalesce(i.present,FALSE), i.relocated_to,
-                coalesce(s.compressed,FALSE)
+                coalesce(s.compressed,FALSE), {selection_covered}
          FROM selected s {join} registered i ON i.path=s.path",
     ))?;
     let mut rows = statement.query(duckdb::params_from_iter(source_id))?;
@@ -692,7 +719,9 @@ pub fn coverage(conn: &Connection, source_id: Option<i64>) -> Result<Value> {
             let requested: Option<String> = row.get(9)?;
             let matches_options = explicit
                 || match requested {
-                    Some(requested) => matching_options(&row.get::<_, String>(6)?, &requested)?,
+                    Some(requested) => {
+                        matching_options(&row.get::<_, String>(6)?, &requested, row.get(17)?)?
+                    }
                     None => true,
                 };
             let intentionally_archived = !explicit && source_archived && matches_options;
@@ -878,6 +907,7 @@ fn inventory_rows(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<
             "NULL::VARCHAR",
         ),
     };
+    let selection_covered = selection_covered_sql(conn)?;
     Ok(Some(format!(
         "WITH review_key AS (SELECT CAST(? AS VARCHAR) AS session, CAST(? AS VARCHAR) AS objective),
          latest_indexed AS ({LATEST_INDEXED_BY_PATH}),
@@ -887,7 +917,7 @@ fn inventory_rows(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<
                     i.options AS requested_options, s.options AS indexed_options,
                     ({matches_revision}) AS matches_revision, coalesce(s.archived,FALSE) AS archived,
                     {relocated} AS relocated_to, {destination} AS relocated_to_path,
-                    {historical_note} AS historical_review_note
+                    {historical_note} AS historical_review_note, {selection_covered} AS selection_covered
              FROM inventory_files i LEFT JOIN latest_indexed s ON i.path=s.path
              {join_destination}
              CROSS JOIN review_key k
@@ -922,14 +952,16 @@ pub(crate) fn file_entry(conn: &Connection, id: i64) -> Result<(PathBuf, String)
     Ok((path, options))
 }
 
+#[cfg(test)]
 pub fn index(conn: &Connection, id: i64, cancelled: &AtomicBool) -> Result<Value> {
-    index_with_options(conn, id, None, cancelled)
+    index_with_options(conn, id, None, false, cancelled)
 }
 
 pub(crate) fn index_with_options(
     conn: &Connection,
     id: i64,
     requested: Option<ImportOptions>,
+    replace_scope: bool,
     cancelled: &AtomicBool,
 ) -> Result<Value> {
     let (path, stored) = file_entry(conn, id)?;
@@ -942,6 +974,7 @@ pub(crate) fn index_with_options(
     // This command selects the registered path explicitly, even if the file
     // was renamed after discovery. Only record options apply to indexing.
     options.filename_contains = None;
+    options.replace_scope = replace_scope;
     let (summary, indexed) = ingest::import_inventory_entry(
         &mut conn.try_clone()?,
         id,
@@ -954,6 +987,8 @@ pub(crate) fn index_with_options(
     result["inventory_id"] = json!(id);
     result["source_id"] = json!(indexed.source_id);
     result["active"] = json!(indexed.active);
+    result["source_records"] = json!(indexed.records);
+    result["unindexed_records"] = json!(indexed.filtered);
     result["options"] = serde_json::to_value(options)?;
     Ok(result)
 }
