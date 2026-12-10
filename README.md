@@ -6,6 +6,8 @@ LIA is a local workspace for defensive log investigations. The bundled Pi termin
 
 Extract the distribution ZIP and run `./lia`. It bundles Pi 1.9.0, Node.js, the LIA Extension, standard Skills and the dashboard. The target machine needs no separate Pi, Node.js or npm installation. The ZIP builder supports Linux and macOS on x64 and arm64. The Linux x64 package was exercised with the bundled runtime and an empty `PATH`.
 
+For Windows x64, download the ZIP from the **Artifacts** section of a successful **Windows x64 ZIP** run in GitHub Actions. Extract it and run `.\lia.exe` from the extracted folder. The workflow builds the x64 MSVC executable and tests the extracted package with a loopback mock API before uploading the ZIP.
+
 ```sh
 ./lia -w ./case chat ./logs
 ./lia -w ./case view

@@ -1,0 +1,73 @@
+name: Windows x64 ZIP
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-x64.yml
+      - Cargo.toml
+      - Cargo.lock
+      - LICENSE
+      - README.md
+      - pi/**
+      - prompts/**
+      - scripts/package-lia-windows.ps1
+      - scripts/smoke-package.py
+      - skills/**
+      - src/**
+      - web/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-x64-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-x64:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust x64 MSVC toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal
+          rustup override set 1.100.1-x86_64-pc-windows-msvc
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'lia-target')" >> $env:GITHUB_ENV
+
+      - uses: actions/cache@8b402f58fbc84540c8b491a91e594a4576fec3d7 # v5.0.2
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ${{ env.CARGO_TARGET_DIR }}
+          key: windows-x64-msvc-rust-1.100.1-${{ hashFiles('Cargo.lock', 'scripts/package-lia-windows.ps1') }}
+          restore-keys: windows-x64-msvc-rust-1.100.1-
+
+      - name: Build portable ZIP
+        id: package
+        shell: pwsh
+        run: |
+          $Version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([0-9A-Za-z.+-]+)"\s*$').Groups[1].Value
+          $Archive = Join-Path $env:RUNNER_TEMP "lia-$Version-windows-x64.zip"
+          & ./scripts/package-lia-windows.ps1 -OutputPath $Archive
+          "archive=$Archive" >> $env:GITHUB_OUTPUT
+
+      - name: Run extracted ZIP with no development tools on PATH
+        shell: pwsh
+        env:
+          PACKAGE_ARCHIVE: ${{ steps.package.outputs.archive }}
+        run: python scripts/smoke-package.py "$env:PACKAGE_ARCHIVE"
+
+      - name: Upload ZIP as a run artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ steps.package.outputs.archive }}
+          archive: false
+          if-no-files-found: error

@@ -467,11 +467,15 @@ fn skill_paths(profile: &Path, builtins: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn inherit_env(key: &str) -> bool {
+    #[cfg(windows)]
+    let uppercase = key.to_ascii_uppercase();
+    #[cfg(windows)]
+    let key = uppercase.as_str();
     matches!(
         key,
         "HOME"
             | "USERPROFILE"
-            | "SystemRoot"
+            | "SYSTEMROOT"
             | "WINDIR"
             | "PATH"
             | "PATHEXT"
@@ -545,6 +549,8 @@ mod tests {
         assert!(launch.profile_dir().starts_with(profile.canonicalize()?));
         assert!(inherit_env("HOME"));
         assert!(inherit_env("LIA_PI_KEY_POLYSTRATA"));
+        #[cfg(windows)]
+        assert!(inherit_env("SystemRoot") && inherit_env("systemroot"));
         for ambient in [
             "OPENAI_API_KEY",
             "ANTHROPIC_API_KEY",

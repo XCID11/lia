@@ -1,0 +1,181 @@
+"""Verify an extracted LIA ZIP with synthetic logs and an OpenAI-compatible loopback provider."""
+
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+from urllib.request import ProxyHandler, Request, build_opener
+from zipfile import ZipFile
+
+
+ANSWER = "This response came from the local Pi fixture."
+TOKEN = "lia-fixture-key"
+MODEL = "zip-fixture"
+PROMPT = "Describe the investigation using the test provider."
+
+
+class Provider(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.fixture_requests.append((self.path, self.headers.get("Authorization"), payload))
+        self.server.request_received.set()
+        if not self.server.reply_allowed.wait(75):
+            self.send_error(503)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for delta, finish in (({"role": "assistant", "content": ANSWER}, None), ({}, "stop")):
+            chunk = {
+                "id": "fixture-response",
+                "object": "chat.completion.chunk",
+                "model": MODEL,
+                "created": 1,
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            }
+            self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+def invoke(args, env, *, check=True, input_text=None):
+    result = subprocess.run(
+        args, env=env, input=input_text, capture_output=True, encoding="utf-8", timeout=30,
+    )
+    if check and result.returncode != 0:
+        raise AssertionError(f"{args[-3:]} failed ({result.returncode})\n{result.stdout}\n{result.stderr}")
+    return result
+
+
+def verify_archive(archive, root):
+    destination = root / "extracted package"
+    with ZipFile(archive) as package:
+        package.extractall(destination)
+    apps = [path for path in destination.iterdir() if path.is_dir() and path.name.startswith("lia-")]
+    assert len(apps) == 1, "Expected one LIA distribution directory in the ZIP."
+    app = apps[0]
+    suffix = ".exe" if os.name == "nt" else ""
+    binary = app / f"lia{suffix}"
+    assert binary.is_file()
+    assert (app / "pi" / "node" / "bin" / f"node{suffix}").is_file()
+    assert (app / "pi" / "node" / "LICENSE").is_file()
+    assert (app / "pi" / "PI.LICENSE").is_file()
+    assert (app / "pi" / "extension" / "lia.ts").is_file()
+    assert (app / "pi" / "prompts" / "SYSTEM.md").is_file()
+    assert (app / "pi" / "skills" / "log-discovery" / "SKILL.md").is_file()
+    assert not (app / "pi" / "node" / "bin" / "npm").exists()
+    assert not (app / "pi" / "node" / "bin" / "npm.cmd").exists()
+    # ZIP extraction through Unix Python does not restore Unix mode bits.
+    if os.name != "nt":
+        binary.chmod(0o700)
+        (app / "pi" / "node" / "bin" / "node").chmod(0o700)
+    return binary
+
+
+def run_chat(args, source, case, env, server):
+    server.request_received.clear()
+    server.reply_allowed.clear()
+    command = [*args, "chat", str(source)]
+    with subprocess.Popen(
+        command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        encoding="utf-8",
+    ) as child, ThreadPoolExecutor(max_workers=1) as executor:
+        outcome = executor.submit(child.communicate, PROMPT + "\n", 100)
+        try:
+            if not server.request_received.wait(45):
+                if outcome.done():
+                    raise AssertionError(f"Pi did not contact the fixture: {outcome.result()}")
+                raise AssertionError("Pi did not reach the loopback provider before the timeout.")
+
+            dashboard = case / ".lia-web.json"
+            address = json.loads(dashboard.read_text(encoding="utf-8"))
+            base = f"http://127.0.0.1:{address['port']}"
+            opener = build_opener(ProxyHandler({}))
+            request = Request(f"{base}/api/state", headers={"Authorization": f"Lia {address['token']}"})
+            with opener.open(request, timeout=10) as response:
+                assert response.status == 200
+                assert json.load(response).get("counts") is not None
+            assert invoke([*args, "view"], env).stdout.strip() == f"{base}/#access={address['token']}"
+
+            second_writer = invoke([*args, "scan", "--index", str(source)], env, check=False)
+            assert second_writer.returncode != 0, "A second process opened the active case for writing."
+            assert "already open" in second_writer.stderr, second_writer.stderr
+        finally:
+            server.reply_allowed.set()
+            try:
+                stdout, stderr = outcome.result(timeout=25)
+            except TimeoutError:
+                child.kill()
+                raise
+        assert child.returncode == 0, (stdout, stderr)
+        assert ANSWER in stdout, (stdout, stderr)
+        assert not dashboard.exists(), "Dashboard descriptor survived normal Pi exit."
+
+
+def main():
+    archive = Path(sys.argv[1]).resolve(strict=True)
+    with TemporaryDirectory(prefix="lia zip smoke ") as temp:
+        root = Path(temp)
+        binary = verify_archive(archive, root)
+        case = root / "調査 case"
+        source = root / "監査 evidence.log"
+        raw = b"2026-10-01T06:00:00Z fixture original line\n"
+        source.write_bytes(raw)
+        profile = root / "private Pi profile"
+        profile.mkdir()
+        no_tools = root / "empty path"
+        no_tools.mkdir()
+        env = dict(os.environ)
+        env.update(PATH=str(no_tools), LIA_PI_PROFILE=str(profile), LIA_PI_KEY_FIXTURE=TOKEN)
+        # Wrong ambient key must not supersede the explicit LIA key.
+        env["OPENAI_API_KEY"] = "ambient-fixture-value"
+        args = [str(binary), "--workspace", str(case)]
+        assert invoke([str(binary), "--version"], env).stdout.startswith("lia ")
+        result = invoke([*args, "scan", "--index", str(source)], env)
+        assert json.loads(result.stdout)["status"] == "completed"
+        evidence = json.loads(invoke([*args, "read", "1"], env).stdout)
+        assert evidence["sha256"] == sha256(raw).hexdigest(), evidence
+        assert "fixture original line" in evidence["raw_message"], evidence
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
+            server.fixture_requests = []
+            server.request_received = Event()
+            server.reply_allowed = Event()
+            provider = {"providers": {"fixture": {
+                "api": "openai-completions", "apiKey": "$LIA_PI_KEY_FIXTURE",
+                "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "models": [{"id": MODEL}],
+            }}}
+            (profile / "models.json").write_text(json.dumps(provider), encoding="utf-8")
+            settings = {"defaultProvider": "fixture", "defaultModel": MODEL, "enableAnalytics": False}
+            (profile / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                run_chat(args, source, case, env, server)
+                assert len(server.fixture_requests) == 1, server.fixture_requests
+                path, authorization, payload = server.fixture_requests[0]
+                assert path == "/v1/chat/completions", path
+                assert authorization == f"Bearer {TOKEN}", "Pi did not use the explicit fixture credential."
+                names = [tool["function"]["name"] for tool in payload["tools"]]
+                assert "lia_inventory" in names and all(name.startswith("lia_") for name in names), names
+            finally:
+                server.shutdown()
+                worker.join()
+
+        assert len(list((case / "pi-sessions").glob("*.jsonl"))) == 1
+        rows = json.loads(invoke([*args, "query", "--text", "fixture original line"], env).stdout)
+        assert [item["id"] for item in rows["items"]] == [1], rows
+        assert source.read_bytes() == raw
+    print("Extracted ZIP passed offline scan, evidence, bundled Pi, dashboard, case lock, and clean exit.")
+
+
+if __name__ == "__main__":
+    main()
