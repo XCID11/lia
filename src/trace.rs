@@ -133,7 +133,6 @@ impl TraceRun {
         self.append(kind, round, call_id, data, None, None)
     }
 
-    #[cfg(test)]
     pub fn record_with_body(
         &self,
         kind: &str,

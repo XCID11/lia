@@ -816,12 +816,25 @@ fn import_selected(
             row.get::<_, i64>(0)
         })?;
     let mut summary = ImportSummary::default();
+    let mut selected_identities = None;
 
-    for path in paths {
+    for path in &paths {
         check_cancelled(cancelled)?;
         let path_str = path.to_str().context("Source path is not UTF-8")?;
         let previous = latest_source(&tx, path_str)?;
-        let mut file = File::open(&path).with_context(|| format!("Opening {path_str}"))?;
+        let mut file = File::open(path).with_context(|| format!("Opening {path_str}"))?;
+        let previous_prefix = previous
+            .as_ref()
+            .and_then(|source| source.file_identity.as_deref())
+            .and_then(stable_identity_prefix);
+        let replaced_identity = match previous_prefix {
+            Some(before) => file_identity(&file)?
+                .as_deref()
+                .and_then(stable_identity_prefix)
+                .filter(|&after| after != before)
+                .map(|_| before),
+            None => None,
+        };
         let mut retired_location = false;
         let mut append_relocation = None;
         if may_have_relocations
@@ -832,8 +845,8 @@ fn import_selected(
             let compatible_scope = source_options_match(&prior.options, options)?;
             if let Some(fingerprint) = exact_relocation_fingerprint(&mut file, prior, cancelled)? {
                 let compatible =
-                    compatible_scope && matches_source_format(&mut file, &path, &parser, prior)?;
-                let origin = check_relocated_original(&relocation, &path, &fingerprint)?;
+                    compatible_scope && matches_source_format(&mut file, path, &parser, prior)?;
+                let origin = check_relocated_original(&relocation, path, &fingerprint)?;
                 tx.execute(
                     "UPDATE sources SET path = ?, modified_unix_ns = ?, file_identity = ?,
                         active = NOT archived AND ? WHERE id = ?",
@@ -854,7 +867,7 @@ fn import_selected(
                         summary.backfilled_group_keys += backfill_group_index(
                             &tx,
                             prior.id,
-                            &path,
+                            path,
                             &parser,
                             &fingerprint.sha256,
                             cancelled,
@@ -885,8 +898,23 @@ fn import_selected(
             _ => None,
         };
         let byte_size = file.metadata()?.len();
+        let same_length = same_scope.filter(|source| source.byte_size == byte_size);
+        let mut original_elsewhere = false;
+        if same_length.is_some()
+            && let Some(prefix) = replaced_identity
+        {
+            // Exact copies usually refresh the identity of their path. Leave the
+            // earlier ID available for relocation when its native file has another name.
+            let identities = match &selected_identities {
+                Some(identities) => identities,
+                None => selected_identities.insert(selected_native_identities(&paths, cancelled)?),
+            };
+            original_elsewhere = identities.contains(prefix)
+                || (update_inventory
+                    && registered_original_elsewhere(&tx, path_str, prefix, cancelled)?);
+        }
         let mut preflight = None;
-        if let Some(previous) = same_scope.filter(|source| source.byte_size == byte_size) {
+        if let Some(previous) = same_length.filter(|_| !original_elsewhere) {
             let fingerprint = hash_file(&mut file, cancelled)?;
             if previous.sha256 == fingerprint.sha256 {
                 if previous.modified_ns != fingerprint.modified_ns
@@ -909,7 +937,7 @@ fn import_selected(
                     summary.backfilled_group_keys += backfill_group_index(
                         &tx,
                         previous.id,
-                        &path,
+                        path,
                         &parser,
                         &fingerprint.sha256,
                         cancelled,
@@ -932,13 +960,13 @@ fn import_selected(
             preflight = Some(fingerprint.sha256);
         }
         let append_scope = same_scope
-            .filter(|prior| prior.active || prior.archived)
+            .filter(|prior| replaced_identity.is_none() && (prior.active || prior.archived))
             .or_else(|| {
                 append_relocation
                     .as_ref()
                     .map(|candidate| &candidate.source)
             });
-        let (mut source, appended) = prepare_source(file, &path, &parser, append_scope, cancelled)
+        let (mut source, appended) = prepare_source(file, path, &parser, append_scope, cancelled)
             .with_context(|| format!("Reading {path_str}"))?;
         let target_id = if appended {
             append_scope
@@ -1015,7 +1043,7 @@ fn import_selected(
         let byte_size = i64::try_from(fingerprint.byte_size)?;
         if appended {
             if let Some(relocation) = &append_relocation {
-                let origin = check_relocated_original(relocation, &path, &fingerprint)?;
+                let origin = check_relocated_original(relocation, path, &fingerprint)?;
                 if update_inventory {
                     relocation.move_inventory(&tx, origin, path_str)?;
                 }
@@ -1045,7 +1073,7 @@ fn import_selected(
                 summary.backfilled_group_keys += backfill_group_index(
                     &tx,
                     target_id,
-                    &path,
+                    path,
                     &parser,
                     &fingerprint.sha256,
                     cancelled,
@@ -1268,6 +1296,60 @@ pub(crate) fn same_native_file(first: Option<&str>, second: Option<&str>) -> boo
     first.is_some() && first == second.and_then(stable_identity_prefix)
 }
 
+fn observed_native_identity(path: &Path, metadata: &fs::Metadata) -> Option<String> {
+    metadata_identity(metadata).or_else(|| {
+        File::open(path)
+            .ok()
+            .and_then(|file| file_identity(&file).ok().flatten())
+    })
+}
+
+fn selected_native_identities(
+    paths: &[PathBuf],
+    cancelled: &AtomicBool,
+) -> Result<BTreeSet<String>> {
+    let mut identities = BTreeSet::new();
+    for path in paths {
+        check_cancelled(cancelled)?;
+        if let Ok(metadata) = path.symlink_metadata()
+            && metadata.is_file()
+            && let Some(identity) = observed_native_identity(path, &metadata)
+            && let Some(prefix) = stable_identity_prefix(&identity)
+        {
+            identities.insert(prefix.to_owned());
+        }
+    }
+    Ok(identities)
+}
+
+fn registered_original_elsewhere(
+    conn: &Connection,
+    path: &str,
+    prefix: &str,
+    cancelled: &AtomicBool,
+) -> Result<bool> {
+    if !has_column(conn, "inventory_files", "file_identity")? {
+        return Ok(false);
+    }
+    let mut statement = conn.prepare(
+        "SELECT path FROM inventory_files WHERE present AND path <> ? AND starts_with(file_identity, ?)",
+    )?;
+    let mut rows = statement.query(params![path, prefix])?;
+    while let Some(row) = rows.next()? {
+        check_cancelled(cancelled)?;
+        let other: String = row.get(0)?;
+        let other = Path::new(&other);
+        if let Ok(metadata) = other.symlink_metadata()
+            && metadata.is_file()
+            && let Some(identity) = observed_native_identity(other, &metadata)
+            && stable_identity_prefix(&identity) == Some(prefix)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 enum RelocationOrigin {
     Missing,
     Replaced,
@@ -1281,11 +1363,7 @@ fn vacated_source_origin(path: &str, moved_prefix: &str) -> Option<RelocationOri
         }
         _ => return None,
     };
-    let identity = metadata_identity(&metadata).or_else(|| {
-        File::open(path)
-            .ok()
-            .and_then(|file| file_identity(&file).ok().flatten())
-    });
+    let identity = observed_native_identity(Path::new(path), &metadata);
     let present_prefix = stable_identity_prefix(identity.as_deref()?)?;
     (present_prefix != moved_prefix).then_some(RelocationOrigin::Replaced)
 }
@@ -3680,6 +3758,83 @@ mod tests {
             assert_eq!(indexed.payload_available, !rewritten);
             assert_eq!(read_evidence(&conn, 2)?.source_id, 2);
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_recreated_path_keeps_the_rotated_originals_evidence() -> Result<()> {
+        for rotated_name in ["app.log.1", "0-rotated.log"] {
+            for suffix in ["", "new file event\n"] {
+                let dir = tempfile::tempdir()?;
+                let current = dir.path().join("app.log");
+                let rotated = dir.path().join(rotated_name);
+                let options = ImportOptions::default();
+                let mut conn = database()?;
+                fs::write(&current, "original event\n")?;
+                import(&mut conn, std::slice::from_ref(&current), &options)?;
+                let original = read_evidence(&conn, 1)?;
+                let original_identity = file_identity(&File::open(&current)?)?;
+                fs::rename(&current, &rotated)?;
+                fs::write(&current, format!("original event\n{suffix}"))?;
+                if !same_native_file(
+                    original_identity.as_deref(),
+                    file_identity(&File::open(&rotated)?)?.as_deref(),
+                ) || file_identity(&File::open(&current)?)?.is_none()
+                {
+                    continue;
+                }
+
+                let outcome = import(&mut conn, &[dir.path().to_owned()], &options)?;
+                assert_eq!(outcome.relocated_sources, 1);
+                assert_eq!(outcome.appended_sources, 0);
+                assert_eq!(outcome.records, 1 + i64::from(!suffix.is_empty()));
+                let moved = read_evidence(&conn, 1)?;
+                assert_eq!(moved.path, rotated.canonicalize()?.to_string_lossy());
+                assert_eq!(moved.source_id, original.source_id);
+                assert_eq!(moved.sha256, original.sha256);
+                assert_eq!(moved.original_status, "verified");
+                let replacement = read_evidence(&conn, 2)?;
+                assert_eq!(replacement.path, current.canonicalize()?.to_string_lossy());
+                assert_ne!(replacement.source_id, moved.source_id);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_inventoried_rotation_keeps_its_identity_when_indexing_the_copy_first() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let current = dir.path().join("app.log");
+        let rotated = dir.path().join("app.log.1");
+        let options = ImportOptions::default();
+        let cancelled = AtomicBool::new(false);
+        let mut conn = database()?;
+        crate::inventory::init(&conn)?;
+        fs::write(&current, "original event\n")?;
+        let original_identity = file_identity(&File::open(&current)?)?;
+        crate::inventory::refresh(&conn, &[dir.path().to_owned()], &options, &cancelled)?;
+        import(&mut conn, std::slice::from_ref(&current), &options)?;
+        fs::rename(&current, &rotated)?;
+        fs::copy(&rotated, &current)?;
+        if !same_native_file(
+            original_identity.as_deref(),
+            file_identity(&File::open(&rotated)?)?.as_deref(),
+        ) || file_identity(&File::open(&current)?)?.is_none()
+        {
+            return Ok(());
+        }
+        crate::inventory::refresh(&conn, &[dir.path().to_owned()], &options, &cancelled)?;
+
+        let copied = import(&mut conn, std::slice::from_ref(&current), &options)?;
+        assert_eq!(copied.records, 1);
+        let moved = import(&mut conn, std::slice::from_ref(&rotated), &options)?;
+        assert_eq!(moved.relocated_sources, 1);
+        assert_eq!(moved.records, 0);
+        let evidence = read_evidence(&conn, 1)?;
+        assert_eq!(evidence.path, rotated.canonicalize()?.to_string_lossy());
+        assert_eq!(evidence.original_status, "verified");
         Ok(())
     }
 

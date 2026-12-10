@@ -12,3 +12,5 @@ description: Inventory unfamiliar log sources, assess their coverage, and identi
 5. Record sources that could not be inspected, gaps in coverage, and the starting scope.
 
 Use the inventory's source IDs to inspect tiny files or to sample selected positions in large files before indexing. Sample both sides of a suspected format change if possible. Use the returned byte position and scope to label the samples. A sample with no match leaves the rest of the file unexamined.
+
+To record that a small source contains no relevant finding for one lead, give `lia_inspect_source` a concrete `objective`. Use the same objective and the returned SHA-256 with `lia_source_no_finding`. Inspect again for a different lead.

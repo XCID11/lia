@@ -652,6 +652,71 @@ impl State {
         Ok(self.db.last_insert_rowid())
     }
 
+    pub fn edit_node(
+        &self,
+        id: i64,
+        category: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+        evidence: &[i64],
+        actor: &str,
+    ) -> Result<Value> {
+        ensure!(
+            matches!(category, "finding" | "entity"),
+            "Node category must be finding or entity"
+        );
+        ensure!(id > 0, "Node ID must be positive");
+        ensure!(
+            title.is_some() || body.is_some() || !evidence.is_empty(),
+            "Supply a title, body, or evidence to edit a node"
+        );
+        required(actor, "Edit actor", 256)?;
+        if let Some(title) = title {
+            required(title, "Title", 512)?;
+        }
+        if let Some(body) = body {
+            bounded(body, "Details", 8192)?;
+        }
+
+        self.with_write_transaction(|db| {
+            let (old_title, old_body, old_evidence, mut review): (String, String, Vec<i64>, String) = db.query_row(
+                &format!("SELECT title,body,evidence,{EFFECTIVE_REVIEW_STATUS} FROM nodes WHERE id=?1 AND category=?2"),
+                params![id, category],
+                |row| Ok((row.get(0)?, row.get(1)?, read_json(row, 2)?, row.get(3)?)),
+            ).optional()?.with_context(|| format!("No {category} with ID {id}"))?;
+            let title = title.unwrap_or(&old_title);
+            let body = body.unwrap_or(&old_body);
+            let evidence = merge_edit_evidence(&old_evidence, evidence)?;
+            let title_changed = title != old_title;
+            let body_changed = body != old_body;
+            let evidence_changed = evidence != old_evidence;
+            let changed = title_changed || body_changed || evidence_changed;
+            if changed {
+                db.execute(
+                    "UPDATE nodes SET title=?2,body=?3,evidence=?4 WHERE id=?1",
+                    params![id,title,body,serde_json::to_string(&evidence)?],
+                )?;
+                if category == "finding" && review != "unreviewed" {
+                    db.execute(
+                        "INSERT INTO finding_reviews(finding_id,action,actor,reason)
+                         VALUES (?1,'reopen',?2,'The finding changed and requires a new review.')",
+                        params![id, actor],
+                    )?;
+                    review = "unreviewed".into();
+                }
+                record_edit_activity(db, &format!("{category}_edited"), &json!({
+                    "id":id,"actor":actor,"before":{
+                        "title":title_changed.then_some(old_title),
+                        "body":body_changed.then_some(old_body),
+                        "evidence":evidence_changed.then_some(old_evidence),
+                    }
+                }), &evidence)?;
+            }
+            let review = (category == "finding").then_some(review);
+            Ok(json!({"id":id,"changed":changed,"evidence_count":evidence.len(),"review_status":review}))
+        })
+    }
+
     pub fn findings(
         &self,
         evidence_ids: Option<&[i64]>,
@@ -670,6 +735,81 @@ impl State {
         let finding = finding_page(&db, None, Some(id), None, 1, 0, None)?;
         db.commit()?;
         Ok(finding)
+    }
+
+    pub fn graph_page(
+        &self,
+        category: &str,
+        id: Option<i64>,
+        limit: usize,
+        before: Option<i64>,
+    ) -> Result<Value> {
+        validate_before_page(limit, before)?;
+        ensure!(
+            limit <= MAX_CASE_ITEMS,
+            "Graph limit must be 1–{MAX_CASE_ITEMS}"
+        );
+        ensure!(
+            id.is_none_or(|id| id > 0 && before.is_none()),
+            "Exact graph ID must be positive and omit the cursor"
+        );
+        let (filter, position) = match (id, before) {
+            (Some(id), None) => ("AND id=?1", Some(id)),
+            (None, Some(before)) => ("AND id<?1", Some(before)),
+            _ => ("AND ?1 IS NULL", None),
+        };
+        let params = params![position, i64::try_from(limit + 1)?];
+        let mut items = match category {
+            "entities" => {
+                let columns = node_columns(&self.db)?;
+                collect(
+                    &self.db,
+                    &format!(
+                        "SELECT {columns} FROM nodes WHERE category='entity'
+                    {filter} ORDER BY id DESC LIMIT ?2"
+                    ),
+                    params,
+                    node_row,
+                )?
+            }
+            "relations" => collect(
+                &self.db,
+                &format!(
+                    "SELECT id,from_id,to_id,kind,basis,note,evidence,created_at FROM relations
+                 WHERE true {filter} ORDER BY id DESC LIMIT ?2"
+                ),
+                params,
+                relation_row,
+            )?,
+            _ => bail!("Graph category must be entities or relations"),
+        };
+        if let Some(id) = id {
+            ensure!(
+                !items.is_empty(),
+                "Graph entry {id} does not exist in {category}"
+            );
+        } else {
+            let text_key = if category == "entities" {
+                "body"
+            } else {
+                "note"
+            };
+            for item in &mut items {
+                let text = item[text_key]
+                    .as_str()
+                    .context("Invalid graph entry details")?;
+                if text.len() > FINDING_PREVIEW_BYTES {
+                    item[text_key] = json!(truncate(text, FINDING_PREVIEW_BYTES));
+                    item["details_truncated"] = json!(true);
+                }
+                if let Some(evidence) = item["evidence"].as_array_mut() {
+                    let count = evidence.len();
+                    evidence.truncate(10);
+                    item["evidence_count"] = json!(count);
+                }
+            }
+        }
+        Ok(before_page(items, limit))
     }
 
     pub fn review_finding(
@@ -901,6 +1041,43 @@ impl State {
         Ok(self.db.last_insert_rowid())
     }
 
+    pub fn edit_relation(
+        &self,
+        id: i64,
+        note: Option<&str>,
+        evidence: &[i64],
+        actor: &str,
+    ) -> Result<Value> {
+        ensure!(id > 0, "Relation ID must be positive");
+        ensure!(
+            note.is_some() || !evidence.is_empty(),
+            "Supply a note or evidence to edit a relation"
+        );
+        required(actor, "Edit actor", 256)?;
+        if let Some(note) = note {
+            bounded(note, "Relation note", 8192)?;
+        }
+        self.with_write_transaction(|db| {
+            let (old_note, old_evidence): (String, Vec<i64>) = db.query_row(
+                "SELECT note,evidence FROM relations WHERE id=?1", [id],
+                |row| Ok((row.get(0)?, read_json(row, 1)?)),
+            ).optional()?.with_context(|| format!("Relation {id} does not exist"))?;
+            let note = note.unwrap_or(&old_note);
+            let evidence = merge_edit_evidence(&old_evidence, evidence)?;
+            let note_changed = note != old_note;
+            let evidence_changed = evidence != old_evidence;
+            let changed = note_changed || evidence_changed;
+            if changed {
+                db.execute("UPDATE relations SET note=?2,evidence=?3 WHERE id=?1",
+                    params![id,note,serde_json::to_string(&evidence)?])?;
+                record_edit_activity(db, "relation_edited", &json!({"id":id,"actor":actor,"before":{
+                    "note":note_changed.then_some(old_note), "evidence":evidence_changed.then_some(old_evidence),
+                }}), &evidence)?;
+            }
+            Ok(json!({"id":id,"changed":changed,"evidence_count":evidence.len()}))
+        })
+    }
+
     pub fn record_todo(
         &self,
         title: &str,
@@ -925,6 +1102,47 @@ impl State {
             params![title, description, finding_id],
         )?;
         Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn edit_todo(
+        &self,
+        id: i64,
+        title: Option<&str>,
+        description: Option<&str>,
+        actor: &str,
+    ) -> Result<Value> {
+        ensure!(
+            title.is_some() || description.is_some(),
+            "Supply a title or description to edit a task"
+        );
+        required(actor, "Edit actor", 256)?;
+        if let Some(title) = title {
+            required(title, "Title", 512)?;
+        }
+        if let Some(description) = description {
+            bounded(description, "Description", 8192)?;
+        }
+        self.with_write_transaction(|db| {
+            let before = todo_by_id(db, id)?;
+            let old_title = before["title"].as_str().context("Invalid saved title")?;
+            let old_description = before["description"].as_str().context("Invalid saved description")?;
+            let title = title.unwrap_or(old_title);
+            let description = description.unwrap_or(old_description);
+            let title_changed = title != old_title;
+            let description_changed = description != old_description;
+            let changed = title_changed || description_changed;
+            if changed {
+                db.execute(
+                    "UPDATE todos SET title=?2,description=?3,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+                    params![id,title,description],
+                )?;
+                record_edit_activity(db, "todo_edited", &json!({"id":id,"actor":actor,"before":{
+                    "title":title_changed.then_some(old_title),
+                    "description":description_changed.then_some(old_description),
+                }}), &[])?;
+            }
+            Ok(json!({"id":id,"changed":changed,"status":before["status"]}))
+        })
     }
 
     pub fn todo_page(
@@ -1128,18 +1346,7 @@ impl State {
             &db,
             "SELECT id,from_id,to_id,kind,basis,note,evidence,created_at FROM relations ORDER BY id DESC LIMIT ?1",
             [MAX_SNAPSHOT_ITEMS],
-            |row| {
-                Ok(json!({
-                    "id": row.get::<_, i64>(0)?,
-                    "from_id": row.get::<_, i64>(1)?,
-                    "to_id": row.get::<_, i64>(2)?,
-                    "kind": row.get::<_, String>(3)?,
-                    "basis": row.get::<_, String>(4)?,
-                    "note": row.get::<_, String>(5)?,
-                    "evidence": read_json::<Vec<i64>>(row, 6)?,
-                    "created_at": row.get::<_, String>(7)?,
-                }))
-            },
+            relation_row,
         )?;
         let todos = todo_rows(&db, None, None, usize::try_from(MAX_SNAPSHOT_ITEMS)?)?;
         let open_todos = if include_markdown {
@@ -1627,6 +1834,19 @@ fn node_row(row: &Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
+fn relation_row(row: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(json!({
+        "id": row.get::<_, i64>(0)?,
+        "from_id": row.get::<_, i64>(1)?,
+        "to_id": row.get::<_, i64>(2)?,
+        "kind": row.get::<_, String>(3)?,
+        "basis": row.get::<_, String>(4)?,
+        "note": row.get::<_, String>(5)?,
+        "evidence": read_json::<Vec<i64>>(row, 6)?,
+        "created_at": row.get::<_, String>(7)?,
+    }))
+}
+
 fn finding_page(
     db: &Connection,
     evidence_ids: Option<&[i64]>,
@@ -1756,6 +1976,44 @@ fn evidence_json(evidence: &[i64], required: bool) -> Result<String> {
     Ok(serde_json::to_string(evidence)?)
 }
 
+fn merge_edit_evidence(before: &[i64], extra: &[i64]) -> Result<Vec<i64>> {
+    ensure!(
+        extra.len() <= MAX_EVIDENCE,
+        "At most {MAX_EVIDENCE} evidence records are allowed"
+    );
+    ensure!(
+        extra.iter().all(|&id| id > 0),
+        "Evidence record IDs must be positive"
+    );
+    let mut ids = before.to_vec();
+    for &id in extra {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ensure!(
+        ids.len() <= MAX_EVIDENCE,
+        "At most {MAX_EVIDENCE} evidence records are allowed"
+    );
+    Ok(ids)
+}
+
+fn record_edit_activity(
+    db: &Connection,
+    tool: &str,
+    details: &Value,
+    evidence: &[i64],
+) -> Result<()> {
+    // Previous values are restricted by the investigation fields' own limits.
+    // Keeping them intact allows a later investigator to reconstruct the edit.
+    db.execute(
+        "INSERT INTO activity(tool,arguments,started_at,duration_ms,result_count,record_refs,truncated)
+         VALUES (?1,?2,strftime('%Y-%m-%dT%H:%M:%fZ','now'),0,1,?3,0)",
+        params![tool, serde_json::to_string(details)?, serde_json::to_string(evidence)?],
+    )?;
+    Ok(())
+}
+
 fn required(value: &str, field: &str, max_bytes: usize) -> Result<()> {
     ensure!(!value.trim().is_empty(), "{field} is required");
     bounded(value, field, max_bytes)
@@ -1787,6 +2045,7 @@ mod tests {
         db.execute_batch(SCHEMA)?;
         db.execute_batch(ADD_MEMBERSHIPS_AND_PROVENANCE)?;
         db.execute_batch(ADD_FINDING_REVIEWS)?;
+        db.execute_batch(ADD_CASE_OPERATIONS)?;
         db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(State { db })
     }
@@ -2061,6 +2320,121 @@ mod tests {
         assert_eq!(record.status, OperationStatus::InProgress);
         assert!(record.replayed);
         assert_eq!(std::fs::read_to_string(&side_effect)?, "# Report fixture");
+        Ok(())
+    }
+
+    #[test]
+    fn case_edits_keep_identity_citations_and_prior_review_history() -> Result<()> {
+        let state = in_memory()?;
+        let title = "Analyst observation";
+        let original_body = format!("Original interpretation {}", "続".repeat(500));
+        let finding = state.record_finding("fact", title, &original_body, &[7])?;
+        let entity = state.record_entity(
+            "account",
+            "Synthetic account",
+            "Original account context",
+            &[],
+        )?;
+        let relation = state.record_relation(
+            finding,
+            entity,
+            "supports",
+            "observed",
+            "Old relationship note",
+            &[7],
+        )?;
+        let task = state.record_todo(
+            "Revisit this finding",
+            "Verify the original evidence",
+            Some(finding),
+        )?;
+        state.review_finding(
+            finding,
+            "confirm",
+            "analyst",
+            "Original confirmed independently",
+        )?;
+        state.set_todo_status(task, "completed", Some("Original task complete"))?;
+
+        let result = state.run_operation(
+            "case.revision.a",
+            "edit_node",
+            &json!({"id":finding}),
+            OperationKind::Sqlite,
+            || {
+                state.edit_node(
+                    finding,
+                    "finding",
+                    None,
+                    Some("Updated body"),
+                    &[8, 7],
+                    "pi:fixture",
+                )
+            },
+        )?;
+        assert_eq!(result.status, OperationStatus::Completed);
+        assert_eq!(
+            result.result.as_ref().unwrap()["review_status"],
+            "unreviewed"
+        );
+        let updated = state.finding_page_by_id(finding)?;
+        assert_eq!(updated["items"][0]["body"], "Updated body");
+        assert_eq!(updated["items"][0]["provenance"], "analyst");
+        assert_eq!(updated["items"][0]["evidence"], json!([7, 8]));
+        let history = state.finding_reviews(finding, 10, 0)?;
+        assert_eq!(history["items"][0]["action"], "reopen");
+        assert_eq!(history["items"][1]["action"], "confirm");
+        let saved = state.activity_page(10, None)?;
+        assert_eq!(
+            saved["items"][0]["arguments"]["before"]["body"],
+            original_body
+        );
+        assert_eq!(
+            state.edit_node(finding, "finding", None, None, &[7], "pi:fixture")?["changed"],
+            false
+        );
+        assert!(
+            state
+                .edit_node(
+                    finding,
+                    "entity",
+                    Some("wrong category"),
+                    None,
+                    &[],
+                    "pi:fixture"
+                )
+                .is_err()
+        );
+
+        state.edit_node(
+            entity,
+            "entity",
+            Some("Updated account"),
+            Some(&original_body),
+            &[8],
+            "pi:fixture",
+        )?;
+        state.edit_relation(
+            relation,
+            Some("Updated relationship note"),
+            &[8],
+            "pi:fixture",
+        )?;
+        state.edit_todo(task, None, Some("Different scope note"), "pi:fixture")?;
+        let graph = state.graph_page("entities", None, 1, None)?;
+        assert_eq!(graph["items"][0]["details_truncated"], true);
+        let entity_detail = state.graph_page("entities", Some(entity), 1, None)?;
+        assert_eq!(entity_detail["items"][0]["body"], original_body);
+        let relation_detail = state.graph_page("relations", Some(relation), 1, None)?;
+        assert_eq!(relation_detail["items"][0]["from_id"], finding);
+        assert_eq!(relation_detail["items"][0]["to_id"], entity);
+        assert_eq!(relation_detail["items"][0]["evidence"], json!([7, 8]));
+        let task_detail = state.todo_page(Some(task), None, 1, None)?;
+        assert_eq!(task_detail["items"][0]["finding_id"], finding);
+        assert_eq!(
+            task_detail["items"][0]["completion_reason"],
+            "Original task complete"
+        );
         Ok(())
     }
 

@@ -15,7 +15,7 @@ cap-std = "3.4.5"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 csv = "1"
-ctrlc = "3"
+ctrlc = { version = "3", features = ["termination"] }
 duckdb = { version = "=1.10506.1", default-features = false, features = ["json", "vscalar", "vscalar-arrow"] }
 flate2 = "1"
 fs2 = "0.4"

@@ -196,6 +196,44 @@ fn references_resolve_originals_and_materialize_without_moving_evidence_ids() ->
 }
 
 #[test]
+fn offline_scan_indexes_selected_inputs_after_a_known_input_disappears() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let case = dir.path().join("case");
+    let absent = dir.path().join("previous.log");
+    let available = dir.path().join("recent.log");
+    fs::write(&absent, "previous record\n")?;
+    fs::write(&available, "routine\nunique match\n")?;
+    let absent_path = absent.to_str().context("UTF-8 source path")?;
+    let available_path = available.to_str().context("UTF-8 source path")?;
+    invoke(&case, &["scan", absent_path])?;
+    fs::remove_file(&absent)?;
+
+    let scan = invoke(
+        &case,
+        &[
+            "scan",
+            absent_path,
+            available_path,
+            "--index",
+            "--contains",
+            "unique",
+        ],
+    )?;
+    assert_eq!(scan["status"], "completed");
+    assert_eq!(
+        scan["discovered"]["skipped_inputs"][0]["reason"],
+        "known_missing_input"
+    );
+    assert_eq!(scan["skipped_before_index"][0], absent_path);
+    assert_eq!(scan["imported"]["records"], 1);
+    assert_eq!(
+        invoke(&case, &["read", "1"])?["raw_message"],
+        "unique match"
+    );
+    Ok(())
+}
+
+#[test]
 fn inventory_only_indexes_explicit_sources_and_replacement_keeps_scoped_history() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let case = dir.path().join("case");

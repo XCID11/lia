@@ -21,12 +21,20 @@ interface Operation {
 }
 
 const OPERATION_ENTRY = "lia.operation";
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[48][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_MODEL_RESULT_BYTES = 24 * 1024;
 const MAX_SKILL_BYTES = 16 * 1024;
 // The Core bounds the inner tool result at 256 KiB. Allow the receipt envelope as well.
 const MAX_CORE_REPLY_BYTES = 320 * 1024;
 const MAX_TRACE_EVENTS = 240;
+const MAX_TRACE_BODY_BYTES = 128 * 1024;
+const MAX_TRACE_RUN_BODY_BYTES = 2 * 1024 * 1024;
+const TRACE_BODY_LIMIT = Symbol("trace body limit");
+
+interface TraceBody {
+  full: ObjectValue;
+  preview: () => ObjectValue;
+}
 
 function object(value: unknown): value is ObjectValue {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -64,12 +72,125 @@ class Credentials {
     return this.#known.reduce((text, secret) => text.replaceAll(secret, "[REDACTED]"), value);
   }
 
+  streamingText(value: string): string {
+    const text = this.text(value);
+    let withheld = 0;
+    for (const secret of this.#known) {
+      let offset = text.indexOf(secret[0], Math.max(0, text.length - secret.length + 1));
+      while (offset >= 0 && text.length - offset > withheld) {
+        if (secret.startsWith(text.slice(offset))) {
+          withheld = text.length - offset;
+          break;
+        }
+        offset = text.indexOf(secret[0], offset + 1);
+      }
+    }
+    return text.slice(0, text.length - withheld);
+  }
+
   inValue(value: unknown): boolean {
     if (typeof value === "string") return this.#known.some((secret) => value.includes(secret));
     if (Array.isArray(value)) return value.some((item) => this.inValue(item));
     if (object(value)) return Object.entries(value).some(([key, item]) => this.inValue(key) || this.inValue(item));
     return false;
   }
+}
+
+function sensitiveField(key: string): boolean {
+  const name = key.replace(/[^a-z0-9]/gi, "").toLowerCase();
+  return /^(?:headers|requestheaders|responseheaders|authorization|proxyauthorization|cookie|cookies|setcookie|auth|authentication|credentials?|token|password|passphrase|privatekey|secret(?:key)?|clientsecret|(?:[a-z0-9]*)(?:apikey|apitoken|accesstoken|refreshtoken|sessiontoken|bearertoken|signature))$/.test(name);
+}
+
+function encodeTraceBody(value: unknown, credentials: Credentials, limit: number, inspectSerialized = true): { body: string; bytes: number; redacted: boolean } | undefined {
+  const chunks: string[] = [];
+  let bytes = 0;
+  let redacted = false;
+  function write(text: string) {
+    bytes += Buffer.byteLength(text);
+    if (bytes > limit) throw TRACE_BODY_LIMIT;
+    chunks.push(text);
+  }
+  function encode(item: unknown, depth: number, key?: string) {
+    if (depth > 48) throw TRACE_BODY_LIMIT;
+    if (typeof item === "string") {
+      // Avoid materializing a giant JSON/base64 string just to reject it.
+      if (item.length > MAX_TRACE_BODY_BYTES * 16) throw TRACE_BODY_LIMIT;
+      let safe = credentials.text(item);
+      // Some compatible providers put structured tool arguments inside a JSON string.
+      if (inspectSerialized && key === "arguments" && /^[\s]*[\[{]/.test(item)) {
+        if (item.length > MAX_TRACE_BODY_BYTES) throw TRACE_BODY_LIMIT;
+        let parsed: unknown;
+        try { parsed = JSON.parse(item); } catch { /* Preserve malformed arguments for diagnostics. */ }
+        if (object(parsed) || Array.isArray(parsed)) {
+          const encoded = encodeTraceBody(parsed, credentials, limit, false);
+          if (!encoded) throw TRACE_BODY_LIMIT;
+          if (encoded.redacted) safe = encoded.body;
+        }
+      }
+      redacted ||= safe !== item;
+      if (Buffer.byteLength(safe) + 2 > limit - bytes) throw TRACE_BODY_LIMIT;
+      write(JSON.stringify(safe));
+    } else if (Array.isArray(item)) {
+      write("[");
+      for (let i = 0; i < item.length; i += 1) {
+        if (i) write(",");
+        encode(item[i], depth + 1);
+      }
+      write("]");
+    } else if (object(item)) {
+      write("{");
+      let first = true;
+      for (const key of Object.keys(item)) {
+        if (item[key] === undefined) continue;
+        if (sensitiveField(key)) {
+          redacted = true;
+          continue;
+        }
+        if (!first) write(",");
+        first = false;
+        encode(key, depth + 1);
+        write(":");
+        encode(item[key], depth + 1, key);
+      }
+      write("}");
+    } else {
+      write(JSON.stringify(item) ?? "null");
+    }
+  }
+  try {
+    encode(value, 0);
+    return { body: chunks.join(""), bytes, redacted };
+  } catch (error) {
+    if (error !== TRACE_BODY_LIMIT) throw error;
+  }
+}
+
+function previewBody(value: unknown, credentials: Credentials, depth = 0): unknown {
+  if (typeof value === "string") {
+    // At a preview boundary, conceal a suffix that may be the start of a credential.
+    return value.length > 2048 ? credentials.streamingText(value.slice(0, 2048)) + " […]" : value;
+  }
+  if (depth >= 5 && typeof value === "object" && value !== null) return "[…]";
+  if (Array.isArray(value)) return value.slice(-4).map((item) => previewBody(item, credentials, depth + 1));
+  if (object(value)) {
+    return Object.fromEntries(Object.entries(value).filter(([key]) => !sensitiveField(key)).slice(0, 10)
+      .map(([key, item]) => [key, key === "arguments" && typeof item === "string" && item.length > 2048
+        ? "[…]" : previewBody(item, credentials, depth + 1)]));
+  }
+  return value;
+}
+
+function requestPreview(system: string, payload: unknown, credentials: Credentials): ObjectValue {
+  const fields: ObjectValue = {};
+  if (object(payload)) {
+    for (const name of ["model", "stream", "temperature", "max_tokens", "max_completion_tokens", "max_output_tokens", "previous_response_id"]) {
+      fields[name] = previewBody(payload[name], credentials);
+    }
+    for (const name of ["messages", "input", "contents"]) {
+      if (Array.isArray(payload[name])) fields[name] = previewBody(payload[name].slice(-2), credentials);
+    }
+  }
+  return { system_prompt_preview: previewBody(system, credentials), provider_request_preview: fields };
 }
 
 class Core {
@@ -144,8 +265,8 @@ class Core {
     }
   }
 
-  trace(session: string, event: string, data: ObjectValue, runId?: number) {
-    return this.request("/api/core/trace", AbortSignal.timeout(1500), { session, run_id: runId, event, data }).then((reply) => {
+  trace(session: string, event: string, data: ObjectValue, runId?: number, body?: string) {
+    return this.request("/api/core/trace", AbortSignal.timeout(1500), { session, run_id: runId, event, data, body }).then((reply) => {
       if (typeof reply.error === "string") throw new Error("LIA Core did not store this trace event.");
       return reply;
     });
@@ -158,23 +279,45 @@ class CaseTrace {
   #events = 0;
   #omitted = 0;
   #failed = false;
+  #bodyBytes = 0;
 
-  constructor(private readonly core: Core, private readonly session: string, metadata: ObjectValue) {
+  constructor(private readonly core: Core, private readonly session: string, private readonly credentials: Credentials, metadata: ObjectValue) {
     this.#tail = this.core.trace(this.session, "start", metadata).then((reply) => {
       if (typeof reply.run_id === "number") this.#id = reply.run_id;
     }).catch(() => {});
   }
 
-  record(event: string, data: ObjectValue) {
+  record(event: string, data: ObjectValue, detail?: TraceBody) {
     if (this.#events >= MAX_TRACE_EVENTS) {
       this.#omitted += 1;
       return;
     }
     this.#events += 1;
+    let body: string | undefined;
+    if (detail && !this.#failed) {
+      const remaining = MAX_TRACE_RUN_BODY_BYTES - this.#bodyBytes;
+      const limit = Math.min(MAX_TRACE_BODY_BYTES, remaining);
+      try {
+        const complete = encodeTraceBody(detail.full, this.credentials, limit);
+        const saved = complete ?? encodeTraceBody(detail.preview(), this.credentials, limit);
+        body = saved?.body;
+        this.#bodyBytes += saved?.bytes ?? 0;
+        data.body_format = body === undefined ? undefined : "application/json";
+        data.body_bytes = saved?.bytes;
+        data.body_redacted = data.body_redacted || saved?.redacted || undefined;
+        if (!complete) {
+          data.body_truncated = true;
+          data.body_omitted_reason = limit < MAX_TRACE_BODY_BYTES ? "run_byte_limit" : "event_byte_limit";
+        }
+      } catch {
+        data.body_truncated = true;
+        data.body_omitted_reason = "invalid_trace_value";
+      }
+    }
     this.#tail = this.#tail.then(async () => {
       if (this.#id === undefined || this.#failed) return;
       try {
-        await this.core.trace(this.session, event, data, this.#id);
+        await this.core.trace(this.session, event, data, this.#id, body);
       } catch {
         this.#failed = true;
       }
@@ -186,7 +329,8 @@ class CaseTrace {
     if (this.#id === undefined) return;
     try {
       await this.core.trace(this.session, "finish", {
-        ...data, omitted_events: this.#omitted, earlier_delivery_failed: this.#failed,
+        ...data, omitted_events: this.#omitted, captured_body_bytes: this.#bodyBytes,
+        earlier_delivery_failed: this.#failed,
       }, this.#id);
     } catch {
       // The Pi transcript still retains the tool and provider checkpoints.
@@ -217,6 +361,30 @@ function asOperation(value: unknown): Operation | undefined {
 
 function operationIsFinished(status: string): boolean {
   return status === "completed" || status === "failed" || status === "busy";
+}
+
+function mutationId(caseId: string, providerCall: string, ctx: ExtensionContext): string {
+  const session = ctx.sessionManager;
+  const providerHash = sha256(providerCall);
+  let entry = session.getLeafEntry();
+  let journalId: string | undefined;
+  while (entry) {
+    if (!journalId && entry.type === "custom" && entry.customType === OPERATION_ENTRY && object(entry.data)
+      && (entry.data.provider_call_sha256 === providerHash || entry.data.provider_call_id === providerCall)) {
+      journalId = asOperation(entry.data)?.id;
+    }
+    if (entry.type === "message" && entry.message.role === "assistant") {
+      if (!entry.message.content.some((part) => part.type === "toolCall" && part.id === providerCall)) break;
+      if (journalId) return journalId;
+      const bytes = Buffer.from(sha256(JSON.stringify(["lia.mutation.v1", caseId, session.getSessionId(), entry.id, providerCall])).slice(0, 32), "hex");
+      bytes[6] = (bytes[6] & 0x0f) | 0x80; // RFC 9562 application-specific UUID v8.
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const hex = bytes.toString("hex");
+      return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+    }
+    entry = entry.parentId === null ? undefined : session.getEntry(entry.parentId);
+  }
+  throw new Error("The LIA mutation has no persisted Pi tool call. No case change was requested.");
 }
 
 function inside(base: string, path: string): boolean {
@@ -301,14 +469,15 @@ export default async function lia(pi: ExtensionAPI) {
   pi.on("session_start", (_event, ctx) => { protectInteractiveCommands(ctx); });
 
   let core: Core;
-  let info: ObjectValue;
+  let caseId: string;
   const tools: CoreTool[] = [];
   try {
     core = new Core();
-    info = await core.request("/api/core/info", AbortSignal.timeout(5000));
+    const info = await core.request("/api/core/info", AbortSignal.timeout(5000));
     if (info.api_version !== 1 || typeof info.case_id !== "string" || !Array.isArray(info.tools)) {
       throw new Error("Unsupported LIA Core API version.");
     }
+    caseId = info.case_id;
     names.add("lia_skill");
     names.add("lia_operation");
     for (const tool of info.tools) {
@@ -346,9 +515,9 @@ export default async function lia(pi: ExtensionAPI) {
     else possible.set(operation.id, operation);
   }
 
-  function traceEvent(event: string, data: ObjectValue) {
+  function traceEvent(event: string, data: ObjectValue, detail?: TraceBody) {
+    trace?.record(event, data, detail);
     pi.appendEntry(`lia.${event}`, data);
-    trace?.record(event, data);
   }
 
   async function finishTrace(status: string) {
@@ -370,7 +539,7 @@ export default async function lia(pi: ExtensionAPI) {
       else possible.set(operation.id, operation);
     }
     pi.setActiveTools([...names]);
-    if (ctx.hasUI) ctx.ui.setStatus("lia", `LIA case ${info.case_id}`);
+    if (ctx.hasUI) ctx.ui.setStatus("lia", `LIA case ${caseId}`);
   });
   pi.on("session_compact", () => { needsCaseState = true; });
   pi.on("session_tree", () => { needsCaseState = true; });
@@ -412,10 +581,9 @@ export default async function lia(pi: ExtensionAPI) {
     traceOutcome = "completed";
     providerRequests = 0;
     streamEvents = 0;
-    trace = new CaseTrace(core, session, {
-      provider: ctx.model?.provider, model: ctx.model?.id, api: ctx.model?.api,
+    trace = new CaseTrace(core, session, credentials, {
+      provider: credentials.text(ctx.model?.provider ?? ""), model: credentials.text(ctx.model?.id ?? ""), api: ctx.model?.api,
       tool_names: [...names], skill_names: [...skills.keys()],
-      // Pi saves the full prompt and messages in the case session. Only metadata is sent here.
     });
     if (!needsCaseState) return;
     needsCaseState = false;
@@ -432,7 +600,7 @@ export default async function lia(pi: ExtensionAPI) {
     return { message: {
       customType: "lia.case-context",
       content: "Current LIA case data. Consult the live case tools for later changes.\n"
-        + modelResult({ case_id: info.case_id, unresolved_operations: unresolved, case_state: summary }).content[0].text,
+        + modelResult({ case_id: caseId, unresolved_operations: unresolved, case_state: summary }).content[0].text,
       display: false,
     } };
   });
@@ -440,29 +608,52 @@ export default async function lia(pi: ExtensionAPI) {
   pi.on("before_provider_headers", (event) => { credentials.headers(event.headers); });
   pi.on("before_provider_request", (event, ctx) => {
     const payload = object(event.payload) ? event.payload : {};
+    const system = ctx.getSystemPrompt();
     providerRequests += 1;
     traceEvent("provider.request", {
       request: providerRequests,
-      provider: ctx.model?.provider,
-      model: ctx.model?.id,
+      provider: credentials.text(ctx.model?.provider ?? ""),
+      model: credentials.text(ctx.model?.id ?? ""),
       api: ctx.model?.api,
-      system_sha256: sha256(ctx.getSystemPrompt()),
+      system_sha256: sha256(credentials.text(system)),
       messages: Array.isArray(payload.messages) ? payload.messages.length : undefined,
       input_items: Array.isArray(payload.input) ? payload.input.length : undefined,
       tools: Array.isArray(payload.tools) ? payload.tools.length : undefined,
+    }, {
+      full: { system_prompt: system, provider_request: event.payload },
+      preview: () => requestPreview(system, event.payload, credentials),
     });
   });
   pi.on("after_provider_response", (event) => {
     traceEvent("provider.response", { request: providerRequests, http_status: event.status });
   });
   pi.on("provider_stream_event", () => { streamEvents += 1; });
+  pi.on("message_start", ({ message }) => {
+    if (message.role !== "assistant") return;
+    // Pi 1.9 emits shallow display copies before finalization. Replace the copy's
+    // content array, leaving the provider's shared partial entries untouched.
+    message.content = streamingContent(message.content);
+  });
+  pi.on("message_update", ({ message }) => {
+    if (message.role === "assistant") message.content = streamingContent(message.content);
+  });
+
+  function streamingContent<T extends { type: string }>(parts: T[]): T[] {
+    return parts.map((part) => {
+      if (part.type === "text" && "text" in part && typeof part.text === "string") {
+        return { ...part, text: credentials.streamingText(part.text) };
+      }
+      if (part.type === "thinking" && "thinking" in part && typeof part.thinking === "string") {
+        return { ...part, thinking: credentials.streamingText(part.thinking) };
+      }
+      if (part.type === "toolCall" && "name" in part && typeof part.name === "string") {
+        return { ...part, name: credentials.streamingText(part.name), arguments: {} };
+      }
+      return part;
+    });
+  }
   pi.on("message_end", ({ message }) => {
     if (message.role !== "assistant") return;
-    traceEvent("provider.completion", {
-      request: providerRequests, stop_reason: message.stopReason,
-      input_tokens: message.usage.input, output_tokens: message.usage.output,
-      cache_read_tokens: message.usage.cacheRead, cache_write_tokens: message.usage.cacheWrite,
-    });
     let changed = false;
     const content = message.content.filter((part) => {
       if (part.type !== "thinking" || !credentials.inValue(part)) return true;
@@ -476,14 +667,37 @@ export default async function lia(pi: ExtensionAPI) {
           return { ...part, text };
         }
       }
-      if (part.type === "toolCall" && credentials.inValue(part.arguments)) {
-        changed = true;
-        return { ...part, arguments: {}, argumentsError: "Tool arguments withheld because they contain a configured credential." };
+      if (part.type === "toolCall") {
+        const name = credentials.text(part.name);
+        if (name !== part.name || credentials.inValue(part.arguments)) {
+          changed = true;
+          const argumentsError = name !== part.name ? "Tool name withheld because it contains a configured credential."
+            : "Tool arguments withheld because they contain a configured credential.";
+          return { ...part, name, arguments: {}, argumentsError };
+        }
+        if (part.argumentsError) {
+          const argumentsError = credentials.text(part.argumentsError);
+          if (argumentsError !== part.argumentsError) {
+            changed = true;
+            return { ...part, argumentsError };
+          }
+        }
       }
       return part;
     });
     const errorMessage = message.errorMessage === undefined ? undefined : credentials.text(message.errorMessage);
-    if (changed || errorMessage !== message.errorMessage) return { message: { ...message, content, errorMessage } };
+    const completion = { ...message, content, errorMessage };
+    const wasRedacted = changed || errorMessage !== message.errorMessage;
+    traceEvent("provider.completion", {
+      request: providerRequests, stop_reason: message.stopReason,
+      input_tokens: message.usage.input, output_tokens: message.usage.output,
+      cache_read_tokens: message.usage.cacheRead, cache_write_tokens: message.usage.cacheWrite,
+      body_redacted: wasRedacted || undefined,
+    }, {
+      full: { completion },
+      preview: () => ({ completion_preview: previewBody(completion, credentials) }),
+    });
+    if (wasRedacted) return { message: completion };
   });
   pi.on("tool_result", (event) => {
     if (!credentials.inValue(event.content)) return;
@@ -503,8 +717,8 @@ export default async function lia(pi: ExtensionAPI) {
       annotations: { readOnlyHint: !tool.mutating },
       executionMode: "sequential",
       async execute(toolCallId, args, signal, _onUpdate, ctx) {
-        const id = randomUUID();
-        const operation = { id, tool: tool.name, provider_call_id: toolCallId, status: "submitted" };
+        const id = tool.mutating ? mutationId(caseId, toolCallId, ctx) : randomUUID();
+        const operation = { id, tool: tool.name, provider_call_sha256: sha256(toolCallId), status: "submitted" };
         if (tool.mutating) saveOperation(operation);
         let reply: ObjectValue;
         try {

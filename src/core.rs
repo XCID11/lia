@@ -28,6 +28,7 @@ pub struct TraceRequest {
     run_id: Option<i64>,
     event: String,
     data: Value,
+    body: Option<String>,
 }
 
 type Execute = dyn Fn(ToolRequest, &AtomicBool) -> Result<Value> + Send + Sync;
@@ -48,9 +49,18 @@ pub struct Api {
 
 struct Traces {
     path: PathBuf,
-    active: BTreeMap<i64, (String, crate::trace::TraceRun)>,
+    active: BTreeMap<i64, ActiveTrace>,
     secrets: Vec<String>,
 }
+
+struct ActiveTrace {
+    session: String,
+    run: crate::trace::TraceRun,
+    body_bytes: usize,
+}
+
+const MAX_TRACE_EVENT_BODY: usize = 128 * 1024;
+const MAX_TRACE_RUN_BODIES: usize = 2 * 1024 * 1024;
 
 #[derive(Default)]
 struct Lane {
@@ -94,7 +104,7 @@ impl Api {
                     .then(|| value.into_string().ok())
                     .flatten()
             })
-            .filter(|value| !value.is_empty())
+            .filter(|value| (8..=4096).contains(&value.len()))
             .collect();
         secrets.push(token.clone());
         secrets.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
@@ -259,6 +269,31 @@ impl Api {
             .lock()
             .map_err(|_| anyhow!("Core trace lock poisoned"))?;
         redact_trace(&mut request.data, &traces.secrets);
+        let mut body = None;
+        if let Some(capture) = request.body {
+            ensure!(
+                matches!(
+                    request.event.as_str(),
+                    "provider.request" | "provider.completion"
+                ),
+                "Only provider requests and completions can include a trace body"
+            );
+            if capture.len() > MAX_TRACE_EVENT_BODY {
+                request.data["body_omitted_reason"] = json!("event_byte_limit");
+            } else if let Ok(mut value) = serde_json::from_str::<Value>(&capture)
+                && value.is_object()
+            {
+                redact_trace(&mut value, &traces.secrets);
+                let bytes = serde_json::to_vec(&value)?;
+                if bytes.len() <= MAX_TRACE_EVENT_BODY {
+                    body = Some(bytes);
+                } else {
+                    request.data["body_omitted_reason"] = json!("event_byte_limit");
+                }
+            } else {
+                request.data["body_omitted_reason"] = json!("invalid_structured_body");
+            }
+        }
         match (request.event.as_str(), request.run_id) {
             ("start", None) => {
                 ensure!(traces.active.len() < 8, "Too many in-progress Pi traces");
@@ -266,14 +301,21 @@ impl Api {
                     !traces
                         .active
                         .values()
-                        .any(|(session, _)| session == &request.session),
+                        .any(|trace| trace.session == request.session),
                     "The Pi session already has an in-progress trace"
                 );
                 request.data["runtime"] = json!("pi");
                 let run =
                     crate::trace::TraceRun::start(&traces.path, &request.session, &request.data)?;
                 let id = run.id();
-                traces.active.insert(id, (request.session, run));
+                traces.active.insert(
+                    id,
+                    ActiveTrace {
+                        session: request.session,
+                        run,
+                        body_bytes: 0,
+                    },
+                );
                 Ok(json!({"run_id": id}))
             }
             (event, Some(id))
@@ -287,20 +329,36 @@ impl Api {
                         | "finish"
                 ) =>
             {
-                let (_, run) = traces
+                let active = traces
                     .active
-                    .get(&id)
-                    .filter(|(session, _)| session == &request.session)
+                    .get_mut(&id)
+                    .filter(|trace| trace.session == request.session)
                     .context("The Pi trace is not active in this session")?;
                 if event == "finish" {
                     let status = request.data["status"]
                         .as_str()
                         .filter(|status| matches!(*status, "completed" | "failed" | "cancelled"))
                         .context("Invalid Pi terminal trace status")?;
-                    run.finish_with_data(status, &request.data)?;
+                    active.run.finish_with_data(status, &request.data)?;
                     traces.active.remove(&id);
                 } else {
-                    run.record(event, None, None, &request.data)?;
+                    if let Some(bytes) = body {
+                        if active.body_bytes + bytes.len() <= MAX_TRACE_RUN_BODIES {
+                            request.data["captured_body_bytes"] = json!(bytes.len());
+                            active.run.record_with_body(
+                                event,
+                                None,
+                                None,
+                                &request.data,
+                                &bytes,
+                                "application/json",
+                            )?;
+                            active.body_bytes += bytes.len();
+                            return Ok(json!({"run_id": id}));
+                        }
+                        request.data["body_omitted_reason"] = json!("run_byte_limit");
+                    }
+                    active.run.record(event, None, None, &request.data)?;
                 }
                 Ok(json!({"run_id": id}))
             }
@@ -327,7 +385,7 @@ impl Api {
             released.await;
         }
         if let Ok(mut traces) = self.traces.lock() {
-            for (_, (_, run)) in std::mem::take(&mut traces.active) {
+            for (_, ActiveTrace { run, .. }) in std::mem::take(&mut traces.active) {
                 if let Err(error) = run.finish_with_data(
                     "interrupted",
                     &json!({"reason":"Pi exited before the turn settled"}),
@@ -354,10 +412,16 @@ fn redact_trace(value: &mut Value, secrets: &[String]) {
         }
         Value::Object(fields) => {
             fields.retain(|name, _| {
-                !matches!(
-                    name.to_ascii_lowercase().as_str(),
-                    "authorization" | "api_key" | "apikey" | "headers" | "access_token" | "token"
-                )
+                !secrets.iter().any(|secret| name.contains(secret))
+                    && !matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "authorization"
+                            | "api_key"
+                            | "apikey"
+                            | "headers"
+                            | "access_token"
+                            | "token"
+                    )
             });
             for value in fields.values_mut() {
                 redact_trace(value, secrets);
@@ -398,4 +462,58 @@ pub fn matches_secret(expected: &str, provided: &str) -> bool {
             .zip(provided.bytes())
             .fold(0, |difference, (a, b)| difference | (a ^ b))
             == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_captures_bounded_structured_provider_bodies_without_core_credentials() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(crate::trace::FILE_NAME);
+        let api = Api::new(
+            "fixture".to_owned(),
+            path.clone(),
+            json!([]),
+            |_, _| Ok(Value::Null),
+            |_| Ok(None),
+            || {},
+        )?;
+        let session = "fixture-session".to_owned();
+        let id = api.trace(TraceRequest {
+            session: session.clone(),
+            run_id: None,
+            event: "start".to_owned(),
+            data: json!({}),
+            body: None,
+        })?["run_id"]
+            .as_i64()
+            .unwrap();
+        for (event, body) in [
+            (
+                "provider.request",
+                json!({"prompt":"Synthetic prompt", "messages":[{"text":format!("Echo {}", api.token())}], "headers":{"Authorization":"ignored-secret"}}),
+            ),
+            (
+                "provider.completion",
+                json!({"text":"a".repeat(MAX_TRACE_EVENT_BODY)}),
+            ),
+        ] {
+            api.trace(TraceRequest {
+                session: session.clone(),
+                run_id: Some(id),
+                event: event.to_owned(),
+                data: json!({}),
+                body: Some(body.to_string()),
+            })?;
+        }
+        let mut output = Vec::new();
+        crate::trace::export(&path, id, &mut output)?;
+        let output = String::from_utf8(output)?;
+        assert!(output.contains("Synthetic prompt") && output.contains("[REDACTED]"));
+        assert!(output.contains("event_byte_limit"));
+        assert!(!output.contains(api.token()) && !output.contains("ignored-secret"));
+        Ok(())
+    }
 }

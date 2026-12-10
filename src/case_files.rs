@@ -360,8 +360,13 @@ fn persist(directory: &Dir, destination: &str, bytes: &[u8], replace: bool) -> R
         }
         Ok::<_, anyhow::Error>(())
     })();
-    let _ = directory.remove_file(&temporary);
+    let cleanup = directory.remove_file(&temporary);
     result?;
+    if let Err(error) = cleanup
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(OperationUncertain(error.into()).into());
+    }
     #[cfg(unix)]
     directory
         .open(".")

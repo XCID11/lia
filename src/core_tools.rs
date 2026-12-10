@@ -1,6 +1,6 @@
 use crate::{
     case_files::CaseFiles,
-    ingest::{self, ImportOptions, LogFormat, ParserDefinition},
+    ingest::{self, ImportOptions, LogFormat, ParserDefinition, ParserRule},
     inventory,
     query::{self, GroupMode, GroupScope, Search},
     runtime::{
@@ -109,17 +109,11 @@ impl Context<'_> {
             args.finding_ids.len() <= 20 && args.evidence.len() <= 20,
             "A report accepts up to 20 Finding and 20 direct evidence IDs"
         );
-        let search = if let Some(selector) = args.scope {
-            ensure!(
-                selector.offset.is_none()
-                    && selector.after_id.is_none()
-                    && selector.timeline.is_none(),
-                "A report scope cannot paginate or sort"
-            );
-            selector.selector()?
-        } else {
-            Search::default()
-        };
+        let search = args
+            .scope
+            .map(QueryArgs::unpaged_selector)
+            .transpose()?
+            .unwrap_or_default();
         let mut ids: BTreeSet<i64> = args.evidence.iter().copied().collect();
         let mut findings = Vec::new();
         for id in args.finding_ids.into_iter().collect::<BTreeSet<_>>() {
@@ -134,6 +128,7 @@ impl Context<'_> {
         }
         let mut evidence = Vec::new();
         let mut verified = 0;
+        let mut verified_sources = BTreeSet::new();
         if !ids.is_empty() {
             for citation in ingest::read_citation_metadata(
                 self.conn,
@@ -145,6 +140,9 @@ impl Context<'_> {
                     "verified" | "verified_indexed" | "verified_prefix"
                 );
                 verified += usize::from(authentic);
+                if authentic {
+                    verified_sources.insert(citation.source_id);
+                }
                 evidence.push(json!({
                     "record_id": citation.record_id,"source_id":citation.source_id,"path":citation.path,
                     "indexed_sha256":citation.indexed_sha256,"verified_sha256":authentic.then_some(citation.sha256),
@@ -180,7 +178,8 @@ impl Context<'_> {
             .map_err(OperationUncertain)?;
         receipt["id"] = json!(report_id);
         receipt["evidence_count"] = json!(evidence.len());
-        receipt["verified_originals"] = json!(verified);
+        receipt["verified_originals"] = json!(verified_sources.len());
+        receipt["verified_evidence"] = json!(verified);
         Ok(receipt)
     }
 }
@@ -235,13 +234,17 @@ pub(crate) fn tools() -> Vec<Tool> {
     query_properties["timeline"] = json!({"type":"boolean","description":"Order by normalized timestamps, with omitted timestamps disclosed."});
     query_properties["after_id"] = json!({"type":"integer","minimum":1,"description":"Use the previous result's next_after_id with the same scope and ordering."});
     [
-        ("overview", "Get the current case's inventory and indexed totals, recent findings, open tasks and operations.", json!({}), json!([])),
+        ("overview", "Get the current case's inventory and indexed totals, recent findings, open tasks and operations.", json!({
+            "objective":{"type":"string","description":"Optional exact investigation objective for counting no-finding reviews."}
+        }), json!([])),
         ("inventory", "List discovered files, including files without a record index. Use inventory_id to inspect or index a file.", json!({
             "path":{"type":"string","description":"Case-insensitive literal fragment of the file path. Use this to locate relevant files before paging."},
+            "objective":{"type":"string","description":"Optional exact investigation objective for displaying no-finding reviews."},
             "offset":{"type":"integer","minimum":0}
         }), json!([])),
         ("inspect_source", "Read all text in a registered tiny source (up to 2 KiB), with its SHA-256. Larger files return metadata.", json!({
-            "id":{"type":"integer"}
+            "id":{"type":"integer","minimum":1},
+            "objective":{"type":"string","description":"Supply the exact objective to use this complete inspection for a no-finding decision."}
         }), json!(["id"])),
         ("sample_source", "Read a bounded byte sample of an original by inventory ID before indexing. A sample is unverified data. For gzip use offset 0.", json!({
             "id":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0},
@@ -253,9 +256,9 @@ pub(crate) fn tools() -> Vec<Tool> {
         ("index_source", "Index or refresh one selected inventory file. Review preview_import first when supplying options.", json!({
             "id":{"type":"integer","minimum":1}, "options":options
         }), json!(["id"])),
-        ("source_no_finding", "Record no relevant finding for this objective. Supply the exact SHA-256 returned by this investigation's complete inspect_source call and a reason.", json!({
-            "id":{"type":"integer"},"sha256":{"type":"string"},"note":{"type":"string"}
-        }), json!(["id","sha256","note"])),
+        ("source_no_finding", "Record no relevant finding for one objective. Use the exact objective and SHA-256 from a complete inspect_source result in this session, and provide a reason.", json!({
+            "id":{"type":"integer","minimum":1},"objective":{"type":"string"},"sha256":{"type":"string"},"note":{"type":"string"}
+        }), json!(["id","objective","sha256","note"])),
         ("sources", "List indexed source revisions and parser counters, paginated.", json!({
             "offset":{"type":"integer","minimum":0}
         }), json!([])),
@@ -271,6 +274,9 @@ pub(crate) fn tools() -> Vec<Tool> {
             "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
         ("query", "Search indexed records by literal text, source, ID, time, a field value or a group. Returns at most 10 excerpts and a continuation.", query_properties, json!([])),
+        ("count", "Count records matching a selector without loading excerpts. Inspect completeness and omissions before treating a result as exact for the original inputs.", json!({
+            "selector":selector
+        }), json!([])),
         ("group", "Group imported records. Use one of field, pattern or exact to change the default normalized grouping. Filter by source, literal text or RFC3339 bounds.", group_properties, json!([])),
         ("read", "Verify and read evidence. For one record, continue long capture with snapshot and next_offset, or request adjacent records with context.", json!({
             "id":{"type":"integer"},"ids":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"integer"}},
@@ -291,8 +297,20 @@ pub(crate) fn tools() -> Vec<Tool> {
             "kind":{"type":"string","enum":["supports","contradicts","derived_from","related_to"]},
             "basis":{"type":"string","enum":["observed","inferred"]}, "note":{"type":"string"}, "evidence":evidence_ids
         }), json!(["from_id","to_id","kind","basis"])),
-        ("todo", "Add an investigation task or update a known task's status. completed and skipped require a reason.", json!({
-            "action":{"type":"string","enum":["add","set"]}, "id":{"type":"integer","minimum":1},
+        ("edit_node", "Update a Finding or entity's title or details and attach evidence while keeping earlier citations.", json!({
+            "id":{"type":"integer","minimum":1}, "category":{"type":"string","enum":["finding","entity"]},
+            "title":{"type":"string"}, "body":{"type":"string"}, "evidence":evidence_ids
+        }), json!(["id","category"])),
+        ("edit_relation", "Update a relationship's note or attach additional evidence.", json!({
+            "id":{"type":"integer","minimum":1}, "note":{"type":"string"}, "evidence":evidence_ids
+        }), json!(["id"])),
+        ("graph", "Read saved entities or relationships. Supply an ID for details or use next_before to continue listing.", json!({
+            "category":{"type":"string","enum":["entities","relations"]},
+            "id":{"type":"integer","minimum":1},"before":{"type":"integer","minimum":1},
+            "limit":{"type":"integer","minimum":1,"maximum":10}
+        }), json!(["category"])),
+        ("todo", "Add an investigation task, edit its description, or set its status. completed and skipped require a reason.", json!({
+            "action":{"type":"string","enum":["add","edit","set"]}, "id":{"type":"integer","minimum":1},
             "title":{"type":"string"}, "description":{"type":"string"}, "finding_id":{"type":"integer","minimum":1},
             "status":{"type":"string","enum":["pending","in_progress","completed","skipped"]}, "reason":{"type":"string"}
         }), json!(["action"])),
@@ -332,18 +350,28 @@ pub(crate) fn tools() -> Vec<Tool> {
 }
 
 pub(crate) fn sqlite_mutation(name: &str) -> bool {
-    matches!(name, "finding" | "entity" | "relate" | "todo" | "classify")
+    matches!(
+        name,
+        "finding" | "entity" | "relate" | "todo" | "classify" | "edit_node" | "edit_relation"
+    )
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RecordArgs {
+struct InspectArgs {
     id: i64,
+    objective: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OverviewArgs {
+    objective: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -368,26 +396,74 @@ struct ImportConfig {
     regex: Option<String>,
     since: Option<DateTime<Utc>>,
     until: Option<DateTime<Utc>>,
-    parser: Option<ParserDefinition>,
+    parser: Option<ImportParserConfig>,
     max_record_bytes: Option<usize>,
     group_index: Option<bool>,
 }
 
-impl From<ImportConfig> for ImportOptions {
-    fn from(input: ImportConfig) -> Self {
-        Self {
+impl TryFrom<ImportConfig> for ImportOptions {
+    type Error = anyhow::Error;
+
+    fn try_from(input: ImportConfig) -> Result<Self> {
+        Ok(Self {
             format: input.format,
             contains: input.contains,
             regex: input.regex,
             since: input.since,
             until: input.until,
-            parser: input.parser,
+            parser: input.parser.map(TryInto::try_into).transpose()?,
             max_record_bytes: input
                 .max_record_bytes
                 .unwrap_or(Self::default().max_record_bytes),
             group_index: input.group_index.unwrap_or_default(),
             ..Self::default()
-        }
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportParserConfig {
+    #[serde(rename = "type")]
+    kind: ImportParserKind,
+    pattern: Option<String>,
+    delimiter: Option<char>,
+    fields: Option<Vec<String>>,
+    timestamp_field: Option<String>,
+    timestamp_format: Option<String>,
+    record_start: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ImportParserKind {
+    Native,
+    Regex,
+    Delimited,
+    KeyValue,
+}
+
+impl TryFrom<ImportParserConfig> for ParserDefinition {
+    type Error = anyhow::Error;
+
+    fn try_from(input: ImportParserConfig) -> Result<Self> {
+        let rule = match (input.kind, input.pattern, input.delimiter, input.fields) {
+            (ImportParserKind::Native, None, None, None) => ParserRule::Native,
+            (ImportParserKind::KeyValue, None, None, None) => ParserRule::KeyValue,
+            (ImportParserKind::Regex, Some(pattern), None, None) => ParserRule::Regex { pattern },
+            (ImportParserKind::Delimited, None, Some(delimiter), Some(fields)) => {
+                ParserRule::Delimited { delimiter, fields }
+            }
+            _ => bail!(
+                "Supply only the selected parser's required options: pattern for regex, or delimiter and fields for delimited"
+            ),
+        };
+        Ok(Self {
+            rule,
+            timestamp_field: input.timestamp_field,
+            timestamp_format: input.timestamp_format,
+            record_start: input.record_start,
+        })
     }
 }
 
@@ -396,6 +472,7 @@ impl From<ImportConfig> for ImportOptions {
 struct InventoryArgs {
     path: Option<String>,
     offset: Option<usize>,
+    objective: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -442,6 +519,35 @@ struct RelationArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditNodeArgs {
+    id: i64,
+    category: String,
+    title: Option<String>,
+    body: Option<String>,
+    #[serde(default)]
+    evidence: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditRelationArgs {
+    id: i64,
+    note: Option<String>,
+    #[serde(default)]
+    evidence: Vec<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphArgs {
+    category: String,
+    id: Option<i64>,
+    before: Option<i64>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum TodoArgs {
     Add {
@@ -449,6 +555,11 @@ enum TodoArgs {
         #[serde(default)]
         description: String,
         finding_id: Option<i64>,
+    },
+    Edit {
+        id: i64,
+        title: Option<String>,
+        description: Option<String>,
     },
     Set {
         id: i64,
@@ -533,6 +644,12 @@ struct FieldMatch {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CountArgs {
+    selector: Option<QueryArgs>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct QueryArgs {
     text: Option<String>,
     source: Option<i64>,
@@ -548,6 +665,14 @@ struct QueryArgs {
 }
 
 impl QueryArgs {
+    fn unpaged_selector(self) -> Result<Search> {
+        ensure!(
+            self.offset.is_none() && self.after_id.is_none() && self.timeline.is_none(),
+            "This selector does not accept pagination or sort settings"
+        );
+        self.selector()
+    }
+
     fn selector(self) -> Result<Search> {
         ensure!(
             self.group.is_none() || self.field_match.is_none(),
@@ -655,6 +780,7 @@ struct ScopeArgs {
 #[serde(deny_unknown_fields)]
 struct SourceReviewArgs {
     id: i64,
+    objective: String,
     sha256: String,
     note: String,
 }
@@ -672,9 +798,16 @@ fn execute(
     evidence.expire();
     match tool {
         "overview" => {
-            serde_json::from_value::<EmptyArgs>(args.clone())?;
+            let input: OverviewArgs = serde_json::from_value(args.clone())?;
             let mut data = query::overview(conn)?;
-            data["inventory"] = inventory::scoped_stats(conn, scope)?;
+            data["inventory"] = with_review_scope(
+                scope.session,
+                input.objective.as_deref(),
+                |review| match review {
+                    Some(review) => inventory::scoped_stats(conn, review),
+                    None => inventory::stats(conn),
+                },
+            )?;
             data["case"] = state.case_state(
                 None,
                 CaseStateQuery {
@@ -693,21 +826,30 @@ fn execute(
         }
         "inventory" => {
             let input: InventoryArgs = serde_json::from_value(args.clone())?;
-            inventory::search(
-                conn,
-                20,
-                input.offset.unwrap_or_default(),
-                input.path.as_deref(),
-                Some(scope),
-            )
+            with_review_scope(scope.session, input.objective.as_deref(), |review| {
+                inventory::search(
+                    conn,
+                    20,
+                    input.offset.unwrap_or_default(),
+                    input.path.as_deref(),
+                    review,
+                )
+            })
         }
         "sources" => {
             let input: OffsetArgs = serde_json::from_value(args.clone())?;
             query::sources(conn, 20, input.offset.unwrap_or_default())
         }
         "inspect_source" => {
-            let input: RecordArgs = serde_json::from_value(args.clone())?;
-            inventory::inspect_scoped(conn, input.id, scope)
+            let input: InspectArgs = serde_json::from_value(args.clone())?;
+            with_review_scope(
+                scope.session,
+                input.objective.as_deref(),
+                |review| match review {
+                    Some(review) => inventory::inspect_scoped(conn, input.id, review),
+                    None => inventory::inspect_small(conn, input.id),
+                },
+            )
         }
         "sample_source" => {
             let input: SampleArgs = serde_json::from_value(args.clone())?;
@@ -726,7 +868,7 @@ fn execute(
             let input: ImportArgs = serde_json::from_value(args.clone())?;
             let (path, stored) = inventory::file_entry(conn, input.id)?;
             let options = if let Some(options) = input.options {
-                options.into()
+                options.try_into()?
             } else {
                 serde_json::from_str(&stored)?
             };
@@ -736,11 +878,21 @@ fn execute(
         }
         "index_source" => {
             let input: ImportArgs = serde_json::from_value(args.clone())?;
-            inventory::index_with_options(conn, input.id, input.options.map(Into::into), cancelled)
+            inventory::index_with_options(
+                conn,
+                input.id,
+                input.options.map(TryInto::try_into).transpose()?,
+                cancelled,
+            )
         }
         "source_no_finding" => {
             let input: SourceReviewArgs = serde_json::from_value(args.clone())?;
-            inventory::no_finding(conn, input.id, scope, &input.sha256, &input.note)
+            let objective_sha256 = review_objective_sha256(&input.objective)?;
+            let review = inventory::ReviewScope {
+                session: scope.session,
+                objective_sha256: &objective_sha256,
+            };
+            inventory::no_finding(conn, input.id, &review, &input.sha256, &input.note)
         }
         "case_state" => {
             let input: ScopeArgs = serde_json::from_value(args.clone())?;
@@ -779,6 +931,15 @@ fn execute(
                 }
             }
             with_inventory_coverage(conn, &search, result)
+        }
+        "count" => {
+            let input: CountArgs = serde_json::from_value(args.clone())?;
+            let search = input
+                .selector
+                .map(QueryArgs::unpaged_selector)
+                .transpose()?
+                .unwrap_or_default();
+            with_inventory_coverage(conn, &search, query::count_records(conn, &search)?)
         }
         "group" => {
             let group: GroupArgs = serde_json::from_value(args.clone())?;
@@ -882,6 +1043,37 @@ fn execute(
                 json!({"id":state.record_relation(input.from_id, input.to_id, &input.kind, &input.basis, &input.note, &input.evidence)?}),
             )
         }
+        "edit_node" => {
+            let input: EditNodeArgs = serde_json::from_value(args.clone())?;
+            validate_evidence(conn, &input.evidence)?;
+            state.edit_node(
+                input.id,
+                &input.category,
+                input.title.as_deref(),
+                input.body.as_deref(),
+                &input.evidence,
+                &pi_actor(scope),
+            )
+        }
+        "edit_relation" => {
+            let input: EditRelationArgs = serde_json::from_value(args.clone())?;
+            validate_evidence(conn, &input.evidence)?;
+            state.edit_relation(
+                input.id,
+                input.note.as_deref(),
+                &input.evidence,
+                &pi_actor(scope),
+            )
+        }
+        "graph" => {
+            let input: GraphArgs = serde_json::from_value(args.clone())?;
+            state.graph_page(
+                &input.category,
+                input.id,
+                input.limit.unwrap_or(5),
+                input.before,
+            )
+        }
         "todo" => {
             let input: TodoArgs = serde_json::from_value(args.clone())?;
             match input {
@@ -894,6 +1086,16 @@ fn execute(
                     state.set_todo_status(id, &status, reason.as_deref())?;
                     Ok(json!({"id":id, "status":status}))
                 }
+                TodoArgs::Edit {
+                    id,
+                    title,
+                    description,
+                } => state.edit_todo(
+                    id,
+                    title.as_deref(),
+                    description.as_deref(),
+                    &pi_actor(scope),
+                ),
             }
         }
         "classify" => classify(conn, state, scope, serde_json::from_value(args.clone())?),
@@ -906,13 +1108,37 @@ fn execute(
     }
 }
 
+fn review_objective_sha256(objective: &str) -> Result<String> {
+    let objective = objective.trim();
+    ensure!(
+        !objective.is_empty() && objective.len() <= 512,
+        "Objective must be 1–512 bytes"
+    );
+    Ok(inventory::objective_sha256(objective))
+}
+
+fn with_review_scope<T>(
+    session: &str,
+    objective: Option<&str>,
+    run: impl FnOnce(Option<&inventory::ReviewScope<'_>>) -> Result<T>,
+) -> Result<T> {
+    let digest = objective.map(review_objective_sha256).transpose()?;
+    let review = digest
+        .as_deref()
+        .map(|objective_sha256| inventory::ReviewScope {
+            session,
+            objective_sha256,
+        });
+    run(review.as_ref())
+}
+
 fn classify(
     conn: &Connection,
     state: &State,
     context: &inventory::ReviewScope<'_>,
     args: ClassificationArgs,
 ) -> Result<Value> {
-    let actor = format!("pi:{}", context.session);
+    let actor = pi_actor(context);
     match args {
         ClassificationArgs::Set {
             status,
@@ -921,14 +1147,8 @@ fn classify(
             selector,
             all,
         } => {
-            ensure!(
-                selector.offset.is_none()
-                    && selector.after_id.is_none()
-                    && selector.timeline.is_none(),
-                "A classification selector cannot paginate or sort"
-            );
             validate_evidence(conn, &evidence)?;
-            let search = selector.selector()?;
+            let search = selector.unpaged_selector()?;
             let selection = query::classification_scope(conn, &search, all)?;
             let mut scope = serde_json::to_value(&search)?;
             scope["selection_coverage"] = selection.coverage.clone();
@@ -960,6 +1180,14 @@ fn classify(
             state.undo_classification(id, &actor)?;
             Ok(json!({"id":id, "revoked":true}))
         }
+    }
+}
+
+fn pi_actor(context: &inventory::ReviewScope<'_>) -> String {
+    if context.session.len() > 125 {
+        format!("pi:sha256:{}", inventory::objective_sha256(context.session))
+    } else {
+        format!("pi:{}", context.session)
     }
 }
 
@@ -1050,6 +1278,25 @@ mod tests {
             case_id: "fixture-id",
         };
 
+        let first_objective = "Check the fixture for the first hypothesis";
+        let second_objective = "Check the fixture for a different hypothesis";
+        let inspected = context.execute(
+            "inspect_source",
+            &json!({"id":1,"objective":first_objective}),
+        )?;
+        let sha256 = &inspected["sha256"];
+        assert!(context.execute("source_no_finding", &json!({"id":1,"sha256":sha256,
+            "objective":second_objective,"note":"An inspection for a different objective is insufficient."})).is_err());
+        let review = context.execute("source_no_finding", &json!({"id":1,"sha256":sha256,
+            "objective":first_objective,"note":"First hypothesis has no support in the small fixture."}))?;
+        assert_eq!(review["outcome"], "reviewed_no_finding");
+        let first = context.execute("overview", &json!({"objective":first_objective}))?;
+        let second = context.execute("overview", &json!({"objective":second_objective}))?;
+        let automatic = context.execute("overview", &json!({}))?;
+        assert_eq!(first["inventory"]["reviewed_no_finding"], 1);
+        assert_eq!(second["inventory"]["reviewed_no_finding"], 0);
+        assert_ne!(automatic["inventory"]["reviewed_no_finding"], 1);
+
         let request = json!({"id":1,"options":{
             "contains":"sample action", "since":"2026-10-01T00:00:00Z",
             "parser":{"type":"native","timestamp_field":"clock","timestamp_format":"%Y-%m-%d %H:%M:%S %z"}
@@ -1086,12 +1333,49 @@ mod tests {
             "2026-10-01T01:00:01.000000Z"
         );
         assert_eq!(query["complete"], false);
+        let count = context.execute("count", &json!({"selector":{"text":"sample action"}}))?;
+        assert_eq!(count["records"], 1);
+        assert_eq!(count["with_timestamp"], 1);
+        assert_eq!(count["complete"], false);
 
         let group = context.execute("group", &json!({"field":"action","source":1}))?;
         let decision = context.execute("classify", &json!({"action":"set","status":"undetermined","reason":"Fixture hypothesis needs more evidence",
             "evidence":[1],"selector":{"group":group["items"][0]["key_sha256"],"group_scope":group["group_scope"]}}))?;
         assert_eq!(decision["records"], 1);
         let findings = context.execute("finding", &json!({"kind":"hypothesis","title":"Fixture hypothesis","body":"Synthetic record","evidence":[1]}))?;
+        let finding_edit = context.execute(
+            "edit_node",
+            &json!({"id":findings["id"],"category":"finding","title":"Revised fixture hypothesis"}),
+        )?;
+        assert_eq!(finding_edit["id"], findings["id"]);
+        let confirmed = context.execute("case_state", &json!({"finding_id":findings["id"]}))?;
+        assert_eq!(
+            confirmed["findings"]["items"][0]["title"],
+            "Revised fixture hypothesis"
+        );
+        assert_eq!(confirmed["findings"]["items"][0]["evidence"], json!([1]));
+        let entity = context.execute(
+            "entity",
+            &json!({"kind":"user","title":"Fixture user","evidence":[1]}),
+        )?;
+        let relation = context.execute(
+            "relate",
+            &json!({"from_id":entity["id"],"to_id":findings["id"],
+            "kind":"related_to","basis":"observed","evidence":[1]}),
+        )?;
+        context.execute(
+            "edit_relation",
+            &json!({"id":relation["id"],"note":"The fixture shows the relationship."}),
+        )?;
+        let revised = context.execute(
+            "graph",
+            &json!({"category":"relations","id":relation["id"]}),
+        )?;
+        assert_eq!(
+            revised["items"][0]["note"],
+            "The fixture shows the relationship."
+        );
+        assert_eq!(revised["items"][0]["evidence"], json!([1]));
         let task = context.execute(
             "todo",
             &json!({"action":"add","title":"Follow fixture","finding_id":findings["id"]}),
@@ -1152,6 +1436,24 @@ mod tests {
         assert_eq!(preview["sampled_records"], 1);
         assert_eq!(preview["sample_partial_frame_omitted"], true);
         assert_eq!(preview["complete"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn import_options_reject_unknown_or_incompatible_parser_settings() -> Result<()> {
+        for malformed in [
+            json!({"parser":{"type":"regex","typo":"invalid"}}),
+            json!({"parser":{"type":"native","pattern":"ignored"}}),
+            json!({"parser":{"type":"delimited","delimiter":","}}),
+        ] {
+            let result = serde_json::from_value::<ImportConfig>(malformed)
+                .map_err(anyhow::Error::from)
+                .and_then(ImportOptions::try_from);
+            assert!(result.is_err());
+        }
+        let valid: ImportConfig =
+            serde_json::from_value(json!({"parser":{"type":"regex","pattern":"(?P<user>\\w+)"}}))?;
+        assert!(ImportOptions::try_from(valid).is_ok());
         Ok(())
     }
 

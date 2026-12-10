@@ -684,7 +684,10 @@ async fn main() -> Result<()> {
         signal_event.notify_waiters();
     })?;
     let result = match command {
-        Command::Import(input) => import_logs(&mut conn, &state, &input, &workspace, &cancelled)?,
+        Command::Import(input) => {
+            let options = input.options(Some(workspace.root.clone()))?;
+            import_logs(&mut conn, &state, &input.paths, &options, &cancelled)?
+        }
         Command::Materialize {
             window,
             max_bytes,
@@ -1007,9 +1010,33 @@ fn scan_logs(
         &json!({"paths": input.paths, "options": options}),
         || inventory::refresh(conn, &input.paths, &options, cancelled),
     );
+    let mut skipped_before_index = Vec::new();
     let (discovered, imported, error) = match discovery {
         Ok(discovered) if index && !cancelled.load(Ordering::Relaxed) => {
-            match import_logs(conn, state, input, workspace, cancelled) {
+            let mut available = Vec::new();
+            for path in &input.paths {
+                match path.canonicalize() {
+                    Ok(path) => available.push(path),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) =>
+                    {
+                        skipped_before_index.push(path);
+                    }
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("Open {} for indexing", path.display()));
+                    }
+                }
+            }
+            let indexed = if available.is_empty() {
+                Ok(serde_json::to_value(ingest::ImportSummary::default())?)
+            } else {
+                import_logs(conn, state, &available, &options, cancelled)
+            };
+            match indexed {
                 Ok(imported) => (Some(discovered), Some(imported), None),
                 Err(error) if cancelled.load(Ordering::Relaxed) => {
                     (Some(discovered), None, Some(error))
@@ -1028,6 +1055,7 @@ fn scan_logs(
     };
     Ok(json!({
         "status": status, "discovered": discovered, "imported": imported,
+        "skipped_before_index": skipped_before_index,
         "inventory": inventory::live_stats(conn, None)?, "overview": query::overview(conn)?,
         "progress": state.shortlist(None)?, "scan_error": error.map(|error| error.to_string()),
     }))
@@ -1036,21 +1064,17 @@ fn scan_logs(
 fn import_logs(
     conn: &mut duckdb::Connection,
     state: &State,
-    input: &Input,
-    workspace: &Workspace,
+    paths: &[PathBuf],
+    options: &ImportOptions,
     cancelled: &AtomicBool,
 ) -> Result<Value> {
-    let options = input.options(Some(workspace.root.clone()))?;
     audited(
         state,
         "import",
-        &json!({"paths": input.paths, "options": options}),
+        &json!({"paths": paths, "options": options}),
         || {
             Ok(serde_json::to_value(ingest::import_with_cancel(
-                conn,
-                &input.paths,
-                &options,
-                cancelled,
+                conn, paths, options, cancelled,
             )?)?)
         },
     )
@@ -1439,12 +1463,15 @@ async fn view(path: &Path, port: u16, memory: &str, threads: i64) -> Result<()> 
         let connection = workspace.connect(true, memory, threads)?;
         State::open_read_only(&workspace.state_path())?;
         let dashboard = Dashboard::start(Arc::new(workspace), port, connection, None, None).await?;
-        let stopping = tokio::sync::Notify::new();
-        let cancelled = AtomicBool::new(false);
-        tokio::select! {
-            result = dashboard.wait(&stopping, &cancelled) => result,
-            result = tokio::signal::ctrl_c() => Ok(result?),
-        }
+        let stopping = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let notified = stopping.clone();
+        let received = cancelled.clone();
+        ctrlc::set_handler(move || {
+            received.store(true, Ordering::Relaxed);
+            notified.notify_waiters();
+        })?;
+        dashboard.wait(&stopping, &cancelled).await
     } else {
         let active = read_text(&path.join(".lia-web.json"), 256)
             .context("The case is busy and has no active dashboard. Start the scan with --web.")?;

@@ -376,6 +376,14 @@ function incompleteNotice(data, title = "Incomplete results") {
     element("p", "", reasons.join(" ") || "The query could not evaluate all records in scope."));
 }
 
+function previewNotice(data, resource) {
+  const unavailable = data.preview_coverage?.unavailable;
+  if (!(unavailable > 0)) return null;
+  const noun = resource === "groups" ? "Group label" : "Record preview";
+  return element("p", "query-notice", noun + " unavailable for " + count(unavailable)
+    + (unavailable === 1 ? " result on this page." : " results on this page."));
+}
+
 function messageText(raw, available, truncated, variant) {
   if (available === false || typeof raw !== "string") {
     return element("p", "log-message-status", "Record text unavailable");
@@ -815,7 +823,7 @@ async function render(background = false) {
         }[current](items);
         const nextCursor = current === "timeline" ? data.next_after_id
           : current === "findings" ? data.next_before : null;
-        body.replaceChildren(element("div", "", filters, incompleteNotice(data), output,
+        body.replaceChildren(element("div", "", filters, incompleteNotice(data), previewNotice(data, current), output,
           selectedFinding ? null : pager(items.length, data, nextCursor)));
         if (background) {
           const focused = selectedFinding && content.contains(document.activeElement)

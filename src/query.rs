@@ -885,6 +885,44 @@ fn records_page_inner(
     )
 }
 
+pub(crate) fn count_records(conn: &Connection, search: &Search) -> Result<Value> {
+    let mut params = Vec::new();
+    let metadata = search.metadata_predicate(&mut params, false)?;
+    let filter = search.with_content_predicate(&mut params, metadata, false)?;
+    let page = conn.query_row(
+        &format!("SELECT count(*), count(normalized_timestamp) FROM {RECORDS_FROM} WHERE {filter}"),
+        params_from_iter(params),
+        |row| {
+            let count = row.get::<_, i64>(0)?;
+            let dated = row.get::<_, i64>(1)?;
+            Ok(json!({"records":count,"with_timestamp":dated,"without_timestamp":count-dated}))
+        },
+    )?;
+    let truncated = if search.uses_content() {
+        search.truncated_candidates(conn, false)?
+    } else {
+        0
+    };
+    let unparsed = if search.uses_fields() {
+        search.unparsed_candidates(conn, false, None)?
+    } else {
+        0
+    };
+    let (from, to) = search.date_bounds()?;
+    with_completeness(
+        conn,
+        search,
+        page,
+        Omissions {
+            truncated,
+            unparsed,
+            unavailable: search.unavailable_candidates(conn, false, None)?,
+            unknown_timestamps: search.unknown_timestamps(conn, false)?,
+            imprecise_timestamps: search.imprecise_timestamp_candidates(conn, from, to)?,
+        },
+    )
+}
+
 pub fn groups(
     conn: &Connection,
     search: &Search,
