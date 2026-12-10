@@ -3,7 +3,7 @@ use crate::{
     reference::{file_identity, metadata_identity, modified_unix_ns},
 };
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc, format as chrono_format};
 use duckdb::types::{TimeUnit, Value as DatabaseValue};
 use duckdb::{Connection, OptionalExt, params};
 use flate2::read::MultiGzDecoder;
@@ -568,6 +568,7 @@ fn migrate_timestamp_precision(conn: &Connection) -> Result<()> {
             if let Some(timestamp) = formats
                 .get(&source_id)
                 .and_then(|(format, offset)| normalize_timestamp(&text, format.as_deref(), *offset))
+                .map(|(timestamp, _)| timestamp)
                 .filter(|timestamp| timestamp.timestamp_micros() == micros)
             {
                 appender.append_row(params![id, submicro_ns(timestamp)])?;
@@ -857,11 +858,20 @@ pub(crate) fn preview_import(
                     .nth(256)
                     .map_or(message.as_ref(), |(end, _)| &message[..end]);
                 let fields_over_limit = serde_json::to_vec(&parsed.fields)?.len() > 512;
+                let original_time = parsed.original_timestamp.as_deref().map(|value| {
+                    let end = value
+                        .char_indices()
+                        .nth(256)
+                        .map_or(value.len(), |(end, _)| end);
+                    (&value[..end], end < value.len())
+                });
                 samples.push(json!({
                     "byte_offset":frame.byte_offset, "byte_length":frame.byte_length, "start_line":frame.start_line,
                     "end_line":frame.end_line, "text":excerpt, "text_truncated":frame.truncated || excerpt.len() < message.len(),
                     "fields":(!fields_over_limit).then_some(parsed.fields), "fields_truncated":fields_over_limit,
-                    "timestamp":parsed.normalized_timestamp, "matches":matches, "parse_failed":failed,
+                    "timestamp":parsed.normalized_timestamp, "original_timestamp":original_time.map(|(text, _)| text),
+                    "original_timestamp_truncated":original_time.is_some_and(|(_, truncated)| truncated),
+                    "timestamp_basis":parsed.timestamp_basis, "matches":matches, "parse_failed":failed,
                 }));
             }
         }
@@ -3533,7 +3543,16 @@ struct Parsed {
     fields: Value,
     original_timestamp: Option<String>,
     normalized_timestamp: Option<DateTime<Utc>>,
+    timestamp_basis: TimestampBasis,
     failed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TimestampBasis {
+    Source,
+    ConfiguredOffset,
+    Unknown,
 }
 
 impl Parser {
@@ -3662,7 +3681,7 @@ impl Parser {
                 {
                     fields.get(field)?
                 } else {
-                    ["timestamp", "time", "ts", "@timestamp"]
+                    ["timestamp", "time", "ts", "@timestamp", "TimeCreated"]
                         .iter()
                         .find_map(|field| fields.get(field))?
                 };
@@ -3692,14 +3711,15 @@ impl Parser {
             .parser
             .as_ref()
             .and_then(|parser| parser.timestamp_format.as_deref());
-        let normalized_timestamp = original_timestamp.as_deref().and_then(|timestamp| {
+        let timestamp = original_timestamp.as_deref().and_then(|timestamp| {
             normalize_timestamp(timestamp, timestamp_format, self.timestamp_offset)
         });
         Parsed {
             failed: fields.is_none(),
             fields: fields.unwrap_or_else(|| Value::Object(Map::new())),
             original_timestamp,
-            normalized_timestamp,
+            normalized_timestamp: timestamp.map(|(value, _)| value),
+            timestamp_basis: timestamp.map_or(TimestampBasis::Unknown, |(_, basis)| basis),
         }
     }
 
@@ -3759,22 +3779,35 @@ fn normalize_timestamp(
     timestamp: &str,
     format: Option<&str>,
     offset: Option<FixedOffset>,
-) -> Option<DateTime<Utc>> {
-    let explicit = match format {
-        Some(format) => DateTime::parse_from_str(timestamp, format).ok(),
-        None => DateTime::parse_from_rfc3339(timestamp).ok(),
-    };
+) -> Option<(DateTime<Utc>, TimestampBasis)> {
+    let components = format.and_then(|format| {
+        let mut parsed = chrono_format::Parsed::new();
+        chrono_format::parse(
+            &mut parsed,
+            timestamp,
+            chrono_format::StrftimeItems::new(format),
+        )
+        .ok()?;
+        Some(parsed)
+    });
+    let explicit = components
+        .as_ref()
+        .and_then(|parsed| parsed.to_datetime().ok())
+        .or_else(|| DateTime::parse_from_rfc3339(timestamp).ok());
     if let Some(explicit) = explicit {
-        return Some(explicit.to_utc());
+        return Some((explicit.to_utc(), TimestampBasis::Source));
     }
     let offset = offset?;
-    if format.is_some()
-        && let Ok(explicit) = DateTime::parse_from_rfc3339(timestamp)
-    {
-        return Some(explicit.to_utc());
-    }
-    let naive = if let Some(format) = format {
-        NaiveDateTime::parse_from_str(timestamp, format).ok()?
+    let naive = if format.is_some() {
+        let components = components?;
+        // A configured local offset is only for timestamps that lack an
+        // absolute time. It must not repair a malformed embedded offset.
+        if components.offset().is_some() || components.timestamp().is_some() {
+            return None;
+        }
+        components
+            .to_naive_datetime_with_offset(offset.local_minus_utc())
+            .ok()?
     } else {
         timestamp
             .parse::<NaiveDateTime>()
@@ -3784,7 +3817,7 @@ fn normalize_timestamp(
     naive
         .and_local_timezone(offset)
         .single()
-        .map(|time| time.to_utc())
+        .map(|time| (time.to_utc(), TimestampBasis::ConfiguredOffset))
 }
 
 fn submicro_ns(timestamp: DateTime<Utc>) -> i16 {
@@ -4288,6 +4321,12 @@ mod tests {
         let preview = preview_import(&path, &options, &AtomicBool::new(false))?;
         assert_eq!(preview["sampled_unknown_timestamps"], 1);
         assert_eq!(
+            preview["samples"][0]["timestamp_basis"],
+            "configured_offset"
+        );
+        assert_eq!(preview["samples"][1]["timestamp_basis"], "source");
+        assert_eq!(preview["samples"][2]["timestamp_basis"], "unknown");
+        assert_eq!(
             preview["samples"][0]["timestamp"],
             "2024-01-01T18:04:05.000001234Z"
         );
@@ -4313,6 +4352,69 @@ mod tests {
         assert!(timestamp_offset("+14:60").is_err());
         assert!(timestamp_offset("Asia/Tokyo").is_err());
         assert_eq!(normalize_timestamp("2024-01-02T03:04:05", None, None), None);
+        Ok(())
+    }
+
+    #[test]
+    fn windows_csv_never_infers_a_timezone_for_naive_time_created() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Security.csv");
+        let local = "2026-01-02 03:04:05.123456789";
+        let expected = "2026-01-02T03:04:05.123456789Z";
+        fs::write(
+            &path,
+            format!(
+                "TimeCreated,RecordNumber\n{local},7\n{expected},8\n2026-01-02T12:04:05.123456789+09:00,9\n"
+            ),
+        )?;
+        let custom = serde_json::from_value(json!({"parser":{
+            "type":"native", "timestamp_field":"TimeCreated", "timestamp_format":"%Y-%m-%d %H:%M:%S%.f"
+        }}))?;
+        for options in [ImportOptions::default(), custom] {
+            let preview = preview_import(&path, &options, &AtomicBool::new(false))?;
+            assert_eq!(preview["sampled_unknown_timestamps"], 1);
+            let samples = preview["samples"].as_array().unwrap();
+            assert_eq!(samples[0]["original_timestamp"], local);
+            assert_eq!(samples[0]["timestamp"], Value::Null);
+            assert_eq!(samples[0]["timestamp_basis"], "unknown");
+            assert_eq!(samples[0]["parse_failed"], false);
+            for sample in &samples[1..] {
+                assert_eq!(sample["timestamp"], expected);
+                assert_eq!(sample["timestamp_basis"], "source");
+            }
+
+            let mut conn = database()?;
+            let summary = import(&mut conn, std::slice::from_ref(&path), &options)?;
+            assert_eq!(summary.unknown_timestamps, 1);
+            let indexed = conn.query_row(
+                "SELECT original_timestamp, normalized_timestamp IS NULL FROM records WHERE id=1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            )?;
+            assert_eq!(indexed, (local.to_owned(), true));
+            let precise: i64 = conn.query_row(
+                "SELECT count(*) FROM records WHERE normalized_submicro_ns=789",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(precise, 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_configured_local_offset_does_not_replace_an_invalid_embedded_offset() -> Result<()> {
+        assert_eq!(
+            normalize_timestamp(
+                "2026-01-02 03:04:05 +24:00",
+                Some("%Y-%m-%d %H:%M:%S %z"),
+                Some(timestamp_offset("+09:00")?)
+            ),
+            None
+        );
+        let (absolute, basis) = normalize_timestamp("0", Some("%s"), None).unwrap();
+        assert_eq!(absolute.timestamp(), 0);
+        assert_eq!(basis, TimestampBasis::Source);
         Ok(())
     }
 

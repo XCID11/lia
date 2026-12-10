@@ -103,11 +103,11 @@ For Qwen4 via Polystrata, use the endpoint and exact served model ID from your d
 }
 ```
 
-The chosen model receives the bounded investigation context and excerpts that it requests through LIA tools. Keep sensitive cases on an appropriate endpoint. Live Polystrata compatibility depends on the deployment's streaming and tool-call configuration.
+The chosen model receives the bounded investigation context and excerpts that it requests through LIA tools. On compaction, LIA builds a checkpoint of up to 3 KiB from the objective, saved Finding and ToDo IDs, and recent evidence references. Saved details remain in the case database and can be retrieved on demand. Keep sensitive cases on an appropriate endpoint. Live Polystrata compatibility depends on the deployment's streaming and tool-call configuration.
 
 Use `investigate` to run one prompt through Pi in print mode. This continues the case's most recent conversation and checks that Pi saved a new report. `--web` keeps the authenticated dashboard open after the run. Use `scan` for model-free discovery and indexing.
 
-`investigate` exits with `0` when the run saves a report, `1` for execution failures, `2` when Pi finishes without saving a new report, and `130` when the investigation is interrupted. Closing the dashboard after the investigation finishes preserves the investigation's exit code. State committed before interruption remains available on resume.
+`investigate` exits with `0` after normal completion with a new report, `1` for execution failures, `2` when the model reaches its output token limit or finishes without a new report, and `130` when the investigation is interrupted. Closing the dashboard after the investigation finishes preserves its exit code. Findings, tasks, and drafts saved before interruption remain available on resume.
 
 In the source checkout, generate reproducible synthetic cases with expected evidence and verdicts using `python3 scripts/eval-investigations.py /tmp/lia-eval`. The optional evaluation run records citations, classification accuracy, duration, tool calls, and provider-reported tokens. [Evaluation instructions](scripts/eval-investigations.md)
 
@@ -123,7 +123,9 @@ With `capture: true`, `lia_group` ranks up to 40 buckets once and pages through 
 
 For repeated searches of a short interval, ask Pi to use `lia_materialize` on an indexed source and a UTC day or RFC3339 range. `lia_unmaterialize` frees the cached text for that window once the original passes verification. Both report record counts and byte totals.
 
-Use `lia chat --report-dir DIRECTORY` to select an existing export directory. By default reports are written under `reports/` in the case. Write Finding citations as `[F12]` and evidence citations as `[E42]` in the Markdown body. The Core checks those IDs against the selected Findings, their linked records, and the direct evidence supplied to the report tool. The dashboard opens those records and Findings from the report. When reporting a checked scope without findings or cited records, pass `no_findings: true` and describe the checked scope and its limitations. Citation checks establish record identity and availability. Saved reports can still contain unverified interpretations. The record export tool writes bounded JSONL pages under `work/` and retains record IDs, indexed SHA-256, original positions, and excerpt availability. Work files can also be read, created, and updated from Pi. Edits require the file's current hash, and exports and reports use new filenames. See the selected skill provenance with `/lia-skills`.
+Use `lia chat --report-dir DIRECTORY` to select an existing export directory. The default is `reports/` in the case. Read the `reporting` skill, then save a Markdown draft under `work/` with `lia_work_write`. Put Finding citations such as `[F12]` and evidence citations such as `[E42]` in the Markdown body. Call `lia_finalize_report` with the draft's relative path and a title. The Core extracts the citations, checks them against the case, and publishes to the same relative path in the report directory. The dashboard opens the references from the published report. When reporting a checked scope with no findings, pass `no_findings: true` and describe the scope and limitations. Citation checks establish record identity and availability.
+
+A failed publication keeps the draft available for editing or retry. Work file edits use the current SHA-256. Pass `append: true` to add a section. Reports and record exports require fresh output paths. The record export tool writes bounded JSONL pages under `work/` with evidence IDs, indexed SHA-256, original positions, and excerpt availability. See the selected skill provenance with `/lia-skills`.
 
 ## Diagnostics and recovery
 
@@ -153,7 +155,7 @@ For unknown log formats, `--parser parser.json` accepts a declarative definition
 }
 ```
 
-Other rule types are `delimited` (`delimiter` and `fields`), `key_value`, and `native` for adding timestamp rules to structured input. `timestamp_offset` accepts `Z` or a fixed offset such as `+09:00` to interpret a local clock when the record has no offset. Explicit offsets in records still apply. A `record_start` regex can define multiline boundaries for plain text. Use `inspect --parser parser.json ./logs` or ask Pi to preview the settings on a bounded original sample before importing.
+Other rule types are `delimited` (`delimiter` and `fields`), `key_value`, and `native` for adding timestamp rules to structured input. UTC normalization uses the record's explicit offset or a fixed `timestamp_offset` from an operator-supplied parser. Values without an offset remain available in their original form with an unknown UTC time. Pi can use operator-configured offsets. Import previews show the original timestamp and its normalization basis. A `record_start` regex can define multiline boundaries for plain text. Use `inspect --parser parser.json ./logs` or ask Pi to preview the settings on a bounded original sample before importing.
 
 ## Storage and trust
 

@@ -162,7 +162,7 @@ const ACTIVITY_OPERATIONS_JOIN: &str = "LEFT JOIN (
     SELECT operation_id,activity_id,status,finished_at,result FROM case_operations
 ) o ON o.operation_id=json_extract(activity.arguments,'$.operation_id') AND o.activity_id=activity.id";
 const ACTIVITY_RESULT_ID: &str =
-    "CASE WHEN activity.tool IN ('finding','entity','relate','todo','classify','save_report')
+    "CASE WHEN activity.tool IN ('finding','entity','relate','todo','classify','save_report','finalize_report')
     AND json_valid(o.result) THEN CASE WHEN typeof(json_extract(o.result,'$.id'))='integer'
     THEN json_extract(o.result,'$.id') END END";
 const SOURCE_METADATA_ACTIVITY: &str = "error IS NULL AND (
@@ -1860,7 +1860,10 @@ fn activity_rows(
                     "finished_at":row.get::<_, Option<String>>(11)?});
             }
             if let Some(id) = row.get::<_, Option<i64>>(12)?.filter(|id| *id > 0) {
-                item["result"] = if item["tool"] == "save_report" {
+                item["result"] = if matches!(
+                    item["tool"].as_str(),
+                    Some("save_report" | "finalize_report")
+                ) {
                     json!({"report_id":id})
                 } else {
                     json!({"id":id})

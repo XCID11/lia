@@ -191,11 +191,16 @@ impl CaseFiles {
         path: &str,
         content: &str,
         expected_sha256: Option<&str>,
+        append: bool,
         protected: &impl Fn(&Path, bool) -> Result<bool>,
     ) -> Result<Value> {
         ensure!(
             content.len() <= WORK_BYTES,
             "Work file text exceeds the 512 KiB limit"
+        );
+        ensure!(
+            !append || expected_sha256.is_some(),
+            "Append requires the current work file SHA-256"
         );
         let parts = relative_parts(path, false)?;
         self.work.require_current()?;
@@ -205,30 +210,49 @@ impl CaseFiles {
         );
         let (name, parents) = parts.split_last().context("Missing work file name")?;
         let directory = walk(&self.work.directory, parents, expected_sha256.is_none())?;
+        let mut previous = Vec::new();
         if let Some(expected) = expected_sha256 {
             ensure!(
                 expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
                 "Invalid work file SHA-256"
             );
-            let (file, size) = open_regular(&directory, name)?;
+            previous = read_complete(&directory, name, WORK_BYTES)?;
             ensure!(
-                size <= WORK_BYTES as u64,
-                "Existing work file exceeds the edit size limit"
-            );
-            let mut bytes = Vec::new();
-            file.take(WORK_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-            ensure!(
-                bytes.len() as u64 == size && expected.eq_ignore_ascii_case(&sha256(&bytes)),
+                expected.eq_ignore_ascii_case(&sha256(&previous)),
                 "Work file changed; read it again before editing"
             );
         }
-        persist(
-            &directory,
-            name,
-            content.as_bytes(),
-            expected_sha256.is_some(),
-        )?;
-        Ok(json!({"path":path,"bytes":content.len(),"sha256":sha256(content.as_bytes())}))
+        let bytes = if append {
+            std::str::from_utf8(&previous).context("Work files must be UTF-8")?;
+            ensure!(
+                previous.len() + content.len() <= WORK_BYTES,
+                "Combined work file text exceeds the 512 KiB limit"
+            );
+            previous.extend_from_slice(content.as_bytes());
+            previous.as_slice()
+        } else {
+            content.as_bytes()
+        };
+        persist(&directory, name, bytes, expected_sha256.is_some())?;
+        Ok(json!({"path":path,"bytes":bytes.len(),"sha256":sha256(bytes)}))
+    }
+
+    pub fn read_report_draft(
+        &self,
+        path: &str,
+        protected: &impl Fn(&Path, bool) -> Result<bool>,
+    ) -> Result<String> {
+        let parts = relative_parts(path, false)?;
+        let (name, parents) = parts.split_last().context("Missing report draft name")?;
+        ensure!(name.ends_with(".md"), "Report draft name must end in .md");
+        self.work.require_current()?;
+        ensure!(
+            !protected(&self.work.path.join(path), false)?,
+            "Path refers to a registered original"
+        );
+        let directory = walk(&self.work.directory, parents, false)?;
+        String::from_utf8(read_complete(&directory, name, MAX_REPORT_BYTES)?)
+            .context("Report draft must be UTF-8")
     }
 
     pub fn write_report(
@@ -335,6 +359,18 @@ fn open_regular(directory: &Dir, name: &str) -> Result<(File, u64)> {
     Ok((file, metadata.len()))
 }
 
+fn read_complete(directory: &Dir, name: &str, limit: usize) -> Result<Vec<u8>> {
+    let (file, size) = open_regular(directory, name)?;
+    ensure!(size <= limit as u64, "Work file exceeds its size limit");
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 == size,
+        "Work file changed; read it again"
+    );
+    Ok(bytes)
+}
+
 fn persist(directory: &Dir, destination: &str, bytes: &[u8], replace: bool) -> Result<()> {
     let mut random = [0; 16];
     getrandom::fill(&mut random)
@@ -393,7 +429,7 @@ mod tests {
         let files = CaseFiles::new(directory.path(), None)?;
         let path = "derived/sample.txt";
         let original = "ab時刻";
-        let written = files.write_work(path, original, None, &unrestricted)?;
+        let written = files.write_work(path, original, None, false, &unrestricted)?;
         assert_eq!(written["sha256"], sha256(original.as_bytes()));
         let first = files.read_work(path, 0, 4, &unrestricted)?;
         assert_eq!(first["text"], "ab");
@@ -411,20 +447,49 @@ mod tests {
         assert!(last["next_offset"].is_null());
         assert!(
             files
-                .write_work(path, "replace", None, &unrestricted)
+                .write_work(path, "replace", None, false, &unrestricted)
                 .is_err()
         );
         assert!(
             files
-                .write_work(path, "replace", Some(&sha256(b"stale")), &unrestricted)
+                .write_work(
+                    path,
+                    "replace",
+                    Some(&sha256(b"stale")),
+                    false,
+                    &unrestricted
+                )
                 .is_err()
         );
-        files.write_work(path, "replace", first["sha256"].as_str(), &unrestricted)?;
+        let replaced = files.write_work(
+            path,
+            "replace",
+            first["sha256"].as_str(),
+            false,
+            &unrestricted,
+        )?;
         assert_eq!(
             files.read_work(path, 0, 64, &unrestricted)?["text"],
             "replace"
         );
-        files.write_work("derived/second.txt", "second", None, &unrestricted)?;
+        let current = replaced["sha256"].as_str();
+        let appended = files.write_work(path, " 時刻", current, true, &unrestricted)?;
+        assert_eq!(appended["sha256"], sha256("replace 時刻".as_bytes()));
+        assert!(
+            files
+                .write_work(path, " twice", current, true, &unrestricted)
+                .is_err()
+        );
+        assert!(
+            files
+                .write_work(path, " missing", None, true, &unrestricted)
+                .is_err()
+        );
+        assert_eq!(
+            files.read_work(path, 0, 64, &unrestricted)?["text"],
+            "replace 時刻"
+        );
+        files.write_work("derived/second.txt", "second", None, false, &unrestricted)?;
         let list = files.list_work("derived", None, 1, &unrestricted)?;
         assert_eq!(list["items"][0]["name"], "sample.txt");
         assert_eq!(list["next_after"], "sample.txt");
@@ -463,9 +528,16 @@ mod tests {
             "../../originals/source.md",
         ] {
             assert!(files.read_work(path, 0, 64, &guard).is_err());
+            assert!(files.read_report_draft(path, &guard).is_err());
             assert!(
                 files
-                    .write_work(path, "changed", Some(&sha256(&original_bytes)), &guard)
+                    .write_work(
+                        path,
+                        "changed",
+                        Some(&sha256(&original_bytes)),
+                        false,
+                        &guard
+                    )
                     .is_err()
             );
         }

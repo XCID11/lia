@@ -13,8 +13,8 @@ static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([EF])([+-]?[0-
 
 #[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CitationIds {
-    evidence: BTreeSet<i64>,
-    findings: BTreeSet<i64>,
+    pub(crate) evidence: BTreeSet<i64>,
+    pub(crate) findings: BTreeSet<i64>,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -120,7 +120,7 @@ impl Citations {
         );
         ensure!(
             !no_findings || findings.is_empty(),
-            "no_findings cannot be combined with finding_ids"
+            "no_findings cannot be combined with Finding citations"
         );
         ensure!(
             no_findings || !findings.is_empty() || !direct_evidence.is_empty(),

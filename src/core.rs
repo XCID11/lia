@@ -50,7 +50,17 @@ pub struct Api {
 struct Traces {
     path: PathBuf,
     active: BTreeMap<i64, ActiveTrace>,
+    latest_outcome: Option<PiOutcome>,
+    expected_report: Option<(PathBuf, Option<i64>)>,
     secrets: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PiOutcome {
+    Completed,
+    Incomplete,
+    Failed,
+    Cancelled,
 }
 
 struct ActiveTrace {
@@ -121,6 +131,8 @@ impl Api {
             traces: Mutex::new(Traces {
                 path: trace_path,
                 active: BTreeMap::new(),
+                latest_outcome: None,
+                expected_report: None,
                 secrets,
             }),
         })
@@ -132,6 +144,18 @@ impl Api {
 
     pub fn authenticates(&self, token: &str) -> bool {
         matches_secret(&self.token, token)
+    }
+
+    pub(crate) fn expect_report(
+        &self,
+        state_path: PathBuf,
+        previous_report: Option<i64>,
+    ) -> Result<()> {
+        self.traces
+            .lock()
+            .map_err(|_| anyhow!("Core trace lock poisoned"))?
+            .expected_report = Some((state_path, previous_report));
+        Ok(())
     }
 
     pub fn info(&self) -> Value {
@@ -305,6 +329,9 @@ impl Api {
                     "The Pi session already has an in-progress trace"
                 );
                 request.data["runtime"] = json!("pi");
+                if traces.expected_report.is_some() {
+                    request.data["mode"] = json!("investigate");
+                }
                 let run =
                     crate::trace::TraceRun::start(&traces.path, &request.session, &request.data)?;
                 let id = run.id();
@@ -316,6 +343,7 @@ impl Api {
                         body_bytes: 0,
                     },
                 );
+                traces.latest_outcome = None;
                 Ok(json!({"run_id": id}))
             }
             (event, Some(id))
@@ -329,23 +357,59 @@ impl Api {
                         | "finish"
                 ) =>
             {
-                let active = traces
-                    .active
+                let Traces {
+                    active,
+                    expected_report,
+                    latest_outcome,
+                    ..
+                } = &mut *traces;
+                let trace = active
                     .get_mut(&id)
                     .filter(|trace| trace.session == request.session)
                     .context("The Pi trace is not active in this session")?;
                 if event == "finish" {
                     let status = request.data["status"]
                         .as_str()
-                        .filter(|status| matches!(*status, "completed" | "failed" | "cancelled"))
                         .context("Invalid Pi terminal trace status")?;
-                    active.run.finish_with_data(status, &request.data)?;
-                    traces.active.remove(&id);
+                    let outcome = match status {
+                        "completed" => PiOutcome::Completed,
+                        "incomplete" => PiOutcome::Incomplete,
+                        "failed" => PiOutcome::Failed,
+                        "cancelled" => PiOutcome::Cancelled,
+                        _ => anyhow::bail!("Invalid Pi terminal trace status"),
+                    };
+                    let mut saved_status = status.to_owned();
+                    if let Some((state_path, previous_report)) = expected_report {
+                        let latest = crate::state::State::open_read_only(state_path)
+                            .and_then(|state| state.report_page(1, None))
+                            .map(|page| page["items"][0]["id"].as_i64());
+                        request.data["agent_status"] = json!(status);
+                        match latest {
+                            Ok(Some(report_id)) if Some(report_id) != *previous_report => {
+                                request.data["report_status"] = json!("finalized");
+                                request.data["report_id"] = json!(report_id);
+                            }
+                            checked => {
+                                request.data["report_status"] = if checked.is_ok() {
+                                    json!("missing")
+                                } else {
+                                    json!("unavailable")
+                                };
+                                if matches!(outcome, PiOutcome::Completed) {
+                                    saved_status = "incomplete".to_owned();
+                                }
+                            }
+                        }
+                        request.data["status"] = json!(saved_status);
+                    }
+                    trace.run.finish_with_data(&saved_status, &request.data)?;
+                    active.remove(&id);
+                    *latest_outcome = Some(outcome);
                 } else {
                     if let Some(bytes) = body {
-                        if active.body_bytes + bytes.len() <= MAX_TRACE_RUN_BODIES {
+                        if trace.body_bytes + bytes.len() <= MAX_TRACE_RUN_BODIES {
                             request.data["captured_body_bytes"] = json!(bytes.len());
-                            active.run.record_with_body(
+                            trace.run.record_with_body(
                                 event,
                                 None,
                                 None,
@@ -353,17 +417,25 @@ impl Api {
                                 &bytes,
                                 "application/json",
                             )?;
-                            active.body_bytes += bytes.len();
+                            trace.body_bytes += bytes.len();
                             return Ok(json!({"run_id": id}));
                         }
                         request.data["body_omitted_reason"] = json!("run_byte_limit");
                     }
-                    active.run.record(event, None, None, &request.data)?;
+                    trace.run.record(event, None, None, &request.data)?;
                 }
                 Ok(json!({"run_id": id}))
             }
             _ => anyhow::bail!("Invalid Pi trace event"),
         }
+    }
+
+    pub(crate) fn pi_outcome(&self) -> Result<Option<PiOutcome>> {
+        Ok(self
+            .traces
+            .lock()
+            .map_err(|_| anyhow!("Core trace lock poisoned"))?
+            .latest_outcome)
     }
 
     pub async fn close(&self) {

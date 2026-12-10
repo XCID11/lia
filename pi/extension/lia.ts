@@ -3,10 +3,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import type { StopReason } from "@earendil-works/pi-ai";
 import { CustomEditor, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { registerCaseCompaction } from "./compaction.ts";
 
 type ObjectValue = Record<string, unknown>;
+type TraceOutcome = "completed" | "incomplete" | "failed" | "cancelled";
 
 interface CoreTool {
   name: string;
@@ -524,12 +527,14 @@ export default async function lia(pi: ExtensionAPI) {
         || typeof tool.mutating !== "boolean" || names.has(`lia_${tool.name}`)) {
         throw new Error("LIA Core returned incompatible tool declarations.");
       }
+      if (tool.name === "save_report") continue;
       names.add(`lia_${tool.name}`);
       tools.push({ name: tool.name, description: tool.description, parameters: tool.parameters, mutating: tool.mutating });
     }
   } catch {
     names.clear();
     const message = "LIA could not connect to the case Core. Restart lia chat to investigate.";
+    pi.on("session_before_compact", () => ({ cancel: true }));
     pi.on("session_start", (_event, ctx) => {
       pi.setActiveTools([]);
       if (ctx.hasUI) ctx.ui.notify(message, "error");
@@ -541,11 +546,22 @@ export default async function lia(pi: ExtensionAPI) {
 
   const possible = new Map<string, Operation>();
   let skills = new Map<string, Skill>();
-  let needsCaseState = true;
   let providerRequests = 0;
   let streamEvents = 0;
   let trace: CaseTrace | undefined;
-  let traceOutcome = "completed";
+  let traceOutcome: TraceOutcome = "completed";
+  let stopReason: StopReason | undefined;
+
+  registerCaseCompaction(pi, {
+    caseId,
+    redact: (text) => credentials.text(text),
+    unresolvedOperations: () => [...possible.values()],
+    async readCase(session, signal) {
+      if (!tools.some((tool) => tool.name === "case_state")) return undefined;
+      const reply = await core.tool("case_state", { limit: 4 }, session, randomUUID(), signal);
+      return reply.status === "completed" ? reply.result : undefined;
+    },
+  });
 
   function saveOperation(operation: Operation) {
     pi.appendEntry(OPERATION_ENTRY, operation);
@@ -558,16 +574,16 @@ export default async function lia(pi: ExtensionAPI) {
     pi.appendEntry(`lia.${event}`, data);
   }
 
-  async function finishTrace(status: string) {
+  async function finishTrace(status: TraceOutcome) {
     const previous = trace;
     trace = undefined;
     const counts = { provider_requests: providerRequests, stream_events: streamEvents };
-    const traceRunId = await previous?.finish({ status, ...counts });
-    pi.appendEntry("lia.provider-settled", { status, trace_run_id: traceRunId, ...counts });
+    const outcome = { status, stop_reason: stopReason, ...counts };
+    const traceRunId = await previous?.finish(outcome);
+    pi.appendEntry("lia.provider-settled", { ...outcome, trace_run_id: traceRunId });
   }
 
   pi.on("session_start", (_event, ctx) => {
-    needsCaseState = true;
     possible.clear();
     for (const entry of ctx.sessionManager.getEntries()) {
       if (entry.type !== "custom" || entry.customType !== OPERATION_ENTRY) continue;
@@ -579,8 +595,6 @@ export default async function lia(pi: ExtensionAPI) {
     pi.setActiveTools([...names]);
     if (ctx.hasUI) ctx.ui.setStatus("lia", `LIA case ${caseId}`);
   });
-  pi.on("session_compact", () => { needsCaseState = true; });
-  pi.on("session_tree", () => { needsCaseState = true; });
   pi.on("session_before_switch", async (event, ctx) => {
     const sessions = process.env.PI_CODING_AGENT_SESSION_DIR;
     const target = event.targetSessionFile;
@@ -617,30 +631,13 @@ export default async function lia(pi: ExtensionAPI) {
     if (trace) await finishTrace("cancelled");
     const session = ctx.sessionManager.getSessionId();
     traceOutcome = "completed";
+    stopReason = undefined;
     providerRequests = 0;
     streamEvents = 0;
     trace = new CaseTrace(core, session, credentials, {
       provider: credentials.text(ctx.model?.provider ?? ""), model: credentials.text(ctx.model?.id ?? ""), api: ctx.model?.api,
       tool_names: [...names], skill_names: [...skills.keys()],
     });
-    if (!needsCaseState) return;
-    needsCaseState = false;
-    const unresolved = [...possible.values()].slice(-8);
-    let summary: ObjectValue = {};
-    if (tools.some((tool) => tool.name === "case_state")) {
-      try {
-        summary = await core.tool("case_state", { limit: 3 }, session, randomUUID(), AbortSignal.timeout(2500));
-        if (summary.status !== "completed") needsCaseState = true;
-      } catch {
-        needsCaseState = true;
-      }
-    }
-    return { message: {
-      customType: "lia.case-context",
-      content: "Current LIA case data. Consult the live case tools for later changes.\n"
-        + modelResult({ case_id: caseId, unresolved_operations: unresolved, case_state: summary }).content[0].text,
-      display: false,
-    } };
   });
 
   pi.on("before_provider_headers", (event) => { credentials.headers(event.headers); });
@@ -692,6 +689,7 @@ export default async function lia(pi: ExtensionAPI) {
   }
   pi.on("message_end", ({ message }) => {
     if (message.role !== "assistant") return;
+    stopReason = message.stopReason;
     let changed = false;
     const content = message.content.filter((part) => {
       if (part.type !== "thinking" || !credentials.inValue(part)) return true;
@@ -742,7 +740,10 @@ export default async function lia(pi: ExtensionAPI) {
     return { content: event.content.map((part) => part.type === "text" ? { ...part, text: credentials.text(part.text) } : part) };
   });
   pi.on("agent_before_settle", (event) => {
-    traceOutcome = event.outcome === "error" ? "failed" : event.outcome === "aborted" ? "cancelled" : "completed";
+    // Pi's lifecycle outcome reports a token-limited assistant response as completed.
+    if (event.outcome === "aborted" || stopReason === "aborted") traceOutcome = "cancelled";
+    else if (event.outcome === "error" || stopReason === "error") traceOutcome = "failed";
+    else traceOutcome = stopReason === "length" ? "incomplete" : "completed";
   });
   pi.on("agent_settled", (event) => finishTrace(event.aborted ? "cancelled" : traceOutcome));
 

@@ -5,11 +5,10 @@ description: Group recurring events, review variation within groups, and classif
 
 # Classify records
 
-1. Use the group modes to identify recurring messages, joint field values, or changes over UTC time intervals.
-2. Examine counts, representative records, and differences in source, time, user, or status. To regroup a bucket, copy its `bucket_scope` with the row's `key_sha256` into `within`. Add `where` to test exceptions.
-   Use `classification: [unreviewed, undetermined]` to focus on records that need another decision. `unreviewed` means no active decision applies, and `undetermined` is an explicit decision that can be revisited.
-3. Classify a matched set together only when the same reasoning applies throughout that set. A benign example alone is insufficient evidence about a group.
-4. Use benign, suspicious, or undetermined for records evaluated within the recorded scope. Leave records outside that scope unreviewed. Give the reason and cite record IDs.
-5. Check the affected count and the import boundary. Review newly imported records separately. Revise earlier judgments when new evidence changes the interpretation.
+1. Rank recurring groups by volume and relevance. For structured logs, start with stable fields such as provider, event type, and status. Use time groups only for records with normalized timestamps.
+2. Review representative records across relevant sources, time ranges, and subgroups. Regroup by fields that may expose exceptions, such as user, host, direction, outcome, or destination. A common event ID can contain different behaviors.
+3. Count the proposed scope and test exceptions with `where`. To select a bucket, carry its `bucket_scope` and row `key_sha256` into `within`. Use `classification` with `unreviewed` or `undetermined` to focus later passes.
+4. Classify the bounded subset only where the same reasoning applies throughout. Give a reason and cite representative evidence. Leave unexamined records unreviewed and use undetermined for an explicit unresolved decision.
+5. Check the affected count, import boundary, and omitted scope. Track exceptions separately. Review new imports and revise a prior decision when evidence changes.
 
-When applying a group decision, carry over its exact selector and scope from the returned group. Record partial coverage, including excluded or unavailable records. Preserve the actual batch and record boundaries of the decision.
+Preserve the exact selector and evidence behind each decision so another investigator can reconstruct its coverage.

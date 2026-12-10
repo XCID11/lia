@@ -24,7 +24,8 @@ INVESTIGATION_ANSWER = "The packaged investigation saved its evidence report."
 REPORT_TITLE = "Packaged evidence report"
 REPORT_PATH = "package-evidence.md"
 REPORT_MARKDOWN = "# Packaged evidence report\n\nThe fixture original line is recorded in [E1]."
-REPORT_CALL = "fixture-save-report"
+DRAFT_CALL = "fixture-draft-report"
+REPORT_CALL = "fixture-finalize-report"
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -43,16 +44,21 @@ class Provider(BaseHTTPRequestHandler):
         self.end_headers()
         delta, finish = {"role": "assistant", "content": ANSWER}, "stop"
         if self.server.investigating:
-            if self.server.skip_report or any(message.get("tool_call_id") == REPORT_CALL for message in payload["messages"]):
+            calls = {message.get("tool_call_id") for message in payload["messages"]}
+            if self.server.output_limited:
+                delta, finish = {"role": "assistant", "content": "Partial investigation."}, "length"
+            elif self.server.skip_report or REPORT_CALL in calls:
                 delta = {"role": "assistant", "content": INVESTIGATION_ANSWER}
             else:
+                if DRAFT_CALL in calls:
+                    call, tool = REPORT_CALL, "lia_finalize_report"
+                    args = {"path": REPORT_PATH, "title": REPORT_TITLE}
+                else:
+                    call, tool = DRAFT_CALL, "lia_work_write"
+                    args = {"path": REPORT_PATH, "content": REPORT_MARKDOWN}
                 delta = {"role": "assistant", "tool_calls": [{
-                    "index": 0, "id": REPORT_CALL, "type": "function", "function": {
-                        "name": "lia_save_report", "arguments": json.dumps({
-                            "title": REPORT_TITLE, "path": REPORT_PATH, "markdown": REPORT_MARKDOWN,
-                            "evidence": [1],
-                        }),
-                    },
+                    "index": 0, "id": call, "type": "function",
+                    "function": {"name": tool, "arguments": json.dumps(args)},
                 }]}
                 finish = "tool_calls"
         for update, stop in ((delta, None), ({}, finish)):
@@ -90,6 +96,7 @@ def verify_archive(archive, root):
     assert (app / "pi" / "node" / "LICENSE").is_file()
     assert (app / "pi" / "PI.LICENSE").is_file()
     assert (app / "pi" / "extension" / "lia.ts").is_file()
+    assert (app / "pi" / "extension" / "compaction.ts").is_file()
     assert (app / "pi" / "prompts" / "SYSTEM.md").is_file()
     assert (app / "pi" / "skills" / "log-discovery" / "SKILL.md").is_file()
     assert (app / "config" / "skills").is_dir()
@@ -149,7 +156,8 @@ def verify_provider_request(request, token=TOKEN):
     assert path == "/v1/chat/completions", path
     assert authorization == f"Bearer {token}", "Pi did not use the selected profile's fixture credential."
     names = [tool["function"]["name"] for tool in payload["tools"]]
-    assert "lia_inventory" in names and "lia_save_report" in names, names
+    assert {"lia_inventory", "lia_work_write", "lia_finalize_report"} <= set(names), names
+    assert "lia_save_report" not in names, names
     assert all(name.startswith("lia_") for name in names), names
     return payload
 
@@ -163,10 +171,10 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert not (case / ".lia-web.json").exists(), "Dashboard descriptor survived noninteractive Pi exit."
 
     requests = server.fixture_requests[before:]
-    assert len(requests) == 2, requests
-    first, last = [verify_provider_request(request, EXPLICIT_TOKEN) for request in requests]
+    assert len(requests) == 3, requests
+    first, _, last = [verify_provider_request(request, EXPLICIT_TOKEN) for request in requests]
     objectives = [str(message.get("content", "")) for message in first["messages"] if message["role"] == "user"]
-    assert any(INVESTIGATION_PROMPT in prompt and "lia_save_report" in prompt for prompt in objectives), objectives
+    assert any(INVESTIGATION_PROMPT in prompt and "lia_finalize_report" in prompt for prompt in objectives), objectives
     receipt = next(message for message in last["messages"] if message.get("tool_call_id") == REPORT_CALL)["content"]
     if isinstance(receipt, list):
         receipt = receipt[0]["text"]
@@ -174,6 +182,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert saved["status"] == "completed" and saved["result"]["verified_evidence"] == 1, saved
 
     report = (case / "reports" / REPORT_PATH).read_text(encoding="utf-8")
+    assert (case / "work" / REPORT_PATH).read_text(encoding="utf-8") == REPORT_MARKDOWN
     assert invoke([*args, "export-report", "1"], env).stdout == report
     body, footer = report.split("\n\n## LIA case and evidence references\n\n```json\n", 1)
     assert body == REPORT_MARKDOWN, body
@@ -188,8 +197,25 @@ def run_investigation(args, source, case, original_sha, env, server):
     server.skip_report = True
     unfinished = invoke([*args, "investigate", str(source), "--prompt", INVESTIGATION_PROMPT], env, check=False)
     assert unfinished.returncode == 2 and "without saving a new report" in unfinished.stderr, unfinished
+    verify_incomplete_trace(args, env, "stop")
+
+    server.output_limited = True
+    limited = invoke([*args, "investigate", str(source), "--prompt", INVESTIGATION_PROMPT], env, check=False)
+    assert limited.returncode == 2 and "output token limit" in limited.stderr, limited
+    verify_incomplete_trace(args, env, "length")
     assert not (case / ".lia-web.json").exists()
     assert (case / "reports" / REPORT_PATH).read_text(encoding="utf-8") == report
+
+
+def verify_incomplete_trace(args, env, stop_reason):
+    runs = json.loads(invoke([*args, "trace", "list"], env).stdout)
+    latest = max(runs, key=lambda run: run["id"])
+    assert latest["status"] == "incomplete", latest
+    events = invoke([*args, "trace", "export", str(latest["id"])], env).stdout
+    terminal = next(event["data"] for event in map(json.loads, events.splitlines())
+                    if event.get("kind") == "run.finished")
+    assert terminal["details"]["stop_reason"] == stop_reason, terminal
+    assert terminal["details"]["report_status"] == "missing", terminal
 
 
 def verify_append(args, source, raw, evidence, env):
@@ -257,6 +283,7 @@ def main():
             server.reply_allowed = Event()
             server.investigating = False
             server.skip_report = False
+            server.output_limited = False
             provider = {
                 "api": "openai-completions",
                 "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "models": [{"id": MODEL}],

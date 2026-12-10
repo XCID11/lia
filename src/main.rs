@@ -605,7 +605,9 @@ async fn main() -> ExitCode {
         Err(error) => {
             eprintln!("Error: {error:?}");
             match error.downcast_ref::<InvestigationExit>() {
-                Some(InvestigationExit::Incomplete) => ExitCode::from(2),
+                Some(InvestigationExit::Incomplete | InvestigationExit::OutputLimit) => {
+                    ExitCode::from(2)
+                }
                 Some(InvestigationExit::Cancelled) => ExitCode::from(130),
                 None => ExitCode::FAILURE,
             }
@@ -616,6 +618,7 @@ async fn main() -> ExitCode {
 #[derive(Debug)]
 enum InvestigationExit {
     Incomplete,
+    OutputLimit,
     Cancelled,
 }
 
@@ -624,6 +627,9 @@ impl std::fmt::Display for InvestigationExit {
         formatter.write_str(match self {
             Self::Incomplete => {
                 "Pi finished without saving a new report. Committed investigation state is available in the case."
+            }
+            Self::OutputLimit => {
+                "The model reached its output token limit. Committed investigation state is available in the case."
             }
             Self::Cancelled => {
                 "Investigation cancelled. Committed investigation state is available in the case."
@@ -838,6 +844,9 @@ async fn run() -> Result<()> {
             conn.try_clone()?,
             input.report_dir.as_deref(),
         )?;
+        if prompt.is_some() {
+            api.expect_report(state_path.clone(), previous_report)?;
+        }
         let dashboard = Dashboard::start(
             workspace.clone(),
             input.port,
@@ -868,8 +877,10 @@ async fn run() -> Result<()> {
         // to close. A later terminal interrupt only stops viewing.
         let result = result.and_then(|exit| {
             if prompt.is_some() {
-                if exit == PiExit::Cancelled {
-                    return Err(InvestigationExit::Cancelled.into());
+                match exit {
+                    PiExit::Cancelled => return Err(InvestigationExit::Cancelled.into()),
+                    PiExit::OutputLimit => return Err(InvestigationExit::OutputLimit.into()),
+                    PiExit::Completed => {}
                 }
                 let saved = state.report_page(1, None)?["items"][0]["id"]
                     .as_i64()
@@ -1628,7 +1639,7 @@ async fn launch_pi(
     let mut command = launch.command();
     if let Some(prompt) = prompt {
         command.arg("--print").arg(format!(
-            "Investigate the user's objective below. Save a new Markdown report using lia_save_report before finishing. \
+            "Investigate the user's objective below. Read the reporting skill before drafting. Save a Markdown draft with lia_work_write, then call lia_finalize_report before finishing. \
              Cite records as [E42] and findings as [F12] using their actual IDs. Record an explicit no-findings result when appropriate. \
              Include remaining scope and limitations.\n\nInvestigation objective\n{prompt}"
         ));
@@ -1653,6 +1664,16 @@ async fn launch_pi(
     if shutdown.load(Ordering::Relaxed) || interrupted_pi(status) {
         return Ok(PiExit::Cancelled);
     }
+    if prompt.is_some() {
+        match api.pi_outcome()? {
+            Some(core::PiOutcome::Cancelled) => return Ok(PiExit::Cancelled),
+            Some(core::PiOutcome::Incomplete) => return Ok(PiExit::OutputLimit),
+            Some(core::PiOutcome::Failed) if status.success() => {
+                anyhow::bail!("The model investigation failed. See the case trace for details.");
+            }
+            _ => {}
+        }
+    }
     ensure!(status.success(), "Bundled Pi exited with {status}");
     Ok(PiExit::Completed)
 }
@@ -1660,6 +1681,7 @@ async fn launch_pi(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PiExit {
     Completed,
+    OutputLimit,
     Cancelled,
 }
 
