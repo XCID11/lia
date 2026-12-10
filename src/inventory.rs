@@ -594,8 +594,10 @@ fn recorded_status(
 }
 
 const LATEST_INDEXED_BY_PATH: &str = "
-SELECT * FROM sources WHERE active OR archived
-QUALIFY row_number() OVER (PARTITION BY path ORDER BY id DESC) = 1
+SELECT * FROM (
+    SELECT * FROM sources
+    QUALIFY row_number() OVER (PARTITION BY path ORDER BY coalesce(location_order, id) DESC) = 1
+) WHERE active OR archived
 ";
 
 /// File-level coverage for active originals, or one explicitly selected index.
@@ -919,41 +921,18 @@ pub(crate) fn index_with_options(
     // This command selects the registered path explicitly, even if the file
     // was renamed after discovery. Only record options apply to indexing.
     options.filename_contains = None;
-    let result = if change_scope {
-        ingest::import_inventory_entry(&mut conn.try_clone()?, id, &path, &options, cancelled)?
-    } else {
-        ingest::import_with_cancel(
-            &mut conn.try_clone()?,
-            std::slice::from_ref(&path),
-            &options,
-            cancelled,
-        )?
-    };
-    let archived = result.archived_sources.first().copied();
-    let (source_id, indexed_options, active) = conn.query_row(
-        "SELECT id, options, active
-         FROM sources WHERE path=? AND ((? IS NULL AND active) OR id=?)",
-        params![
-            path.to_str().context("Source path is not UTF-8")?,
-            archived,
-            archived
-        ],
-        |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, bool>(2)?,
-            ))
-        },
+    let (summary, indexed) = ingest::import_inventory_entry(
+        &mut conn.try_clone()?,
+        id,
+        &path,
+        &options,
+        change_scope,
+        cancelled,
     )?;
-    ensure!(
-        ingest::source_options_match(&indexed_options, &options)?,
-        "Indexed source options do not match the requested inventory scope"
-    );
-    let mut result = serde_json::to_value(result)?;
+    let mut result = serde_json::to_value(summary)?;
     result["inventory_id"] = json!(id);
-    result["source_id"] = json!(source_id);
-    result["active"] = json!(active);
+    result["source_id"] = json!(indexed.source_id);
+    result["active"] = json!(indexed.active);
     result["options"] = serde_json::to_value(options)?;
     Ok(result)
 }

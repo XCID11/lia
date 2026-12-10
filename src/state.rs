@@ -9,17 +9,19 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 const SCHEMA_VERSION: i64 = 4;
 const MAX_EVIDENCE: usize = 100;
 const MAX_SNAPSHOT_ITEMS: i64 = 100;
+const MAX_DASHBOARD_ACTIVITY: i64 = 20;
 const MAX_SNAPSHOT_REPORTS: i64 = 10;
 const MAX_CASE_ITEMS: usize = 10;
 const FINDING_PREVIEW_BYTES: usize = 1024;
 pub(crate) const MAX_REPORT_BYTES: usize = 262_144;
 const MAX_RECEIPT_BYTES: usize = 65_536;
+const MAX_OPERATION_AUDIT_INPUT_BYTES: usize = 16_000;
 
 const SCHEMA: &str = "
 CREATE TABLE classifications (
@@ -319,10 +321,9 @@ impl State {
     ) -> Result<OperationReceipt> {
         validate_operation_id(id)?;
         required(tool, "Tool name", 128)?;
-        ensure!(
-            arguments.is_object(),
-            "Operation arguments must be an object"
-        );
+        let fields = arguments
+            .as_object()
+            .context("Operation arguments must be an object")?;
         let argument_bytes = serde_json::to_vec(arguments)?;
         let digest = format!("{:x}", Sha256::digest(&argument_bytes));
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
@@ -337,12 +338,8 @@ impl State {
         }
         let started_at = Utc::now().to_rfc3339();
         let start = Instant::now();
-        let audit_arguments = if argument_bytes.len() > 16_000 {
-            json!({"operation_id":id,"input":{"omitted":true,"bytes":argument_bytes.len()}})
-        } else {
-            json!({"operation_id":id,"input":arguments})
-        };
-        let arguments_truncated = audit_arguments["input"]["omitted"] == true;
+        let arguments_truncated = argument_bytes.len() > MAX_OPERATION_AUDIT_INPUT_BYTES;
+        let audit_arguments = operation_audit_arguments(id, fields, argument_bytes.len())?;
         self.record_activity(Activity {
             tool,
             arguments: &audit_arguments,
@@ -1276,15 +1273,7 @@ impl State {
 
     pub fn activity_page(&self, limit: usize, before: Option<i64>) -> Result<Value> {
         validate_before_page(limit, before)?;
-        let rows = collect(
-            &self.db,
-            &format!(
-                "SELECT {ACTIVITY_COLUMNS} FROM activity
-                      WHERE (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT ?2"
-            ),
-            params![before, i64::try_from(limit + 1)?],
-            activity_row,
-        )?;
+        let rows = activity_rows(&self.db, before, i64::try_from(limit + 1)?)?;
         Ok(before_page(rows, limit))
     }
 
@@ -1354,12 +1343,12 @@ impl State {
         } else {
             Some(todo_rows(&db, Some("open"), None, 5)?)
         };
-        let activity = collect(
-            &db,
-            &format!("SELECT {ACTIVITY_COLUMNS} FROM activity ORDER BY id DESC LIMIT ?1"),
-            [MAX_SNAPSHOT_ITEMS],
-            activity_row,
-        )?;
+        let activity_limit = if include_markdown {
+            MAX_SNAPSHOT_ITEMS
+        } else {
+            MAX_DASHBOARD_ACTIVITY
+        };
+        let activity = activity_rows(&db, None, activity_limit)?;
         let reports = report_rows(
             &db,
             include_markdown,
@@ -1426,6 +1415,41 @@ pub fn validate_operation_id(id: &str) -> Result<()> {
         "Operation ID must be 1–160 ASCII letters, digits, or _.:- characters"
     );
     Ok(())
+}
+
+fn operation_audit_arguments(
+    id: &str,
+    fields: &Map<String, Value>,
+    input_bytes: usize,
+) -> Result<Value> {
+    if input_bytes <= MAX_OPERATION_AUDIT_INPUT_BYTES {
+        return Ok(json!({"operation_id":id,"input":fields}));
+    }
+
+    // Keep paths, selectors, IDs and other small fields available when a
+    // report body or a work file exceeds the activity budget.
+    let mut input = Map::new();
+    let mut available = MAX_OPERATION_AUDIT_INPUT_BYTES - 2;
+    for (key, value) in fields {
+        if key.len() > 256 {
+            continue;
+        }
+        let size = serde_json::to_vec(value)?.len();
+        let value = if size <= 2048 {
+            value.clone()
+        } else {
+            json!({"omitted":true,"bytes":size})
+        };
+        let entry_bytes = serde_json::to_vec(key)?.len() + serde_json::to_vec(&value)?.len() + 2;
+        if entry_bytes <= available {
+            available -= entry_bytes;
+            input.insert(key.clone(), value);
+        }
+    }
+    Ok(
+        json!({"operation_id":id,"input":input,"input_bytes":input_bytes,
+        "omitted_fields":fields.len() - input.len()}),
+    )
 }
 
 struct SavedOutcome {
@@ -1584,6 +1608,40 @@ fn activity_row(row: &Row<'_>) -> rusqlite::Result<Value> {
         "truncated": row.get::<_, bool>(7)?,
         "error": row.get::<_, Option<String>>(8)?,
     }))
+}
+
+fn activity_rows(db: &Connection, before: Option<i64>, limit: i64) -> Result<Vec<Value>> {
+    let (operation_columns, operation_join) = if schema_version(db)? >= 4 {
+        (
+            "o.operation_id,o.status,o.finished_at",
+            "LEFT JOIN (SELECT operation_id,activity_id,status,finished_at FROM case_operations) o
+              ON o.operation_id=json_extract(activity.arguments,'$.operation_id') AND o.activity_id=activity.id",
+        )
+    } else {
+        ("NULL,NULL,NULL", "")
+    };
+    let cursor = if before.is_some() {
+        "activity.id < ?1"
+    } else {
+        "?1 IS NULL"
+    };
+    collect(
+        db,
+        &format!(
+            "SELECT {ACTIVITY_COLUMNS},{operation_columns}
+                  FROM activity {operation_join} WHERE {cursor}
+                  ORDER BY activity.id DESC LIMIT ?2"
+        ),
+        params![before, limit],
+        |row| {
+            let mut item = activity_row(row)?;
+            if let Some(id) = row.get::<_, Option<String>>(9)? {
+                item["operation"] = json!({"id":id,"status":row.get::<_, String>(10)?,
+                    "finished_at":row.get::<_, Option<String>>(11)?});
+            }
+            Ok(item)
+        },
+    )
 }
 
 fn report_rows(
@@ -2263,12 +2321,36 @@ mod tests {
             activity["items"][0]["arguments"]["operation_id"],
             "task.bad"
         );
+        assert_eq!(activity["items"][0]["operation"]["status"], "failed");
+        assert!(activity["items"][0]["operation"]["finished_at"].is_string());
         assert_eq!(
             activity["items"][0]["error"],
             "injected error after SQLite mutation"
         );
         let older = state.activity_page(2, activity["next_before"].as_i64())?;
         assert_eq!(older["items"].as_array().unwrap().len(), 1);
+        for _ in 0..MAX_DASHBOARD_ACTIVITY {
+            state.record_activity(Activity {
+                tool: "fixture-query",
+                arguments: &json!({"operation_id":"task.bad"}),
+                started_at: "2026-10-10T00:00:00Z",
+                duration_ms: 0,
+                result_count: None,
+                references: &[],
+                truncated: false,
+                error: None,
+            })?;
+        }
+        let browser = state.dashboard_snapshot()?;
+        assert_eq!(
+            browser["activity"].as_array().unwrap().len() as i64,
+            MAX_DASHBOARD_ACTIVITY
+        );
+        assert!(browser["activity"][0].get("operation").is_none());
+        assert_eq!(
+            state.snapshot()?["activity"].as_array().unwrap().len() as i64,
+            MAX_DASHBOARD_ACTIVITY + 3
+        );
         Ok(())
     }
 
@@ -2283,7 +2365,8 @@ mod tests {
             "CREATE TRIGGER reject_receipt BEFORE UPDATE ON case_operations
             BEGIN SELECT RAISE(ABORT, 'receipt write failed'); END;",
         )?;
-        let args = json!({"path":"fixture-report.md"});
+        let args = json!({"path":"fixture-report.md","scope":{"source":17},
+            "finding_ids":[8,9],"markdown":"synthetic written report\n".repeat(2048)});
         let error = state
             .run_operation(
                 "report.export",
@@ -2296,9 +2379,22 @@ mod tests {
                         reader.operation("report.export")?.unwrap().status,
                         OperationStatus::InProgress
                     );
+                    let page = reader.activity_page(1, None)?;
+                    let activity = &page["items"][0];
+                    assert_eq!(activity["arguments"]["input"]["path"], "fixture-report.md");
                     assert_eq!(
-                        reader.activity_page(1, None)?["items"][0]["arguments"]["input"]["path"],
-                        "fixture-report.md"
+                        activity["arguments"]["input"]["scope"],
+                        json!({"source":17})
+                    );
+                    assert_eq!(activity["arguments"]["input"]["finding_ids"], json!([8, 9]));
+                    assert_eq!(activity["arguments"]["input"]["markdown"]["omitted"], true);
+                    assert_eq!(activity["truncated"], true);
+                    let operation =
+                        json!({"id":"report.export","status":"in_progress","finished_at":null});
+                    assert_eq!(activity["operation"], operation);
+                    assert_eq!(
+                        reader.dashboard_snapshot()?["activity"][0]["operation"],
+                        operation
                     );
                     std::fs::write(&side_effect, "# Report fixture")?;
                     Ok(json!({"path":"fixture-report.md"}))
@@ -2319,6 +2415,9 @@ mod tests {
         )?;
         assert_eq!(record.status, OperationStatus::InProgress);
         assert!(record.replayed);
+        let activity = state.activity_page(100, None)?;
+        assert_eq!(activity["items"].as_array().unwrap().len(), 1);
+        assert_eq!(activity["items"][0]["operation"]["status"], "in_progress");
         assert_eq!(std::fs::read_to_string(&side_effect)?, "# Report fixture");
         Ok(())
     }

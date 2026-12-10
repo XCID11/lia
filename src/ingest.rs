@@ -3,7 +3,7 @@ use crate::{
     reference::{file_identity, metadata_identity, modified_unix_ns},
 };
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
 use duckdb::types::{TimeUnit, Value as DatabaseValue};
 use duckdb::{Connection, OptionalExt, params};
 use flate2::read::MultiGzDecoder;
@@ -79,6 +79,8 @@ pub struct ParserDefinition {
     pub rule: ParserRule,
     pub timestamp_field: Option<String>,
     pub timestamp_format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp_offset: Option<String>,
     pub record_start: Option<String>,
 }
 
@@ -217,7 +219,7 @@ pub fn init(conn: &Connection) -> Result<()> {
             materialized BOOLEAN NOT NULL DEFAULT FALSE, modified_unix_ns BIGINT, headers VARCHAR,
             cached_records BIGINT NOT NULL DEFAULT 0,
             active BOOLEAN NOT NULL DEFAULT TRUE, archived BOOLEAN NOT NULL DEFAULT FALSE,
-            indexed_lines BIGINT, file_identity VARCHAR
+            indexed_lines BIGINT, file_identity VARCHAR, location_order BIGINT
         );
         CREATE TABLE IF NOT EXISTS records (
             id BIGINT NOT NULL, source_id BIGINT NOT NULL, byte_offset BIGINT NOT NULL,
@@ -246,6 +248,12 @@ pub fn init(conn: &Connection) -> Result<()> {
     if !has_column(conn, "sources", "file_identity")? {
         conn.execute(
             "ALTER TABLE sources ADD COLUMN IF NOT EXISTS file_identity VARCHAR",
+            [],
+        )?;
+    }
+    if !has_column(conn, "sources", "location_order")? {
+        conn.execute(
+            "ALTER TABLE sources ADD COLUMN IF NOT EXISTS location_order BIGINT",
             [],
         )?;
     }
@@ -289,6 +297,7 @@ pub fn needs_migration(conn: &Connection) -> Result<bool> {
         || !has_table(conn, "source_revisions")?
         || !has_column(conn, "records", "parse_failed")?
         || !has_column(conn, "sources", "file_identity")?
+        || !has_column(conn, "sources", "location_order")?
         || !has_column(conn, "records", "normalized_submicro_ns")?
         || !timestamp_precision_migrated(conn)?)
 }
@@ -319,8 +328,12 @@ fn migrate_timestamp_precision(conn: &Connection) -> Result<()> {
                 if let Ok(options) =
                     serde_json::from_str::<ImportOptions>(&row.get::<_, String>(1)?)
                 {
-                    let format = options.parser.and_then(|parser| parser.timestamp_format);
-                    formats.insert(row.get::<_, i64>(0)?, format);
+                    let (format, offset) = options.parser.map_or((None, None), |parser| {
+                        (parser.timestamp_format, parser.timestamp_offset)
+                    });
+                    if let Ok(offset) = offset.as_deref().map(timestamp_offset).transpose() {
+                        formats.insert(row.get::<_, i64>(0)?, (format, offset));
+                    }
                 }
             }
             formats
@@ -339,7 +352,7 @@ fn migrate_timestamp_precision(conn: &Connection) -> Result<()> {
             let micros: i64 = row.get(3)?;
             if let Some(timestamp) = formats
                 .get(&source_id)
-                .and_then(|format| normalize_timestamp(&text, format.as_deref()))
+                .and_then(|(format, offset)| normalize_timestamp(&text, format.as_deref(), *offset))
                 .filter(|timestamp| timestamp.timestamp_micros() == micros)
             {
                 appender.append_row(params![id, submicro_ns(timestamp)])?;
@@ -413,7 +426,8 @@ pub fn archive_source(conn: &Connection, id: i64) -> Result<()> {
 pub fn restore_source(conn: &Connection, id: i64) -> Result<()> {
     let changed = conn.execute(
         "UPDATE sources s SET active = TRUE, archived = FALSE WHERE id = ?
-           AND NOT EXISTS (SELECT 1 FROM sources newer WHERE newer.path = s.path AND newer.id > s.id)",
+           AND NOT EXISTS (SELECT 1 FROM sources newer WHERE newer.path = s.path
+               AND coalesce(newer.location_order, newer.id) > coalesce(s.location_order, s.id))",
         [id],
     )?;
     if changed == 0 {
@@ -764,7 +778,18 @@ pub fn import_with_cancel(
     options: &ImportOptions,
     cancelled: &AtomicBool,
 ) -> Result<ImportSummary> {
-    import_selected(conn, paths, options, cancelled, None)
+    import_selected(conn, paths, options, cancelled, None).map(|(summary, _)| summary)
+}
+
+pub(crate) struct IndexedInventorySource {
+    pub(crate) source_id: i64,
+    pub(crate) active: bool,
+}
+
+struct InventorySelection<'a> {
+    id: i64,
+    path: &'a Path,
+    persist_options: bool,
 }
 
 pub(crate) fn import_inventory_entry(
@@ -772,15 +797,24 @@ pub(crate) fn import_inventory_entry(
     id: i64,
     path: &Path,
     options: &ImportOptions,
+    persist_options: bool,
     cancelled: &AtomicBool,
-) -> Result<ImportSummary> {
-    import_selected(
+) -> Result<(ImportSummary, IndexedInventorySource)> {
+    let (summary, receipt) = import_selected(
         conn,
         &[path.to_path_buf()],
         options,
         cancelled,
-        Some((id, path)),
-    )
+        Some(InventorySelection {
+            id,
+            path,
+            persist_options,
+        }),
+    )?;
+    Ok((
+        summary,
+        receipt.context("Selected import did not produce an inventory receipt")?,
+    ))
 }
 
 fn import_selected(
@@ -788,13 +822,13 @@ fn import_selected(
     paths: &[PathBuf],
     options: &ImportOptions,
     cancelled: &AtomicBool,
-    inventory_override: Option<(i64, &Path)>,
-) -> Result<ImportSummary> {
+    inventory_selection: Option<InventorySelection<'_>>,
+) -> Result<(ImportSummary, Option<IndexedInventorySource>)> {
     let parser = Parser::new(options)?;
     let paths = discover(paths, options, cancelled)?;
-    if let Some((_, expected)) = inventory_override {
+    if let Some(selection) = &inventory_selection {
         ensure!(
-            paths.len() == 1 && paths[0] == expected,
+            paths.len() == 1 && paths[0] == selection.path,
             "Registered input changed before indexing"
         );
     }
@@ -822,6 +856,11 @@ fn import_selected(
         check_cancelled(cancelled)?;
         let path_str = path.to_str().context("Source path is not UTF-8")?;
         let previous = latest_source(&tx, path_str)?;
+        let mut location_order = previous
+            .as_ref()
+            .map_or(0, |source| source.location_order)
+            .checked_add(1)
+            .context("Source path revision limit reached")?;
         let mut file = File::open(path).with_context(|| format!("Opening {path_str}"))?;
         let previous_prefix = previous
             .as_ref()
@@ -838,7 +877,7 @@ fn import_selected(
         let mut retired_location = false;
         let mut append_relocation = None;
         if may_have_relocations
-            && previous.is_none()
+            && (previous.is_none() || replaced_identity.is_some())
             && let Some(relocation) = relocation_candidate(&tx, &file)?
         {
             let prior = &relocation.source;
@@ -847,14 +886,18 @@ fn import_selected(
                 let compatible =
                     compatible_scope && matches_source_format(&mut file, path, &parser, prior)?;
                 let origin = check_relocated_original(&relocation, path, &fingerprint)?;
+                if previous.is_some() {
+                    retire_current_sources(&tx, path_str)?;
+                }
                 tx.execute(
                     "UPDATE sources SET path = ?, modified_unix_ns = ?, file_identity = ?,
-                        active = NOT archived AND ? WHERE id = ?",
+                        active = NOT archived AND ?, location_order = ? WHERE id = ?",
                     params![
                         path_str,
                         fingerprint.modified_ns,
                         fingerprint.file_identity,
                         compatible,
+                        location_order,
                         prior.id
                     ],
                 )?;
@@ -889,12 +932,19 @@ fn import_selected(
                     continue;
                 }
                 retired_location = true;
+                location_order = location_order
+                    .checked_add(1)
+                    .context("Source path revision limit reached")?;
             } else if compatible_scope && file.metadata()?.len() > prior.byte_size {
                 append_relocation = Some(relocation);
             }
         }
         let same_scope = match previous.as_ref() {
-            Some(source) if source_options_match(&source.options, options)? => Some(source),
+            Some(source)
+                if !retired_location && source_options_match(&source.options, options)? =>
+            {
+                Some(source)
+            }
             _ => None,
         };
         let byte_size = file.metadata()?.len();
@@ -1044,6 +1094,9 @@ fn import_selected(
         if appended {
             if let Some(relocation) = &append_relocation {
                 let origin = check_relocated_original(relocation, path, &fingerprint)?;
+                if previous.is_some() {
+                    retire_current_sources(&tx, path_str)?;
+                }
                 if update_inventory {
                     relocation.move_inventory(&tx, origin, path_str)?;
                 }
@@ -1056,13 +1109,15 @@ fn import_selected(
                     oversized_records = oversized_records + ?,
                     cached_records = CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
                     materialized = materialized AND ? = 0,
-                    active = CASE WHEN ? THEN NOT archived ELSE active END
+                    active = CASE WHEN ? THEN NOT archived ELSE active END,
+                    location_order = coalesce(?, location_order)
                  WHERE id = ?",
                 params![
                     path_str, fingerprint.sha256, byte_size, batch_id, fingerprint.modified_ns, fingerprint.file_identity,
                     indexed_lines, counts.records,
                     counts.filtered, counts.parse_failures, counts.unknown_timestamps,
-                    counts.oversized_records, counts.records, append_relocation.is_some(), target_id,
+                    counts.oversized_records, counts.records, append_relocation.is_some(),
+                    append_relocation.is_some().then_some(location_order), target_id,
                 ],
             )?;
             summary.appended_sources += 1;
@@ -1081,23 +1136,21 @@ fn import_selected(
             }
         } else {
             if previous.is_some() || retired_location {
-                tx.execute(
-                    "UPDATE sources SET active = FALSE WHERE path = ? AND active",
-                    [path_str],
-                )?;
+                retire_current_sources(&tx, path_str)?;
                 summary.replaced_sources += 1;
             }
             tx.execute(
                 "INSERT INTO sources (
                         id, path, sha256, format, compressed, byte_size, batch_id, options, records,
                         filtered, parse_failures, unknown_timestamps, oversized_records, materialized,
-                        modified_unix_ns, headers, cached_records, active, archived, indexed_lines, file_identity
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, 0, TRUE, FALSE, ?, ?)",
+                        modified_unix_ns, headers, cached_records, active, archived, indexed_lines,
+                        file_identity, location_order
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, ?, ?, 0, TRUE, FALSE, ?, ?, ?)",
                 params![
                     target_id, path_str, fingerprint.sha256, format.name(), source.compressed, byte_size,
                     batch_id, option_key, counts.records, counts.filtered, counts.parse_failures,
                     counts.unknown_timestamps, counts.oversized_records, fingerprint.modified_ns, headers,
-                    indexed_lines, fingerprint.file_identity,
+                    indexed_lines, fingerprint.file_identity, location_order,
                 ],
             )?;
             source_id += 1;
@@ -1142,19 +1195,28 @@ fn import_selected(
         )?;
         summary.batch_id = Some(batch_id);
     }
-    if let Some((id, expected)) = inventory_override {
-        let count = tx.execute(
-            "UPDATE inventory_files SET options=?, options_overridden=TRUE WHERE id=? AND path=?",
-            params![
-                option_key,
-                id,
-                expected.to_str().context("Source path is not UTF-8")?
-            ],
+    let indexed = inventory_selection.map(|selection| {
+        let path = selection.path.to_str().context("Source path is not UTF-8")?;
+        if selection.persist_options {
+            let count = tx.execute(
+                "UPDATE inventory_files SET options=?, options_overridden=TRUE WHERE id=? AND path=?",
+                params![option_key, selection.id, path],
+            )?;
+            ensure!(count == 1, "Inventory source changed while indexing");
+        }
+        let archived = summary.archived_sources.first().copied();
+        let (source_id, indexed_options, active): (i64, String, bool) = tx.query_row(
+            "SELECT id, options, active
+             FROM sources WHERE path=? AND ((? IS NULL AND active) OR id=?)",
+            params![path, archived, archived],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        ensure!(count == 1, "Inventory source changed while indexing");
-    }
+        ensure!(source_options_match(&indexed_options, options)?, "Indexed source options do not match the requested inventory scope");
+        Ok(IndexedInventorySource { source_id, active })
+    }).transpose()?;
+    check_cancelled(cancelled)?;
     tx.commit()?;
-    Ok(summary)
+    Ok((summary, indexed))
 }
 
 fn backfill_group_index(
@@ -1241,6 +1303,7 @@ fn backfill_group_index(
 
 struct IndexedSource {
     id: i64,
+    location_order: i64,
     sha256: String,
     byte_size: u64,
     modified_ns: Option<i64>,
@@ -1255,8 +1318,10 @@ struct IndexedSource {
 
 impl IndexedSource {
     fn from_row(row: &duckdb::Row<'_>) -> duckdb::Result<Self> {
+        let id = row.get("id")?;
         Ok(Self {
-            id: row.get("id")?,
+            id,
+            location_order: row.get::<_, Option<i64>>("location_order")?.unwrap_or(id),
             sha256: row.get("sha256")?,
             byte_size: row.get("byte_size")?,
             modified_ns: row.get("modified_unix_ns")?,
@@ -1274,11 +1339,19 @@ impl IndexedSource {
 fn latest_source(conn: &Connection, path: &str) -> Result<Option<IndexedSource>> {
     Ok(conn
         .query_row(
-            "SELECT * FROM sources WHERE path = ? ORDER BY id DESC LIMIT 1",
+            "SELECT * FROM sources WHERE path = ? ORDER BY coalesce(location_order, id) DESC LIMIT 1",
             [path],
             IndexedSource::from_row,
         )
         .optional()?)
+}
+
+fn retire_current_sources(conn: &Connection, path: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE sources SET active = FALSE WHERE path = ? AND active",
+        [path],
+    )?;
+    Ok(())
 }
 
 fn stable_identity_prefix(identity: &str) -> Option<&str> {
@@ -1382,8 +1455,8 @@ impl SourceRelocation {
     ) -> Result<()> {
         if matches!(origin, RelocationOrigin::Missing) {
             let newer_at_origin: bool = conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM sources WHERE path=? AND id>?)",
-                params![self.old_path, self.source.id],
+                "SELECT EXISTS (SELECT 1 FROM sources WHERE path=? AND coalesce(location_order, id)>?)",
+                params![self.old_path, self.source.location_order],
                 |row| row.get(0),
             )?;
             if !newer_at_origin {
@@ -1401,7 +1474,7 @@ fn relocation_candidate(conn: &Connection, file: &File) -> Result<Option<SourceR
     };
     let mut statement = conn.prepare(
         "SELECT * FROM sources WHERE starts_with(file_identity, ?)
-         QUALIFY row_number() OVER (PARTITION BY path ORDER BY id DESC) = 1",
+         QUALIFY row_number() OVER (PARTITION BY path ORDER BY coalesce(location_order, id) DESC) = 1",
     )?;
     let mut paths = statement.query([prefix])?;
     let mut candidate = None;
@@ -1426,15 +1499,15 @@ fn exact_relocation_fingerprint(
     cancelled: &AtomicBool,
 ) -> Result<Option<SourceFingerprint>> {
     let metadata = file.metadata()?;
-    if metadata.len() != previous.byte_size || modified_unix_ns(&metadata) != previous.modified_ns {
+    if metadata.len() != previous.byte_size {
         return Ok(None);
     }
     let fingerprint = hash_file(file, cancelled)?;
     file.rewind()?;
-    Ok((fingerprint.sha256 == previous.sha256
-        && fingerprint.byte_size == previous.byte_size
-        && fingerprint.modified_ns == previous.modified_ns)
-        .then_some(fingerprint))
+    Ok(
+        (fingerprint.sha256 == previous.sha256 && fingerprint.byte_size == previous.byte_size)
+            .then_some(fingerprint),
+    )
 }
 
 fn check_relocated_original(
@@ -2840,6 +2913,7 @@ struct Parser {
     variable: Regex,
     spaces: Regex,
     record_start: Option<regex::bytes::Regex>,
+    timestamp_offset: Option<FixedOffset>,
 }
 
 struct Parsed {
@@ -2909,6 +2983,12 @@ impl Parser {
                 .map(regex::bytes::Regex::new)
                 .transpose()
                 .context("Invalid record_start regular expression")?,
+            timestamp_offset: options
+                .parser
+                .as_ref()
+                .and_then(|parser| parser.timestamp_offset.as_deref())
+                .map(timestamp_offset)
+                .transpose()?,
         })
     }
 
@@ -2999,9 +3079,9 @@ impl Parser {
             .parser
             .as_ref()
             .and_then(|parser| parser.timestamp_format.as_deref());
-        let normalized_timestamp = original_timestamp
-            .as_deref()
-            .and_then(|timestamp| normalize_timestamp(timestamp, timestamp_format));
+        let normalized_timestamp = original_timestamp.as_deref().and_then(|timestamp| {
+            normalize_timestamp(timestamp, timestamp_format, self.timestamp_offset)
+        });
         Parsed {
             failed: fields.is_none(),
             fields: fields.unwrap_or_else(|| Value::Object(Map::new())),
@@ -3036,12 +3116,62 @@ impl Parser {
     }
 }
 
-fn normalize_timestamp(timestamp: &str, format: Option<&str>) -> Option<DateTime<Utc>> {
-    match format {
+fn timestamp_offset(value: &str) -> Result<FixedOffset> {
+    let seconds = if value == "Z" {
+        0
+    } else {
+        let bytes = value.as_bytes();
+        ensure!(
+            bytes.len() == 6
+                && matches!(bytes[0], b'+' | b'-')
+                && bytes[3] == b':'
+                && [bytes[1], bytes[2], bytes[4], bytes[5]]
+                    .iter()
+                    .all(u8::is_ascii_digit),
+            "timestamp_offset must be Z or a fixed offset such as +09:00"
+        );
+        let hours = value[1..3].parse::<i32>()?;
+        let minutes = value[4..6].parse::<i32>()?;
+        ensure!(
+            hours < 24 && minutes < 60,
+            "timestamp_offset is outside the supported range"
+        );
+        let sign = if bytes[0] == b'-' { -1 } else { 1 };
+        sign * (hours * 3600 + minutes * 60)
+    };
+    FixedOffset::east_opt(seconds).context("Invalid timestamp_offset")
+}
+
+fn normalize_timestamp(
+    timestamp: &str,
+    format: Option<&str>,
+    offset: Option<FixedOffset>,
+) -> Option<DateTime<Utc>> {
+    let explicit = match format {
         Some(format) => DateTime::parse_from_str(timestamp, format).ok(),
         None => DateTime::parse_from_rfc3339(timestamp).ok(),
+    };
+    if let Some(explicit) = explicit {
+        return Some(explicit.to_utc());
     }
-    .map(|timestamp| timestamp.to_utc())
+    let offset = offset?;
+    if format.is_some()
+        && let Ok(explicit) = DateTime::parse_from_rfc3339(timestamp)
+    {
+        return Some(explicit.to_utc());
+    }
+    let naive = if let Some(format) = format {
+        NaiveDateTime::parse_from_str(timestamp, format).ok()?
+    } else {
+        timestamp
+            .parse::<NaiveDateTime>()
+            .or_else(|_| NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S%.f"))
+            .ok()?
+    };
+    naive
+        .and_local_timezone(offset)
+        .single()
+        .map(|time| time.to_utc())
 }
 
 fn submicro_ns(timestamp: DateTime<Utc>) -> i16 {
@@ -3473,6 +3603,82 @@ mod tests {
     }
 
     #[test]
+    fn fixed_offset_parses_local_clocks_and_preserves_embedded_offsets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("facility.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                "{\"clock\":\"2024/01/02 03:04:05.000001234\",\"event\":\"local clock\"}\n",
+                "{\"clock\":\"2024-01-02T03:04:05.000001234-04:00\",\"event\":\"own offset\"}\n",
+                "{\"clock\":\"unreadable\",\"event\":\"unknown clock\"}\n",
+            ),
+        )?;
+        let options: ImportOptions = serde_json::from_value(json!({
+            "parser":{"type":"native","timestamp_field":"clock","timestamp_format":"%Y/%m/%d %H:%M:%S%.f", "timestamp_offset":"+09:00"}
+        }))?;
+        let preview = preview_import(&path, &options, &AtomicBool::new(false))?;
+        assert_eq!(preview["sampled_unknown_timestamps"], 1);
+        assert_eq!(
+            preview["samples"][0]["timestamp"],
+            "2024-01-01T18:04:05.000001234Z"
+        );
+        assert_eq!(
+            preview["samples"][1]["timestamp"],
+            "2024-01-02T07:04:05.000001234Z"
+        );
+        let mut conn = database()?;
+        let imported = import(&mut conn, &[path], &options)?;
+        assert_eq!(imported.unknown_timestamps, 1);
+        let recovered: (i64, i16) = conn.query_row(
+            "SELECT epoch_us(normalized_timestamp), normalized_submicro_ns FROM records WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(
+            recovered,
+            (
+                DateTime::parse_from_rfc3339("2024-01-01T18:04:05.000001234Z")?.timestamp_micros(),
+                234
+            )
+        );
+        assert!(timestamp_offset("+14:60").is_err());
+        assert!(timestamp_offset("Asia/Tokyo").is_err());
+        assert_eq!(normalize_timestamp("2024-01-02T03:04:05", None, None), None);
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_inventory_receipt_is_validated_before_the_batch_commits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("runtime.log");
+        fs::write(&path, "2024-01-02T03:04:05Z synthetic event\n")?;
+        let mut conn = database()?;
+        crate::inventory::init(&conn)?;
+        let options = ImportOptions::default();
+        let cancelled = AtomicBool::new(false);
+        let files = std::slice::from_ref(&path);
+        crate::inventory::refresh(&conn, files, &options, &cancelled)?;
+
+        let error = import_inventory_entry(&mut conn, 100, &path, &options, true, &cancelled)
+            .err()
+            .context("Invalid inventory ID unexpectedly committed")?;
+        assert!(error.to_string().contains("Inventory source changed"));
+        let pending: i64 = conn.query_row("SELECT count(*) FROM records", [], |row| row.get(0))?;
+        assert_eq!(pending, 0);
+        let (summary, receipt) =
+            import_inventory_entry(&mut conn, 1, &path, &options, true, &cancelled)?;
+        assert_eq!(summary.records, 1);
+        assert_eq!(receipt.source_id, 1);
+        assert!(receipt.active);
+        let (resumed, same) =
+            import_inventory_entry(&mut conn, 1, &path, &options, false, &cancelled)?;
+        assert_eq!(resumed.skipped_sources, 1);
+        assert_eq!(same.source_id, receipt.source_id);
+        Ok(())
+    }
+
+    #[test]
     fn migration_recovers_custom_timestamp_precision_without_guessing() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("custom.log");
@@ -3493,6 +3699,7 @@ mod tests {
                 },
                 timestamp_field: Some("time".to_owned()),
                 timestamp_format: Some("%Y/%m/%d %H:%M:%S%.f %z".to_owned()),
+                timestamp_offset: None,
                 record_start: None,
             }),
             ..Default::default()
@@ -3835,6 +4042,168 @@ mod tests {
         let evidence = read_evidence(&conn, 1)?;
         assert_eq!(evidence.path, rotated.canonicalize()?.to_string_lossy());
         assert_eq!(evidence.original_status, "verified");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successive_rotations_keep_both_existing_record_ids() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let paths = [directory.path().to_owned()];
+        let current = directory.path().join("app.log");
+        let first = directory.path().join("app.log.1");
+        let second = directory.path().join("app.log.2");
+        let options = ImportOptions::default();
+        let cancelled = AtomicBool::new(false);
+        let mut conn = database()?;
+        crate::inventory::init(&conn)?;
+        fs::write(&current, "first original\n")?;
+        if file_identity(&File::open(&current)?)?.is_none() {
+            return Ok(());
+        }
+        crate::inventory::refresh(&conn, &paths, &options, &cancelled)?;
+        import(&mut conn, &paths, &options)?;
+        let first_evidence = read_evidence(&conn, 1)?;
+        archive_source(&conn, first_evidence.source_id)?;
+        fs::rename(&current, &first)?;
+        fs::write(&current, "second original\n")?;
+        if file_identity(&File::open(&current)?)?.is_none() {
+            return Ok(());
+        }
+        crate::inventory::refresh(&conn, &paths, &options, &cancelled)?;
+        assert_eq!(import(&mut conn, &paths, &options)?.relocated_sources, 1);
+        let second_evidence = read_evidence(&conn, 2)?;
+
+        fs::rename(&first, &second)?;
+        fs::rename(&current, &first)?;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&first)?
+            .write_all(b"second suffix\n")?;
+        fs::write(&current, "third original\n")?;
+        if file_identity(&File::open(&current)?)?.is_none() {
+            return Ok(());
+        }
+        crate::inventory::refresh(&conn, &paths, &options, &cancelled)?;
+        let rotated = import(&mut conn, &paths, &options)?;
+        assert_eq!(
+            (
+                rotated.relocated_sources,
+                rotated.appended_sources,
+                rotated.records
+            ),
+            (2, 1, 2)
+        );
+        assert_eq!(rotated.archived_sources, [first_evidence.source_id]);
+        let oldest = read_evidence(&conn, 1)?;
+        let former_current = read_evidence(&conn, 2)?;
+        assert_eq!(oldest.path, second.canonicalize()?.to_string_lossy());
+        assert_eq!(oldest.sha256, first_evidence.sha256);
+        assert_eq!(former_current.path, first.canonicalize()?.to_string_lossy());
+        assert_eq!(former_current.indexed_sha256, second_evidence.sha256);
+        assert_eq!(former_current.original_status, "verified");
+        assert_eq!(oldest.original_status, "verified");
+        assert_eq!(read_evidence(&conn, 4)?.source_id, former_current.source_id);
+        let coverage = crate::inventory::coverage(&conn, None)?;
+        assert_eq!(coverage["complete"], true);
+        assert_eq!(coverage["indexed"], 2);
+        assert_eq!(coverage["archived_excluded"], 1);
+        let repeated = import(&mut conn, &paths, &options)?;
+        assert_eq!(repeated.skipped_sources, 3);
+        assert_eq!(repeated.records, 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relocated_older_id_is_current_when_reusing_a_historical_path() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let origin = directory.path().join("a.log");
+        let destination = directory.path().join("b.log");
+        let held = directory.path().join("unselected.log");
+        let inputs = [origin.clone(), destination.clone()];
+        let options = ImportOptions::default();
+        let cancelled = AtomicBool::new(false);
+        let mut conn = database()?;
+        crate::inventory::init(&conn)?;
+        fs::write(&origin, "older original\n")?;
+        fs::write(&destination, "former destination\n")?;
+        if file_identity(&File::open(&origin)?)?.is_none()
+            || file_identity(&File::open(&destination)?)?.is_none()
+        {
+            return Ok(());
+        }
+        crate::inventory::refresh(&conn, &inputs, &options, &cancelled)?;
+        import(&mut conn, &inputs, &options)?;
+        // A catalog created before location ordering used source IDs as its order.
+        conn.execute_batch("ALTER TABLE sources DROP COLUMN location_order")?;
+        assert!(needs_migration(&conn)?);
+        init(&conn)?;
+        assert!(!needs_migration(&conn)?);
+
+        archive_source(&conn, 1)?;
+        fs::rename(&destination, &held)?;
+        fs::rename(&origin, &destination)?;
+        File::open(&destination)?
+            .set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))?;
+        let moved = import(&mut conn, std::slice::from_ref(&destination), &options)?;
+        assert_eq!(moved.relocated_sources, 1);
+        assert_eq!(moved.records, 0);
+        archive_source(&conn, 2)?;
+        assert!(restore_source(&conn, 2).is_err());
+        assert_eq!(
+            latest_source(&conn, destination.to_str().unwrap())?
+                .unwrap()
+                .id,
+            1
+        );
+        let coverage = crate::inventory::coverage(&conn, None)?;
+        assert_eq!(coverage["archived_excluded"], 1);
+        assert_eq!(coverage["complete"], true);
+        let historical = read_evidence(&conn, 2)?;
+        assert!(!historical.payload_available);
+        assert_eq!(historical.original_status, "changed");
+        restore_source(&conn, 1)?;
+        let current = read_evidence(&conn, 1)?;
+        assert_eq!(current.original_status, "verified");
+        assert_eq!(current.raw_message, "older original");
+        let coverage = crate::inventory::coverage(&conn, None)?;
+        assert_eq!(coverage["indexed"], 1);
+        assert_eq!(coverage["archived_excluded"], 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_incompatible_move_reindexes_an_identical_retired_destination() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let origin = directory.path().join("a.log");
+        let destination = directory.path().join("b.jsonl");
+        let options = ImportOptions::default();
+        let mut conn = database()?;
+        let text = "same text in different native files\n";
+        fs::write(&origin, text)?;
+        fs::write(&destination, text)?;
+        if file_identity(&File::open(&origin)?)?.is_none()
+            || file_identity(&File::open(&destination)?)?.is_none()
+        {
+            return Ok(());
+        }
+        import(&mut conn, &[origin.clone(), destination.clone()], &options)?;
+        fs::rename(&origin, &destination)?;
+
+        let outcome = import(&mut conn, std::slice::from_ref(&destination), &options)?;
+        assert_eq!((outcome.relocated_sources, outcome.records), (1, 1));
+        let latest = latest_source(&conn, destination.to_str().unwrap())?.unwrap();
+        assert_eq!(latest.id, 3);
+        assert!(latest.active);
+        assert_eq!(latest.format, "jsonl");
+        let historical = read_evidence(&conn, 1)?;
+        assert_eq!(
+            historical.path,
+            destination.canonicalize()?.to_string_lossy()
+        );
+        assert_eq!(historical.original_status, "verified");
         Ok(())
     }
 

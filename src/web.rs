@@ -368,7 +368,10 @@ async fn case_page(
     Path(resource): Path<String>,
     Query(query): Query<CasePage>,
 ) -> Response {
-    if !matches!(resource.as_str(), "todos" | "todo-history" | "reports") {
+    if !matches!(
+        resource.as_str(),
+        "todos" | "todo-history" | "reports" | "activity"
+    ) {
         return error(StatusCode::NOT_FOUND, "Unknown case resource.");
     }
     let limit = query.limit.unwrap_or(40);
@@ -384,6 +387,7 @@ async fn case_page(
                 )
         })
         || (resource == "todo-history" && query.id.is_none())
+        || (resource == "activity" && query.id.is_some())
         || (resource != "todo-history" && query.id.is_some() && query.before.is_some())
     {
         return error(StatusCode::BAD_REQUEST, "Invalid case filters.");
@@ -397,6 +401,7 @@ async fn case_page(
             ("todo-history", Some(id)) => state.todo_history(id, limit, query.before),
             ("reports", Some(id)) => state.report_by_id(id),
             ("reports", None) => state.report_page(limit, query.before),
+            ("activity", None) => state.activity_page(limit, query.before),
             _ => unreachable!("case page was validated"),
         }
     })

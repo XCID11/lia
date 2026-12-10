@@ -285,7 +285,8 @@ mod tests {
         logs.execute_batch(
             "CREATE TABLE sources (id BIGINT, active BOOLEAN, archived BOOLEAN, path VARCHAR,
                    byte_size BIGINT, modified_unix_ns BIGINT, file_identity VARCHAR,
-                   sha256 VARCHAR, options VARCHAR, filtered BIGINT, compressed BOOLEAN);
+                   sha256 VARCHAR, options VARCHAR, filtered BIGINT, compressed BOOLEAN,
+                   location_order BIGINT);
              INSERT INTO sources (id, active, archived, path, filtered) VALUES
                  (1, true, false, '/sample/current.log', 0),
                  (2, false, true, '/sample/archived.log', 0);

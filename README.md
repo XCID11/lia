@@ -54,7 +54,7 @@ Use `review-finding` to confirm, dismiss, or reopen a saved finding. The review 
 
 Start the dashboard with `scan --web`, `chat`, or `view`. A dashboard started by `scan --web` stays open after the offline work finishes. Use the link printed by LIA to authenticate the browser. `view` reuses an active case's dashboard. Other commands that open the same case DB report a busy case until the active Core exits.
 
-`reports` lists saved reports and `export-report ID` writes Markdown to stdout. Use `todo list --status open`, `todo show ID`, and `todo history ID` to retrieve tasks and their decisions. `findings`, `reports`, and ToDo lists expose cursor pagination.
+`reports` lists saved reports and `export-report ID` writes Markdown to stdout. Use `todo list --status open`, `todo show ID`, and `todo history ID` to retrieve tasks and their decisions. `activity` shows saved operations and their outcomes. Findings, reports, ToDo lists, and activity expose cursor pagination.
 
 ## Configure Pi and Polystrata
 
@@ -111,7 +111,7 @@ For unknown log formats, `--parser parser.json` accepts a declarative definition
 }
 ```
 
-Other rule types are `delimited` (`delimiter` and `fields`), `key_value`, and `native` for adding timestamp rules to structured input. A `record_start` regex can define multiline boundaries for plain text. Use `inspect --parser parser.json ./logs` or ask Pi to preview the settings on a bounded original sample before importing.
+Other rule types are `delimited` (`delimiter` and `fields`), `key_value`, and `native` for adding timestamp rules to structured input. `timestamp_offset` accepts `Z` or a fixed offset such as `+09:00` to interpret a local clock when the record has no offset. Explicit offsets in records still apply. A `record_start` regex can define multiline boundaries for plain text. Use `inspect --parser parser.json ./logs` or ask Pi to preview the settings on a bounded original sample before importing.
 
 ## Storage and trust
 

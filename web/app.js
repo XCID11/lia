@@ -116,8 +116,8 @@ function pill(value) {
   const palette = {
     benign: "good", done: "good", complete: "good", verified: "good", verified_indexed: "good", verified_prefix: "good", completed: "good",
     suspicious: "danger", missing: "danger", changed: "danger", revoked: "danger", unavailable: "danger",
-    dismissed: "danger",
-    undetermined: "warning", in_progress: "warning", blocked: "warning",
+    dismissed: "danger", failed: "danger",
+    undetermined: "warning", in_progress: "warning", blocked: "warning", outcome_unknown: "warning",
     unreviewed: "warning", unindexed: "warning", stale: "warning", reviewed: "good", indexed: "good", active: "good",
   };
   const text = key === "verified_indexed" ? "Verified indexed revision" : label(value);
@@ -559,15 +559,23 @@ function classifications(items) {
 }
 
 function activity(items, compact = false) {
-  return listPanel(items, (operation) => [
-    element("div", "item-title", blank(operation.tool)),
-    element("div", "item-meta", operation.started_at, operation.duration_ms == null ? null : count(operation.duration_ms) + " ms",
-      operation.result_count == null ? null : count(operation.result_count) + " results",
-      operation.truncated ? pill("Truncated") : null, operation.error ? pill("Error") : null),
-    operation.error ? element("p", "item-body", operation.error) : null,
-    !compact && operation.arguments ? description("View arguments", operation.arguments) : null,
-    !compact ? element("div", "item-tag-row", evidenceButtons(operation.references)) : null,
-  ], "No activity has been recorded.");
+  return listPanel(items, (entry) => {
+    const operation = entry.operation;
+    const active = operation?.id === snapshot.core_operation?.operation_id;
+    const status = operation?.status === "uncertain" || (operation?.status === "in_progress" && !active)
+      ? "outcome_unknown" : operation?.status;
+    const elapsed = (operation && !operation.finished_at) || entry.duration_ms == null
+      ? null : count(entry.duration_ms) + " ms";
+    return [
+      element("div", "item-title", blank(entry.tool)),
+      element("div", "item-meta", status ? pill(status) : null, entry.started_at, elapsed,
+        entry.result_count == null ? null : count(entry.result_count) + " results",
+        entry.truncated ? pill("Truncated") : null, entry.error && !status ? pill("Error") : null),
+      entry.error ? element("p", "item-body", entry.error) : null,
+      !compact && entry.arguments ? description("View arguments", entry.arguments) : null,
+      !compact ? element("div", "item-tag-row", evidenceButtons(entry.references)) : null,
+    ];
+  }, "No activity has been recorded.");
 }
 
 function reportView(markdown) {
@@ -629,16 +637,17 @@ async function caseView(view, id) {
   const tasks = view === "todos";
   const data = await fetchJson("/api/case/" + view, { ...params, status: tasks ? todoStatus : null });
   const entries = list(data.items);
-  return panel(tasks ? "Investigation tasks" : "Saved reports", [
+  const title = { todos: "Investigation tasks", reports: "Saved reports", activity: "Operations" }[view];
+  const renderItems = { todos, reports, activity }[view];
+  return panel(title, [
     tasks ? todoFilters() : null,
-    tasks ? todos(entries) : reports(entries),
+    renderItems(entries),
     pager(entries.length, data, data.next_before),
   ], null, true);
 }
 
 function stateData() {
   const entries = list(snapshot[activeView]);
-  const renderers = { classifications, activity };
   if (activeView === "graph") {
     const target = element("div");
     content.replaceChildren(target);
@@ -648,7 +657,7 @@ function stateData() {
     const total = snapshot.counts?.[activeView];
     content.replaceChildren(panel(
       total > entries.length ? name + " · Latest " + count(entries.length) + " of " + count(total) : name,
-      renderers[activeView](entries), null, true,
+      classifications(entries), null, true,
     ));
   }
   if (stateError) content.prepend(element("p", "empty error state-message", stateError));
@@ -769,7 +778,7 @@ async function render(background = false) {
       renderedMetadataRevision = revision;
       return;
     }
-    if (["todos", "reports"].includes(activeView)) {
+    if (["todos", "reports", "activity"].includes(activeView)) {
       if (!background) content.replaceChildren(empty("Loading…"));
       const section = await caseView(activeView, caseItemId);
       if (token === generation) content.replaceChildren(section);
@@ -987,9 +996,9 @@ window.setInterval(async () => {
   }
   if (!changed) return;
   if (activeView === "overview") updateOverview();
-  if (["activity", "classifications"].includes(activeView) && !readingDetails) {
+  if (activeView === "classifications" && !readingDetails) {
     stateData();
-  } else if (["todos", "reports"].includes(activeView) && caseItemId == null && pageOffset === 0 && !readingDetails) {
+  } else if (["todos", "reports", "activity"].includes(activeView) && caseItemId == null && pageOffset === 0 && !readingDetails) {
     void render(true);
   }
 }, 4000);

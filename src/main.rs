@@ -181,6 +181,8 @@ enum Command {
     Coverage,
     /// Show persisted investigation state and recent activity.
     State,
+    /// List case operations and their stored outcomes, newest first.
+    Activity(CursorPage),
     /// Save a Markdown report from an explicitly selected file.
     Report { title: String, file: PathBuf },
     /// List saved report IDs and titles, newest first.
@@ -559,6 +561,10 @@ async fn main() -> Result<()> {
         Command::State => {
             let (_owner, state) = open_workspace_state(&workspace, true)?;
             return output(&state.snapshot()?);
+        }
+        Command::Activity(page) => {
+            let (_owner, state) = open_workspace_state(&workspace, true)?;
+            return output(&state.activity_page(page.limit, page.before)?);
         }
         Command::Findings {
             source: None,

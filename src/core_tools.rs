@@ -213,6 +213,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                 "fields":{"type":"array","items":{"type":"string"},"description":"Column names for a delimited parser."},
                 "timestamp_field":{"type":"string"},
                 "timestamp_format":{"type":"string","description":"Chrono strftime layout. Include a timezone for offset-aware timestamps."},
+                "timestamp_offset":{"type":"string","description":"Use Z or a fixed offset such as +09:00 for timestamps without an offset."},
                 "record_start":{"type":"string","description":"Text-only regex for the first physical line of a multiline record."}
             },"required":["type"]}
         }
@@ -431,6 +432,7 @@ struct ImportParserConfig {
     fields: Option<Vec<String>>,
     timestamp_field: Option<String>,
     timestamp_format: Option<String>,
+    timestamp_offset: Option<String>,
     record_start: Option<String>,
 }
 
@@ -462,6 +464,7 @@ impl TryFrom<ImportParserConfig> for ParserDefinition {
             rule,
             timestamp_field: input.timestamp_field,
             timestamp_format: input.timestamp_format,
+            timestamp_offset: input.timestamp_offset,
             record_start: input.record_start,
         })
     }
