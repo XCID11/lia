@@ -137,6 +137,9 @@ enum Command {
         source: Option<i64>,
         #[command(flatten)]
         page: Page,
+        /// Continue after the previous page's final finding in newest-first order.
+        #[arg(long)]
+        before: Option<i64>,
     },
     /// Confirm, dismiss, or reopen a persisted finding with a recorded reason.
     ReviewFinding {
@@ -577,9 +580,13 @@ async fn main() -> Result<()> {
         Command::State => {
             return output(&open_workspace_state(&workspace, true)?.snapshot()?);
         }
-        Command::Findings { source: None, page } => {
+        Command::Findings {
+            source: None,
+            page,
+            before,
+        } => {
             let state = open_workspace_state(&workspace, true)?;
-            return output(&state.findings(None, page.limit, page.offset)?);
+            return output(&state.findings(None, page.limit, page.offset, *before)?);
         }
         Command::ReviewFinding {
             finding_id,
@@ -865,9 +872,10 @@ async fn main() -> Result<()> {
         Command::Findings {
             source: Some(source),
             page,
+            before,
         } => {
             let evidence = runtime::finding_scope(&conn, &state, Some(source))?;
-            state.findings(evidence.as_deref(), page.limit, page.offset)?
+            state.findings(evidence.as_deref(), page.limit, page.offset, before)?
         }
         Command::Entity(node) => record_node(&conn, &state, node, false)?,
         Command::Relate {
@@ -1240,6 +1248,7 @@ impl Dashboard {
         } else {
             "ready"
         };
+        let evidence_conn = conn.try_clone()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
             .await
             .with_context(|| format!("bind dashboard to 127.0.0.1:{port}"))?;
@@ -1259,7 +1268,8 @@ impl Dashboard {
         let state_path = workspace.state_path();
         let cancelled = Arc::new(AtomicBool::new(false));
         let interrupt = conn.interrupt_handle();
-        let reader = runtime::web_reader(conn, state_path, cancelled.clone(), review);
+        let reader =
+            runtime::web_reader(conn, evidence_conn, state_path, cancelled.clone(), review);
         let task = tokio::spawn(async move { web::serve(root, listener, reader, cancel).await });
         eprintln!("Dashboard: http://{addr}");
         let dashboard = Self {

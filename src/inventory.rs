@@ -1372,6 +1372,111 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn rotation_preserves_evidence_and_keeps_the_recreated_name_current() -> Result<()> {
+        use std::io::Write;
+
+        for (replacement_first, archived, appended) in [
+            (false, false, false),
+            (true, false, false),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let old = dir.path().join("app.log");
+            let rotated = dir.path().join("app.log.1");
+            fs::write(&old, "cached event\nuncached event\n")?;
+            let original_identity = file_identity(&File::open(&old)?)?;
+            let conn = database()?;
+            let cancelled = AtomicBool::new(false);
+            let options = ImportOptions::default();
+            let directory = [dir.path().to_owned()];
+            refresh(&conn, &directory, &options, &cancelled)?;
+            index(&conn, 1, &cancelled)?;
+            conn.execute_batch(
+                "UPDATE records SET raw_message='cached event' WHERE id=1;
+                 UPDATE sources SET cached_records=1 WHERE id=1;",
+            )?;
+            if archived {
+                ingest::archive_source(&conn, 1)?;
+            }
+            fs::rename(&old, &rotated)?;
+            if appended {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&rotated)?
+                    .write_all(b"last rotated event\n")?;
+            }
+            fs::write(&old, "replacement event\n")?;
+            let replaced_identity = file_identity(&File::open(&old)?)?;
+            let moved_identity = file_identity(&File::open(&rotated)?)?;
+            if replaced_identity.is_none()
+                || !ingest::same_native_file(
+                    original_identity.as_deref(),
+                    moved_identity.as_deref(),
+                )
+            {
+                continue;
+            }
+            assert!(!ingest::same_native_file(
+                original_identity.as_deref(),
+                replaced_identity.as_deref(),
+            ));
+
+            refresh(&conn, &directory, &options, &cancelled)?;
+            let replacement_options = ImportOptions {
+                contains: Some("replacement".to_owned()),
+                ..ImportOptions::default()
+            };
+            refresh(
+                &conn,
+                std::slice::from_ref(&old),
+                &replacement_options,
+                &cancelled,
+            )?;
+            let (moved, fresh) = if replacement_first {
+                let fresh = index(&conn, 1, &cancelled)?;
+                (index(&conn, 2, &cancelled)?, fresh)
+            } else {
+                (index(&conn, 2, &cancelled)?, index(&conn, 1, &cancelled)?)
+            };
+            assert_eq!(moved["relocated_sources"], 1);
+            assert_eq!(moved["source_id"], 1);
+            assert_eq!(moved["records"], i64::from(appended));
+            assert_eq!(moved["appended_sources"], i64::from(appended));
+            assert_eq!(moved["active"], !archived);
+            assert_eq!(fresh["source_id"], 2);
+            assert_eq!(fresh["records"], 1);
+            assert_eq!(fresh["active"], true);
+
+            let evidence = ingest::read_evidence_many(&conn, &[1, 2], &cancelled)?;
+            assert_eq!(evidence[0].raw_message, "cached event");
+            assert_eq!(evidence[1].raw_message, "uncached event");
+            assert!(evidence[0].materialized && !evidence[1].materialized);
+            for item in evidence {
+                assert_eq!(item.source_id, 1);
+                assert_eq!(item.path, rotated.canonicalize()?.to_string_lossy());
+                assert_eq!(item.original_status, "verified");
+            }
+
+            let (registered_old, registered_scope) = file_entry(&conn, 1)?;
+            let (registered_rotated, rotated_scope) = file_entry(&conn, 2)?;
+            assert_eq!(registered_old, old.canonicalize()?);
+            assert_eq!(registered_rotated, rotated.canonicalize()?);
+            assert!(ingest::source_options_match(
+                &registered_scope,
+                &replacement_options
+            )?);
+            assert!(ingest::source_options_match(&rotated_scope, &options)?);
+            let current = coverage(&conn, None)?;
+            assert_eq!(current["complete"], true);
+            assert_eq!(current["indexed"], if archived { 1 } else { 2 });
+            assert_eq!(current["archived_excluded"], i64::from(archived));
+        }
+        Ok(())
+    }
+
     #[test]
     fn reads_inventory_without_a_relocation_column_in_a_read_only_catalog() -> Result<()> {
         let dir = tempfile::tempdir()?;

@@ -291,6 +291,7 @@ fn tools() -> Vec<Tool> {
             "finding_id":{"type":"integer","minimum":1},
             "text":{"type":"string","description":"Literal search for findings by title and body."},
             "offset":{"type":"integer","minimum":0,"description":"Finding list offset."},
+            "before":{"type":"integer","minimum":1,"description":"Use the finding list's next_before to continue with the same filters."},
             "todo_offset":{"type":"integer","minimum":0,"description":"Open task list offset."},
             "body_offset":{"type":"integer","minimum":0,"description":"For one finding, pass its body_next_offset to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":10}
@@ -457,6 +458,7 @@ struct ScopeArgs {
     finding_id: Option<i64>,
     text: Option<String>,
     offset: Option<usize>,
+    before: Option<i64>,
     todo_offset: Option<usize>,
     body_offset: Option<usize>,
     limit: Option<usize>,
@@ -523,6 +525,7 @@ fn model_tool(
                     finding_id: input.finding_id,
                     text: input.text.as_deref(),
                     offset: input.offset.unwrap_or_default(),
+                    before: input.before,
                     todo_offset: input.todo_offset.unwrap_or_default(),
                     body_offset: input.body_offset.unwrap_or_default(),
                     limit: input.limit.unwrap_or(CaseStateQuery::default().limit),

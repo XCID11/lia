@@ -1,6 +1,6 @@
 use crate::{
     inventory::{inventory_present, move_observed_path, observe_indexed_revision},
-    reference::{file_identity, modified_unix_ns},
+    reference::{file_identity, metadata_identity, modified_unix_ns},
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -556,10 +556,10 @@ pub fn import_with_cancel(
             if let Some(fingerprint) = exact_relocation_fingerprint(&mut file, prior, cancelled)? {
                 let compatible =
                     compatible_scope && matches_source_format(&mut file, &path, &parser, prior)?;
-                check_relocated_original(&relocation, &path, &fingerprint)?;
+                let origin = check_relocated_original(&relocation, &path, &fingerprint)?;
                 tx.execute(
                     "UPDATE sources SET path = ?, modified_unix_ns = ?, file_identity = ?,
-                        active = active AND ? WHERE id = ?",
+                        active = NOT archived AND ? WHERE id = ?",
                     params![
                         path_str,
                         fingerprint.modified_ns,
@@ -569,7 +569,7 @@ pub fn import_with_cancel(
                     ],
                 )?;
                 if update_inventory {
-                    move_observed_path(&tx, &relocation.old_path, path_str)?;
+                    relocation.move_inventory(&tx, origin, path_str)?;
                 }
                 summary.relocated_sources += 1;
                 if compatible {
@@ -654,11 +654,13 @@ pub fn import_with_cancel(
             file.rewind()?;
             preflight = Some(fingerprint.sha256);
         }
-        let append_scope = same_scope.or_else(|| {
-            append_relocation
-                .as_ref()
-                .map(|candidate| &candidate.source)
-        });
+        let append_scope = same_scope
+            .filter(|prior| prior.active || prior.archived)
+            .or_else(|| {
+                append_relocation
+                    .as_ref()
+                    .map(|candidate| &candidate.source)
+            });
         let (mut source, appended) = prepare_source(file, &path, &parser, append_scope, cancelled)
             .with_context(|| format!("Reading {path_str}"))?;
         let target_id = if appended {
@@ -736,9 +738,9 @@ pub fn import_with_cancel(
         let byte_size = i64::try_from(fingerprint.byte_size)?;
         if appended {
             if let Some(relocation) = &append_relocation {
-                check_relocated_original(relocation, &path, &fingerprint)?;
+                let origin = check_relocated_original(relocation, &path, &fingerprint)?;
                 if update_inventory {
-                    move_observed_path(&tx, &relocation.old_path, path_str)?;
+                    relocation.move_inventory(&tx, origin, path_str)?;
                 }
                 summary.relocated_sources += 1;
             }
@@ -748,13 +750,14 @@ pub fn import_with_cancel(
                     parse_failures = parse_failures + ?, unknown_timestamps = unknown_timestamps + ?,
                     oversized_records = oversized_records + ?,
                     cached_records = CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
-                    materialized = materialized AND ? = 0
+                    materialized = materialized AND ? = 0,
+                    active = CASE WHEN ? THEN NOT archived ELSE active END
                  WHERE id = ?",
                 params![
                     path_str, fingerprint.sha256, byte_size, batch_id, fingerprint.modified_ns, fingerprint.file_identity,
                     indexed_lines, counts.records,
                     counts.filtered, counts.parse_failures, counts.unknown_timestamps,
-                    counts.oversized_records, counts.records, target_id,
+                    counts.oversized_records, counts.records, append_relocation.is_some(), target_id,
                 ],
             )?;
             summary.appended_sources += 1;
@@ -934,25 +937,32 @@ struct IndexedSource {
     indexed_lines: Option<i64>,
 }
 
+impl IndexedSource {
+    fn from_row(row: &duckdb::Row<'_>) -> duckdb::Result<Self> {
+        Ok(Self {
+            id: row.get("id")?,
+            sha256: row.get("sha256")?,
+            byte_size: row.get("byte_size")?,
+            modified_ns: row.get("modified_unix_ns")?,
+            file_identity: row.get("file_identity")?,
+            format: row.get("format")?,
+            compressed: row.get("compressed")?,
+            options: row.get("options")?,
+            active: row.get("active")?,
+            archived: row.get("archived")?,
+            indexed_lines: row.get("indexed_lines")?,
+        })
+    }
+}
+
 fn latest_source(conn: &Connection, path: &str) -> Result<Option<IndexedSource>> {
-    Ok(conn.query_row(
-        "SELECT id, sha256, byte_size, modified_unix_ns, format, compressed, options, active, indexed_lines, archived, file_identity
-         FROM sources WHERE path = ? ORDER BY id DESC LIMIT 1",
-        [path],
-        |row| Ok(IndexedSource {
-            id: row.get(0)?,
-            sha256: row.get(1)?,
-            byte_size: row.get(2)?,
-            modified_ns: row.get(3)?,
-            format: row.get(4)?,
-            compressed: row.get(5)?,
-            options: row.get(6)?,
-            active: row.get(7)?,
-            indexed_lines: row.get(8)?,
-            archived: row.get(9)?,
-            file_identity: row.get(10)?,
-        }),
-    ).optional()?)
+    Ok(conn
+        .query_row(
+            "SELECT * FROM sources WHERE path = ? ORDER BY id DESC LIMIT 1",
+            [path],
+            IndexedSource::from_row,
+        )
+        .optional()?)
 }
 
 fn stable_identity_prefix(identity: &str) -> Option<&str> {
@@ -970,13 +980,52 @@ pub(crate) fn same_native_file(first: Option<&str>, second: Option<&str>) -> boo
     first.is_some() && first == second.and_then(stable_identity_prefix)
 }
 
-fn absent_source_path(path: &str) -> bool {
-    fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+enum RelocationOrigin {
+    Missing,
+    Replaced,
+}
+
+fn vacated_source_origin(path: &str, moved_prefix: &str) -> Option<RelocationOrigin> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Some(RelocationOrigin::Missing);
+        }
+        _ => return None,
+    };
+    let identity = metadata_identity(&metadata).or_else(|| {
+        File::open(path)
+            .ok()
+            .and_then(|file| file_identity(&file).ok().flatten())
+    });
+    let present_prefix = stable_identity_prefix(identity.as_deref()?)?;
+    (present_prefix != moved_prefix).then_some(RelocationOrigin::Replaced)
 }
 
 struct SourceRelocation {
     old_path: String,
     source: IndexedSource,
+}
+
+impl SourceRelocation {
+    fn move_inventory(
+        &self,
+        conn: &Connection,
+        origin: RelocationOrigin,
+        path: &str,
+    ) -> Result<()> {
+        if matches!(origin, RelocationOrigin::Missing) {
+            let newer_at_origin: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sources WHERE path=? AND id>?)",
+                params![self.old_path, self.source.id],
+                |row| row.get(0),
+            )?;
+            if !newer_at_origin {
+                move_observed_path(conn, &self.old_path, path)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn relocation_candidate(conn: &Connection, file: &File) -> Result<Option<SourceRelocation>> {
@@ -985,37 +1034,24 @@ fn relocation_candidate(conn: &Connection, file: &File) -> Result<Option<SourceR
         return Ok(None);
     };
     let mut statement = conn.prepare(
-        "SELECT s.path FROM sources s WHERE (s.active OR s.archived)
-           AND starts_with(s.file_identity, ?)
-           AND NOT EXISTS (
-             SELECT 1 FROM sources newer WHERE newer.path = s.path AND newer.id > s.id
-           )",
+        "SELECT * FROM sources WHERE starts_with(file_identity, ?)
+         QUALIFY row_number() OVER (PARTITION BY path ORDER BY id DESC) = 1",
     )?;
     let mut paths = statement.query([prefix])?;
     let mut candidate = None;
     while let Some(row) = paths.next()? {
-        let path: String = row.get(0)?;
-        if absent_source_path(&path) {
-            if candidate.is_some() {
-                return Ok(None);
-            }
-            candidate = Some(path);
-        } else {
-            // A still-existing registered name may be a hard link. Do not
-            // collapse separately selected names into one source.
+        let path: String = row.get("path")?;
+        // A registered name still linked to this file, or an unverified
+        // origin, prevents attributing these bytes to a single source.
+        if candidate.is_some() || vacated_source_origin(&path, prefix).is_none() {
             return Ok(None);
         }
+        candidate = Some(SourceRelocation {
+            old_path: path,
+            source: IndexedSource::from_row(row)?,
+        });
     }
-    let Some(path) = candidate else {
-        return Ok(None);
-    };
-    let Some(source) = latest_source(conn, &path)? else {
-        return Ok(None);
-    };
-    Ok(Some(SourceRelocation {
-        old_path: path,
-        source,
-    }))
+    Ok(candidate)
 }
 
 fn exact_relocation_fingerprint(
@@ -1039,19 +1075,24 @@ fn check_relocated_original(
     relocation: &SourceRelocation,
     path: &Path,
     fingerprint: &SourceFingerprint,
-) -> Result<()> {
+) -> Result<RelocationOrigin> {
+    let origin = fingerprint
+        .file_identity
+        .as_deref()
+        .and_then(stable_identity_prefix)
+        .and_then(|prefix| vacated_source_origin(&relocation.old_path, prefix))
+        .with_context(|| format!("Previous source location changed: {}", relocation.old_path))?;
     ensure!(
         same_native_file(
             relocation.source.file_identity.as_deref(),
             fingerprint.file_identity.as_deref(),
-        ) && absent_source_path(&relocation.old_path)
-            && path.symlink_metadata()?.is_file()
+        ) && path.symlink_metadata()?.is_file()
             && path.canonicalize()? == path
             && file_identity(&File::open(path)?)? == fingerprint.file_identity,
         "Source changed while relocating {}",
         path.display(),
     );
-    Ok(())
+    Ok(origin)
 }
 
 fn matches_source_format(
@@ -1078,8 +1119,7 @@ fn prepare_source(
     cancelled: &AtomicBool,
 ) -> Result<(ParsedSource, bool)> {
     if let Some(prior) = prior.filter(|prior| {
-        (prior.active || prior.archived)
-            && !prior.compressed
+        !prior.compressed
             && prior.byte_size > 0
             && parser.record_start.is_none()
             && matches!(prior.format.as_str(), "text" | "jsonl")
@@ -3234,6 +3274,36 @@ mod tests {
             (second.source_id, second.raw_message.as_str()),
             (2, "change")
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotation_requires_proven_bytes_and_a_vacated_native_identity() -> Result<()> {
+        for rewritten in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let original = dir.path().join("app.log");
+            let rotated = dir.path().join("app.log.1");
+            fs::write(&original, "indexed event\n")?;
+            let mut conn = database()?;
+            let options = ImportOptions::default();
+            import(&mut conn, std::slice::from_ref(&original), &options)?;
+            if rewritten {
+                fs::rename(&original, &rotated)?;
+                fs::write(&original, "recreated file\n")?;
+                fs::write(&rotated, "edited before\nand appended\n")?;
+            } else {
+                fs::hard_link(&original, &rotated)?;
+            }
+            let imported = import(&mut conn, &[rotated], &options)?;
+            assert_eq!(imported.relocated_sources, 0);
+            assert_eq!(imported.appended_sources, 0);
+            assert_eq!(imported.records, if rewritten { 2 } else { 1 });
+            let indexed = read_evidence(&conn, 1)?;
+            assert_eq!(indexed.path, original.canonicalize()?.to_string_lossy());
+            assert_eq!(indexed.payload_available, !rewritten);
+            assert_eq!(read_evidence(&conn, 2)?.source_id, 2);
+        }
         Ok(())
     }
 

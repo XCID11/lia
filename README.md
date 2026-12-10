@@ -47,9 +47,9 @@ lia -w ./case state
 
 Classifications retain a frozen set of matched record IDs, the selector, evidence, and actor. New classifications also record `selection_coverage` with exclusions such as filtered records or unknown timestamps. A stale or missing active original must be resolved before classifying its current source scope. An explicit record ID or a historical revision can still be used for decisions on indexed evidence. The newest applicable classification wins on overlapping records. Use `classify revise` or `classify undo` to change a decision with history intact. Earlier classifications may lack frozen membership and are identified as such.
 
-Use `review-finding` to confirm, dismiss, or reopen a saved finding. The review records the actor, reason, and time alongside the finding's original provenance and evidence. `finding-reviews` lists the history with the newest decision first.
+Use `review-finding` to confirm, dismiss, or reopen a saved finding. The review records the actor, reason, and time alongside the finding's original provenance and evidence. `finding-reviews` lists the history with the newest decision first. Pass `next_before` to `findings --before` to continue in newest-first order while the investigation saves new findings.
 
-Run `scan --web` or `view` to use the local dashboard. It shows discovered and indexed sources, current results, and partial progress. `export-report ID` writes a saved Markdown report to stdout.
+Run `scan --web` or `view` to use the local dashboard. It shows discovered and indexed sources, current results, and partial progress. Dashboard counts and browsing stay available while the evidence reader verifies an original. `export-report ID` writes a saved Markdown report to stdout.
 
 ## Optional model. Qwen4 via Polystrata
 

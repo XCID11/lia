@@ -6,11 +6,17 @@ use duckdb::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
+
+use crate::reference;
 
 const MAX_PAGE: usize = 200;
 const MAX_OFFSET: usize = 1_000_000;
 const MAX_MEMBERSHIP_RANGES: usize = 1_000_000;
+const EARLY_TEXT_CANDIDATES: usize = 4096;
 const FIELD_PREVIEW_BYTES: usize = 8192;
 const KNOWN_UNPARSED: &str = "(records.malformed OR records.parse_failed IS TRUE)";
 pub(crate) const AT_OR_AFTER_TIMESTAMP: &str = "normalized_timestamp IS NOT NULL
@@ -568,6 +574,136 @@ pub fn records(
     records_page(conn, search, limit, offset, timeline, None)
 }
 
+fn record_order(timeline: bool) -> &'static str {
+    if timeline {
+        "normalized_timestamp, coalesce(normalized_submicro_ns, 0), records.id"
+    } else {
+        "records.id"
+    }
+}
+
+fn add_record_frontier(
+    predicate: &mut String,
+    params: &mut Vec<Param>,
+    id: i64,
+    timestamp: Option<(i64, i64)>,
+) {
+    if let Some((micros, nanos)) = timestamp {
+        predicate.push_str(
+            " AND row(normalized_timestamp, coalesce(normalized_submicro_ns, 0), records.id)
+                  > row(?, ?, ?)",
+        );
+        params.push(Param::Timestamp(TimeUnit::Microsecond, micros));
+        params.push(Param::BigInt(nanos));
+    } else {
+        predicate.push_str(" AND records.id > ?");
+    }
+    params.push(Param::BigInt(id));
+}
+
+fn ordered_text_matches(
+    conn: &Connection,
+    search: &Search,
+    metadata: &str,
+    metadata_params: &[Param],
+    timeline: bool,
+    generation: u64,
+    page: Range<usize>,
+) -> Result<Vec<i64>> {
+    let order = record_order(timeline);
+    let wanted = page.len();
+    let mut skip = page.start;
+    let mut matched = Vec::with_capacity(wanted);
+    let mut frontier = None;
+    // Probe small, ordered metadata windows before invoking the content UDF.
+    // A finite budget avoids repeated index scans for sparse or absent hits.
+    let mut probed = 0;
+    let mut chunk = page.end.min(EARLY_TEXT_CANDIDATES);
+    while EARLY_TEXT_CANDIDATES - probed >= skip + wanted - matched.len() {
+        reference::check_interrupted(generation)?;
+        let mut filter = metadata.to_owned();
+        let mut params = metadata_params.to_vec();
+        if let Some((id, timestamp)) = frontier {
+            add_record_frontier(&mut filter, &mut params, id, timestamp);
+        }
+        let mut statement = conn.prepare(&format!(
+            "SELECT records.id, epoch_us(normalized_timestamp), coalesce(normalized_submicro_ns, 0)
+             FROM {RECORDS_FROM} WHERE {filter} ORDER BY {order} LIMIT {chunk}"
+        ))?;
+        let candidates = statement
+            .query_map(params_from_iter(params), |row| {
+                let micros: Option<i64> = row.get(1)?;
+                let nanos: i64 = row.get(2)?;
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    micros.filter(|_| timeline).map(|micros| (micros, nanos)),
+                ))
+            })?
+            .collect::<duckdb::Result<Vec<_>>>()?;
+        let Some(last) = candidates.last().copied() else {
+            return Ok(matched);
+        };
+
+        reference::check_interrupted(generation)?;
+        let placeholders = vec!["?"; candidates.len()].join(", ");
+        let (lowest, highest) = candidates
+            .iter()
+            .fold((last.0, last.0), |(lowest, highest), (id, _)| {
+                (lowest.min(*id), highest.max(*id))
+            });
+        let mut params = vec![Param::BigInt(lowest), Param::BigInt(highest)];
+        params.extend(candidates.iter().map(|(id, _)| Param::BigInt(*id)));
+        // The CASE gate prevents optimizer filter reordering from evaluating
+        // the volatile raw-content reader for records outside this window.
+        let filter = search.with_content_predicate(
+            &mut params,
+            format!("records.id IN ({placeholders})"),
+            false,
+        )?;
+        let mut statement = conn.prepare(&format!(
+            "SELECT records.id FROM {RECORDS_FROM} WHERE records.id BETWEEN ? AND ? AND {filter}"
+        ))?;
+        let hits = statement
+            .query_map(params_from_iter(params), |row| row.get(0))?
+            .collect::<duckdb::Result<HashSet<i64>>>()?;
+        for (id, _) in &candidates {
+            if hits.contains(id) {
+                if skip > 0 {
+                    skip -= 1;
+                } else {
+                    matched.push(*id);
+                    if matched.len() == wanted {
+                        return Ok(matched);
+                    }
+                }
+            }
+        }
+        if candidates.len() < chunk {
+            return Ok(matched);
+        }
+        frontier = Some(last);
+        probed += chunk;
+        chunk = (chunk * 4).min(EARLY_TEXT_CANDIDATES - probed);
+    }
+
+    reference::check_interrupted(generation)?;
+    let mut filter = metadata.to_owned();
+    let mut params = metadata_params.to_vec();
+    if let Some((id, timestamp)) = frontier {
+        add_record_frontier(&mut filter, &mut params, id, timestamp);
+    }
+    let filter = search.with_content_predicate(&mut params, filter, false)?;
+    let remaining = wanted - matched.len();
+    let mut statement = conn.prepare(&format!(
+        "SELECT records.id FROM {RECORDS_FROM}
+         WHERE {filter} ORDER BY {order} LIMIT {remaining} OFFSET {skip}"
+    ))?;
+    for id in statement.query_map(params_from_iter(params), |row| row.get::<_, i64>(0))? {
+        matched.push(id?);
+    }
+    Ok(matched)
+}
+
 pub fn records_page(
     conn: &Connection,
     search: &Search,
@@ -576,15 +712,45 @@ pub fn records_page(
     timeline: bool,
     after_id: Option<i64>,
 ) -> Result<Value> {
+    if search.text.is_some() {
+        let generation = reference::read_generation();
+        // The probes, projected rows and scope counters must see the same
+        // index even if a source refresh commits on another connection.
+        let tx = conn.unchecked_transaction()?;
+        let page = records_page_inner(
+            &tx,
+            search,
+            limit,
+            offset,
+            timeline,
+            after_id,
+            Some(generation),
+        )?;
+        reference::check_interrupted(generation)?;
+        tx.commit()?;
+        return Ok(page);
+    }
+    records_page_inner(conn, search, limit, offset, timeline, after_id, None)
+}
+
+fn records_page_inner(
+    conn: &Connection,
+    search: &Search,
+    limit: usize,
+    offset: usize,
+    timeline: bool,
+    after_id: Option<i64>,
+    generation: Option<u64>,
+) -> Result<Value> {
     check_page(limit, offset)?;
     let mut params = Vec::new();
     let mut metadata = search.metadata_predicate(&mut params, timeline)?;
     if let Some(id) = after_id {
         ensure!(id > 0, "The continuation record ID must be positive");
         ensure!(offset == 0, "Use an offset or a continuation record ID");
-        if timeline {
-            let (micros, nanos) = conn
-                .query_row(
+        let timestamp = if timeline {
+            Some(
+                conn.query_row(
                     "SELECT epoch_us(normalized_timestamp), coalesce(normalized_submicro_ns, 0)
                  FROM records WHERE id=? AND normalized_timestamp IS NOT NULL",
                     [id],
@@ -592,20 +758,38 @@ pub fn records_page(
                 )
                 .with_context(|| {
                     format!("Record {id} has no indexed timestamp for timeline pagination")
-                })?;
-            metadata.push_str(" AND row(normalized_timestamp, coalesce(normalized_submicro_ns, 0), records.id) > row(?, ?, ?)");
-            params.push(Param::Timestamp(TimeUnit::Microsecond, micros));
-            params.push(Param::BigInt(nanos));
+                })?,
+            )
         } else {
-            metadata.push_str(" AND records.id > ?");
-        }
-        params.push(Param::BigInt(id));
+            None
+        };
+        add_record_frontier(&mut metadata, &mut params, id, timestamp);
     }
-    let filter = search.with_content_predicate(&mut params, metadata, false)?;
-    let order = if timeline {
-        "normalized_timestamp, coalesce(normalized_submicro_ns, 0), records.id"
+    let order = record_order(timeline);
+    let selected = if let Some(generation) = generation {
+        let ids = ordered_text_matches(
+            conn,
+            search,
+            &metadata,
+            &params,
+            timeline,
+            generation,
+            offset..offset + limit + 1,
+        )?;
+        params = ids.iter().copied().map(Param::BigInt).collect();
+        if ids.is_empty() {
+            "SELECT NULL::BIGINT AS id WHERE false".to_owned()
+        } else {
+            let positions = vec!["(?)"; ids.len()].join(", ");
+            format!("SELECT id FROM (VALUES {positions}) AS matched(id)")
+        }
     } else {
-        "records.id"
+        let filter = search.with_content_predicate(&mut params, metadata, false)?;
+        format!(
+            "SELECT records.id FROM {RECORDS_FROM}
+             WHERE {filter} ORDER BY {order} LIMIT {} OFFSET {offset}",
+            limit + 1
+        )
     };
     let raw = preview(2049);
     let timestamp = timestamp_label("normalized_timestamp", "normalized_submicro_ns");
@@ -619,19 +803,17 @@ pub fn records_page(
             format!("NOT {KNOWN_UNPARSED} AND records.parsed_fields IS NULL AND records.byte_length > {FIELD_PREVIEW_BYTES}"),
         )
     };
+    if let Some(generation) = generation {
+        reference::check_interrupted(generation)?;
+    }
     let mut statement = conn.prepare(&format!(
-        "WITH selected AS MATERIALIZED (
-           SELECT records.id FROM {RECORDS_FROM}
-           WHERE {filter}
-           ORDER BY {order} LIMIT {} OFFSET {offset}
-         )
+        "WITH selected AS MATERIALIZED ({selected})
          SELECT records.id, source_id, path, start_line, end_line,
                 {timestamp}, original_timestamp, {raw}, truncated, records.batch_id,
                 LEFT({fields}, 4097), {fields_deferred}, records.parse_failed, records.malformed,
                 normalized_timestamp IS NOT NULL AND normalized_submicro_ns IS NULL
          FROM {RECORDS_FROM} SEMI JOIN selected ON selected.id = records.id
          ORDER BY {order}",
-        limit + 1
     ))?;
     let mut rows = statement.query_map(params_from_iter(params), |row| {
         let (raw, excerpt_truncated) = bounded(row.get(7)?, 2048);
@@ -657,6 +839,9 @@ pub fn records_page(
             "timestamp_microsecond_only": row.get::<_, bool>(14)?,
         }))
     })?.collect::<duckdb::Result<Vec<_>>>()?;
+    if let Some(generation) = generation {
+        reference::check_interrupted(generation)?;
+    }
     let truncated = if search.uses_content() {
         search.truncated_candidates(conn, timeline)?
     } else {
@@ -1224,6 +1409,97 @@ mod tests {
         assert_eq!(page["omitted"]["imprecise_timestamps"], 1);
         assert_eq!(page["complete"], false);
         assert!(classification_scope(&conn, &query, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn text_pages_keep_timeline_order_and_count_missing_sources_outside_the_page() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("events.log");
+        fs::write(
+            &source,
+            concat!(
+                "2026-12-10T03:00:00.000000900Z needle first\n",
+                "2026-12-10T03:00:00.000000600Z unrelated\n",
+                "2026-12-10T03:00:00.000000700Z needle third\n",
+                "2026-12-10T03:00:00.000000500Z needle fourth\n",
+                "2026-12-10T03:00:00.000000200Z needle before range\n",
+                "2026-12-10T03:00:00.000001000Z needle after range\n",
+            ),
+        )?;
+        let mut conn = import(&source, ingest::ImportOptions::default())?;
+        let missing = dir.path().join("missing.log");
+        fs::write(&missing, "2026-12-10T03:00:00.000000950Z needle missing\n")?;
+        ingest::import_with_cancel(
+            &mut conn,
+            std::slice::from_ref(&missing),
+            &ingest::ImportOptions::default(),
+            &AtomicBool::new(false),
+        )?;
+        fs::remove_file(missing)?;
+
+        let query = Search {
+            text: Some("needle".into()),
+            from: Some("2026-12-10T03:00:00.000000500Z".into()),
+            to: Some("2026-12-10T03:00:00.000001000Z".into()),
+            ..Search::default()
+        };
+        let first = records(&conn, &query, 1, 0, true)?;
+        assert_eq!(first["items"][0]["id"], 4);
+        assert_eq!(first["next_after_id"], 4);
+        assert_eq!(first["omitted"]["unavailable_records"], 1);
+        assert_eq!(first["complete"], false);
+
+        let offset = records(&conn, &query, 1, 1, true)?;
+        let keyset = records_page(&conn, &query, 1, 0, true, Some(4))?;
+        assert_eq!(offset["items"], keyset["items"]);
+        assert_eq!(keyset["items"][0]["id"], 3);
+        assert_eq!(keyset["next_after_id"], 3);
+        assert_eq!(keyset["omitted"], first["omitted"]);
+        let final_page = records_page(&conn, &query, 1, 0, true, Some(3))?;
+        assert_eq!(final_page["items"][0]["id"], 1);
+        assert_eq!(final_page["next_after_id"], Value::Null);
+        assert_eq!(final_page["omitted"], first["omitted"]);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_text_match_after_probe_budget_keeps_offset_and_cursor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("sparse.log");
+        let filler = EARLY_TEXT_CANDIDATES + 1;
+        fs::write(
+            &source,
+            format!(
+                concat!(
+                    "2026-12-10T03:00:00.000000500Z first hit\n",
+                    "{}",
+                    "2026-12-10T03:00:00.000000700Z second hit\n",
+                    "2026-12-10T03:00:00.000000900Z third hit\n"
+                ),
+                "2026-12-10T03:00:00.000000500Z unrelated filler\n".repeat(filler)
+            ),
+        )?;
+        let conn = import(&source, ingest::ImportOptions::default())?;
+        let query = Search {
+            text: Some("hit".into()),
+            ..Search::default()
+        };
+        let first = records(&conn, &query, 1, 0, false)?;
+        assert_eq!(first["items"][0]["id"], 1);
+        assert_eq!(first["next_after_id"], 1);
+
+        let offset = records(&conn, &query, 1, 1, false)?;
+        let keyset = records_page(&conn, &query, 1, 0, false, Some(1))?;
+        assert_eq!(offset["items"], keyset["items"]);
+        let timeline = records_page(&conn, &query, 1, 0, true, Some(1))?;
+        assert_eq!(timeline["items"], keyset["items"]);
+        assert_eq!(offset["items"][0]["id"], filler + 2);
+        assert_eq!(offset["next_after_id"], filler + 2);
+        assert_eq!(offset["complete"], true);
+        let last = records(&conn, &query, 1, 2, false)?;
+        assert_eq!(last["items"][0]["id"], filler + 3);
+        assert_eq!(last["next_after_id"], Value::Null);
         Ok(())
     }
 

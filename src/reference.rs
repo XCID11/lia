@@ -71,8 +71,12 @@ pub(crate) fn interrupt() {
     READ_GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
-fn check_interrupted(generation: u64) -> io::Result<()> {
-    if generation != READ_GENERATION.load(Ordering::Relaxed) {
+pub(crate) fn read_generation() -> u64 {
+    READ_GENERATION.load(Ordering::Relaxed)
+}
+
+pub(crate) fn check_interrupted(generation: u64) -> io::Result<()> {
+    if generation != read_generation() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "source read interrupted",

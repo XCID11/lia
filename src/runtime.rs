@@ -457,17 +457,46 @@ pub fn with_inventory_coverage(
 
 pub fn web_reader(
     connection: Connection,
+    evidence_connection: Connection,
     state_path: PathBuf,
     cancelled: Arc<AtomicBool>,
     review: Option<(String, String)>,
 ) -> web::LogReader {
     let connection = Mutex::new(connection);
-    let evidence = Mutex::new(EvidencePager::default());
+    let evidence = Mutex::new((evidence_connection, EvidencePager::default()));
     Arc::new(move |resource, input| {
+        ensure!(!cancelled.load(Ordering::Relaxed), "dashboard is stopping");
+        if resource == "evidence" {
+            let id = input.id.context("evidence requires a record ID")?;
+            let mut evidence = evidence
+                .lock()
+                .map_err(|_| anyhow!("evidence reader lock poisoned"))?;
+            let (conn, pager) = &mut *evidence;
+            let mut data = pager.page(
+                conn,
+                id,
+                input.offset,
+                16_384,
+                input.snapshot.as_deref(),
+                &cancelled,
+            )?;
+            let fields = data.as_object_mut().expect("evidence page is an object");
+            for (from, to) in [
+                ("record_id", "id"),
+                ("raw_message", "raw"),
+                ("original_status", "status"),
+            ] {
+                let value = fields.remove(from).unwrap_or(Value::Null);
+                fields.insert(to.into(), value);
+            }
+            if data["payload_available"] == false {
+                data["raw"] = Value::Null;
+            }
+            return Ok(data);
+        }
         let conn = connection
             .lock()
             .map_err(|_| anyhow!("log reader lock poisoned"))?;
-        ensure!(!cancelled.load(Ordering::Relaxed), "dashboard is stopping");
         let window = input.day.map(utc_day_window).transpose()?;
         let search = query::Search {
             from: window.map(|(from, _)| from.to_rfc3339()),
@@ -489,10 +518,9 @@ pub fn web_reader(
             });
         match resource {
             "overview" => {
-                evidence
-                    .lock()
-                    .map_err(|_| anyhow!("evidence pager lock poisoned"))?
-                    .expire();
+                if let Ok(mut evidence) = evidence.try_lock() {
+                    evidence.1.expire();
+                }
                 let mut data = query::overview(&conn)?;
                 data["inventory"] = match &scope {
                     Some(scope) => inventory::scoped_stats(&conn, scope)?,
@@ -532,33 +560,6 @@ pub fn web_reader(
                     input.offset,
                 )?,
             ),
-            "evidence" => {
-                let id = input.id.context("evidence requires a record ID")?;
-                let mut data = evidence
-                    .lock()
-                    .map_err(|_| anyhow!("evidence pager lock poisoned"))?
-                    .page(
-                        &conn,
-                        id,
-                        input.offset,
-                        16_384,
-                        input.snapshot.as_deref(),
-                        &cancelled,
-                    )?;
-                let fields = data.as_object_mut().expect("evidence page is an object");
-                for (from, to) in [
-                    ("record_id", "id"),
-                    ("raw_message", "raw"),
-                    ("original_status", "status"),
-                ] {
-                    let value = fields.remove(from).unwrap_or(Value::Null);
-                    fields.insert(to.into(), value);
-                }
-                if data["payload_available"] == false {
-                    data["raw"] = Value::Null;
-                }
-                Ok(data)
-            }
             _ => bail!("unknown resource"),
         }
     })

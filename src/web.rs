@@ -63,6 +63,7 @@ struct WebState {
     workspace: PathBuf,
     logs: LogReader,
     log_slot: Arc<Semaphore>,
+    evidence_slot: Arc<Semaphore>,
     cancel: Option<CancelScan>,
 }
 
@@ -113,6 +114,7 @@ fn router(workspace: PathBuf, logs: LogReader, cancel: Option<CancelScan>) -> Ro
             workspace,
             logs,
             log_slot: Arc::new(Semaphore::new(1)),
+            evidence_slot: Arc::new(Semaphore::new(1)),
             cancel,
         })
 }
@@ -178,12 +180,16 @@ struct FindingsQuery {
     id: Option<i64>,
     limit: Option<usize>,
     offset: Option<usize>,
+    before: Option<i64>,
 }
 
 async fn findings(State(state): State<WebState>, Query(query): Query<FindingsQuery>) -> Response {
     let offset = query.offset.unwrap_or_default();
     let limit = query.limit.unwrap_or(40);
-    if query.id.is_some_and(|id| id < 1 || offset > 0)
+    if query
+        .id
+        .is_some_and(|id| id < 1 || offset > 0 || query.before.is_some())
+        || query.before.is_some_and(|id| id < 1 || offset > 0)
         || offset > 1_000_000
         || !(1..=100).contains(&limit)
     {
@@ -195,7 +201,7 @@ async fn findings(State(state): State<WebState>, Query(query): Query<FindingsQue
         if let Some(id) = query.id {
             state.finding_page_by_id(id)
         } else {
-            state.findings(None, limit, offset)
+            state.findings(None, limit, offset, query.before)
         }
     })
     .await;
@@ -298,7 +304,12 @@ async fn log_data(
     }
     query.limit = query.limit.clamp(1, 100);
 
-    let Ok(slot) = state.log_slot.try_acquire_owned() else {
+    let lane = if resource == "evidence" {
+        state.evidence_slot
+    } else {
+        state.log_slot
+    };
+    let Ok(slot) = lane.try_acquire_owned() else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Log store is busy. Try again shortly.",

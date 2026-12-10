@@ -156,6 +156,7 @@ pub struct CaseStateQuery<'a> {
     pub finding_id: Option<i64>,
     pub text: Option<&'a str>,
     pub offset: usize,
+    pub before: Option<i64>,
     pub todo_offset: usize,
     pub body_offset: usize,
     pub limit: usize,
@@ -167,6 +168,7 @@ impl Default for CaseStateQuery<'_> {
             finding_id: None,
             text: None,
             offset: 0,
+            before: None,
             todo_offset: 0,
             body_offset: 0,
             limit: MAX_CASE_ITEMS,
@@ -410,16 +412,17 @@ impl State {
         evidence_ids: Option<&[i64]>,
         limit: usize,
         offset: usize,
+        before: Option<i64>,
     ) -> Result<Value> {
         let db = self.db.unchecked_transaction()?;
-        let findings = finding_page(&db, evidence_ids, None, None, limit, offset)?;
+        let findings = finding_page(&db, evidence_ids, None, None, limit, offset, before)?;
         db.commit()?;
         Ok(findings)
     }
 
     pub fn finding_page_by_id(&self, id: i64) -> Result<Value> {
         let db = self.db.unchecked_transaction()?;
-        let finding = finding_page(&db, None, Some(id), None, 1, 0)?;
+        let finding = finding_page(&db, None, Some(id), None, 1, 0, None)?;
         db.commit()?;
         Ok(finding)
     }
@@ -529,10 +532,6 @@ impl State {
             query.finding_id.is_some() || query.body_offset == 0,
             "Body offset requires a finding ID"
         );
-        ensure!(
-            query.finding_id.is_none() || query.offset == 0,
-            "Finding list offset does not apply to an exact finding ID"
-        );
         let db = self.db.unchecked_transaction()?;
         let mut findings = finding_page(
             &db,
@@ -541,6 +540,7 @@ impl State {
             query.text,
             query.limit,
             query.offset,
+            query.before,
         )?;
         if let Some(items) = findings["items"].as_array_mut() {
             for item in items.iter_mut() {
@@ -1063,9 +1063,22 @@ fn finding_page(
     text: Option<&str>,
     limit: usize,
     offset: usize,
+    before: Option<i64>,
 ) -> Result<Value> {
     ensure!((1..=100).contains(&limit), "Finding limit must be 1–100");
     ensure!(id.is_none_or(|id| id > 0), "Finding ID must be positive");
+    ensure!(
+        before.is_none_or(|id| id > 0),
+        "Finding cursor must be positive"
+    );
+    ensure!(
+        before.is_none() || offset == 0,
+        "Finding cursor cannot be combined with an offset"
+    );
+    ensure!(
+        id.is_none() || (offset == 0 && before.is_none()),
+        "Finding list pagination does not apply to an exact finding ID"
+    );
     if let Some(text) = text {
         required(text, "Finding search text", 1024)?;
     }
@@ -1077,6 +1090,11 @@ fn finding_page(
     }
     let filter = evidence_ids.map(serde_json::to_string).transpose()?;
     let columns = node_columns(db)?;
+    let id_filter = match (id, before) {
+        (Some(_), _) => "AND id=?2",
+        (_, Some(_)) => "AND id<?2",
+        _ => "",
+    };
     let mut items = collect(
         db,
         &format!(
@@ -1084,13 +1102,13 @@ fn finding_page(
              (?1 IS NULL OR EXISTS(
                SELECT 1 FROM json_each(nodes.evidence) AS cited
                WHERE cited.value IN (SELECT value FROM json_each(?1))
-             )) AND (?2 IS NULL OR id=?2)
+             )) {id_filter}
              AND (?3 IS NULL OR instr(lower(title),lower(?3))>0 OR instr(lower(body),lower(?3))>0)
              ORDER BY id DESC LIMIT ?4 OFFSET ?5"
         ),
         params![
             filter,
-            id,
+            id.or(before),
             text,
             i64::try_from(limit + 1)?,
             i64::try_from(offset)?
@@ -1099,10 +1117,15 @@ fn finding_page(
     )?;
     let truncated = items.len() > limit;
     items.truncate(limit);
+    let next_before = items
+        .last()
+        .filter(|_| truncated)
+        .and_then(|item| item["id"].as_i64());
     Ok(json!({
         "items": items,
         "truncated": truncated,
-        "next_offset": truncated.then(|| offset.saturating_add(limit)),
+        "next_offset": (truncated && before.is_none()).then(|| offset.saturating_add(limit)),
+        "next_before": next_before,
     }))
 }
 
@@ -1306,7 +1329,7 @@ mod tests {
         let read = State::open_read_only(&path)?;
         assert_eq!(read.snapshot()?["findings"][0]["provenance"], "legacy");
         assert_eq!(
-            read.findings(Some(&[1]), 10, 0)?["items"][0]["title"],
+            read.findings(Some(&[1]), 10, 0, None)?["items"][0]["title"],
             "old title"
         );
         assert_eq!(read.classification_members(1)?, None);
@@ -1390,7 +1413,7 @@ mod tests {
         assert_eq!(confirmed["review_status"], "reviewed");
         assert!(confirmed["created_at"].as_str().unwrap().ends_with('Z'));
         assert_eq!(
-            state.findings(Some(&[9]), 25, 0)?["items"][0]["review_status"],
+            state.findings(Some(&[9]), 25, 0, None)?["items"][0]["review_status"],
             "reviewed"
         );
 
@@ -1456,7 +1479,7 @@ mod tests {
         drop(write);
 
         let read = State::open_read_only(&path)?;
-        let first_page = read.findings(Some(&[7]), 1, 0)?;
+        let first_page = read.findings(Some(&[7]), 1, 0, None)?;
         assert_eq!(first_page["truncated"], true);
         assert_eq!(first_page["next_offset"], 1);
         let finding = &first_page["items"][0];
@@ -1464,15 +1487,87 @@ mod tests {
         assert_eq!(finding["model_session"], "session a");
         assert_eq!(finding["provenance"], "model");
         assert_eq!(finding["review_status"], "unreviewed");
-        let second_page = read.findings(Some(&[7]), 1, 1)?;
+        let second_page = read.findings(Some(&[7]), 1, 1, None)?;
         assert_eq!(second_page["items"][0]["id"], manual);
         assert_eq!(second_page["items"][0]["review_status"], "reviewed");
-        assert_eq!(read.findings(Some(&[]), 1, 0)?["items"], json!([]));
+        assert_eq!(read.findings(Some(&[]), 1, 0, None)?["items"], json!([]));
         assert_eq!(read.finding_evidence_ids()?, vec![7, 9, 11]);
         let relevant = read.shortlist(Some(&[11]))?;
         assert_eq!(relevant["findings"]["items"].as_array().unwrap().len(), 1);
         assert_eq!(relevant["findings"]["items"][0]["id"], model);
         assert_eq!(relevant["findings"]["items"][0]["body_truncated"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn finding_cursor_stays_stable_with_new_findings_and_scope_filters() -> Result<()> {
+        let state = in_memory()?;
+        let earliest = state.record_finding("fact", "Match first", "", &[7])?;
+        let middle = state.record_finding("fact", "Another title", "match body", &[7])?;
+        let text_miss = state.record_finding("fact", "Different label", "", &[7])?;
+        state.record_finding("fact", "Match elsewhere", "", &[9])?;
+        let latest = state.record_finding("fact", "Match latest", "", &[7])?;
+
+        let page = state.findings(Some(&[7]), 1, 0, None)?;
+        assert_eq!(page["items"][0]["id"], latest);
+        assert_eq!(page["next_offset"], 1);
+        assert_eq!(page["next_before"], latest);
+        let model_page = state.case_state(
+            Some(&[7]),
+            CaseStateQuery {
+                text: Some("MATCH"),
+                limit: 1,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(model_page["findings"]["next_before"], latest);
+
+        state.record_finding("fact", "Match new arrival", "", &[7])?;
+        let before = page["next_before"].as_i64();
+        let next = state.findings(Some(&[7]), 1, 0, before)?;
+        assert_eq!(next["items"][0]["id"], text_miss);
+        assert_eq!(next["next_before"], text_miss);
+        assert_eq!(next["next_offset"], Value::Null);
+        let offset_page = state.findings(Some(&[7]), 1, 1, None)?;
+        assert_eq!(offset_page["items"][0]["id"], latest);
+
+        let model_next = state.case_state(
+            Some(&[7]),
+            CaseStateQuery {
+                text: Some("MATCH"),
+                before,
+                limit: 1,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(model_next["findings"]["items"][0]["id"], middle);
+        assert_eq!(model_next["findings"]["next_before"], middle);
+        let model_end = state.case_state(
+            Some(&[7]),
+            CaseStateQuery {
+                text: Some("MATCH"),
+                before: Some(middle),
+                limit: 1,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(model_end["findings"]["items"][0]["id"], earliest);
+        assert_eq!(model_end["findings"]["next_before"], Value::Null);
+        assert_eq!(model_end["findings"]["truncated"], false);
+        assert!(state.findings(None, 1, 1, before).is_err());
+        assert!(state.findings(None, 1, 0, Some(0)).is_err());
+        assert!(
+            state
+                .case_state(
+                    None,
+                    CaseStateQuery {
+                        finding_id: Some(latest),
+                        before,
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
         Ok(())
     }
 

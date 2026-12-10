@@ -38,7 +38,7 @@ let cleanupGraph;
 let activeView = "overview";
 let findingId = null;
 let pageOffset = 0;
-const timelinePages = [null];
+const pageCursors = [null];
 let overviewCounts;
 let overviewError;
 let renderedMetadataRevision;
@@ -76,7 +76,7 @@ function link(label, view) {
 
 function resetPagination() {
   pageOffset = 0;
-  timelinePages.length = 1;
+  pageCursors.length = 1;
 }
 
 function blank(value) {
@@ -452,17 +452,16 @@ function inventoryFilters() {
   return form;
 }
 
-function pager(size, data, timeline = false) {
+function pager(size, data, nextCursor = null) {
   const previous = button("Previous", () => {
     pageOffset = Math.max(0, pageOffset - pageSize);
     void render();
   });
   previous.disabled = pageOffset === 0;
-  const nextCursor = timeline ? data.next_after_id : null;
   const nextOffset = nextCursor != null ? pageOffset + pageSize : data.next_offset ?? pageOffset + pageSize;
   const next = button("Next", () => {
     pageOffset = nextOffset;
-    if (timeline) timelinePages[Math.floor(pageOffset / pageSize)] = nextCursor ?? null;
+    pageCursors[Math.floor(pageOffset / pageSize)] = nextCursor;
     void render();
   });
   next.disabled = !data.truncated || (nextCursor == null && nextOffset >= 1_000_000);
@@ -714,13 +713,17 @@ async function render(background = false) {
         const findingReviews = snapshot.counts?.finding_reviews;
         const resource = current === "timeline" ? "records" : current;
         const params = { offset: pageOffset, limit: pageSize };
+        const cursor = pageCursors[Math.floor(pageOffset / pageSize)];
         if (current === "timeline") {
           Object.assign(params, recordFilter);
-          const afterId = timelinePages[Math.floor(pageOffset / pageSize)];
-          if (afterId != null) {
+          if (cursor != null) {
             delete params.offset;
-            params.after_id = afterId;
+            params.after_id = cursor;
           }
+        }
+        if (current === "findings" && selectedFinding == null && cursor != null) {
+          delete params.offset;
+          params.before = cursor;
         }
         if (current === "inventory") params.q = inventoryFilter;
         const data = current === "findings"
@@ -735,8 +738,10 @@ async function render(background = false) {
           timeline: (rows) => recordsTable(rows, data.complete),
           findings: (rows) => findings(rows, selectedFinding),
         }[current](items);
+        const nextCursor = current === "timeline" ? data.next_after_id
+          : current === "findings" ? data.next_before : null;
         body.replaceChildren(element("div", "", filters, incompleteNotice(data), output,
-          selectedFinding ? null : pager(items.length, data, current === "timeline")));
+          selectedFinding ? null : pager(items.length, data, nextCursor)));
         if (background) {
           const focused = selectedFinding && content.contains(document.activeElement)
             ? document.activeElement : null;
