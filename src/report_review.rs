@@ -1,39 +1,27 @@
 use std::{
-    collections::BTreeMap,
-    sync::{LazyLock, atomic::AtomicBool},
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::AtomicBool,
 };
 
 use anyhow::{Context, Result, ensure};
 use duckdb::Connection;
-use regex::Regex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
     ingest,
-    projection::{EvidenceProjection, Selection},
+    projection::{self, EvidenceProjection, Selection},
     query,
-    report::{CitationLine, Citations},
+    report::Citations,
     state::{State, StateItemNotFound},
 };
 
 const PAGE: usize = 16;
 const PAGE_BYTES: usize = 18 * 1024;
-const DEFAULT_EVENT_FIELDS: &[&str] = &[
-    "EventId",
-    "EventID",
-    "event_id",
-    "EventCode",
-    "event.code",
-    "/event/code",
-    "/System/EventID",
-    "/Event/System/EventID",
-];
-static CLAIM_EVENT_ID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:\bevent[\s_-]*(?:id|code)|イベント\s*ID)\s*[:=#]?\s*(\d{1,10})\b").unwrap()
-});
-static EVIDENCE_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[E\d+\]").unwrap());
+const MAX_FIELDS: usize = 8;
+const MAX_CHECKS: usize = 8;
+const MAX_EXPECTED_BYTES: usize = 256;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +29,21 @@ pub(crate) struct Request {
     pub(crate) path: String,
     offset: Option<usize>,
     fields: Option<Vec<String>>,
+    #[serde(default)]
+    checks: Vec<FieldCheck>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FieldCheck {
+    evidence_id: i64,
+    field: String,
+    equals: Value,
+}
+
+struct RecordChecks {
+    selection: Selection,
+    checks: Vec<FieldCheck>,
 }
 
 #[derive(Clone, Copy)]
@@ -100,6 +103,15 @@ pub(crate) fn read(
         evidence.len() <= 100 && queries.len() <= 100,
         "A draft may reference at most 100 records and 100 saved queries including Finding links"
     );
+    let fields = request.fields.unwrap_or_default();
+    ensure!(
+        fields.len() <= MAX_FIELDS,
+        "Report review accepts up to {MAX_FIELDS} selected fields"
+    );
+    let selection = (!fields.is_empty())
+        .then(|| Selection::new(fields.clone()))
+        .transpose()?;
+    let checks = plan_checks(&evidence, &fields, request.checks)?;
     let all = findings
         .keys()
         .copied()
@@ -120,13 +132,7 @@ pub(crate) fn read(
             _ => None,
         })
         .collect::<Vec<_>>();
-    let mut records = record_cards(
-        conn,
-        page_ids,
-        request.fields.unwrap_or_default(),
-        &lines,
-        cancelled,
-    )?;
+    let mut records = record_cards(conn, page_ids, selection.as_ref(), &checks, cancelled)?;
 
     let mut items = Vec::new();
     let mut bytes = 0;
@@ -134,9 +140,17 @@ pub(crate) fn read(
         let label = citation.label();
         let mut card = match citation {
             Citation::Finding(id) => findings.remove(&id).context("Missing Finding card")?,
-            Citation::Evidence(id) => records
-                .remove(&id)
-                .unwrap_or_else(|| json!({"status":"not_found"})),
+            Citation::Evidence(id) => records.remove(&id).unwrap_or_else(|| {
+                let mut card = json!({"status":"not_found"});
+                if let Some(plan) = checks.get(&id) {
+                    attach_checks(
+                        &mut card,
+                        &plan.checks,
+                        &projection::unavailable("record_not_found"),
+                    );
+                }
+                card
+            }),
             Citation::Query(id) => query_card(state, id)?,
         };
         if let Some(claims) = lines.get(&label) {
@@ -158,7 +172,7 @@ pub(crate) fn read(
     Ok(
         json!({"path":request.path,"draft_sha256":draft_sha256(markdown),"references":all.len(),
         "offset":offset,"next_offset":(next < all.len()).then_some(next),"items":items,
-        "review":"Compare each draft line with its cited record, Finding or saved query. This review does not approve narrative claims."}),
+        "review":"Compare draft lines with cited records, Findings and saved queries. Explicit field checks compare the supplied values. Evaluate narrative claims using the evidence."}),
     )
 }
 
@@ -177,23 +191,53 @@ fn clipped(value: &Value, limit: usize) -> Value {
     })
 }
 
+fn plan_checks(
+    evidence: &BTreeSet<i64>,
+    fields: &[String],
+    checks: Vec<FieldCheck>,
+) -> Result<BTreeMap<i64, RecordChecks>> {
+    ensure!(
+        checks.len() <= MAX_CHECKS,
+        "Report review accepts up to {MAX_CHECKS} field checks"
+    );
+    let mut by_record: BTreeMap<i64, Vec<FieldCheck>> = BTreeMap::new();
+    for check in checks {
+        ensure!(
+            evidence.contains(&check.evidence_id),
+            "Field check evidence E{} is outside the draft's citations",
+            check.evidence_id
+        );
+        ensure!(
+            !check.equals.is_object()
+                && !check.equals.is_array()
+                && !query::has_unsafe_json_integer(&check.equals)
+                && serde_json::to_vec(&check.equals)?.len() <= MAX_EXPECTED_BYTES,
+            "Expected field values must be JSON scalars of at most {MAX_EXPECTED_BYTES} bytes with safe integers"
+        );
+        by_record.entry(check.evidence_id).or_default().push(check);
+    }
+    by_record
+        .into_iter()
+        .map(|(id, checks)| {
+            let mut names = Vec::new();
+            for name in checks.iter().map(|check| &check.field).chain(fields) {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
+            let selection = Selection::new(names)?;
+            Ok((id, RecordChecks { selection, checks }))
+        })
+        .collect()
+}
+
 fn record_cards(
     conn: &Connection,
     ids: Vec<i64>,
-    mut fields: Vec<String>,
-    claims: &BTreeMap<String, Vec<CitationLine>>,
+    selection: Option<&Selection>,
+    checks: &BTreeMap<i64, RecordChecks>,
     cancelled: &AtomicBool,
 ) -> Result<BTreeMap<i64, Value>> {
-    ensure!(
-        fields.len() <= 8,
-        "Report review accepts up to eight extra selected fields"
-    );
-    for field in DEFAULT_EVENT_FIELDS {
-        if !fields.iter().any(|item| item == field) {
-            fields.push((*field).to_owned());
-        }
-    }
-    let selection = Selection::new(fields)?;
     let mut times = query::citation_times(conn, &ids)?;
     let known = ids
         .into_iter()
@@ -204,7 +248,12 @@ fn record_cards(
     }
     let mut projector = EvidenceProjection::default();
     let mut records = BTreeMap::new();
-    for record in ingest::read_citation_review(conn, &known, cancelled)? {
+    let reread = if selection.is_some() || known.iter().any(|id| checks.contains_key(id)) {
+        ingest::read_citation_review(conn, &known, cancelled)?
+    } else {
+        ingest::read_citation_metadata(conn, &known, cancelled)?
+    };
+    for record in reread {
         let id = record.record_id;
         let mut card = times
             .remove(&id)
@@ -221,41 +270,26 @@ fn record_cards(
             _ => "unavailable",
         };
         card["content_origin"] = json!(content_origin);
-        if record.byte_length > ingest::MAX_CITATION_REVIEW_RECORD_BYTES {
-            card["projection_status"] = json!("record_too_large_for_review_use_lia_read");
-        } else {
-            let selected = projector.apply(conn, &record, &selection)?;
+        let plan = checks.get(&id);
+        if let Some(selection) = plan.map(|plan| &plan.selection).or(selection) {
+            let selected = if record.byte_length > ingest::MAX_CITATION_REVIEW_RECORD_BYTES {
+                projection::unavailable("record_too_large_for_review_use_lia_read")
+            } else {
+                projector.apply(conn, &record, selection)?
+            };
             let values = &selected["parsed_fields"];
-            if let Some((key, actual)) = DEFAULT_EVENT_FIELDS.iter().find_map(|key| {
-                values
-                    .get(*key)
-                    .filter(|value| {
-                        value.as_u64().is_some()
-                            || value
-                                .as_str()
-                                .is_some_and(|text| text.parse::<u64>().is_ok())
-                    })
-                    .map(|value| (key, value))
-            }) {
-                card["event_id"] = actual.clone();
-                card["event_id_field"] = json!(key);
-                if let Some(claimed) = claims
-                    .get(&format!("E{id}"))
-                    .and_then(|lines| mismatched_event(lines, actual))
-                {
-                    card["possible_event_id_mismatch"] =
-                        json!({"draft_event_id":claimed,"record_event_id":actual});
-                }
-            }
             if query::has_unsafe_json_integer(values) {
                 card["parsed_fields_json"] = json!(values.to_string());
             } else {
                 card["parsed_fields"] = values.clone();
             }
-            for name in ["projection_status", "omitted_fields"] {
+            for name in ["projection_status", "missing_fields", "omitted_fields"] {
                 if let Some(value) = selected.get(name) {
                     card[name] = value.clone();
                 }
+            }
+            if let Some(plan) = plan {
+                attach_checks(&mut card, &plan.checks, &selected);
             }
         }
         records.insert(id, card);
@@ -263,16 +297,34 @@ fn record_cards(
     Ok(records)
 }
 
-fn mismatched_event(lines: &[CitationLine], actual: &Value) -> Option<u64> {
-    let actual = actual.as_u64().or_else(|| actual.as_str()?.parse().ok())?;
-    lines.iter().find_map(|line| {
-        if EVIDENCE_MARKER.find_iter(&line.text).count() != 1 {
-            return None;
-        }
-        let mut hints = CLAIM_EVENT_ID.captures_iter(&line.text);
-        let claimed = hints.next()?.get(1)?.as_str().parse().ok()?;
-        (hints.next().is_none() && claimed != actual).then_some(claimed)
-    })
+fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
+    let mut results = Vec::with_capacity(checks.len());
+    for check in checks {
+        let mut row = json!({"field":check.field,"expected":check.equals});
+        let status = match selected["parsed_fields"].get(&check.field) {
+            Some(actual) if actual == &check.equals => "match",
+            Some(_) => "mismatch",
+            None if selected["missing_fields"].as_array().is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|name| name.as_str() == Some(check.field.as_str()))
+            }) =>
+            {
+                "missing_field"
+            }
+            None => {
+                row["reason"] = json!(
+                    selected["projection_status"]
+                        .as_str()
+                        .unwrap_or("field_omitted")
+                );
+                "not_checked"
+            }
+        };
+        row["status"] = json!(status);
+        results.push(row);
+    }
+    card["checks"] = json!(results);
 }
 
 fn query_card(state: &State, id: i64) -> Result<Value> {
@@ -320,24 +372,32 @@ mod tests {
     use crate::ingest::ImportOptions;
 
     #[test]
-    fn review_identifies_swapped_events_wrong_finding_titles_and_missing_records() -> Result<()> {
+    fn review_compares_selected_fields_across_jsonl_csv_and_plain_text() -> Result<()> {
         let fixture = tempfile::tempdir()?;
-        let log = fixture.path().join("events.jsonl");
+        let jsonl = fixture.path().join("requests.jsonl");
         std::fs::write(
-            &log,
-            concat!(
-                "{\"EventId\":1102,\"timestamp\":\"2026-12-10T12:11:00Z\",\"message\":\"original A\"}\n",
-                "{\"EventId\":4720,\"timestamp\":\"2026-12-10T12:22:00Z\",\"message\":\"original B\"}\n",
+            &jsonl,
+            format!(
+                "{}\n",
+                json!({"response":{"code":503},"route":"/status","retry":null,
+                "timestamp":"2026-12-10T12:11:00Z","large":"x".repeat(600)})
             ),
         )?;
+        let csv = fixture.path().join("decisions.csv");
+        std::fs::write(&csv, "account,outcome\ncarol,denied\n")?;
+        let text = fixture.path().join("jobs.log");
+        std::fs::write(&text, "job=nightly state=ready\n")?;
         let mut conn = Connection::open_in_memory()?;
         ingest::init(&conn)?;
         crate::inventory::init(&conn)?;
-        ingest::import(&mut conn, &[log], &ImportOptions::default())?;
+        ingest::import(&mut conn, &[jsonl], &ImportOptions::default())?;
+        ingest::import(&mut conn, &[csv], &ImportOptions::default())?;
+        let text_options = serde_json::from_value(json!({"parser":{"type":"key_value"}}))?;
+        ingest::import(&mut conn, &[text], &text_options)?;
         let state = State::open(&fixture.path().join("case.sqlite"))?;
         let finding = state.record_model_finding(
             "fact",
-            "The audit log was cleared",
+            "The service returned an error",
             "Fixture",
             crate::state::NodeCitations {
                 records: &[1],
@@ -348,26 +408,33 @@ mod tests {
         let q = state.save_query(
             "count",
             chrono::Utc::now(),
-            2,
+            1,
             true,
-            &json!({"selector":{"source":1},"measurement":{"records":2}}),
+            &json!({"selector":{"source":1},"measurement":{"records":1}}),
         )?;
         let markdown = format!(
-            "The unrelated account creation Finding [F{finding}].\n\nEvent ID 4720 [E1].\nEvent ID 1102 [E2].\n\nCount [Q{q}]. Missing [E99]."
+            "The unrelated account creation Finding [F{finding}].\n\nHTTP status 200 [E1].\nAccess denied [E2].\nJob ready [E3].\n\nCount [Q{q}]. Missing [E99]."
         );
-        let request = Request {
-            path: "draft.md".into(),
-            offset: None,
-            fields: None,
-        };
-        let value = read(&conn, &state, request, &markdown, &AtomicBool::new(false))?;
+        let request =
+            serde_json::from_value(json!({"path":"draft.md","fields":["route"],"checks":[
+                {"evidence_id":1,"field":"/response/code","equals":200},
+                {"evidence_id":1,"field":"/response/code","equals":"503"},
+                {"evidence_id":1,"field":"retry","equals":null},
+                {"evidence_id":1,"field":"missing","equals":null},
+                {"evidence_id":1,"field":"large","equals":"x"},
+                {"evidence_id":2,"field":"outcome","equals":"denied"},
+                {"evidence_id":3,"field":"state","equals":"ready"},
+                {"evidence_id":99,"field":"state","equals":"ready"}
+            ]}))?;
+        let cancelled = AtomicBool::new(false);
+        let value = read(&conn, &state, request, &markdown, &cancelled)?;
         let cards: BTreeMap<_, _> = value["items"]
             .as_array()
             .unwrap()
             .iter()
             .map(|row| (row["citation"].as_str().unwrap(), row))
             .collect();
-        assert_eq!(cards["F1"]["title"], "The audit log was cleared");
+        assert_eq!(cards["F1"]["title"], "The service returned an error");
         assert_eq!(cards["F1"]["linked_evidence"], json!([1]));
         assert!(
             cards["F1"]["draft_lines"][0]["text"]
@@ -375,23 +442,57 @@ mod tests {
                 .unwrap()
                 .contains("account creation")
         );
-        assert_eq!(cards["E1"]["event_id"], 1102);
-        assert_eq!(cards["E2"]["event_id"], 4720);
         assert_eq!(
-            cards["E1"]["possible_event_id_mismatch"],
-            json!({"draft_event_id":4720,"record_event_id":1102})
+            cards["E1"]["parsed_fields"],
+            json!({"/response/code":503,"route":"/status","retry":null})
         );
         assert_eq!(
-            cards["E2"]["possible_event_id_mismatch"],
-            json!({"draft_event_id":1102,"record_event_id":4720})
+            cards["E1"]["checks"],
+            json!([
+                {"field":"/response/code","expected":200,"status":"mismatch"},
+                {"field":"/response/code","expected":"503","status":"mismatch"},
+                {"field":"retry","expected":null,"status":"match"},
+                {"field":"missing","expected":null,"status":"missing_field"},
+                {"field":"large","expected":"x","status":"not_checked","reason":"field_omitted"}
+            ])
         );
+        assert_eq!(cards["E1"]["omitted_fields"], json!(["large"]));
+        assert_eq!(cards["E2"]["parsed_fields"], json!({"outcome":"denied"}));
+        assert_eq!(cards["E2"]["checks"][0]["status"], "match");
+        assert_eq!(cards["E3"]["parsed_fields"], json!({"state":"ready"}));
+        assert_eq!(cards["E3"]["checks"][0]["status"], "match");
         assert_eq!(cards["E1"]["timestamp"], "2026-12-10T12:11:00.000000Z");
         assert_eq!(cards["E1"]["original_status"], "verified");
+        assert_eq!(cards["E2"]["original_status"], "verified");
+        assert_eq!(cards["E3"]["original_status"], "verified");
         assert_eq!(cards["E99"]["status"], "not_found");
-        assert_eq!(cards["Q1"]["records"], 2);
+        assert_eq!(cards["E99"]["checks"][0]["reason"], "record_not_found");
+        assert_eq!(cards["Q1"]["records"], 1);
         assert_eq!(cards["Q1"]["selector"], json!({"source":1}));
         assert_eq!(value["draft_sha256"], draft_sha256(&markdown));
         assert_eq!(state.report_page(10, None)?["items"], json!([]));
+
+        let metadata = serde_json::from_value(json!({"path":"draft.md"}))?;
+        let data = read(&conn, &state, metadata, &markdown, &cancelled)?;
+        let item = data["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["citation"] == "E1")
+            .unwrap();
+        assert!(item.get("parsed_fields").is_none());
+        assert!(item.get("checks").is_none());
+        assert_eq!(item["content_origin"], "verified_original");
+
+        let uncited = serde_json::from_value(json!({"path":"draft.md","checks":[
+            {"evidence_id":4,"field":"outcome","equals":"denied"}
+        ]}))?;
+        assert!(
+            read(&conn, &state, uncited, &markdown, &cancelled)
+                .unwrap_err()
+                .to_string()
+                .contains("outside the draft's citations")
+        );
         Ok(())
     }
 }

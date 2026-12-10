@@ -21,6 +21,8 @@ use tokio::{
     task::spawn_blocking,
 };
 
+use crate::{query::RecordOrder, web_timeline::TimeBasis};
+
 const INDEX: &str = include_str!("../web/index.html");
 const STYLE: &str = include_str!("../web/style.css");
 const SCRIPT: &str = include_str!("../web/app.js");
@@ -62,10 +64,14 @@ pub struct WebQuery {
     pub offset: usize,
     pub limit: usize,
     pub timeline: Option<bool>,
+    pub(crate) sort: Option<RecordOrder>,
+    pub(crate) time_basis: TimeBasis,
     pub after_id: Option<i64>,
     pub snapshot: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
+    pub(crate) local_from: Option<String>,
+    pub(crate) local_to: Option<String>,
     #[serde(rename = "where")]
     pub predicate: Option<String>,
     pub field: Option<String>,
@@ -88,10 +94,14 @@ impl Default for WebQuery {
             offset: 0,
             limit: 40,
             timeline: None,
+            sort: None,
+            time_basis: TimeBasis::Utc,
             after_id: None,
             snapshot: None,
             from: None,
             to: None,
+            local_from: None,
+            local_to: None,
             predicate: None,
             field: None,
             value_json: None,
@@ -531,7 +541,7 @@ async fn case_page(
                 let markdown = report["markdown"]
                     .as_str()
                     .context("Missing report Markdown")?;
-                Ok(crate::report::evidence_metadata(markdown).unwrap_or(Value::Null))
+                Ok(crate::report::report_evidence(&state, markdown)?.unwrap_or(Value::Null))
             }
             ("saved-queries", Some(id)) => state.saved_query(id),
             ("activity", None) => {
@@ -649,6 +659,14 @@ async fn log_data(
         || query.id.is_some_and(|id| id < 1)
         || query.from.as_ref().is_some_and(|from| from.len() > 64)
         || query.to.as_ref().is_some_and(|to| to.len() > 64)
+        || query
+            .local_from
+            .as_ref()
+            .is_some_and(|from| from.len() > 29)
+        || query.local_to.as_ref().is_some_and(|to| to.len() > 29)
+        || query.sort.is_some() && resource != "records"
+        || (query.time_basis.is_local() || query.local_from.is_some() || query.local_to.is_some())
+            && !matches!(resource.as_str(), "records" | "timeline" | "groups")
         || query.day.is_some() && (query.from.is_some() || query.to.is_some())
         || query
             .predicate

@@ -333,9 +333,12 @@ function incompleteNotice(data, title = "Incomplete results") {
     reasons.push(count(omitted.unavailable_records) + (omitted.unavailable_records === 1
       ? " unavailable record was omitted." : " unavailable records were omitted."));
   }
-  if (omitted.unknown_timestamps > 0) {
-    reasons.push(count(omitted.unknown_timestamps) + (omitted.unknown_timestamps === 1
-      ? " record had no normalized timestamp." : " records had no normalized timestamp."));
+  const sourceLocal = data.time_basis === "source_local";
+  const unknownTime = sourceLocal ? omitted.unknown_local_timestamps : omitted.unknown_timestamps;
+  if (unknownTime > 0) {
+    const clock = sourceLocal ? "source-local" : "normalized";
+    reasons.push(count(unknownTime) + (unknownTime === 1
+      ? ` record had no ${clock} timestamp.` : ` records had no ${clock} timestamp.`));
   }
   if (omitted.imprecise_timestamps > 0) {
     reasons.push(count(omitted.imprecise_timestamps) + (omitted.imprecise_timestamps === 1

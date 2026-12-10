@@ -7,8 +7,9 @@ const STATUS = [
 ];
 const NUMBERS = new Intl.NumberFormat();
 const VALID_ID = /^[1-9][0-9]*$/;
+const SOURCE_LOCAL = "source_local";
 const EMPTY_FILTERS = { source: "", q: "", field: "", value_json: "", from: "", to: "",
-  classification: null, group: null, within: null };
+  time_basis: "utc", classification: null, group: null, within: null };
 
 function element(tag, className, ...children) {
   const node = document.createElement(tag);
@@ -53,11 +54,33 @@ function timeLabel(value) {
 }
 
 function inputTime(value) {
-  return value ? value.slice(0, 19) : "";
+  return value ? value.slice(0, 19).replace(" ", "T") : "";
 }
 
-function utcInput(value) {
-  return value ? value + (value.length === 16 ? ":00Z" : "Z") : "";
+function clockInput(value, basis) {
+  if (!value) return "";
+  const time = value.length === 16 ? `${value}:00` : value;
+  return basis === SOURCE_LOCAL ? time : `${time}Z`;
+}
+
+function displayedBoundMatches(control, bound, basis) {
+  return clockInput(control.value, basis) === clockInput(inputTime(bound), basis);
+}
+
+function compareTimes(left, right, basis) {
+  if (basis !== SOURCE_LOCAL) return Date.parse(left) - Date.parse(right);
+  // Date.parse interprets offsetless times in the browser's timezone.
+  const wallClock = (value) => {
+    const [whole, fraction = ""] = value.replace(" ", "T").split(".");
+    return `${whole}.${fraction.padEnd(9, "0")}`;
+  };
+  const a = wallClock(left);
+  const b = wallClock(right);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function validSource(value) {
+  return VALID_ID.test(value) && BigInt(value) <= 9223372036854775807n;
 }
 
 function fieldsFor(record) {
@@ -113,9 +136,9 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   let revision = 0;
   let queue = Promise.resolve();
   let sourcesLoaded = false;
-  let defaultsChosen = false;
   const sources = new Map();
   const fields = new Set();
+  let fieldSource;
   const columns = [];
 
   const sourceBox = input("search", "All sources");
@@ -127,13 +150,19 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   const textBox = input("search", "Message contains");
   textBox.maxLength = 512;
   const fieldBox = input("text", "Field or /path");
-  fieldBox.title = "Use /winlog/event_id for a nested field";
+  fieldBox.title = "Use a field name or a JSON Pointer such as /object/field";
   fieldBox.setAttribute("list", "timeline-field-options");
   fieldBox.maxLength = 128;
   const fieldOptions = element("datalist", "");
   fieldOptions.id = "timeline-field-options";
-  const valueBox = input("text", 'e.g. 4625 or "alice"');
+  const valueBox = input("text", 'e.g. 200 or "accepted"');
   valueBox.maxLength = 4096;
+  const localOption = option(SOURCE_LOCAL, "Source-local");
+  const clockBox = element("select", "", option("utc", "UTC"), localOption);
+  clockBox.title = "Source-local time uses the recorded clock of one selected source";
+  const fromLabel = element("span", "");
+  const toLabel = element("span", "");
+  const bucketLabel = element("span", "");
   const fromBox = input("datetime-local");
   const toBox = input("datetime-local");
   fromBox.step = toBox.step = "1";
@@ -172,7 +201,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   const filterForm = element("form", "timeline-filters",
     element("div", "timeline-inputs", labelled("Source", sourceBox), labelled("Text", textBox),
       labelled("Field", fieldBox), labelled("JSON value", valueBox), apply),
-    element("div", "timeline-ranges", labelled("From (UTC)", fromBox), labelled("To (UTC, exclusive)", toBox),
+    element("div", "timeline-ranges", labelled("Time basis", clockBox), labelled(fromLabel, fromBox), labelled(toLabel, toBox),
       classifications, scope),
     sourceOptions, fieldOptions, feedback,
   );
@@ -181,7 +210,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   const chartSummary = element("p", "timeline-summary");
   chartSummary.setAttribute("aria-live", "polite");
   const chartPanel = element("section", "timeline-histogram",
-    element("header", "timeline-toolbar", element("h2", "", "Event volume"), labelled("UTC bucket", intervalBox)),
+    element("header", "timeline-toolbar", element("h2", "", "Event volume"), labelled(bucketLabel, intervalBox)),
     chart, chartSummary);
   chartPanel.setAttribute("aria-label", "Event histogram");
 
@@ -193,7 +222,6 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   const addColumn = () => {
     const name = columnBox.value.trim();
     if (!name || columns.includes(name)) return;
-    defaultsChosen = true;
     columns.push(name);
     columnBox.value = "";
     renderColumns();
@@ -220,11 +248,20 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
 
   function resetPage() { page = 0; cursors = [null]; }
 
+  function syncClockControls() {
+    localOption.disabled = !validSource(sourceBox.value.trim()) || Boolean(filters.within || filters.group);
+    const clock = clockBox.value === SOURCE_LOCAL ? "source-local" : "UTC";
+    fromLabel.textContent = `From (${clock})`;
+    toLabel.textContent = `To (${clock}, exclusive)`;
+    bucketLabel.textContent = filters.time_basis === SOURCE_LOCAL ? "Source-local bucket" : "UTC bucket";
+  }
+
   function syncControls() {
     sourceBox.value = filters.source ?? "";
     textBox.value = filters.q;
     fieldBox.value = filters.field;
     valueBox.value = filters.value_json;
+    clockBox.value = filters.time_basis;
     fromBox.value = inputTime(filters.from);
     toBox.value = inputTime(filters.to);
     for (const [status, check] of checks) check.checked = filters.classification?.includes(status) ?? true;
@@ -233,6 +270,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     clearTime.hidden = !filters.from && !filters.to;
     clearGroup.hidden = !filters.group && !filters.within;
     sourceBox.disabled = Boolean(filters.within);
+    syncClockControls();
   }
 
   function readFilters() {
@@ -240,27 +278,54 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     const field = fieldBox.value.trim();
     const value_json = valueBox.value.trim();
     const classification = [...checks].filter(([, check]) => check.checked).map(([name]) => name);
-    const from = utcInput(fromBox.value);
-    const to = utcInput(toBox.value);
-    if (source && (!VALID_ID.test(source) || BigInt(source) > 9223372036854775807n)) {
+    const time_basis = clockBox.value;
+    if (source && !validSource(source)) {
       throw new Error("Enter a numeric source ID, or leave it blank for all sources.");
     }
+    if (time_basis === SOURCE_LOCAL && (!source || filters.within || filters.group)) {
+      throw new Error("Select one indexed source and clear any group filter to use source-local time.");
+    }
+    const bound = (control, old) => {
+      // A chart selection may carry finer precision than the date control shows.
+      const sameClock = time_basis === filters.time_basis
+        && (time_basis !== SOURCE_LOCAL || source === String(filters.source ?? ""));
+      return sameClock && displayedBoundMatches(control, old, time_basis) ? old : clockInput(control.value, time_basis);
+    };
+    const from = bound(fromBox, filters.from);
+    const to = bound(toBox, filters.to);
     if (Boolean(field) !== Boolean(value_json)) throw new Error("Enter both the field name and its JSON value.");
     if (value_json) {
       try { JSON.parse(value_json); }
-      catch { throw new Error('Enter a JSON value. Use quotes around text, such as "alice".'); }
+      catch { throw new Error('Enter a JSON value. Use quotes around text, such as "accepted".'); }
     }
     if (!classification.length) throw new Error("Select at least one classification.");
-    if (from && to && Date.parse(from) >= Date.parse(to)) throw new Error("The end of the range must be after its start.");
-    return { ...filters, source, q: textBox.value.trim(), field, value_json, from, to,
+    if (from && to && compareTimes(from, to, time_basis) >= 0) throw new Error("The end of the range must be after its start.");
+    return { ...filters, source, q: textBox.value.trim(), field, value_json, time_basis, from, to,
       classification: classification.length === STATUS.length ? null : classification };
   }
+
+  sourceBox.addEventListener("input", () => {
+    if (clockBox.value === SOURCE_LOCAL && filters.time_basis === SOURCE_LOCAL
+        && sourceBox.value.trim() !== String(filters.source ?? "")) {
+      if (displayedBoundMatches(fromBox, filters.from, SOURCE_LOCAL)) fromBox.value = "";
+      if (displayedBoundMatches(toBox, filters.to, SOURCE_LOCAL)) toBox.value = "";
+    }
+    syncClockControls();
+  });
+  clockBox.addEventListener("change", () => {
+    // A UTC interval is not an interval on an unanchored source clock.
+    const sameBasis = clockBox.value === filters.time_basis;
+    fromBox.value = sameBasis ? inputTime(filters.from) : "";
+    toBox.value = sameBasis ? inputTime(filters.to) : "";
+    syncClockControls();
+  });
 
   filterForm.addEventListener("submit", (event) => {
     event.preventDefault();
     try {
       const updated = readFilters();
-      if (inputTime(filters.from) !== inputTime(updated.from) || inputTime(filters.to) !== inputTime(updated.to)) {
+      const localSourceChanged = updated.time_basis === SOURCE_LOCAL && updated.source !== String(filters.source ?? "");
+      if (localSourceChanged || filters.time_basis !== updated.time_basis || filters.from !== updated.from || filters.to !== updated.to) {
         chartBounds = { from: updated.from, to: updated.to };
         anchor = null;
       }
@@ -282,6 +347,10 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
       within: filters.within ? JSON.stringify(filters.within) : null,
       classification: filters.classification?.join(","),
       field: filters.field, value_json: filters.value_json };
+  }
+
+  function timeParams({ from, to }) {
+    return filters.time_basis === SOURCE_LOCAL ? { time_basis: SOURCE_LOCAL, local_from: from, local_to: to } : { from, to };
   }
 
   function findFields(value, prefix = "", depth = 0) {
@@ -312,8 +381,9 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     if (!extend || anchor == null) anchor = index;
     const first = bins[Math.min(anchor, index)];
     const last = bins[Math.max(anchor, index)];
-    const from = Date.parse(histogram.from) > Date.parse(first.start) ? histogram.from : first.start;
-    const to = Date.parse(histogram.to) < Date.parse(last.end) ? histogram.to : last.end;
+    const basis = filters.time_basis;
+    const from = histogram.from && compareTimes(histogram.from, first.start, basis) > 0 ? histogram.from : first.start;
+    const to = histogram.to && compareTimes(histogram.to, last.end, basis) < 0 ? histogram.to : last.end;
     filters = { ...filters, from, to };
     syncControls();
     resetPage();
@@ -322,6 +392,8 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
 
   function renderChart() {
     const previousFocus = document.activeElement?.dataset?.timelineBucket;
+    const basis = filters.time_basis;
+    const clock = basis === SOURCE_LOCAL ? "source-local" : "UTC";
     const bins = histogram?.buckets ?? [];
     const problem = histogramError ?? (histogram?.available === false
       ? histogram.classification_error || "The event histogram is unavailable." : null);
@@ -334,14 +406,14 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
       const labelsKnown = histogram.classification_complete !== false;
       const bars = bins.map((bin, index) => {
         const details = STATUS.map(([name, label]) => `${label} ${NUMBERS.format(bin[name] ?? 0)}`).join(", ");
-        const text = `${timeLabel(bin.start)} UTC, ${NUMBERS.format(bin.count)} records` + (labelsKnown ? `, ${details}` : "");
+        const text = `${timeLabel(bin.start)} ${clock}, ${NUMBERS.format(bin.count)} records` + (labelsKnown ? `, ${details}` : "");
         const hit = action("", (event) => bucketRange(index, event.shiftKey), "timeline-bucket");
         hit.dataset.timelineBucket = String(index);
         hit.title = text;
         hit.setAttribute("aria-label", text);
         hit.setAttribute("aria-pressed", String(Boolean(filters.from || filters.to)
-          && (!filters.from || Date.parse(bin.end) > Date.parse(filters.from))
-          && (!filters.to || Date.parse(bin.start) < Date.parse(filters.to))));
+          && (!filters.from || compareTimes(bin.end, filters.from, basis) > 0)
+          && (!filters.to || compareTimes(bin.start, filters.to, basis) < 0)));
         const height = element("span", "timeline-volume");
         height.style.height = `${100 * bin.count / peak}%`;
         height.setAttribute("aria-hidden", "true");
@@ -360,13 +432,16 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
       if (previousFocus != null) bars[Number(previousFocus)]?.querySelector("button")?.focus({ preventScroll: true });
     }
     const notes = [];
-    if (bins.length) notes.push(`${timeLabel(histogram.from ?? bins[0].start)} – ${timeLabel(histogram.to ?? bins.at(-1).end)} UTC`);
+    if (bins.length) notes.push(`${timeLabel(histogram.from ?? bins[0].start)} – ${timeLabel(histogram.to ?? bins.at(-1).end)} ${clock}`);
     if (bins.length && histogram.interval && (histogram.interval !== interval || histogram.interval_step > 1)) {
       const unit = histogram.interval;
       notes.push(histogram.interval_step > 1 ? `${histogram.interval_step} ${unit}s per bucket`
         : `Shown by ${unit}`);
     }
-    if (histogram?.unknown_timestamps > 0) notes.push(`${NUMBERS.format(histogram.unknown_timestamps)} without a timestamp`);
+    if (histogram?.unknown_timestamps > 0) {
+      const missing = basis === SOURCE_LOCAL ? "a source-local timestamp" : "a timestamp";
+      notes.push(`${NUMBERS.format(histogram.unknown_timestamps)} without ${missing}`);
+    }
     if (!problem && histogram?.classification_complete === false) notes.push("Classification breakdown unavailable");
     if (!problem && histogram?.complete === false) notes.push("Partial coverage");
     chartSummary.replaceChildren(...[notes.join(" · "),
@@ -378,6 +453,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
 
   function renderTable() {
     const rows = result?.items ?? [];
+    const local = filters.time_basis === SOURCE_LOCAL;
     const notices = result ? [incompleteNotice?.(result), previewNotice?.(result, "timeline")].filter(Boolean) : [];
     let output;
     if (gridError || !rows.length) {
@@ -385,15 +461,16 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
         ? "No matches in the evaluated records." : "No records match these filters.") : "Loading records…");
       output = element("p", gridError ? "timeline-feedback" : "timeline-empty", message);
     } else {
-      const heads = ["ID", "Timestamp (UTC)", "Source", "Classification", ...columns, "Message"];
+      const heads = ["ID", local ? "Timestamp (source-local)" : "Timestamp (UTC)", "Source", "Classification", ...columns, "Message"];
       const header = element("tr", "", heads.map((name) => Object.assign(element("th", "", name), { scope: "col" })));
       const body = rows.map((record) => {
         const id = safeId(record.id, record.id_text);
         const status = statusLabel(record.classification);
         const fields = fieldsFor(record);
-        const time = element("td", "timeline-compact timeline-time", record.timestamp ? timeLabel(record.timestamp) : "Unknown");
-        if (!record.timestamp && record.original_timestamp) time.title = `Original timestamp ${record.original_timestamp}`;
-        else if (record.timestamp_microsecond_only) time.title = "Indexed to microsecond precision";
+        const timestamp = local ? record.local_timestamp : record.timestamp;
+        const time = element("td", "timeline-compact timeline-time", timestamp ? timeLabel(timestamp) : "Unknown");
+        if (!timestamp && record.original_timestamp) time.title = `Original timestamp ${record.original_timestamp}`;
+        else if (!local && record.timestamp_microsecond_only) time.title = "Indexed to microsecond precision";
         const idControl = id ? action(`#${id}`, () => open(id), "link-button") : "—";
         if (id) idControl.setAttribute("aria-label", `Open evidence record ${id}`);
         const source = element("td", "timeline-source", record.relative_path ?? sourceName(record.path, record.source_id));
@@ -432,10 +509,18 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   function load(forceChart = false, refreshRows = true) {
     const current = ++revision;
     refreshRows ||= !result;
-    const filtersForChart = { ...commonParams(), ...chartBounds, interval };
+    const source = String(filters.source || filters.within?.scope?.source || "");
+    if (fieldSource !== source) {
+      fieldSource = source;
+      fields.clear();
+      renderOptions();
+    }
+    const filtersForChart = { ...commonParams(), ...timeParams(chartBounds), interval };
     const chartKey = JSON.stringify(filtersForChart);
-    const filtersForGrid = { ...commonParams(), from: filters.from, to: filters.to,
-      timeline: order === "time", limit: PAGE_SIZE, after_id: cursors[page] };
+    const rowOrder = filters.time_basis === SOURCE_LOCAL
+      ? { sort: order === "time" ? "local_timestamp" : "record_id" }
+      : { timeline: order === "time" };
+    const filtersForGrid = { ...commonParams(), ...timeParams(filters), ...rowOrder, limit: PAGE_SIZE, after_id: cursors[page] };
     if (histogramKey !== chartKey || forceChart) {
       histogramKey = null;
       histogram = null;
@@ -460,12 +545,6 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
             const id = safeId(record.source_id, record.source_id_text);
             if (id && record.path) sources.set(id, sourceName(record.path, id));
             findFields(fieldsFor(record));
-          }
-          if (!defaultsChosen && result.items?.length) {
-            const eventId = ["/winlog/event_id", "winlog.event_id", "event_id", "EventID"].find((name) => fields.has(name));
-            if (eventId) columns.push(eventId);
-            defaultsChosen = true;
-            renderColumns();
           }
         } catch (error) {
           if (current !== revision) return;
@@ -515,6 +594,10 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     element: root,
     setFilters(nextFilters) {
       filters = { ...EMPTY_FILTERS, ...nextFilters };
+      if (filters.time_basis === SOURCE_LOCAL) {
+        filters.from = nextFilters.local_from ?? "";
+        filters.to = nextFilters.local_to ?? "";
+      }
       chartBounds = { from: filters.from, to: filters.to };
       anchor = null;
       selected = null;

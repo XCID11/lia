@@ -363,7 +363,7 @@ impl Predicate {
 }
 
 type DateBounds = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
-type LocalBounds = (Option<NaiveDateTime>, Option<NaiveDateTime>);
+pub(crate) type LocalBounds = (Option<NaiveDateTime>, Option<NaiveDateTime>);
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -890,7 +890,11 @@ impl Search {
                 .any(|group| matches!(group.mode, GroupMode::LocalTime { .. }))
     }
 
-    fn local_bounds(&self, explicitly_local: bool, utc_timeline: bool) -> Result<LocalBounds> {
+    pub(crate) fn local_bounds(
+        &self,
+        explicitly_local: bool,
+        utc_timeline: bool,
+    ) -> Result<LocalBounds> {
         if !self.uses_local_chronology(explicitly_local) {
             return Ok((None, None));
         }
@@ -959,12 +963,16 @@ impl Search {
         )
     }
 
-    fn metadata_for_order(&self, params: &mut Vec<Param>, order: RecordOrder) -> Result<String> {
+    pub(crate) fn metadata_for_order(
+        &self,
+        params: &mut Vec<Param>,
+        order: RecordOrder,
+    ) -> Result<String> {
         let mut parts = vec![self.source_predicate(params)?];
         if let Some((column, _)) = order.clock_columns() {
             parts.push(format!("{column} IS NOT NULL"));
         }
-        let (local_from, local_to) =
+        let local_bounds =
             self.local_bounds(order == RecordOrder::Local, order == RecordOrder::Utc)?;
         let (from, to) = self.date_bounds()?;
         for (value, predicate) in [(from, AT_OR_AFTER_TIMESTAMP), (to, BEFORE_TIMESTAMP)] {
@@ -973,25 +981,7 @@ impl Search {
                 params.extend(timestamp_bound(value));
             }
         }
-        for (value, exclusive) in [(local_from, false), (local_to, true)] {
-            if let Some(value) = value {
-                let [timestamp, remainder] = local_bound(value);
-                let comparison = if exclusive { "<" } else { ">=" };
-                if value.nanosecond() % 1000 == 0 {
-                    parts.push(format!("local_timestamp {comparison} ?"));
-                    params.push(timestamp);
-                } else {
-                    let strict = if exclusive { "<" } else { ">" };
-                    // DuckDB rewrites two struct comparisons into a BETWEEN it
-                    // cannot evaluate for timestamp/fraction pairs.
-                    parts.push(format!(
-                        "(local_timestamp {strict} ? OR
-                        (local_timestamp = ? AND local_submicro_ns {comparison} ?))"
-                    ));
-                    params.extend([timestamp.clone(), timestamp, remainder]);
-                }
-            }
-        }
+        append_local_bounds(&mut parts, params, local_bounds);
         Ok(parts.join(" AND "))
     }
 
@@ -1006,22 +996,32 @@ impl Search {
     }
 
     /// Keep undated rows inside the non-time filters so a timeline can count them separately.
-    pub(crate) fn timeline_predicate(&self, params: &mut Vec<Param>) -> Result<String> {
-        self.local_bounds(false, true)?;
+    pub(crate) fn timeline_predicate(
+        &self,
+        params: &mut Vec<Param>,
+        local: bool,
+    ) -> Result<String> {
+        let local_bounds = self.local_bounds(local, !local)?;
         let source = self.source_predicate(params)?;
         let (from, to) = self.date_bounds()?;
         let mut dates = Vec::new();
         for (bound, predicate) in [(from, AT_OR_AFTER_TIMESTAMP), (to, BEFORE_TIMESTAMP)] {
             if let Some(bound) = bound {
-                dates.push(predicate);
+                dates.push(predicate.to_owned());
                 params.extend(timestamp_bound(bound));
             }
         }
+        append_local_bounds(&mut dates, params, local_bounds);
         let metadata = if dates.is_empty() {
             source
         } else {
+            let axis = if local {
+                "local_timestamp"
+            } else {
+                "normalized_timestamp"
+            };
             format!(
-                "({source}) AND (normalized_timestamp IS NULL OR ({}))",
+                "({source}) AND ({axis} IS NULL OR ({}))",
                 dates.join(" AND ")
             )
         };
@@ -1266,7 +1266,7 @@ pub(crate) fn timestamp_bound(timestamp: DateTime<Utc>) -> [Param; 2] {
     ]
 }
 
-fn parse_local_bound(value: &str) -> Result<NaiveDateTime> {
+pub(crate) fn parse_local_bound(value: &str) -> Result<NaiveDateTime> {
     let bytes = value.as_bytes();
     ensure!(
         (19..=29).contains(&bytes.len())
@@ -1298,6 +1298,28 @@ fn local_bound(timestamp: NaiveDateTime) -> [Param; 2] {
     // TIMESTAMP is a zone-free SQL type. This converts calendar components to
     // DuckDB's integer representation without treating the source as UTC.
     timestamp_bound(timestamp.and_utc())
+}
+
+fn append_local_bounds(parts: &mut Vec<String>, params: &mut Vec<Param>, (from, to): LocalBounds) {
+    for (value, exclusive) in [(from, false), (to, true)] {
+        if let Some(value) = value {
+            let [timestamp, remainder] = local_bound(value);
+            let comparison = if exclusive { "<" } else { ">=" };
+            if value.nanosecond() % 1000 == 0 {
+                parts.push(format!("local_timestamp {comparison} ?"));
+                params.push(timestamp);
+            } else {
+                let strict = if exclusive { "<" } else { ">" };
+                // DuckDB cannot evaluate the BETWEEN it may derive from two
+                // struct comparisons against a timestamp/fraction pair.
+                parts.push(format!(
+                    "(local_timestamp {strict} ? OR
+                    (local_timestamp = ? AND local_submicro_ns {comparison} ?))"
+                ));
+                params.extend([timestamp.clone(), timestamp, remainder]);
+            }
+        }
+    }
 }
 
 fn submicro_ns(timestamp: DateTime<Utc>) -> i16 {
@@ -1379,10 +1401,13 @@ pub fn records(
     records_page(conn, search, limit, offset, timeline, None)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub(crate) enum RecordOrder {
+    #[serde(rename = "record_id", alias = "id")]
     Id,
+    #[serde(rename = "timestamp")]
     Utc,
+    #[serde(rename = "local_timestamp")]
     Local,
 }
 
@@ -1647,7 +1672,6 @@ fn records_page_inner(
     };
     let timestamp = timestamp_label("normalized_timestamp", "normalized_submicro_ns");
     let local_timestamp = clock_label("local_timestamp", "local_submicro_ns", true);
-    let local_chronology = search.uses_local_chronology(sort == RecordOrder::Local);
     let (raw, fields, fields_deferred) = if projection.is_some() {
         (
             "NULL::VARCHAR".to_owned(),
@@ -1710,9 +1734,7 @@ fn records_page_inner(
                 "parse_failed": if malformed { Some(true) } else { parse_failed },
                 "timestamp_microsecond_only": row.get::<_, bool>(14)?,
             });
-            if (local_chronology || item["timestamp"].is_null())
-                && let Some(local_timestamp) = row.get::<_, Option<String>>(16)?
-            {
+            if let Some(local_timestamp) = row.get::<_, Option<String>>(16)? {
                 item["local_timestamp"] = json!(local_timestamp);
             }
             if projection.is_some() {

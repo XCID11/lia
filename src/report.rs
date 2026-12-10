@@ -5,14 +5,21 @@ use std::{
     sync::LazyLock,
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::state::State;
 
 pub(crate) const FOOTER_PREFIX: &str = "\n\n## LIA case and evidence references\n\n```json\n";
 pub(crate) const FOOTER_SUFFIX: &str = "\n```\n";
 pub(crate) const FOOTER_VERSION: u8 = 4;
+pub(crate) const MAX_REPORT_SAVED_QUERIES: usize = 100;
+const MAX_REPORT_EVIDENCE_BYTES: usize = 10 * 1024 * 1024;
+const QUERY_REFERENCES: &str = "query_references";
 
 static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([EFQ])([+-]?[0-9]+)\]").unwrap());
 
@@ -253,6 +260,81 @@ pub(crate) fn evidence_metadata(markdown: &str) -> Option<serde_json::Value> {
     }
 }
 
+pub(crate) fn saved_query_evidence(state: &State, id: i64) -> Result<Value> {
+    let saved = state
+        .saved_query(id)
+        .with_context(|| format!("Read saved query [Q{id}]"))?;
+    let payload = &saved["payload"];
+    let measurement = payload
+        .get("measurement")
+        .filter(|value| value.is_object())
+        .with_context(|| format!("Saved query [Q{id}] is missing its captured measurement"))?;
+    let capture_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&saved)?));
+    Ok(json!({
+        "query_id":id, "kind":saved["kind"], "captured_at":saved["captured_at"],
+        "capture_sha256":capture_sha256, "revision":payload["revision"],
+        "selector":payload["selector"], "complete":saved["complete"],
+        "result_count":saved["result_count"], "omitted":measurement["omitted"],
+        "source_scope":measurement["source_scope"], "inventory_scope":measurement["inventory_scope"],
+        "measurement":measurement,
+    }))
+}
+
+pub(crate) fn encode_evidence(metadata: &Value) -> Result<String> {
+    let encoded = serde_json::to_string(metadata)?;
+    ensure!(
+        encoded.len() <= MAX_REPORT_EVIDENCE_BYTES,
+        "Report evidence exceeds 10 MiB. Cite fewer saved queries to publish the full measurements."
+    );
+    Ok(encoded)
+}
+
+/// Keep the audit footer small. Case-local saved queries are immutable, and
+/// the hash binds the report to the capture available when it was published.
+pub(crate) fn retain_query_references(metadata: &mut Value) {
+    if let Some(queries) = metadata["queries"].as_array_mut()
+        && !queries.is_empty()
+    {
+        for query in queries {
+            *query = json!({"query_id":query["query_id"],"capture_sha256":query["capture_sha256"]});
+        }
+        metadata[QUERY_REFERENCES] = json!(true);
+    }
+}
+
+pub(crate) fn report_evidence(state: &State, markdown: &str) -> Result<Option<Value>> {
+    let Some(mut metadata) = evidence_metadata(markdown) else {
+        return Ok(None);
+    };
+    if metadata.get(QUERY_REFERENCES) == Some(&Value::Bool(true)) {
+        let references = metadata["queries"]
+            .as_array_mut()
+            .context("Report is missing its saved query references")?;
+        ensure!(
+            (1..=MAX_REPORT_SAVED_QUERIES).contains(&references.len()),
+            "Report exceeds the saved query reference limit"
+        );
+        for reference in references {
+            let id = reference["query_id"]
+                .as_i64()
+                .filter(|&id| id > 0)
+                .context("Report has an invalid saved query reference")?;
+            let captured = saved_query_evidence(state, id)?;
+            ensure!(
+                reference["capture_sha256"] == captured["capture_sha256"],
+                "Saved query [Q{id}] differs from its report citation"
+            );
+            *reference = captured;
+        }
+        metadata
+            .as_object_mut()
+            .expect("evidence metadata is an object")
+            .remove(QUERY_REFERENCES);
+        encode_evidence(&metadata)?;
+    }
+    Ok(Some(metadata))
+}
+
 pub(crate) fn published_markdown(markdown: &str) -> Cow<'_, str> {
     let Some(details) = evidence_metadata(markdown) else {
         return Cow::Borrowed(markdown);
@@ -329,6 +411,21 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn old_report_download_keeps_its_existing_evidence_snapshot() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let state = State::open(&fixture.path().join("investigation.sqlite"))?;
+        let snapshot = json!({
+            "version":4,"evidence_file":"legacy.evidence.json",
+            "evidence":[],"queries":[{"query_id":99,"result_count":42}],
+            "citations":{"evidence":[],"findings":[],"queries":[99]}
+        });
+        let markdown = format!("Old saved count [Q99].{FOOTER_PREFIX}{snapshot}{FOOTER_SUFFIX}");
+        assert_eq!(report_evidence(&state, &markdown)?, Some(snapshot));
+        assert_eq!(view_links(&markdown)[0].id, "99");
+        Ok(())
+    }
 
     #[test]
     fn extracts_only_visible_citations_and_preserves_utf16_offsets() -> Result<()> {

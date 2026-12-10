@@ -1,5 +1,4 @@
 const PAGE_SIZE = 40;
-const WINDOWS_FIELDS = ["/winlog/channel", "/winlog/event_id"];
 const CLASSIFICATIONS = [["", "All records"], ["unreviewed", "Unreviewed"],
   ["benign", "Benign"], ["suspicious", "Suspicious"], ["undetermined", "Undetermined"]];
 const NUMBERS = new Intl.NumberFormat();
@@ -45,12 +44,6 @@ function pointerList(text) {
   return paths;
 }
 
-function columnLabel(path) {
-  if (path === WINDOWS_FIELDS[0]) return "Channel";
-  if (path === WINDOWS_FIELDS[1]) return "Event ID";
-  return path;
-}
-
 function notice(label, error = false) {
   const node = element("p", error ? "empty error" : "empty", label);
   node.setAttribute("role", error ? "alert" : "status");
@@ -78,9 +71,9 @@ function compact(label, characters) {
 }
 
 export function groupsView({ readLogs, openTimeline }) {
-  const mode = select([["windows", "Windows Event Log"], ["fields", "Custom fields"], ["normalized", "Normalized text"]]);
+  const mode = select([["normalized", "Normalized text"], ["fields", "Custom fields"]]);
   const fields = Object.assign(element("input", ""), {
-    type: "text", placeholder: "winlog.channel, winlog.event_id", maxLength: 1200,
+    type: "text", placeholder: "/service/name, /outcome", maxLength: 1200,
   });
   const fieldControl = element("label", "", "Field paths", fields);
   fieldControl.hidden = true;
@@ -101,8 +94,8 @@ export function groupsView({ readLogs, openTimeline }) {
     button("Close", closeDetail)), detailContent);
   detail.hidden = true;
   const view = element("section", "", panel, detail);
-  let paths = WINDOWS_FIELDS;
-  let parameters = { fields: JSON.stringify(paths) };
+  let paths = [];
+  let parameters = {};
   let history = [0];
   let revision = 0;
   let queue = Promise.resolve();
@@ -112,8 +105,7 @@ export function groupsView({ readLogs, openTimeline }) {
   controls.addEventListener("submit", event => {
     event.preventDefault();
     try {
-      const nextPaths = mode.value === "normalized" ? []
-        : mode.value === "windows" ? WINDOWS_FIELDS : pointerList(fields.value);
+      const nextPaths = mode.value === "fields" ? pointerList(fields.value) : [];
       const sourceId = source.value.trim();
       if (sourceId && (!/^[1-9][0-9]*$/.test(sourceId) || BigInt(sourceId) > 9223372036854775807n)) {
         throw new Error("Enter a valid positive source ID.");
@@ -161,14 +153,14 @@ export function groupsView({ readLogs, openTimeline }) {
       content.push(element("p", "query-notice", data.classification_error || "Unreviewed counts unavailable."));
     }
     if (rows.length) {
-      const labels = paths.length ? paths.map(columnLabel) : ["Pattern"];
+      const labels = paths.length ? paths : ["Pattern"];
       const headings = [...labels.map(label => [label, ""]), ["Count", "cell-number"], ["Unreviewed", "cell-number"]];
       if (!paths.length) headings.push(["Pattern details", ""]);
       const header = element("tr", "", headings.map(([label, style]) =>
         Object.assign(element("th", style, label), { scope: "col" })));
       const body = element("tbody", "", rows.map(row => groupRow(row, data)));
       const grid = element("table", "data-grid", element("thead", "", header), body);
-      grid.setAttribute("aria-label", "Event groups");
+      grid.setAttribute("aria-label", "Log groups");
       content.push(element("div", "table-wrap", grid));
     } else {
       content.push(notice(paths.length ? "No groups contain all selected fields." : "No matching groups."));

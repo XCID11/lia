@@ -807,7 +807,7 @@ async fn run() -> Result<()> {
             let (_owner, state) = open_workspace_state(&workspace, true)?;
             let markdown = state.report_markdown(*id)?;
             if *evidence {
-                return output(&report::evidence_metadata(&markdown).unwrap_or(Value::Null));
+                return output(&report::report_evidence(&state, &markdown)?.unwrap_or(Value::Null));
             }
             io::stdout().write_all(report::published_markdown(&markdown).as_bytes())?;
             return Ok(());

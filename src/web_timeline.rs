@@ -1,17 +1,53 @@
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Datelike, Months, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, Months, NaiveDateTime, TimeDelta};
 use duckdb::{Connection, params, params_from_iter};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
     coverage::{self, StatusRange},
     inventory,
-    query::{self, GroupMode, RECORDS_FROM, RecordStatus, Search, TimeInterval},
+    query::{self, GroupMode, RECORDS_FROM, RecordOrder, RecordStatus, Search, TimeInterval},
     state::State,
 };
 
 const MAX_BUCKETS: usize = 200;
 const MAX_JS_INTEGER: u64 = 9_007_199_254_740_991;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TimeBasis {
+    #[default]
+    Utc,
+    SourceLocal,
+}
+
+impl TimeBasis {
+    pub(crate) fn is_local(self) -> bool {
+        self == Self::SourceLocal
+    }
+
+    pub(crate) fn order(self) -> RecordOrder {
+        match self {
+            Self::Utc => RecordOrder::Utc,
+            Self::SourceLocal => RecordOrder::Local,
+        }
+    }
+
+    fn column(self) -> &'static str {
+        match self {
+            Self::Utc => "normalized_timestamp",
+            Self::SourceLocal => "local_timestamp",
+        }
+    }
+
+    fn display(self, value: NaiveDateTime) -> Value {
+        match self {
+            Self::Utc => json!(value.and_utc()),
+            Self::SourceLocal => json!(value),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum HistogramInterval {
@@ -66,20 +102,21 @@ impl HistogramInterval {
         }
     }
 
-    fn ordinal(self, timestamp: DateTime<Utc>) -> i64 {
+    fn ordinal(self, timestamp: NaiveDateTime) -> i64 {
+        let seconds = timestamp.and_utc().timestamp();
         match self {
-            Self::Minute => timestamp.timestamp().div_euclid(60),
-            Self::Hour => timestamp.timestamp().div_euclid(3600),
-            Self::Day => timestamp.timestamp().div_euclid(86_400),
+            Self::Minute => seconds.div_euclid(60),
+            Self::Hour => seconds.div_euclid(3600),
+            Self::Day => seconds.div_euclid(86_400),
             // DuckDB aligns week buckets to Monday.
-            Self::Week => (timestamp.timestamp().div_euclid(86_400) + 3).div_euclid(7),
+            Self::Week => (seconds.div_euclid(86_400) + 3).div_euclid(7),
             Self::Month => i64::from(timestamp.year()) * 12 + i64::from(timestamp.month0()),
             Self::Year => i64::from(timestamp.year()),
             Self::Auto => unreachable!("auto has no bucket ordinal"),
         }
     }
 
-    fn choose(self, bounds: Option<(DateTime<Utc>, DateTime<Utc>)>) -> (Self, i64) {
+    fn choose(self, bounds: Option<(NaiveDateTime, NaiveDateTime)>) -> (Self, i64) {
         let Some((first, last)) = bounds else {
             return (if self == Self::Auto { Self::Day } else { self }, 1);
         };
@@ -100,7 +137,7 @@ impl HistogramInterval {
             (years + MAX_BUCKETS as i64 - 2) / (MAX_BUCKETS as i64 - 1),
         )
     }
-    fn advance(self, date: DateTime<Utc>, step: i64) -> Result<DateTime<Utc>> {
+    fn advance(self, date: NaiveDateTime, step: i64) -> Result<NaiveDateTime> {
         let next = match self {
             Self::Auto => unreachable!("auto has no bucket width"),
             Self::Minute => date.checked_add_signed(TimeDelta::minutes(step)),
@@ -119,9 +156,10 @@ pub(crate) fn histogram(
     state: &State,
     search: &Search,
     requested: HistogramInterval,
+    basis: TimeBasis,
 ) -> Result<Value> {
     let transaction = conn.unchecked_transaction()?;
-    let result = histogram_in_snapshot(&transaction, state, search, requested)?;
+    let result = histogram_in_snapshot(&transaction, state, search, requested, basis)?;
     transaction.commit()?;
     Ok(result)
 }
@@ -131,8 +169,10 @@ fn histogram_in_snapshot(
     state: &State,
     search: &Search,
     requested: HistogramInterval,
+    basis: TimeBasis,
 ) -> Result<Value> {
     let mut search = search.clone();
+    let local_bounds = search.local_bounds(basis.is_local(), !basis.is_local())?;
     let (ranges, classification_error) = statuses_for_view(conn, state, &search)?;
     let classification_complete = classification_error.is_none();
     if !classification_complete
@@ -145,11 +185,12 @@ fn histogram_in_snapshot(
     {
         return Ok(json!({"available":false,"classification_complete":false,
             "classification_error":classification_error,"complete":false,"buckets":[],
-            "interval":requested.name(),"interval_step":1,"from":null,"to":null,"unknown_timestamps":null}));
+            "interval":requested.name(),"interval_step":1,"from":null,"to":null,"unknown_timestamps":null,
+            "time_basis":basis}));
     }
 
     let _filter = coverage::prepare_filter_from_ranges(conn, &mut search, &ranges)?;
-    let (interval, step) = requested.choose(indexed_bounds(conn, &search)?);
+    let (interval, step) = requested.choose(indexed_bounds(conn, &search, basis)?);
     let duration = format!("INTERVAL '{step} {}'", interval.name());
     let stage = TimelineStatuses::new(conn, &ranges)?;
     let (join, status) = if stage.staged() {
@@ -161,12 +202,13 @@ fn histogram_in_snapshot(
         ("", "3")
     };
     let mut params = Vec::new();
-    let selection = search.timeline_predicate(&mut params)?;
+    let selection = search.timeline_predicate(&mut params, basis.is_local())?;
+    let clock = basis.column();
     let mut statement = conn.prepare(&format!(
         "WITH selected AS (
-            SELECT records.id, normalized_timestamp FROM {RECORDS_FROM} WHERE {selection}
+            SELECT records.id, {clock} AS clock FROM {RECORDS_FROM} WHERE {selection}
           ), bins AS (
-            SELECT time_bucket({duration}, normalized_timestamp) AS start_at, {status} AS status
+            SELECT time_bucket({duration}, clock) AS start_at, {status} AS status
             FROM selected {join}
           )
           SELECT epoch_us(start_at), epoch_us(start_at + {duration}), count(*),
@@ -198,10 +240,11 @@ fn histogram_in_snapshot(
                     gap,
                     next,
                     counts([0; 5], classification_complete),
+                    basis,
                 )?;
                 previous_end = Some(next);
             }
-            push_bucket(&mut buckets, start, end, value)?;
+            push_bucket(&mut buckets, start, end, value, basis)?;
             previous_end = Some(end);
         } else {
             undated = value;
@@ -210,13 +253,15 @@ fn histogram_in_snapshot(
     drop(rows);
     drop(statement);
     drop(stage);
-    let mut result = query::group_coverage(
-        conn,
-        &search,
-        &GroupMode::Time {
+    let mode = match basis {
+        TimeBasis::Utc => GroupMode::Time {
             interval: TimeInterval::Day,
         },
-    )?;
+        TimeBasis::SourceLocal => GroupMode::LocalTime {
+            interval: TimeInterval::Day,
+        },
+    };
+    let mut result = query::group_coverage(conn, &search, &mode)?;
     if let Some(fields) = result.as_object_mut() {
         for field in ["scope", "bucket_scope", "grouping", "membership_replayable"] {
             fields.remove(field);
@@ -233,36 +278,35 @@ fn histogram_in_snapshot(
     }
     result["available"] = json!(true);
     result["scope_basis"] = json!("indexed_records");
+    result["time_basis"] = json!(basis);
     result["classification_complete"] = json!(classification_complete);
     result["classification_error"] = json!(classification_error);
     result["interval"] = json!(interval.name());
     result["interval_step"] = json!(step);
-    result["from"] = search
-        .from
-        .as_deref()
-        .map(normalize_bound)
-        .transpose()?
-        .map_or_else(
-            || {
-                buckets
-                    .first()
-                    .map_or(Value::Null, |bucket| bucket["start"].clone())
-            },
-            |from| json!(from),
-        );
-    result["to"] = search
-        .to
-        .as_deref()
-        .map(normalize_bound)
-        .transpose()?
-        .map_or_else(
-            || {
-                buckets
-                    .last()
-                    .map_or(Value::Null, |bucket| bucket["end"].clone())
-            },
-            |to| json!(to),
-        );
+    let (from, to) = if basis.is_local() {
+        local_bounds
+    } else {
+        (
+            search.from.as_deref().map(normalize_bound).transpose()?,
+            search.to.as_deref().map(normalize_bound).transpose()?,
+        )
+    };
+    result["from"] = from.map_or_else(
+        || {
+            buckets
+                .first()
+                .map_or(Value::Null, |bucket| bucket["start"].clone())
+        },
+        |from| basis.display(from),
+    );
+    result["to"] = to.map_or_else(
+        || {
+            buckets
+                .last()
+                .map_or(Value::Null, |bucket| bucket["end"].clone())
+        },
+        |to| basis.display(to),
+    );
     result["unknown_timestamps"] = undated["count"].clone();
     result["unknown_counts"] = undated;
     result["buckets"] = json!(buckets);
@@ -272,7 +316,8 @@ fn histogram_in_snapshot(
 fn indexed_bounds(
     conn: &Connection,
     search: &Search,
-) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>> {
+    basis: TimeBasis,
+) -> Result<Option<(NaiveDateTime, NaiveDateTime)>> {
     // Only indexed metadata sets the bucket size. The later aggregation evaluates
     // content predicates once and reports which records actually matched.
     let axis = Search {
@@ -280,13 +325,16 @@ fn indexed_bounds(
         id: search.id,
         from: search.from.clone(),
         to: search.to.clone(),
+        local_from: search.local_from.clone(),
+        local_to: search.local_to.clone(),
         ..Search::default()
     };
     let mut params = Vec::new();
-    let predicate = axis.predicate(&mut params, true, false)?;
+    let predicate = axis.metadata_for_order(&mut params, basis.order())?;
+    let clock = basis.column();
     let bounds: (Option<i64>, Option<i64>) = conn.query_row(
         &format!(
-            "SELECT epoch_us(min(normalized_timestamp)), epoch_us(max(normalized_timestamp))
+            "SELECT epoch_us(min({clock})), epoch_us(max({clock}))
                   FROM {RECORDS_FROM} WHERE {predicate}"
         ),
         params_from_iter(params),
@@ -299,13 +347,14 @@ fn indexed_bounds(
         .transpose()
 }
 
-fn timestamp(micros: i64) -> Result<DateTime<Utc>> {
+fn timestamp(micros: i64) -> Result<NaiveDateTime> {
     DateTime::from_timestamp_micros(micros)
+        .map(|time| time.naive_utc())
         .context("Timeline timestamp is outside the supported range")
 }
 
-fn normalize_bound(value: &str) -> Result<DateTime<Utc>> {
-    Ok(DateTime::parse_from_rfc3339(value)?.to_utc())
+fn normalize_bound(value: &str) -> Result<NaiveDateTime> {
+    Ok(DateTime::parse_from_rfc3339(value)?.naive_utc())
 }
 
 fn counts(
@@ -318,16 +367,17 @@ fn counts(
 
 fn push_bucket(
     buckets: &mut Vec<Value>,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: NaiveDateTime,
+    end: NaiveDateTime,
     mut counts: Value,
+    basis: TimeBasis,
 ) -> Result<()> {
     ensure!(
         buckets.len() < MAX_BUCKETS,
         "Timeline exceeds its bucket limit; narrow the range"
     );
-    counts["start"] = json!(start);
-    counts["end"] = json!(end);
+    counts["start"] = basis.display(start);
+    counts["end"] = basis.display(end);
     buckets.push(counts);
     Ok(())
 }
@@ -378,7 +428,7 @@ pub(crate) fn records_page(
     search: &Search,
     limit: usize,
     offset: usize,
-    timeline: bool,
+    order: RecordOrder,
     after_id: Option<i64>,
 ) -> Result<Value> {
     let mut search = search.clone();
@@ -390,7 +440,8 @@ pub(crate) fn records_page(
         &ranges,
         classification_error.is_none(),
     )?;
-    let mut page = query::records_page(conn, &search, limit, offset, timeline, after_id)?;
+    let mut page =
+        query::records_page_projected(conn, &search, limit, offset, order, after_id, None)?;
     annotate_records(&mut page, &ranges, classification_error.as_deref())?;
     Ok(page)
 }
@@ -569,7 +620,13 @@ mod tests {
             )?),
             ..Default::default()
         };
-        let clipped = histogram(&conn, &state, &search, HistogramInterval::Hour)?;
+        let clipped = histogram(
+            &conn,
+            &state,
+            &search,
+            HistogramInterval::Hour,
+            TimeBasis::Utc,
+        )?;
         assert_eq!(clipped["buckets"].as_array().unwrap().len(), 1);
         assert_eq!(clipped["buckets"][0]["count"], 2);
         assert_eq!(clipped["buckets"][0]["benign"], 1);
@@ -601,7 +658,13 @@ mod tests {
             source: Some(1),
             ..Default::default()
         };
-        let data = histogram(&conn, &state, &dataset, HistogramInterval::Hour)?;
+        let data = histogram(
+            &conn,
+            &state,
+            &dataset,
+            HistogramInterval::Hour,
+            TimeBasis::Utc,
+        )?;
         assert_eq!(data["scope_basis"], "indexed_records");
         assert_eq!(data["classification_complete"], true);
         assert_eq!(data["buckets"][0]["start"], "2026-11-10T00:00:00Z");
@@ -615,7 +678,13 @@ mod tests {
             classification: Some(vec![RecordStatus::Unreviewed]),
             ..dataset.clone()
         };
-        let filtered = histogram(&conn, &state, &unreviewed, HistogramInterval::Hour)?;
+        let filtered = histogram(
+            &conn,
+            &state,
+            &unreviewed,
+            HistogramInterval::Hour,
+            TimeBasis::Utc,
+        )?;
         assert_eq!(filtered["buckets"].as_array().unwrap().len(), 3);
         assert_eq!(filtered["buckets"][0]["unreviewed"], 1);
         assert_eq!(filtered["unknown_timestamps"], 0);
@@ -631,9 +700,145 @@ mod tests {
         );
         assert_eq!(records["items"][1]["id_text"], "9007199254740993");
         assert_eq!(records["next_after_id_text"], "9007199254740993");
-        let page = records_page(&conn, &state, &unreviewed, 10, 0, true, None)?;
+        let page = records_page(&conn, &state, &unreviewed, 10, 0, RecordOrder::Utc, None)?;
         assert_eq!(page["items"][0]["id"], 5);
         assert_eq!(page["items"][0]["classification"], "unreviewed");
+        Ok(())
+    }
+
+    #[test]
+    fn local_timeline_keeps_source_and_boundaries_separate_from_utc() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let csv = folder.path().join("proxy.csv");
+        fs::write(
+            &csv,
+            concat!(
+                "timestamp,status,path\n",
+                "2026-11-10T02:15:00.000000003,302,/index\n",
+                "2026-11-10T02:15:00.000000001,200,/index\n",
+                "2026-11-10T04:45:00,503,/health\n",
+                "unknown,200,/index\n"
+            ),
+        )?;
+        let jsonl = folder.path().join("app.jsonl");
+        fs::write(
+            &jsonl,
+            "{\"timestamp\":\"2026-11-10T02:30:00-05:00\",\"http\":{\"status\":302}}\n",
+        )?;
+        let text = folder.path().join("service.log");
+        fs::write(
+            &text,
+            "2026-11-10T02:30:00+02:00 job started\njob finished\n",
+        )?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        reference::register(&conn)?;
+        for original in [csv, jsonl, text] {
+            ingest::import(&mut conn, &[original], &ingest::ImportOptions::default())?;
+        }
+        let state = State::open(&folder.path().join("case.sqlite"))?;
+        let source = Search {
+            source: Some(1),
+            ..Search::default()
+        };
+        let local = histogram(
+            &conn,
+            &state,
+            &source,
+            HistogramInterval::Hour,
+            TimeBasis::SourceLocal,
+        )?;
+        assert_eq!(local["time_basis"], "source_local");
+        assert_eq!(local["from"], "2026-11-10T02:00:00");
+        assert_eq!(local["to"], "2026-11-10T05:00:00");
+        assert_eq!(local["buckets"][0]["count"], 2);
+        assert_eq!(local["buckets"][1]["count"], 0);
+        assert_eq!(local["buckets"][2]["count"], 1);
+        assert_eq!(local["unknown_timestamps"], 1);
+        assert_eq!(local["omitted"]["unknown_local_timestamps"], 1);
+        let scoped_search = Search {
+            local_from: Some("2026-11-10T02:15:00.000000001".into()),
+            local_to: Some("2026-11-10T02:15:00.000000003".into()),
+            ..source.clone()
+        };
+        let clipped = histogram(
+            &conn,
+            &state,
+            &scoped_search,
+            HistogramInterval::Hour,
+            TimeBasis::SourceLocal,
+        )?;
+        assert_eq!(clipped["buckets"][0]["count"], 1);
+        assert_eq!(clipped["to"], "2026-11-10T02:15:00.000000003");
+        assert_eq!(clipped["unknown_timestamps"], 1);
+        let page = records_page(&conn, &state, &source, 1, 0, RecordOrder::Local, None)?;
+        assert_eq!(page["items"][0]["id"], 2);
+        assert_eq!(
+            page["items"][0]["local_timestamp"],
+            "2026-11-10T02:15:00.000000001"
+        );
+        assert_eq!(page["items"][0]["timestamp"], Value::Null);
+        let next = records_page(
+            &conn,
+            &state,
+            &source,
+            1,
+            0,
+            RecordOrder::Local,
+            page["next_after_id"].as_i64(),
+        )?;
+        assert_eq!(next["items"][0]["id"], 1);
+        let ids = records_page(&conn, &state, &source, 10, 0, RecordOrder::Id, None)?;
+        assert_eq!(ids["items"].as_array().unwrap().len(), 4);
+        assert_eq!(ids["items"][3]["local_timestamp"], Value::Null);
+
+        for (id, expected_utc, unknown) in [
+            (2, "2026-11-10T07:00:00Z", 0),
+            (3, "2026-11-10T00:00:00Z", 1),
+        ] {
+            let scope = Search {
+                source: Some(id),
+                ..Search::default()
+            };
+            let local = histogram(
+                &conn,
+                &state,
+                &scope,
+                HistogramInterval::Hour,
+                TimeBasis::SourceLocal,
+            )?;
+            let utc = histogram(
+                &conn,
+                &state,
+                &scope,
+                HistogramInterval::Hour,
+                TimeBasis::Utc,
+            )?;
+            assert_eq!(local["buckets"][0]["start"], "2026-11-10T02:00:00");
+            assert_eq!(local["buckets"][0]["count"], 1);
+            assert_eq!(local["unknown_timestamps"], unknown);
+            assert_eq!(utc["buckets"][0]["start"], expected_utc);
+            assert_eq!(utc["unknown_timestamps"], unknown);
+        }
+        let utc = histogram(
+            &conn,
+            &state,
+            &source,
+            HistogramInterval::Hour,
+            TimeBasis::Utc,
+        )?;
+        assert_eq!(utc["buckets"], json!([]));
+        assert_eq!(utc["unknown_timestamps"], 4);
+        assert!(
+            histogram(
+                &conn,
+                &state,
+                &Search::default(),
+                HistogramInterval::Hour,
+                TimeBasis::SourceLocal
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -669,7 +874,13 @@ mod tests {
             .execute("UPDATE classifications SET membership_id = NULL", [])?;
         fs::remove_file(original)?;
         let search = Search::default();
-        let plain = histogram(&conn, &state, &search, HistogramInterval::Minute)?;
+        let plain = histogram(
+            &conn,
+            &state,
+            &search,
+            HistogramInterval::Minute,
+            TimeBasis::Utc,
+        )?;
         assert_eq!(plain["available"], true);
         assert_eq!(plain["classification_complete"], false);
         assert_eq!(plain["buckets"][0]["count"], 1);
@@ -678,7 +889,13 @@ mod tests {
             classification: Some(vec![RecordStatus::Unreviewed]),
             ..search
         };
-        let unavailable = histogram(&conn, &state, &filter, HistogramInterval::Hour)?;
+        let unavailable = histogram(
+            &conn,
+            &state,
+            &filter,
+            HistogramInterval::Hour,
+            TimeBasis::Utc,
+        )?;
         assert_eq!(unavailable["available"], false);
         assert_eq!(unavailable["buckets"], json!([]));
         let short = normalize_bound("2026-01-01T00:00:00Z")?;

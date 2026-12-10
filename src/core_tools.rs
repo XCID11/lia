@@ -7,7 +7,9 @@ use crate::{
         self, BucketSelection, GroupMode, GroupScope, Predicate, RecordOrder, RecordStatus, Search,
         TimeInterval,
     },
-    report::{Citations, FOOTER_PREFIX, FOOTER_SUFFIX, FOOTER_VERSION},
+    report::{
+        self, Citations, FOOTER_PREFIX, FOOTER_SUFFIX, FOOTER_VERSION, MAX_REPORT_SAVED_QUERIES,
+    },
     runtime::{
         EvidencePager, evidence_page, finding_scope, utc_day_window, with_inventory_coverage,
     },
@@ -427,24 +429,14 @@ impl Context<'_> {
         }
         citations.validate_evidence(&ids)?;
         ensure!(
-            query_ids.len() <= 100,
-            "A report accepts up to 100 saved queries including Finding references"
+            query_ids.len() <= MAX_REPORT_SAVED_QUERIES,
+            "A report accepts up to {MAX_REPORT_SAVED_QUERIES} saved queries including Finding references"
         );
-        let mut queries = Vec::new();
-        for id in query_ids {
-            let saved = self
-                .state
-                .saved_query(id)
-                .with_context(|| format!("Read saved query [Q{id}]"))?;
-            let payload = &saved["payload"];
-            let measurement = &payload["measurement"];
-            queries.push(json!({
-                "query_id":id, "kind":saved["kind"], "captured_at":saved["captured_at"],
-                "selector":payload["selector"], "complete":saved["complete"],
-                "result_count":saved["result_count"], "omitted":measurement["omitted"],
-                "source_scope":measurement["source_scope"], "inventory_scope":measurement["inventory_scope"],
-            }));
-        }
+        let queries = query_ids
+            .into_iter()
+            .map(|id| report::saved_query_evidence(self.state, id))
+            .collect::<Result<Vec<_>>>()?;
+        let query_count = queries.len();
         let mut evidence = Vec::new();
         let mut verified = 0;
         let mut verified_sources = BTreeSet::new();
@@ -477,21 +469,24 @@ impl Context<'_> {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("case");
-        let details = json!({
+        let mut details = json!({
             "version":FOOTER_VERSION, "evidence_file":report_evidence_name(&args.path)?,
             "case":case_name, "case_id":self.case_id, "recorded_at":Utc::now(), "scope":search.audit_scope()?,
             "source_scope":query::source_scope(self.conn,&search)?,
             "inventory_scope":inventory::coverage(self.conn,search.source)?,
             "no_findings":args.no_findings,"citations":citations.ids,
-            "direct_evidence":direct_evidence,"direct_queries":citations.ids.queries,"findings":findings,"evidence":evidence,"queries":queries,
+            "direct_evidence":direct_evidence,"direct_queries":citations.ids.queries,"findings":findings,"evidence":evidence,
         });
-        let evidence_json = serde_json::to_string(&details)?;
-        let full_report = format!("{markdown}{FOOTER_PREFIX}{evidence_json}{FOOTER_SUFFIX}");
+        details["queries"] = Value::Array(queries);
+        let evidence_json = report::encode_evidence(&details)?;
+        report::retain_query_references(&mut details);
+        let footer = serde_json::to_string(&details)?;
+        let full_report = format!("{markdown}{FOOTER_PREFIX}{footer}{FOOTER_SUFFIX}");
         ensure!(
             full_report.len() <= MAX_REPORT_BYTES,
             "Report and evidence metadata exceed the size limit"
         );
-        let rendered = crate::report::published_markdown(&full_report);
+        let rendered = report::published_markdown(&full_report);
         let mut receipt =
             self.files
                 .write_report(&args.path, &rendered, &evidence_json, protected)?;
@@ -503,7 +498,7 @@ impl Context<'_> {
         receipt["evidence_count"] = json!(evidence.len());
         receipt["verified_originals"] = json!(verified_sources.len());
         receipt["verified_evidence"] = json!(verified);
-        receipt["query_count"] = json!(queries.len());
+        receipt["query_count"] = json!(query_count);
         receipt["no_findings"] = json!(args.no_findings);
         Ok(receipt)
     }
@@ -1049,7 +1044,14 @@ pub(crate) fn tools() -> Vec<Tool> {
             "queries":{"type":"boolean","description":"List saved searches, counts and groups. Use next_before as before to continue that list."},
             "report_review":{"type":"object","additionalProperties":false,"required":["path"],"description":"Read a draft's E/F/Q citations together. Compare cited evidence with draft lines before publishing.","properties":{
                 "path":{"type":"string","description":"Relative .md draft path under work/."},
-                "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Optional additional source fields or JSON pointers."},
+                "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Optional source fields or JSON pointers selected for review."},
+                "checks":{"type":"array","maxItems":8,"description":"Compare explicit expected values with cited evidence fields using exact JSON types.","items":{
+                    "type":"object","additionalProperties":false,"required":["evidence_id","field","equals"],"properties":{
+                        "evidence_id":{"type":"integer","minimum":1},
+                        "field":{"type":"string","description":"Source field name or JSON pointer."},
+                        "equals":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"}]}
+                    }
+                }},
                 "offset":{"type":"integer","minimum":0,"description":"Use the prior page's next_offset."}
             }},
             "text":{"type":"string","description":"Literal search for findings by title and body."},
@@ -3006,9 +3008,12 @@ mod tests {
         let root = fixture.path().join("case");
         fs::create_dir(&root)?;
         let source = fixture.path().join("events.jsonl");
+        let label = "界".repeat(61);
         let contents = (0..45)
             .map(|code| {
-                format!("{{\"event\":{{\"code\":{code}}},\"message\":\"RAW_LOG_SENTINEL\"}}\n")
+                let event = json!({"event":{"code":code},"message":"RAW_LOG_SENTINEL",
+                    "a":format!("{label}{code}"),"b":label,"c":label,"d":label});
+                format!("{event}\n")
             })
             .collect::<String>();
         fs::write(&source, &contents)?;
@@ -3104,6 +3109,75 @@ mod tests {
                     .execute("case_state", &json!({"query_id":2,"query_offset":2}))
                     .is_err()
             );
+
+            let large_capture = context.execute(
+                "group",
+                &json!({"source":1,"fields":["a","b","c","d"],"save":true}),
+            )?;
+            let group_id = large_capture["query_id"]
+                .as_i64()
+                .context("Missing group capture ID")?;
+            let capture = state.saved_query(group_id)?;
+            let mut direct_queries = vec![1, 3, group_id];
+            for _ in 0..7 {
+                direct_queries.push(state.save_query(
+                    "group",
+                    Utc::now(),
+                    40,
+                    true,
+                    &capture["payload"],
+                )?);
+            }
+            let linked = context.execute(
+                "finding",
+                &json!({"kind":"fact","title":"Synthetic count",
+                "body":"A count was captured.","query_ids":[2]}),
+            )?;
+            let q_refs = direct_queries
+                .iter()
+                .map(|id| format!("[Q{id}]"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let body = format!(
+                "# Capture proof\n\nCaptured groups and query {q_refs}. Finding [F{}].",
+                linked["id"]
+            );
+            fs::remove_file(&source)?;
+            context.execute("work_write", &json!({"path":"capture.md","content":body}))?;
+            let published = context.execute(
+                "finalize_report",
+                &json!({"path":"capture.md","title":"Capture proof"}),
+            )?;
+            assert_eq!(published["query_count"], direct_queries.len() + 1);
+            let report_id = published["id"].as_i64().context("Missing report ID")?;
+            let stored = state.report_markdown(report_id)?;
+            let markdown = fs::read_to_string(root.join("reports/capture.md"))?;
+            assert_eq!(markdown, report::published_markdown(&stored));
+            assert!(!stored.contains("\"measurement\":"));
+            assert!(stored.len() < 16 * 1024);
+            let bytes = fs::read(root.join("reports/capture.evidence.json"))?;
+            assert!(bytes.len() > MAX_REPORT_BYTES);
+            let sidecar: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(sidecar["direct_queries"], json!(direct_queries));
+            assert_eq!(sidecar["findings"][0]["query_ids"], json!([2]));
+            assert_eq!(report::report_evidence(&state, &stored)?.unwrap(), sidecar);
+            for query in sidecar["queries"].as_array().unwrap() {
+                let saved = state.saved_query(query["query_id"].as_i64().unwrap())?;
+                assert_eq!(query["revision"], saved["payload"]["revision"]);
+                assert_eq!(query["measurement"], saved["payload"]["measurement"]);
+            }
+            assert_eq!(
+                sidecar["queries"][0]["measurement"]["items"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                40
+            );
+            assert_eq!(
+                sidecar["queries"][1]["measurement"]["patterns"][0]["ref"],
+                "E1"
+            );
+            assert_eq!(sidecar["queries"][2]["measurement"]["items"][1]["id"], 2);
         }
         drop(state);
         let state = State::open_read_only(&path)?;

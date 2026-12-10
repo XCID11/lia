@@ -26,7 +26,7 @@ REPORT_PATH = "package-evidence.md"
 COUNT_TEXT = "text absent from the fixture"
 REPORT_MARKDOWN = (
     "# Packaged evidence report\n\nThe fixture original line is recorded in [E1]. "
-    "The saved count [Q1] shows zero matches for the selected text and supports Finding [F1]."
+    "The keyword counts are recorded in [Q1]. Finding [F1] cites the zero-match search."
 )
 EXPIRED_CALL = "fixture-expired-evidence"
 PATTERN_CALL = "fixture-keywords"
@@ -40,10 +40,10 @@ REPORT_CALL = "fixture-finalize-report"
 INVALID_DRAFT_TEXT = "Malformed fixture argument. " * 320
 REPORT_STEPS = (
     (EXPIRED_CALL, "lia_read", {"id": 1, "offset": 8, "snapshot": "expired"}),
-    (PATTERN_CALL, "lia_count", {"source": 1, "patterns": ["ORIGINAL", "absent fixture"]}),
+    (PATTERN_CALL, "lia_count", {"source": 1, "patterns": ["ORIGINAL", "absent fixture"], "save": True}),
     (COUNT_CALL, "lia_count", {"text": COUNT_TEXT, "save": True}),
     (FINDING_CALL, "lia_finding", {"kind": "fact", "title": "Fixture count",
-                                  "body": "The scoped text search returned zero rows.", "query_ids": [1]}),
+                                  "body": "The scoped text search returned zero rows.", "query_ids": [2]}),
     (INVALID_DRAFT_CALL, "lia_work_write", {"content": INVALID_DRAFT_TEXT, "evidence": [1]}),
     (DRAFT_CALL, "lia_work_write", {
         "path": REPORT_PATH, "content": REPORT_MARKDOWN.replace("[E1]", "[E9]"),
@@ -213,11 +213,13 @@ def run_investigation(args, source, case, original_sha, env, server):
     expired = read_tool_reply(last, EXPIRED_CALL)
     assert expired["status"] == "failed" and expired["code"] == "evidence_snapshot_expired", expired
     assert expired["restart_offset"] == 0 and "result" not in expired, expired
-    patterns = read_tool_reply(last, PATTERN_CALL)["result"]["patterns"]
+    pattern_receipt = read_tool_reply(last, PATTERN_CALL)["result"]
+    assert pattern_receipt["query_id"] == 1, pattern_receipt
+    patterns = pattern_receipt["patterns"]
     assert [pattern["records"] for pattern in patterns] == [1, 0], patterns
     assert patterns[0]["ref"] == "E1", patterns
     counted = read_tool_reply(last, COUNT_CALL)
-    assert counted["status"] == "completed" and counted["result"]["query_id"] == 1, counted
+    assert counted["status"] == "completed" and counted["result"]["query_id"] == 2, counted
     finding = read_tool_reply(last, FINDING_CALL)
     assert finding["status"] == "completed" and finding["result"]["id"] == 1, finding
     invalid = read_tool_reply(last, INVALID_DRAFT_CALL)
@@ -227,11 +229,11 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert read_tool_reply(last, EDIT_CALL)["status"] == "completed"
     review = read_tool_reply(last, REVIEW_CALL)
     cards = {item["citation"]: item for item in review["result"]["items"]}
-    assert set(cards) == {"E1", "F1", "Q1"}, cards
+    assert set(cards) == {"E1", "F1", "Q1", "Q2"}, cards
     assert cards["E1"]["original_status"] == "verified", cards
     saved = read_tool_reply(last, REPORT_CALL)
     assert saved["status"] == "completed" and saved["result"]["verified_evidence"] == 1, saved
-    assert saved["result"]["query_count"] == 1, saved
+    assert saved["result"]["query_count"] == 2, saved
 
     report = (case / "reports" / REPORT_PATH).read_text(encoding="utf-8")
     assert (case / "work" / REPORT_PATH).read_text(encoding="utf-8") == REPORT_MARKDOWN
@@ -244,9 +246,11 @@ def run_investigation(args, source, case, original_sha, env, server):
     metadata = json.loads((case / "reports" / references["evidence_file"]).read_text(encoding="utf-8"))
     assert json.loads(invoke([*args, "export-report", "1", "--evidence"], env).stdout) == metadata
     assert metadata["direct_evidence"] == [1], metadata
-    assert metadata["direct_queries"] == [1] and metadata["findings"][0]["query_ids"] == [1], metadata
-    measurement = metadata["queries"][0]
-    assert measurement["query_id"] == 1 and measurement["kind"] == "count", measurement
+    assert metadata["direct_queries"] == [1] and metadata["findings"][0]["query_ids"] == [2], metadata
+    measurements = {query["query_id"]: query for query in metadata["queries"]}
+    assert measurements[1]["measurement"]["patterns"] == patterns, measurements
+    measurement = measurements[2]
+    assert measurement["kind"] == "count", measurement
     assert measurement["result_count"] == 0 and measurement["selector"]["text"] == COUNT_TEXT, measurement
     assert len(metadata["evidence"]) == 1, metadata
     citation = metadata["evidence"][0]

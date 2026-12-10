@@ -31,7 +31,7 @@ Use timestamp bounds or interval grouping for time counts. Use `local_interval` 
 
 ## Persist useful pivots
 
-- Save or reuse separate IP, host, account, and session entities. Include namespace, time range, and evidence. Record shared IP observations with their scope. Confirm a host or account link with independent identifiers such as a host ID, lease history, or matching session evidence. Account for NAT, address reuse, and missing workstation fields.
+- Save or reuse separate IP, host, account, and session entities. Include namespace, time range, and evidence. Record shared IP observations with their scope. Confirm a host or account link with independent identifiers such as a host ID, lease history, or matching session evidence. Account for NAT, address reuse, and missing client identifiers.
 - Link saved entity or Finding IDs with `lia_relate` when the relationship matters. Use `observed` for links directly supported by cited records. Explain the evidence and uncertainty for `inferred` links. Retrieve a known `id` with `lia_graph` and `category` set to `entities` or `relations`. Page only as needed with `next_before`.
 - Put material unfinished checks in `lia_todo`. Specify what to check, what would resolve it, and a `finding_id` when relevant. Recover the task with `lia_case_state` and its `todo_id`. Update the existing task as work progresses and give a reason when marking it `completed` or `skipped`.
 

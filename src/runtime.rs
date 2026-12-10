@@ -530,6 +530,22 @@ pub fn with_inventory_coverage(
 }
 
 fn dashboard_search(input: &web::WebQuery) -> Result<query::Search> {
+    let local = input.time_basis.is_local();
+    if local {
+        ensure!(
+            input.source.is_some(),
+            "Choose one indexed source for source-local time."
+        );
+        ensure!(
+            input.day.is_none() && input.from.is_none() && input.to.is_none(),
+            "Use local_from and local_to for source-local time."
+        );
+    } else {
+        ensure!(
+            input.local_from.is_none() && input.local_to.is_none(),
+            "Choose source_local time_basis for local_from or local_to."
+        );
+    }
     let predicate = input
         .predicate
         .as_deref()
@@ -585,6 +601,18 @@ fn dashboard_search(input: &web::WebQuery) -> Result<query::Search> {
             ..Default::default()
         }
     };
+    if local {
+        let bounds = |value: Option<&str>| value.map(query::parse_local_bound).transpose();
+        search.local_from = bounds(search.local_from.as_deref())?
+            .max(bounds(input.local_from.as_deref())?)
+            .map(|date| date.format("%Y-%m-%dT%H:%M:%S%.f").to_string());
+        search.local_to = bounds(search.local_to.as_deref())?
+            .into_iter()
+            .chain(bounds(input.local_to.as_deref())?)
+            .min()
+            .map(|date| date.format("%Y-%m-%dT%H:%M:%S%.f").to_string());
+    }
+    search.local_bounds(local, !local)?;
     if let (Some(from), Some(to)) = (
         web_time(search.from.as_deref())?,
         web_time(search.to.as_deref())?,
@@ -621,6 +649,27 @@ fn dashboard_search(input: &web::WebQuery) -> Result<query::Search> {
         search.restrict_classification(Some(states))?;
     }
     Ok(search)
+}
+
+fn dashboard_record_order(input: &web::WebQuery) -> Result<query::RecordOrder> {
+    use query::RecordOrder;
+    ensure!(
+        input.sort.is_none() || input.timeline.is_none(),
+        "Choose sort or timeline for record order."
+    );
+    let time_order = input.time_basis.order();
+    if let Some(sort) = input.sort {
+        ensure!(
+            sort == RecordOrder::Id || sort == time_order,
+            "Choose a record sort matching the selected time basis."
+        );
+        return Ok(sort);
+    }
+    Ok(if input.timeline.unwrap_or(input.time_basis.is_local()) {
+        time_order
+    } else {
+        RecordOrder::Id
+    })
 }
 
 fn web_time(value: Option<&str>) -> Result<Option<DateTime<Utc>>> {
@@ -718,6 +767,20 @@ pub fn web_reader(
             ),
             "records" | "groups" | "timeline" => {
                 let search = dashboard_search(input).map_err(web::InvalidLogFilters::from)?;
+                if input.time_basis.is_local() {
+                    let source = input.source.expect("local source validated");
+                    let indexed: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sources WHERE id = ?)",
+                        [source],
+                        |row| row.get(0),
+                    )?;
+                    if !indexed {
+                        return Err(web::InvalidLogFilters(format!(
+                            "Unknown indexed source {source}."
+                        ))
+                        .into());
+                    }
+                }
                 let state = State::open_read_only(&state_path)?;
                 if resource == "timeline" {
                     let interval = input
@@ -726,7 +789,13 @@ pub fn web_reader(
                         .unwrap_or("auto")
                         .parse::<web_timeline::HistogramInterval>()
                         .map_err(|err| web::InvalidLogFilters(format!("{err}")))?;
-                    return web_timeline::histogram(&conn, &state, &search, interval);
+                    return web_timeline::histogram(
+                        &conn,
+                        &state,
+                        &search,
+                        interval,
+                        input.time_basis,
+                    );
                 }
                 if resource == "groups" {
                     let mode = match input.fields.as_deref() {
@@ -750,15 +819,19 @@ pub fn web_reader(
                         )?,
                     );
                 }
-                let records = web_timeline::records_page(
+                let order = dashboard_record_order(input).map_err(web::InvalidLogFilters::from)?;
+                let mut records = web_timeline::records_page(
                     &conn,
                     &state,
                     &search,
                     limit,
                     input.offset,
-                    input.timeline.unwrap_or(false),
+                    order,
                     input.after_id,
                 )?;
+                if input.time_basis.is_local() {
+                    records["time_basis"] = json!(input.time_basis);
+                }
                 with_inventory_coverage(&conn, &search, records)
             }
             _ => bail!("unknown resource"),
