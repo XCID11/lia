@@ -778,7 +778,65 @@ pub fn import_with_cancel(
     options: &ImportOptions,
     cancelled: &AtomicBool,
 ) -> Result<ImportSummary> {
-    import_selected(conn, paths, options, cancelled, None).map(|(summary, _)| summary)
+    import_selected(conn, ImportPaths::Discover(paths), options, cancelled, None)
+        .map(|(summary, _)| summary)
+}
+
+pub(crate) fn validate_import_options(options: &ImportOptions) -> Result<()> {
+    Parser::new(options).map(|_| ())
+}
+
+/// Index exactly the original path from a completed inventory scan.
+pub(crate) fn import_discovered_file(
+    conn: &mut Connection,
+    path: &Path,
+    options: &ImportOptions,
+    cancelled: &AtomicBool,
+) -> Result<(ImportSummary, bool)> {
+    check_cancelled(cancelled)?;
+    let path_str = path.to_str().context("Source path is not UTF-8")?;
+    if !options.group_index
+        && let Some(prior) = latest_source(conn, path_str)?
+        && (prior.active || prior.archived)
+        && source_options_match(&prior.options, options)?
+        && let Some(identity) = prior.file_identity.as_deref()
+        && let Some(modified) = prior.modified_ns
+    {
+        let file =
+            open_evidence_source(path).map_err(|status| anyhow::anyhow!("Original is {status}"))?;
+        let metadata = file.metadata()?;
+        if file_identity(&file)?.as_deref() == Some(identity)
+            && metadata.len() == prior.byte_size
+            && modified_unix_ns(&metadata) == Some(modified)
+        {
+            check_cancelled(cancelled)?;
+            return Ok((
+                ImportSummary {
+                    skipped_sources: 1,
+                    archived_sources: if prior.archived {
+                        vec![prior.id]
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
+                },
+                true,
+            ));
+        }
+    }
+    let (summary, _) = import_selected(
+        conn,
+        ImportPaths::Registered(path),
+        options,
+        cancelled,
+        None,
+    )?;
+    Ok((summary, false))
+}
+
+enum ImportPaths<'a> {
+    Discover(&'a [PathBuf]),
+    Registered(&'a Path),
 }
 
 pub(crate) struct IndexedInventorySource {
@@ -802,7 +860,7 @@ pub(crate) fn import_inventory_entry(
 ) -> Result<(ImportSummary, IndexedInventorySource)> {
     let (summary, receipt) = import_selected(
         conn,
-        &[path.to_path_buf()],
+        ImportPaths::Registered(path),
         options,
         cancelled,
         Some(InventorySelection {
@@ -819,19 +877,22 @@ pub(crate) fn import_inventory_entry(
 
 fn import_selected(
     conn: &mut Connection,
-    paths: &[PathBuf],
+    paths: ImportPaths<'_>,
     options: &ImportOptions,
     cancelled: &AtomicBool,
     inventory_selection: Option<InventorySelection<'_>>,
 ) -> Result<(ImportSummary, Option<IndexedInventorySource>)> {
     let parser = Parser::new(options)?;
-    let paths = discover(paths, options, cancelled)?;
-    if let Some(selection) = &inventory_selection {
-        ensure!(
-            paths.len() == 1 && paths[0] == selection.path,
-            "Registered input changed before indexing"
-        );
-    }
+    let paths = match paths {
+        ImportPaths::Discover(paths) => discover(paths, options, cancelled)?,
+        ImportPaths::Registered(path) => {
+            ensure!(
+                path.canonicalize()? == path && fs::symlink_metadata(path)?.is_file(),
+                "Registered input changed before indexing"
+            );
+            vec![path.to_path_buf()]
+        }
+    };
     let option_key = serde_json::to_string(options)?;
     let tx = conn.transaction()?;
     let update_inventory = inventory_present(&tx)?;
@@ -2107,6 +2168,11 @@ fn read_original_spans(
     let hash = HashReader::new(file).map_err(|_| "unavailable")?;
     let live_size = i64::try_from(hash.metadata.len()).map_err(|_| "unavailable")?;
     let compressed = evidence.offset_space == "decompressed";
+    let known_plain_original = !compressed
+        && same_native_file(
+            first.file_identity.as_deref(),
+            hash.file_identity.as_deref(),
+        );
     // An older exact size can identify a possible restored prefix. It may
     // contain records from earlier append batches as well as its own.
     let possible_batch: Option<i64> = if live_size == first.original_size {
@@ -2126,12 +2192,7 @@ fn read_original_spans(
             .any(|record| live_size == record.evidence.indexed_byte_size)
     {
         (live_size, possible_batch)
-    } else if !compressed
-        && same_native_file(
-            first.file_identity.as_deref(),
-            hash.file_identity.as_deref(),
-        )
-    {
+    } else if known_plain_original {
         if live_size > first.original_size {
             (first.original_size, None)
         } else {
@@ -2148,7 +2209,6 @@ fn read_original_spans(
     } else {
         return Err("changed");
     };
-    let prefix = size < live_size;
     let applicable = |record: &&mut EvidenceRead| {
         size == record.original_size
             || size == record.evidence.indexed_byte_size
@@ -2164,34 +2224,109 @@ fn read_original_spans(
                 .then_some((record.evidence.record_id, record.span?))
         })
         .collect::<Vec<_>>();
-    let (fingerprint, messages) = read_evidence_spans(
-        hash,
-        u64::try_from(size).map_err(|_| "unavailable")?,
-        compressed,
-        &spans,
-        cancelled,
-    )
-    .map_err(|_| "unavailable")?;
+    let extent = u64::try_from(size).map_err(|_| "unavailable")?;
+    let mut checkpoints = Vec::new();
+    if known_plain_original {
+        // One checkpoint per requested indexed extent is sufficient. The same
+        // SHA state then continues to the latest candidate without a second read.
+        checkpoints.extend(records.iter().filter_map(|record| {
+            let size = u64::try_from(record.evidence.indexed_byte_size).ok()?;
+            (size > 0 && size < extent).then_some(IndexedEvidenceExtent {
+                size,
+                sha256: &record.evidence.indexed_sha256,
+                batch_id: record.batch_id,
+            })
+        }));
+        checkpoints.sort_unstable_by_key(|checkpoint| checkpoint.size);
+    }
+    let EvidenceCapture {
+        fingerprint,
+        messages,
+        earlier,
+    } = read_evidence_spans(hash, extent, compressed, &spans, &checkpoints, cancelled)
+        .map_err(|_| "unavailable")?;
+    let current = size == first.original_size && fingerprint.sha256 == evidence.current_sha256;
+    let revision_batch = if current {
+        None
+    } else {
+        indexed_revision_batch(conn, evidence.source_id, &fingerprint).map_err(|_| "unavailable")?
+    };
+    let (size, sha256, revision_batch) = if current || revision_batch.is_some() {
+        (size, fingerprint.sha256, revision_batch)
+    } else if let Some(proof) = earlier {
+        (proof.size as i64, proof.sha256, Some(proof.batch_id))
+    } else {
+        return Err("changed");
+    };
+    let prefix = size < live_size;
     if prefix
         && file_identity(&open_evidence_source(path)?).map_err(|_| "unavailable")?
             != fingerprint.file_identity
     {
         return Err("changed");
     }
-    let revision_batch = if size == first.original_size
-        && fingerprint.sha256 == evidence.current_sha256
-    {
-        None
-    } else {
-        indexed_revision_batch(conn, evidence.source_id, &fingerprint).map_err(|_| "unavailable")?
-    };
     Ok(OriginalSpans {
         size,
-        sha256: fingerprint.sha256,
+        sha256,
         revision_batch,
         prefix,
         messages,
     })
+}
+
+struct IndexedEvidenceExtent<'a> {
+    size: u64,
+    sha256: &'a str,
+    batch_id: i64,
+}
+
+struct VerifiedEvidenceExtent {
+    size: u64,
+    sha256: String,
+    batch_id: i64,
+}
+
+struct EvidenceCapture {
+    fingerprint: SourceFingerprint,
+    messages: BTreeMap<i64, String>,
+    earlier: Option<VerifiedEvidenceExtent>,
+}
+
+struct EvidenceHashReader<'a, 'b> {
+    hash: &'a mut HashReader,
+    checkpoints: &'a [IndexedEvidenceExtent<'b>],
+    verified: Option<VerifiedEvidenceExtent>,
+}
+
+impl Read for EvidenceHashReader<'_, '_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let Some(next) = self.checkpoints.first() else {
+            return self.hash.read(buffer);
+        };
+        let size = next.size;
+        let limit = (size - self.hash.bytes_read).min(buffer.len() as u64) as usize;
+        let read = self.hash.read(&mut buffer[..limit])?;
+        if self.hash.bytes_read == size {
+            let end = self
+                .checkpoints
+                .partition_point(|checkpoint| checkpoint.size == size);
+            let sha256 = format!("{:x}", self.hash.hasher.clone().finalize());
+            let batch_id = self.checkpoints[..end]
+                .iter()
+                .filter(|checkpoint| checkpoint.sha256 == sha256)
+                .map(|checkpoint| checkpoint.batch_id)
+                .max();
+            if let Some(batch_id) = batch_id {
+                self.verified = Some(VerifiedEvidenceExtent {
+                    size,
+                    sha256,
+                    batch_id,
+                });
+            }
+            self.checkpoints = &self.checkpoints[end..];
+        }
+        Ok(read)
+    }
 }
 
 fn read_evidence_spans(
@@ -2199,11 +2334,17 @@ fn read_evidence_spans(
     extent: u64,
     compressed: bool,
     spans: &[(i64, EvidenceSpan)],
+    checkpoints: &[IndexedEvidenceExtent<'_>],
     cancelled: &AtomicBool,
-) -> Result<(SourceFingerprint, BTreeMap<i64, String>)> {
+) -> Result<EvidenceCapture> {
     let mut buffer = vec![0; INPUT_BUFFER];
-    let mut input = (&mut hash).take(extent);
-    let captured = if compressed && !spans.is_empty() {
+    let mut input = EvidenceHashReader {
+        hash: &mut hash,
+        checkpoints,
+        verified: None,
+    }
+    .take(extent);
+    let messages = if compressed && !spans.is_empty() {
         let mut decoded = MultiGzDecoder::new(&mut input);
         capture_spans(&mut decoded, spans, &mut buffer, cancelled)
     } else {
@@ -2215,7 +2356,12 @@ fn read_evidence_spans(
             break;
         }
     }
-    Ok((hash.finish_extent(extent)?, captured))
+    let earlier = input.into_inner().verified;
+    Ok(EvidenceCapture {
+        fingerprint: hash.finish_extent(extent)?,
+        messages,
+        earlier,
+    })
 }
 
 fn capture_spans(
@@ -3510,6 +3656,61 @@ mod tests {
         assert_eq!(changed[1].raw_message, "cached second");
         assert!(changed[1].materialized);
         assert!(!changed[2].payload_available);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_keeps_the_largest_requested_indexed_prefix_that_still_matches() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let source = directory.path().join("events.log");
+        let paths = std::slice::from_ref(&source);
+        let first = "older evidence\n";
+        let second = format!("{first}second evidence\n");
+        let latest = format!("{second}newer evidence\n");
+        let mut conn = database()?;
+        let options = ImportOptions::default();
+        fs::write(&source, first)?;
+        if file_identity(&File::open(&source)?)?.is_none() {
+            return Ok(());
+        }
+        import(&mut conn, paths, &options)?;
+        fs::write(&source, &second)?;
+        import(&mut conn, paths, &options)?;
+        fs::write(&source, &latest)?;
+        import(&mut conn, paths, &options)?;
+
+        fs::write(
+            &source,
+            format!("{second}edited evidence and additional unindexed text\n"),
+        )?;
+        let evidence = read_evidence_many(&conn, &[3, 2, 1], &AtomicBool::new(false))?;
+        assert_eq!(evidence[0].original_status, "changed");
+        assert!(!evidence[0].payload_available);
+        assert_eq!(evidence[1].raw_message, "second evidence");
+        assert_eq!(evidence[2].raw_message, "older evidence");
+        for old in &evidence[1..] {
+            assert_eq!(old.original_status, "verified_prefix");
+            assert_eq!(old.verified_byte_size, Some(second.len() as i64));
+            assert_eq!(old.sha256, evidence[1].indexed_sha256);
+        }
+        let selected = read_evidence(&conn, 1)?;
+        assert_eq!(selected.verified_byte_size, Some(first.len() as i64));
+        assert_eq!(selected.sha256, selected.indexed_sha256);
+
+        // The full length can match the current index while an indexed suffix differs.
+        fs::write(&source, format!("{second}alter evidence\n"))?;
+        assert_eq!(source.metadata()?.len(), latest.len() as u64);
+        let selected = read_evidence(&conn, 1)?;
+        assert_eq!(selected.original_status, "verified_prefix");
+        assert_eq!(selected.raw_message, "older evidence");
+
+        let foreign = directory.path().join("foreign.log");
+        fs::copy(&source, &foreign)?;
+        fs::rename(&foreign, &source)?;
+        let unverified = read_evidence(&conn, 1)?;
+        assert_eq!(unverified.original_status, "changed");
+        assert!(!unverified.payload_available);
         Ok(())
     }
 

@@ -234,6 +234,62 @@ fn offline_scan_indexes_selected_inputs_after_a_known_input_disappears() -> Resu
 }
 
 #[test]
+fn offline_scan_retains_committed_files_after_a_failure_and_resumes_without_duplication()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let case = dir.path().join("case");
+    let logs = dir.path().join("logs");
+    fs::create_dir(&logs)?;
+    fs::write(logs.join("a.log"), "first operation\n")?;
+    let malformed = logs.join("b.json");
+    fs::write(&malformed, "[{\"message\":\"incomplete document\"}")?;
+    fs::write(logs.join("c.log"), "third operation\n")?;
+    let input = logs.to_str().context("UTF-8 source path")?;
+    let out = Command::new(env!("CARGO_BIN_EXE_lia"))
+        .arg("--workspace")
+        .arg(&case)
+        .args(["scan", input, "--index"])
+        .output()?;
+    assert!(!out.status.success());
+    let partial: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(partial["status"], "partial");
+    assert_eq!(partial["imported"]["committed_batches"], 2);
+    assert_eq!(partial["imported"]["completed_files"], 2);
+    assert_eq!(partial["imported"]["failed_files"], 1);
+    assert_eq!(
+        partial["imported"]["failures"][0]["path"],
+        malformed.to_str().unwrap()
+    );
+    assert_eq!(
+        invoke(&case, &["read", "1"])?["raw_message"],
+        "first operation"
+    );
+    assert_eq!(
+        invoke(&case, &["read", "2"])?["raw_message"],
+        "third operation"
+    );
+
+    fs::write(&malformed, "[{\"message\":\"repaired document\"}]\n")?;
+    let resumed = invoke(&case, &["scan", input, "--index"])?;
+    assert_eq!(resumed["status"], "completed");
+    assert_eq!(resumed["imported"]["committed_batches"], 1);
+    assert_eq!(resumed["imported"]["skipped_sources"], 2);
+    if cfg!(unix) {
+        assert_eq!(resumed["imported"]["unchanged_fingerprint_skips"], 2);
+    }
+    assert_eq!(resumed["overview"]["records"], 3);
+    assert_eq!(
+        invoke(&case, &["read", "1"])?["raw_message"],
+        "first operation"
+    );
+    assert_eq!(
+        invoke(&case, &["read", "2"])?["raw_message"],
+        "third operation"
+    );
+    Ok(())
+}
+
+#[test]
 fn inventory_only_indexes_explicit_sources_and_replacement_keeps_scoped_history() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let case = dir.path().join("case");

@@ -923,14 +923,23 @@ async fn main() -> Result<()> {
                 (conn, result)
             })
             .await?;
+            let partial_error = triage.as_ref().ok().and_then(|result| {
+                (result["status"] == "partial")
+                    .then(|| {
+                        result["scan_error"]
+                            .as_str()
+                            .unwrap_or("Scan finished with incomplete indexing")
+                    })
+                    .map(str::to_owned)
+            });
             if let Some(mut dashboard) = dashboard {
                 let status = match &triage {
                     Ok(result) => {
                         output(result)?;
-                        if result["status"] == "cancelled" {
-                            "cancelled"
-                        } else {
-                            "ready"
+                        match result["status"].as_str() {
+                            Some("cancelled") => "cancelled",
+                            Some("partial") => "partial",
+                            _ => "ready",
                         }
                     }
                     Err(error) => {
@@ -943,9 +952,17 @@ async fn main() -> Result<()> {
                     dashboard.set_status(status)?;
                     dashboard.wait(&stopping, &shutdown).await?;
                 }
+                if let Some(error) = partial_error {
+                    anyhow::bail!("{error}");
+                }
                 return triage.map(|_| ());
             }
-            triage?
+            let result = triage?;
+            if let Some(error) = partial_error {
+                output(&result)?;
+                anyhow::bail!("{error}");
+            }
+            result
         }
         Command::Chat {
             paths,
@@ -1010,52 +1027,45 @@ fn scan_logs(
     cancelled: &AtomicBool,
 ) -> Result<Value> {
     let options = input.options(Some(workspace.root.clone()))?;
+    let mut files = Vec::new();
+    let mut skipped_before_index = Vec::new();
     let discovery = audited(
         state,
         "inventory",
         &json!({"paths": input.paths, "options": options}),
-        || inventory::refresh(conn, &input.paths, &options, cancelled),
+        || {
+            let inventory = inventory::refresh_for_scan(conn, &input.paths, &options, cancelled)?;
+            if index {
+                files = inventory.files;
+                skipped_before_index = inventory.skipped_inputs;
+            }
+            Ok(inventory.summary)
+        },
     );
-    let mut skipped_before_index = Vec::new();
-    let (discovered, imported, error) = match discovery {
+    let (discovered, imported, error, partial) = match discovery {
         Ok(discovered) if index && !cancelled.load(Ordering::Relaxed) => {
-            let mut available = Vec::new();
-            for path in &input.paths {
-                match path.canonicalize() {
-                    Ok(path) => available.push(path),
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                        ) =>
-                    {
-                        skipped_before_index.push(path);
-                    }
-                    Err(error) => {
-                        return Err(error)
-                            .with_context(|| format!("Open {} for indexing", path.display()));
-                    }
-                }
-            }
-            let indexed = if available.is_empty() {
-                Ok(serde_json::to_value(ingest::ImportSummary::default())?)
-            } else {
-                import_logs(conn, state, &available, &options, cancelled)
-            };
-            match indexed {
-                Ok(imported) => (Some(discovered), Some(imported), None),
-                Err(error) if cancelled.load(Ordering::Relaxed) => {
-                    (Some(discovered), None, Some(error))
-                }
-                Err(error) => return Err(error),
-            }
+            let indexed = scan_index_files(conn, state, &files, &options, cancelled)?;
+            let partial = indexed.failed_files > 0
+                || indexed.missing_files > 0
+                || indexed.audit_error.is_some();
+            let error = indexed.error();
+            (
+                Some(discovered),
+                Some(indexed.summary(files.len())?),
+                error,
+                partial,
+            )
         }
-        Ok(discovered) => (Some(discovered), None, None),
-        Err(error) if cancelled.load(Ordering::Relaxed) => (None, None, Some(error)),
+        Ok(discovered) => (Some(discovered), None, None, false),
+        Err(error) if cancelled.load(Ordering::Relaxed) => {
+            (None, None, Some(error.to_string()), false)
+        }
         Err(error) => return Err(error),
     };
     let status = if cancelled.load(Ordering::Relaxed) {
         "cancelled"
+    } else if partial {
+        "partial"
     } else {
         "completed"
     };
@@ -1063,8 +1073,157 @@ fn scan_logs(
         "status": status, "discovered": discovered, "imported": imported,
         "skipped_before_index": skipped_before_index,
         "inventory": inventory::live_stats(conn, None)?, "overview": query::overview(conn)?,
-        "progress": state.shortlist(None)?, "scan_error": error.map(|error| error.to_string()),
+        "progress": state.shortlist(None)?, "scan_error": error,
     }))
+}
+
+const SCAN_ERROR_SAMPLES: usize = 20;
+const SCAN_ARCHIVED_SAMPLES: usize = 100;
+
+#[derive(Default)]
+struct ScanIndex {
+    total: ingest::ImportSummary,
+    completed_files: usize,
+    failed_files: usize,
+    missing_files: usize,
+    fingerprint_skips: usize,
+    archived_total: usize,
+    committed_batches: usize,
+    failures: Vec<Value>,
+    cancelled_error: Option<String>,
+    audit_error: Option<String>,
+}
+
+impl ScanIndex {
+    fn complete(&mut self, summary: ingest::ImportSummary, fingerprint_skipped: bool) {
+        self.completed_files += 1;
+        self.fingerprint_skips += usize::from(fingerprint_skipped);
+        self.archived_total += summary.archived_sources.len();
+        if let Some(batch) = summary.batch_id {
+            self.committed_batches += 1;
+            self.total.batch_id = Some(batch);
+        }
+        let remaining = SCAN_ARCHIVED_SAMPLES - self.total.archived_sources.len();
+        self.total
+            .archived_sources
+            .extend(summary.archived_sources.into_iter().take(remaining));
+        self.total.sources += summary.sources;
+        self.total.skipped_sources += summary.skipped_sources;
+        self.total.refreshed_sources += summary.refreshed_sources;
+        self.total.appended_sources += summary.appended_sources;
+        self.total.replaced_sources += summary.replaced_sources;
+        self.total.relocated_sources += summary.relocated_sources;
+        self.total.backfilled_group_keys += summary.backfilled_group_keys;
+        self.total.records += summary.records;
+        self.total.reference_records += summary.reference_records;
+        self.total.filtered += summary.filtered;
+        self.total.parse_failures += summary.parse_failures;
+        self.total.unknown_timestamps += summary.unknown_timestamps;
+        self.total.oversized_records += summary.oversized_records;
+    }
+
+    fn failure(&mut self, path: &Path, kind: &str, error: &str) {
+        if self.failures.len() < SCAN_ERROR_SAMPLES {
+            let detail: String = error.chars().take(512).collect();
+            self.failures
+                .push(json!({"path":path,"kind":kind,"error":detail}));
+        }
+    }
+
+    fn error(&self) -> Option<String> {
+        self.audit_error
+            .clone()
+            .or_else(|| self.cancelled_error.clone())
+            .or_else(|| {
+                let first = self.failures.first()?;
+                Some(format!(
+                    "{} file(s) failed, {} became unavailable before indexing. {}",
+                    self.failed_files,
+                    self.missing_files,
+                    first["error"].as_str().unwrap_or_default()
+                ))
+            })
+    }
+
+    fn summary(self, selected_files: usize) -> Result<Value> {
+        let mut result = serde_json::to_value(self.total)?;
+        let pending =
+            selected_files - self.completed_files - self.failed_files - self.missing_files;
+        result["selected_files"] = json!(selected_files);
+        result["completed_files"] = json!(self.completed_files);
+        result["failed_files"] = json!(self.failed_files);
+        result["missing_files"] = json!(self.missing_files);
+        result["pending_files"] = json!(pending);
+        result["committed_batches"] = json!(self.committed_batches);
+        result["unchanged_fingerprint_skips"] = json!(self.fingerprint_skips);
+        result["archived_sources_total"] = json!(self.archived_total);
+        result["failures"] = json!(self.failures);
+        result["failures_truncated"] =
+            json!(self.failed_files + self.missing_files > SCAN_ERROR_SAMPLES);
+        Ok(result)
+    }
+}
+
+fn scan_index_files(
+    conn: &mut duckdb::Connection,
+    state: &State,
+    files: &[PathBuf],
+    options: &ImportOptions,
+    cancelled: &AtomicBool,
+) -> Result<ScanIndex> {
+    ingest::validate_import_options(options)?;
+    let mut progress = ScanIndex::default();
+    for path in files {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Err(error) = fs::symlink_metadata(path)
+            && matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            )
+        {
+            progress.missing_files += 1;
+            progress.failure(
+                path,
+                "missing",
+                "Original disappeared after inventory discovery",
+            );
+            continue;
+        }
+        let mut completed = None;
+        let indexed = audited(
+            state,
+            "import",
+            &json!({"paths":[path],"options":options}),
+            || {
+                let (summary, fingerprint) =
+                    ingest::import_discovered_file(conn, path, options, cancelled)?;
+                let result = serde_json::to_value(&summary);
+                completed = Some((summary, fingerprint));
+                Ok(result?)
+            },
+        );
+        if let Some((summary, fingerprint)) = completed {
+            progress.complete(summary, fingerprint);
+            if let Err(error) = indexed {
+                progress.audit_error = Some(format!(
+                    "The index transaction committed before activity recording failed for {}: {error:#}",
+                    path.display()
+                ));
+                break;
+            }
+        } else if let Err(error) = indexed {
+            let detail = format!("{error:#}");
+            if cancelled.load(Ordering::Relaxed) {
+                progress.cancelled_error = Some(detail);
+                break;
+            }
+            progress.failed_files += 1;
+            progress.failure(path, "failed", &detail);
+        }
+    }
+    Ok(progress)
 }
 
 fn import_logs(

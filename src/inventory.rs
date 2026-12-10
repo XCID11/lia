@@ -158,8 +158,24 @@ pub fn refresh(
     options: &ImportOptions,
     cancelled: &AtomicBool,
 ) -> Result<Value> {
+    refresh_for_scan(conn, inputs, options, cancelled).map(|result| result.summary)
+}
+
+pub(crate) struct InventoryRefresh {
+    pub(crate) summary: Value,
+    pub(crate) files: Vec<PathBuf>,
+    pub(crate) skipped_inputs: Vec<PathBuf>,
+}
+
+pub(crate) fn refresh_for_scan(
+    conn: &Connection,
+    inputs: &[PathBuf],
+    options: &ImportOptions,
+    cancelled: &AtomicBool,
+) -> Result<InventoryRefresh> {
     let mut roots = Vec::new();
     let mut skipped = Vec::new();
+    let mut skipped_inputs = Vec::new();
     for input in inputs {
         ensure!(!cancelled.load(Ordering::Relaxed), "Inventory cancelled");
         match input.canonicalize() {
@@ -171,6 +187,7 @@ pub fn refresh(
                 {
                     if !skipped.contains(&path) {
                         skipped.push(path);
+                        skipped_inputs.push(input.clone());
                     }
                     continue;
                 }
@@ -272,7 +289,11 @@ pub fn refresh(
             .map(|path| { json!({"path": path, "reason": "known_missing_input"}) })
             .collect::<Vec<_>>()
     );
-    Ok(result)
+    Ok(InventoryRefresh {
+        summary: result,
+        files,
+        skipped_inputs,
+    })
 }
 
 pub fn stats(conn: &Connection) -> Result<Value> {
