@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
@@ -241,6 +241,12 @@ impl Api {
                     Ok(with_failure_code(value))
                 }
                 Err(error) => {
+                    if let Some(citation) = error.downcast_ref::<crate::report::InvalidCitation>() {
+                        let mut reply = failure("failed", &id, &bounded_error(&error));
+                        reply["code"] = json!("invalid_report_citation");
+                        reply["citation"] = serde_json::to_value(citation)?;
+                        return Ok(reply);
+                    }
                     if let Some(page) = error.downcast_ref::<crate::runtime::EvidencePageError>() {
                         let mut reply = page.response();
                         reply["status"] = json!("failed");
@@ -538,6 +544,63 @@ fn bounded_error(error: &anyhow::Error) -> String {
     format!("{error:#}").chars().take(2048).collect()
 }
 
+pub(crate) fn tool_arguments<T: DeserializeOwned>(value: Value) -> Result<T> {
+    serde_path_to_error::deserialize(value).map_err(|error| {
+        let path = error.path().to_string();
+        let path = safe_argument_name(&path).filter(|name| *name != ".");
+        let reason = error.inner().to_string();
+        let (error_kind, expectation) = reason
+            .rsplit_once(", expected ")
+            .filter(|(_, expected)| {
+                expected.len() <= 240
+                    && expected
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b" ,`_-".contains(&byte))
+            })
+            .map_or((reason.as_str(), None), |(kind, expected)| {
+                (kind, Some(expected))
+            });
+        let description = if let Some(field) = error_kind
+            .strip_prefix("missing field ")
+            .and_then(quoted_argument_name)
+        {
+            format!("Missing field `{field}`. Supply it using the tool schema.")
+        } else if let Some(field) = error_kind
+            .strip_prefix("unknown field ")
+            .and_then(quoted_argument_name)
+        {
+            format!("Unknown field `{field}`. Remove it or use a field from the tool schema.")
+        } else if error_kind.starts_with("unknown variant ")
+            && let Some(expected) = expectation
+        {
+            format!("Choose {expected}.")
+        } else if (error_kind.starts_with("invalid type: ")
+            || error_kind.starts_with("invalid value: "))
+            && let Some(expected) = expectation
+        {
+            format!("Use {expected}.")
+        } else {
+            "Check the field names, values and types in the tool schema.".to_owned()
+        };
+        match path {
+            Some(path) => anyhow!("Invalid arguments: `{path}`. {description}"),
+            None => anyhow!("Invalid arguments: {description}"),
+        }
+    })
+}
+
+fn quoted_argument_name(text: &str) -> Option<&str> {
+    safe_argument_name(text.strip_prefix('`')?.strip_suffix('`')?)
+}
+
+fn safe_argument_name(text: &str) -> Option<&str> {
+    (text.len() <= 96
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-[]".contains(&byte)))
+    .then_some(text)
+}
+
 fn failure(status: &str, id: &str, message: &str) -> Value {
     with_failure_code(json!({"status": status, "operation_id": id, "error": message}))
 }
@@ -548,7 +611,14 @@ fn with_failure_code(mut reply: Value) -> Value {
         && reply["code"].is_null()
     {
         reply["code"] = json!(if status == "failed" {
-            "tool_failed"
+            let error = reply["error"].as_str().unwrap_or_default();
+            if error.starts_with("Invalid arguments: ") {
+                "invalid_arguments"
+            } else if error.starts_with("Invalid report citation ") {
+                "invalid_report_citation"
+            } else {
+                "tool_failed"
+            }
         } else {
             status
         });
@@ -581,6 +651,56 @@ pub fn matches_secret(expected: &str, provided: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argument_errors_include_nested_path_and_repair_without_values() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Order {
+            First,
+            Last,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Filter {
+            #[serde(rename = "before")]
+            _before: usize,
+            #[serde(rename = "order")]
+            _order: Order,
+        }
+
+        #[derive(Deserialize)]
+        struct Search {
+            #[serde(rename = "selector")]
+            _selector: Filter,
+        }
+
+        let body = "private report text with 日本語".repeat(1000);
+        for (input, hint) in [
+            (
+                json!({"order":"first","before":body}),
+                "`selector.before`. Use usize",
+            ),
+            (json!({"order":body,"before":2}), "Choose `first` or `last`"),
+            (json!({"order":"last"}), "Missing field `before`"),
+            (
+                json!({"order":"last","before":2,"extra":body}),
+                "Unknown field `extra`",
+            ),
+        ] {
+            let error = tool_arguments::<Search>(json!({"selector":input}))
+                .err()
+                .unwrap();
+            let message = error.to_string();
+            assert!(message.contains(hint), "{message}");
+            assert!(!message.contains("private report"));
+            assert_eq!(
+                failure("failed", "fixture", &message)["code"],
+                "invalid_arguments"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn evidence_paging_failures_never_return_a_success_result() -> Result<()> {

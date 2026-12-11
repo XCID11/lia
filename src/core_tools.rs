@@ -1,5 +1,6 @@
 use crate::{
     case_files::{CaseFiles, WorkEdit, report_evidence_name},
+    core::tool_arguments,
     coverage,
     ingest::{self, ImportOptions, LogFormat, ParserDefinition, ParserRule},
     inventory, materialize, projection,
@@ -10,12 +11,13 @@ use crate::{
     report::{
         self, Citations, FOOTER_PREFIX, FOOTER_SUFFIX, FOOTER_VERSION, MAX_REPORT_SAVED_QUERIES,
     },
+    report_receipt::{Receipt, Reviews},
     runtime::{
         EvidencePager, evidence_page, finding_scope, utc_day_window, with_inventory_coverage,
     },
     state::{
-        CaseStateQuery, MAX_QUERY_EVIDENCE, MAX_REPORT_BYTES, NodeCitations, OperationUncertain,
-        State,
+        CaseStateQuery, CitationEdit, MAX_EVIDENCE, MAX_QUERY_EVIDENCE, MAX_REPORT_BYTES,
+        NodeCitations, NodeEdit, OperationUncertain, State,
     },
 };
 use anyhow::{Context as _, Result, bail, ensure};
@@ -66,6 +68,7 @@ pub(crate) struct Context<'a> {
     pub(crate) cancelled: &'a AtomicBool,
     pub(crate) evidence: &'a mut EvidencePager,
     pub(crate) groups: &'a mut GroupPager,
+    pub(crate) reviews: &'a mut Reviews,
     pub(crate) files: &'a CaseFiles,
     pub(crate) case_id: &'a str,
 }
@@ -83,7 +86,7 @@ impl Context<'_> {
             |path: &Path, include_roots| inventory::protected_path(self.conn, path, include_roots);
         match name {
             "work_list" => {
-                let input: WorkListArgs = serde_json::from_value(args.clone())?;
+                let input: WorkListArgs = tool_arguments(args.clone())?;
                 let limit = input.limit.unwrap_or(15);
                 ensure!((1..=20).contains(&limit), "Work list limit must be 1–20");
                 return self.files.list_work(
@@ -94,7 +97,7 @@ impl Context<'_> {
                 );
             }
             "work_read" => {
-                let input: WorkReadArgs = serde_json::from_value(args.clone())?;
+                let input: WorkReadArgs = tool_arguments(args.clone())?;
                 let limit = input.limit.unwrap_or(4096);
                 ensure!(
                     (4..=4096).contains(&limit),
@@ -104,11 +107,12 @@ impl Context<'_> {
                     &input.path,
                     input.offset.unwrap_or_default(),
                     limit,
+                    input.expected_sha256.as_deref(),
                     &protected,
                 );
             }
             "work_write" => {
-                let input: WorkWriteArgs = serde_json::from_value(args.clone())?;
+                let input: WorkWriteArgs = tool_arguments(args.clone())?;
                 let edit = match (input.content.as_deref(), &input.replace, input.append) {
                     (Some(text), None, false) => WorkEdit::Write(text),
                     (Some(text), None, true) => WorkEdit::Append(text),
@@ -118,42 +122,38 @@ impl Context<'_> {
                     },
                     _ => bail!("Supply content or replace. Append requires content."),
                 };
-                return self.files.edit_work(
+                let result = self.files.edit_work(
                     &input.path,
                     edit,
                     input.expected_sha256.as_deref(),
                     &protected,
-                );
-            }
-            "save_report" => {
-                return self.publish_report(
-                    serde_json::from_value(args.clone())?,
-                    false,
-                    &protected,
-                );
+                )?;
+                if let Some(digest) = result["sha256"].as_str() {
+                    self.reviews.changed(&input.path, digest);
+                }
+                return Ok(result);
             }
             "finalize_report" => {
-                let input: FinalizeReportArgs = serde_json::from_value(args.clone())?;
+                let input: FinalizeReportArgs = tool_arguments(args.clone())?;
                 let markdown = self.files.read_report_draft(&input.path, &protected)?;
-                if let Some(expected) = input.expected_sha256 {
+                let draft_sha256 = crate::report_review::draft_sha256(&markdown);
+                let scope_sha256 = crate::report_review::scope_sha256(self.state, &markdown)?;
+                if let Some(expected) = input.expected_sha256.as_deref() {
                     ensure!(
-                        crate::report_review::draft_sha256(&markdown) == expected,
-                        "The report draft changed since review. Review the current draft or confirm its new SHA-256."
+                        draft_sha256 == expected,
+                        "The report draft changed since review. Review the current draft again."
                     );
                 }
-                return self.publish_report(
-                    ReportArgs {
-                        title: input.title,
-                        path: input.path,
-                        markdown,
-                        scope: input.scope,
-                        finding_ids: Vec::new(),
-                        evidence: Vec::new(),
-                        no_findings: input.no_findings,
-                    },
-                    true,
-                    &protected,
-                );
+                let receipt = self.reviews.completed(
+                    self.scope.session,
+                    &input.path,
+                    input.review_token.as_deref().context(
+                        "Complete report_review and pass its review_token before publishing.",
+                    )?,
+                    &draft_sha256,
+                    &scope_sha256,
+                )?;
+                return self.publish_report(input, &markdown, receipt, &protected);
             }
             "case_state" if args.get("report_review").is_some() => {
                 ensure!(
@@ -161,18 +161,41 @@ impl Context<'_> {
                     "Use report_review without other case filters"
                 );
                 let request: crate::report_review::Request =
-                    serde_json::from_value(args["report_review"].clone())?;
+                    tool_arguments(args["report_review"].clone())?;
                 let markdown = self.files.read_report_draft(&request.path, &protected)?;
-                return crate::report_review::read(
-                    self.conn,
-                    self.state,
-                    request,
-                    &markdown,
-                    self.cancelled,
-                );
+                let read = |request| {
+                    crate::report_review::read(
+                        self.conn,
+                        self.state,
+                        request,
+                        &markdown,
+                        self.cancelled,
+                    )
+                };
+                if request.detail.is_some() {
+                    ensure!(
+                        request.snapshot.is_none(),
+                        "Use detail without a review snapshot."
+                    );
+                    return read(request);
+                }
+                if request.snapshot.is_some() {
+                    ensure!(
+                        args["report_review"]
+                            .as_object()
+                            .is_some_and(|options| options
+                                .keys()
+                                .all(|key| matches!(key.as_str(), "path" | "snapshot" | "offset"))),
+                        "Continue report_review with only path, snapshot and next_offset as offset."
+                    );
+                }
+                let draft_sha256 = crate::report_review::draft_sha256(&markdown);
+                return self
+                    .reviews
+                    .page(self.scope.session, request, &draft_sha256, read);
             }
             "export_records" => {
-                return self.export_records(serde_json::from_value(args.clone())?, &protected);
+                return self.export_records(tool_arguments(args.clone())?, &protected);
             }
             "group" => return self.group(args),
             _ => {}
@@ -193,7 +216,7 @@ impl Context<'_> {
     }
 
     fn group(&mut self, args: &Value) -> Result<Value> {
-        let group: GroupArgs = serde_json::from_value(args.clone())?;
+        let group: GroupArgs = tool_arguments(args.clone())?;
         let offset = group.offset.unwrap_or_default();
         if let Some(token) = group.snapshot {
             ensure!(
@@ -365,8 +388,9 @@ impl Context<'_> {
 
     fn publish_report(
         &self,
-        args: ReportArgs,
-        infer_citations: bool,
+        args: FinalizeReportArgs,
+        draft: &str,
+        review: Receipt<'_>,
         protected: &impl Fn(&Path, bool) -> Result<bool>,
     ) -> Result<Value> {
         ensure!(
@@ -374,33 +398,13 @@ impl Context<'_> {
             "Report title must be 1–512 bytes"
         );
         ensure!(
-            !args.markdown.trim().is_empty() && args.markdown.len() <= MAX_REPORT_BYTES,
+            !draft.trim().is_empty() && draft.len() <= MAX_REPORT_BYTES,
             "Report Markdown is empty or exceeds its size limit"
         );
-        ensure!(
-            args.finding_ids.len() <= 20 && args.evidence.len() <= 20,
-            "A report accepts up to 20 Finding and 20 direct evidence IDs"
-        );
-        let markdown = args.markdown.trim_end();
+        let markdown = draft.trim_end();
         let citations = Citations::parse(markdown)?;
-        let (finding_ids, direct_evidence) = if infer_citations {
-            (
-                citations.ids.findings.clone(),
-                citations.ids.evidence.clone(),
-            )
-        } else {
-            (
-                args.finding_ids.into_iter().collect(),
-                args.evidence.into_iter().collect(),
-            )
-        };
-        ensure!(
-            finding_ids.len() <= 20
-                && direct_evidence.len() <= 20
-                && citations.ids.queries.len() <= 20,
-            "A report accepts up to 20 direct citations of each kind (Finding, record, or saved query)"
-        );
-        citations.validate_selection(&finding_ids, &direct_evidence, args.no_findings)?;
+        citations.validate_publication(args.no_findings)?;
+        let direct_evidence = &citations.ids.evidence;
         let search = args
             .scope
             .map(QueryArgs::unpaged_selector)
@@ -409,7 +413,7 @@ impl Context<'_> {
         let mut ids = direct_evidence.clone();
         let mut query_ids = citations.ids.queries.clone();
         let mut findings = Vec::new();
-        for id in finding_ids {
+        for &id in &citations.ids.findings {
             let page = self.state.finding_page_by_id(id)?;
             let found = page["items"]
                 .as_array()
@@ -427,7 +431,6 @@ impl Context<'_> {
             query_ids.extend(linked_queries.iter().copied());
             findings.push(json!({"finding_id":id, "title":found["title"], "review_status":found["review_status"], "evidence":evidence,"query_ids":linked_queries}));
         }
-        citations.validate_evidence(&ids)?;
         ensure!(
             query_ids.len() <= MAX_REPORT_SAVED_QUERIES,
             "A report accepts up to {MAX_REPORT_SAVED_QUERIES} saved queries including Finding references"
@@ -478,6 +481,7 @@ impl Context<'_> {
             "direct_evidence":direct_evidence,"direct_queries":citations.ids.queries,"findings":findings,"evidence":evidence,
         });
         details["queries"] = Value::Array(queries);
+        details["mechanical_review"] = serde_json::to_value(review)?;
         let evidence_json = report::encode_evidence(&details)?;
         report::retain_query_references(&mut details);
         let footer = serde_json::to_string(&details)?;
@@ -819,6 +823,9 @@ fn add_record_ref(item: &mut Value, id_key: &str) {
 
 fn add_read_refs(result: &mut Value) {
     add_record_ref(result, "record_id");
+    if result.get("offset").is_some() {
+        result["offset_unit"] = json!("unicode_scalars");
+    }
     for key in ["items", "neighbors"] {
         if let Some(items) = result.get_mut(key).and_then(Value::as_array_mut) {
             for item in items {
@@ -926,8 +933,7 @@ pub(crate) fn tools() -> Vec<Tool> {
     group_properties["pattern"] =
         json!({"type":"string","description":"First nonempty regex match."});
     group_properties["exact"] = json!({"type":"boolean","description":"Group by exact message."});
-    group_properties["offset"] =
-        json!({"type":"integer","minimum":0,"description":"Use next_offset to continue."});
+    group_properties["offset"] = json!({"type":"integer","minimum":0,"description":"Use next_offset, which counts ranked buckets."});
     group_properties["capture"] =
         json!({"type":"boolean","description":"Keep up to 40 ranked buckets for paging."});
     group_properties["snapshot"] =
@@ -956,7 +962,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             },"required":["type"]}
         }
     });
-    let selector = json!({"type":"object","description":"Use lia_query filters only. Omit order, paging, fields, details and save."});
+    let selector = json!({"type":"object","description":"Use lia_query filters only. Omit order, paging and output options."});
     let mut count_properties = search_filters.clone();
     count_properties["id"] = json!({"type":"integer","minimum":1});
     count_properties["patterns"] = json!({"type":"array","minItems":1,"maxItems":crate::reference::MAX_LITERAL_PATTERNS,
@@ -986,7 +992,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         "description":"Optional lower cache allowance for this operation."});
     cache_write["max_total_bytes"] = json!({"type":"integer","minimum":0,"maximum":materialize::DEFAULT_MAX_TOTAL_BYTES,
         "description":"Optional lower total case cache allowance."});
-    query_properties["offset"] = json!({"type":"integer","minimum":0});
+    query_properties["offset"] = json!({"type":"integer","minimum":0,"description":"Record position. Use after_id for continuation and omit offset."});
     query_properties["sort"] = json!({"type":"string","enum":["id","timestamp","local_timestamp"],"description":"Order by ID (default), known UTC timestamp, or one indexed source's offsetless local_timestamp. Missing timestamps are disclosed."});
     query_properties["after_id"] = json!({"type":"integer","minimum":1,"description":"Use the previous result's next_after_id with the same scope and ordering."});
     query_properties["limit"] = json!({"type":"integer","minimum":1,"maximum":QUERY_MAX_PAGE_SIZE,"description":"Records per page. Defaults to 5."});
@@ -997,7 +1003,13 @@ pub(crate) fn tools() -> Vec<Tool> {
         "items":{"type":"string","minLength":1,"maxLength":256},
         "description":"Typed fields without raw text. Use literal names or JSON Pointers such as /event/action."
     });
+    let decode_json = json!({
+        "type":"array","minItems":1,"maxItems":projection::MAX_DECODE_JSON_PATHS,"uniqueItems":true,
+        "items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^/"},
+        "description":"Optional JSON Pointers to string fields to decode before projection. Requires fields, e.g. decode_json [\"/payload\"] and fields [\"/payload/status\"]."
+    });
     query_properties["fields"] = selected_fields.clone();
+    query_properties["decode_json"] = decode_json.clone();
     let read_id = json!({"anyOf":[{"type":"integer","minimum":1},
         {"type":"string","pattern":"^E[1-9][0-9]{0,18}$"}]});
     [
@@ -1052,7 +1064,10 @@ pub(crate) fn tools() -> Vec<Tool> {
                         "equals":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"}]}
                     }
                 }},
-                "offset":{"type":"integer","minimum":0,"description":"Use the prior page's next_offset."}
+                "offset":{"type":"integer","minimum":0,"description":"Use next_offset with snapshot for review, or with the detail citation and its digest for JSON detail."},
+                "snapshot":{"type":"string","description":"Copy from the prior review page. Continue with path and offset only."},
+                "detail":{"type":"string","description":"Read full saved Finding or Q details by citation, e.g. F3 or Q2. Does not advance the review."},
+                "expected_detail_sha256":{"type":"string","description":"Copy detail_sha256 when continuing a detail response."}
             }},
             "text":{"type":"string","description":"Literal search for findings by title and body."},
             "offset":{"type":"integer","minimum":0,"description":"Finding list offset."},
@@ -1068,12 +1083,13 @@ pub(crate) fn tools() -> Vec<Tool> {
             "id":read_id,
             "ids":{"type":"array","minItems":1,"maxItems":8,"items":read_id,
                    "description":"Read a list of refs or IDs; a single result can continue from items[0]."},
-            "offset":{"type":"integer","minimum":0,"description":"For one record, pass its next_offset, which counts characters."},
+            "offset":{"type":"integer","minimum":0,"description":"For one record, use next_offset with its snapshot. Counts Unicode scalar values."},
             "context":{"type":"integer","minimum":1,"maximum":4,"description":"Adjacent records before and after one record. Omit offset and snapshot with context."},
-            "snapshot":{"type":"string","description":"Opaque token from this run's last single-record page. Omit for a fresh verification."},
-            "fields":selected_fields
+            "snapshot":{"type":"string","description":"Copy the token from that record's previous page in this run. For fresh verification, omit it and start at offset 0."},
+            "fields":selected_fields,
+            "decode_json":decode_json
         }), json!([])),
-        ("finding", "Save a supported observation or hypothesis. Cite at least one record in evidence or one saved query in query_ids.", json!({
+        ("finding", "Save a supported observation or hypothesis. Provide evidence IDs or saved queries. Visible [Q3] citations in the body also link saved queries.", json!({
             "kind":{"type":"string","enum":["fact","hypothesis","finding","evidence"]},
             "title":{"type":"string"}, "body":{"type":"string"},
             "evidence":evidence_ids, "query_ids":query_ids,
@@ -1086,9 +1102,14 @@ pub(crate) fn tools() -> Vec<Tool> {
             "kind":{"type":"string","enum":["supports","contradicts","derived_from","related_to"]},
             "basis":{"type":"string","enum":["observed","inferred"]}, "note":{"type":"string"}, "evidence":evidence_ids
         }), json!(["from_id","to_id","kind","basis"])),
-        ("edit_node", "Update a Finding or entity's title or details and attach evidence while keeping earlier citations.", json!({
+        ("edit_node", "Correct a Finding in place or update an entity's title, body or supporting evidence. A Finding change reopens its review. Update the body when dropping a citation it still shows.", json!({
             "id":{"type":"integer","minimum":1}, "category":{"type":"string","enum":["finding","entity"],"description":"Optional category check. The node ID already identifies the saved category."},
-            "title":{"type":"string"}, "body":{"type":"string"}, "evidence":evidence_ids, "query_ids":query_ids
+            "kind":{"type":"string","enum":["fact","hypothesis","finding","evidence"],"description":"New Finding kind."},
+            "title":{"type":"string"}, "body":{"type":"string"}, "evidence":evidence_ids, "query_ids":query_ids,
+            "replace_evidence":{"type":"array","maxItems":MAX_EVIDENCE,"items":{"type":"integer","minimum":1},"description":"Replace all linked Finding records. Omit evidence and remove_evidence."},
+            "remove_evidence":{"type":"array","maxItems":MAX_EVIDENCE,"items":{"type":"integer","minimum":1},"description":"Remove specific linked Finding records."},
+            "replace_query_ids":{"type":"array","maxItems":MAX_QUERY_EVIDENCE,"items":{"type":"integer","minimum":1},"description":"Replace all linked saved queries. Omit query_ids and remove_query_ids."},
+            "remove_query_ids":{"type":"array","maxItems":MAX_QUERY_EVIDENCE,"items":{"type":"integer","minimum":1},"description":"Remove specific linked saved queries."}
         }), json!(["id"])),
         ("edit_relation", "Update a relationship's note or attach additional evidence.", json!({
             "id":{"type":"integer","minimum":1}, "note":{"type":"string"}, "evidence":evidence_ids
@@ -1119,13 +1140,17 @@ pub(crate) fn tools() -> Vec<Tool> {
             "path":{"type":"string"}, "after":{"type":"string","description":"Use the previous next_after to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":20}
         }), json!([])),
-        ("work_read", "Read a UTF-8 case work file. Use next_offset for the next page and SHA-256 from offset zero before replacing a file.", json!({
-            "path":{"type":"string"}, "offset":{"type":"integer","minimum":0},
-            "limit":{"type":"integer","minimum":4,"maximum":4096}
+        ("work_read", "Read a UTF-8 case work file. Use the first page's SHA-256 to continue the same revision or to edit it.", json!({
+            "path":{"type":"string"},
+            "offset":{"type":"integer","minimum":0,"description":"Use next_offset, a UTF-8 byte offset within this file."},
+            "limit":{"type":"integer","minimum":4,"maximum":4096,"description":"Page size in bytes; a UTF-8 character is never split."},
+            "expected_sha256":{"type":"string","description":"Optional SHA-256 from the first page to reject changes between pages."}
         }), json!(["path"])),
         ("work_write", "Write content, append content, or replace one exact passage. Edits require the current SHA-256.", json!({
-            "path":{"type":"string"}, "content":{"type":"string"}, "expected_sha256":{"type":"string"}, "append":{"type":"boolean"},
-            "replace":{"type":"object","additionalProperties":false,"required":["old","new"],
+            "path":{"type":"string"}, "content":{"type":"string"},
+            "expected_sha256":{"type":"string","description":"Current digest from work_read at offset 0 or the last successful edit."},
+            "append":{"type":"boolean"},
+            "replace":{"type":"object","additionalProperties":false,"required":["old","new"],"description":"Copy a literal passage that occurs exactly once. Omit content and append.",
                 "properties":{"old":{"type":"string","minLength":1},"new":{"type":"string"}}}
         }), json!(["path"])),
         ("export_records", "Write one bounded page of indexed excerpts as a new case work JSONL file with evidence IDs, hashes, and original coordinates. Use next_after_id with the same filters and order for the next file.", json!({
@@ -1136,24 +1161,18 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!(["path"])),
         ("materialize", "Cache indexed log text for a selected window of one source. Evidence IDs remain stable. Returns counts and byte totals.", cache_write, json!(["source_id"])),
         ("unmaterialize", "Evict cached log text for a selected window after verifying the original. Returns counts and byte totals.", cache_window, json!(["source_id"])),
-        ("finalize_report", "Validate citations in a saved Markdown draft and publish it as a new report.", json!({
+        ("finalize_report", "Publish a saved draft using the review_token from its completed report review.", json!({
             "path":{"type":"string","description":"Relative .md path under work/. Publishes at the same relative path under reports/."},
             "title":{"type":"string"}, "scope":selector,
-            "expected_sha256":{"type":"string","description":"Optional draft_sha256 returned by report review, to prevent publishing an edited draft."},
+            "expected_sha256":{"type":"string","description":"Optional additional check against the current draft hash."},
+            "review_token":{"type":"string","description":"Copy from the last report_review page after resolving missing citations or failed checks."},
             "no_findings":{"type":"boolean","description":"Set true for a report without Finding citations when reporting no findings."}
-        }), json!(["path","title"])),
-        ("save_report", "Save authored Markdown in one call. For authored reports, prefer work_write and finalize_report.", json!({
-            "title":{"type":"string"}, "path":{"type":"string","description":"Relative .md path within the configured report directory."},
-            "markdown":{"type":"string","description":"Cite Findings as [F12] and records as [E42] in visible prose."}, "scope":selector,
-            "finding_ids":{"type":"array","maxItems":20,"items":{"type":"integer","minimum":1},"description":"Exactly the Findings cited in the body."},
-            "evidence":{"type":"array","maxItems":20,"items":{"type":"integer","minimum":1},"description":"Direct records cited in the body. Each [E] citation may also come from the cited Findings."},
-            "no_findings":{"type":"boolean","description":"Set true to explicitly report no Findings. A report with neither Findings nor records requires this flag."}
-        }), json!(["title","path","markdown"])),
+        }), json!(["path","title","review_token"])),
     ].into_iter().map(|(name, description, properties, required)| {
         let mutating_if = matches!(name, "query" | "count" | "group").then_some("save");
         Tool {
             name: name.into(), description: description.into(),
-            mutating: matches!(name, "inspect_source" | "index_source" | "source_no_finding" | "work_write" | "save_report" | "finalize_report" | "export_records" | "materialize" | "unmaterialize")
+            mutating: matches!(name, "inspect_source" | "index_source" | "source_no_finding" | "work_write" | "finalize_report" | "export_records" | "materialize" | "unmaterialize")
                 || (mutating_if.is_none() && sqlite_mutation(name)),
             mutating_if,
             parameters: json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}),
@@ -1340,6 +1359,7 @@ struct ReadArgs {
     snapshot: Option<String>,
     context: Option<i64>,
     fields: Option<Vec<String>>,
+    decode_json: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -1415,12 +1435,19 @@ struct RelationArgs {
 struct EditNodeArgs {
     id: i64,
     category: Option<String>,
+    kind: Option<String>,
     title: Option<String>,
     body: Option<String>,
     #[serde(default)]
     evidence: Vec<i64>,
     #[serde(default)]
     query_ids: Vec<i64>,
+    replace_evidence: Option<Vec<i64>>,
+    #[serde(default)]
+    remove_evidence: Vec<i64>,
+    replace_query_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    remove_query_ids: Vec<i64>,
 }
 
 #[derive(Deserialize)]
@@ -1512,6 +1539,7 @@ struct WorkReadArgs {
     path: String,
     offset: Option<u64>,
     limit: Option<usize>,
+    expected_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1608,26 +1636,12 @@ impl ExportCapture {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReportArgs {
-    title: String,
-    path: String,
-    markdown: String,
-    scope: Option<QueryArgs>,
-    #[serde(default)]
-    finding_ids: Vec<i64>,
-    #[serde(default)]
-    evidence: Vec<i64>,
-    #[serde(default)]
-    no_findings: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct FinalizeReportArgs {
     title: String,
     path: String,
     scope: Option<QueryArgs>,
     expected_sha256: Option<String>,
+    review_token: Option<String>,
     #[serde(default)]
     no_findings: bool,
 }
@@ -1657,10 +1671,10 @@ impl CountArgs {
             .map(serde_json::from_value)
             .transpose()?;
         let (selector, details) = if input.get("selector").is_some() {
-            let input: Self = serde_json::from_value(input)?;
+            let input: Self = tool_arguments(input)?;
             (input.selector.unwrap_or_default(), input.details)
         } else {
-            let mut input: QueryArgs = serde_json::from_value(input)?;
+            let mut input: QueryArgs = tool_arguments(input)?;
             let details = input.details.take();
             (input, details)
         };
@@ -1696,6 +1710,7 @@ struct QueryArgs {
     limit: Option<usize>,
     details: Option<bool>,
     fields: Option<Vec<String>>,
+    decode_json: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -1722,8 +1737,8 @@ impl QueryArgs {
 
     fn unpaged_selector(self) -> Result<Search> {
         ensure!(
-            self.fields.is_none(),
-            "Use fields on query or read to select output fields."
+            self.fields.is_none() && self.decode_json.is_none(),
+            "Use fields and decode_json on lia_query or lia_read. Omit output options from this selector."
         );
         ensure!(
             self.offset.is_none()
@@ -2027,7 +2042,7 @@ fn execute(
     evidence.expire();
     match tool {
         "overview" => {
-            let input: OverviewArgs = serde_json::from_value(args.clone())?;
+            let input: OverviewArgs = tool_arguments(args.clone())?;
             let mut data = query::overview(conn)?;
             data["inventory"] = with_review_scope(
                 scope.session,
@@ -2054,7 +2069,7 @@ fn execute(
             Ok(data)
         }
         "inventory" => {
-            let input: InventoryArgs = serde_json::from_value(args.clone())?;
+            let input: InventoryArgs = tool_arguments(args.clone())?;
             with_review_scope(scope.session, input.objective.as_deref(), |review| {
                 inventory::search(
                     conn,
@@ -2066,7 +2081,7 @@ fn execute(
             })
         }
         "sources" => {
-            let input: SourcesArgs = serde_json::from_value(args.clone())?;
+            let input: SourcesArgs = tool_arguments(args.clone())?;
             let offset = input.offset.unwrap_or_default();
             if input.timeline {
                 ensure!(
@@ -2096,7 +2111,7 @@ fn execute(
             }
         }
         "inspect_source" => {
-            let input: InspectArgs = serde_json::from_value(args.clone())?;
+            let input: InspectArgs = tool_arguments(args.clone())?;
             with_review_scope(
                 scope.session,
                 input.objective.as_deref(),
@@ -2107,7 +2122,7 @@ fn execute(
             )
         }
         "sample_source" => {
-            let input: SampleArgs = serde_json::from_value(args.clone())?;
+            let input: SampleArgs = tool_arguments(args.clone())?;
             let (path, stored) = inventory::file_entry(conn, input.id)?;
             let mut sample = ingest::sample_source(
                 &path,
@@ -2120,7 +2135,7 @@ fn execute(
             Ok(sample)
         }
         "preview_import" => {
-            let input: ImportArgs = serde_json::from_value(args.clone())?;
+            let input: ImportArgs = tool_arguments(args.clone())?;
             ensure!(
                 !input.replace_scope,
                 "replace_scope applies only to index_source"
@@ -2142,7 +2157,7 @@ fn execute(
             Ok(preview)
         }
         "index_source" => {
-            let input: ImportArgs = serde_json::from_value(args.clone())?;
+            let input: ImportArgs = tool_arguments(args.clone())?;
             inventory::index_with_options(
                 conn,
                 input.id,
@@ -2152,7 +2167,7 @@ fn execute(
             )
         }
         "source_no_finding" => {
-            let input: SourceReviewArgs = serde_json::from_value(args.clone())?;
+            let input: SourceReviewArgs = tool_arguments(args.clone())?;
             let objective_sha256 = review_objective_sha256(&input.objective)?;
             let review = inventory::ReviewScope {
                 session: scope.session,
@@ -2161,7 +2176,7 @@ fn execute(
             inventory::no_finding(conn, input.id, &review, &input.sha256, &input.note)
         }
         "case_state" => {
-            let input: ScopeArgs = serde_json::from_value(args.clone())?;
+            let input: ScopeArgs = tool_arguments(args.clone())?;
             let fields = args
                 .as_object()
                 .context("Case state arguments must be an object")?;
@@ -2229,7 +2244,7 @@ fn execute(
                 "Use sort with id or timestamp for order. Put RFC3339 bounds in from or to."
             );
             let (replay, save) = save_selection(args)?;
-            let mut query: QueryArgs = serde_json::from_value(replay.clone())?;
+            let mut query: QueryArgs = tool_arguments(replay.clone())?;
             let offset = query.offset.unwrap_or_default();
             let after_id = query.after_id;
             let sort = query.record_order()?;
@@ -2239,11 +2254,7 @@ fn execute(
                 "Query limit must be 1–{QUERY_MAX_PAGE_SIZE}"
             );
             let details = query.details.unwrap_or_default();
-            let selection = query
-                .fields
-                .take()
-                .map(projection::Selection::new)
-                .transpose()?;
+            let selection = field_selection(query.fields.take(), query.decode_json.take())?;
             let mut search = query.selector()?;
             let _filter = coverage::prepare_filter(conn, state, &mut search)?;
             let mut result = with_inventory_coverage(
@@ -2317,13 +2328,13 @@ fn execute(
             Ok(result)
         }
         "read" => {
-            let input: ReadArgs = serde_json::from_value(args.clone())?;
+            let input: ReadArgs = tool_arguments(args.clone())?;
             let mut result = read_records(conn, input, evidence, cancelled)?;
             add_read_refs(&mut result);
             Ok(result)
         }
         "finding" => {
-            let input: FindingArgs = serde_json::from_value(args.clone())?;
+            let input: FindingArgs = tool_arguments(args.clone())?;
             validate_evidence(conn, &input.evidence)?;
             let id = state.record_model_finding(
                 &input.kind,
@@ -2338,7 +2349,7 @@ fn execute(
             Ok(json!({"id": id, "review_status": "unreviewed"}))
         }
         "entity" => {
-            let input: EntityArgs = serde_json::from_value(args.clone())?;
+            let input: EntityArgs = tool_arguments(args.clone())?;
             validate_evidence(conn, &input.evidence)?;
             let id = state.record_model_entity(
                 &input.kind,
@@ -2350,7 +2361,7 @@ fn execute(
             Ok(json!({"id":id,"provenance":"model","review_status":"unreviewed"}))
         }
         "relate" => {
-            let input: RelationArgs = serde_json::from_value(args.clone())?;
+            let input: RelationArgs = tool_arguments(args.clone())?;
             validate_evidence(conn, &input.evidence)?;
             let id = state.record_model_relation(
                 input.from_id,
@@ -2364,8 +2375,11 @@ fn execute(
             Ok(json!({"id":id,"provenance":"model"}))
         }
         "edit_node" => {
-            let input: EditNodeArgs = serde_json::from_value(args.clone())?;
-            validate_evidence(conn, &input.evidence)?;
+            let input: EditNodeArgs = tool_arguments(args.clone())?;
+            ensure!(
+                input.evidence.len() <= 20,
+                "At most 20 evidence IDs may be added"
+            );
             let category = match input.category {
                 Some(category) => category,
                 None => state.node_category(input.id)?,
@@ -2373,17 +2387,27 @@ fn execute(
             state.edit_node(
                 input.id,
                 &category,
-                input.title.as_deref(),
-                input.body.as_deref(),
-                NodeCitations {
-                    records: &input.evidence,
-                    queries: &input.query_ids,
+                NodeEdit {
+                    kind: input.kind.as_deref(),
+                    title: input.title.as_deref(),
+                    body: input.body.as_deref(),
+                    records: CitationEdit {
+                        add: &input.evidence,
+                        replace: input.replace_evidence.as_deref(),
+                        remove: &input.remove_evidence,
+                    },
+                    queries: CitationEdit {
+                        add: &input.query_ids,
+                        replace: input.replace_query_ids.as_deref(),
+                        remove: &input.remove_query_ids,
+                    },
                 },
                 &pi_actor(scope),
+                |records| query::validate_evidence(conn, records),
             )
         }
         "edit_relation" => {
-            let input: EditRelationArgs = serde_json::from_value(args.clone())?;
+            let input: EditRelationArgs = tool_arguments(args.clone())?;
             validate_evidence(conn, &input.evidence)?;
             state.edit_relation(
                 input.id,
@@ -2393,7 +2417,7 @@ fn execute(
             )
         }
         "graph" => {
-            let input: GraphArgs = serde_json::from_value(args.clone())?;
+            let input: GraphArgs = tool_arguments(args.clone())?;
             state.graph_page(
                 &input.category,
                 input.id,
@@ -2402,7 +2426,7 @@ fn execute(
             )
         }
         "todo" => {
-            let input: TodoArgs = serde_json::from_value(args.clone())?;
+            let input: TodoArgs = tool_arguments(args.clone())?;
             match input {
                 TodoArgs::Add {
                     title,
@@ -2429,15 +2453,9 @@ fn execute(
                 ),
             }
         }
-        "classify" => classify(
-            conn,
-            state,
-            scope,
-            serde_json::from_value(args.clone())?,
-            cancelled,
-        ),
+        "classify" => classify(conn, state, scope, tool_arguments(args.clone())?, cancelled),
         "coverage" => {
-            let input: DetailsArgs = serde_json::from_value(args.clone())?;
+            let input: DetailsArgs = tool_arguments(args.clone())?;
             let mut result = crate::coverage::summary(conn, state)?;
             if !input.details.unwrap_or_default() {
                 compact_model_coverage(&mut result);
@@ -2446,11 +2464,11 @@ fn execute(
         }
         "materialize" | "unmaterialize" => cache_window(
             conn,
-            serde_json::from_value(args.clone())?,
+            tool_arguments(args.clone())?,
             tool == "unmaterialize",
             cancelled,
         ),
-        "activity" => activity(state, serde_json::from_value(args.clone())?),
+        "activity" => activity(state, tool_arguments(args.clone())?),
         _ => bail!("tool is unavailable"),
     }
 }
@@ -2479,6 +2497,28 @@ fn with_review_scope<T>(
     run(review.as_ref())
 }
 
+fn field_selection(
+    fields: Option<Vec<String>>,
+    decode_json: Option<Vec<String>>,
+) -> Result<Option<projection::Selection>> {
+    match (fields, decode_json) {
+        (Some(fields), Some(paths)) => {
+            ensure!(
+                !paths.is_empty(),
+                "Select at least one decode_json pointer."
+            );
+            Ok(Some(projection::Selection::with_decode_json(
+                fields, paths,
+            )?))
+        }
+        (Some(fields), None) => Ok(Some(projection::Selection::new(fields)?)),
+        (None, Some(_)) => bail!(
+            "decode_json requires fields. Select the decoded values with JSON Pointers in fields."
+        ),
+        (None, None) => Ok(None),
+    }
+}
+
 fn read_records(
     conn: &Connection,
     input: ReadArgs,
@@ -2500,12 +2540,11 @@ fn read_records(
         .map(EvidenceIdentifier::id)
         .collect::<Result<Vec<_>>>()?;
     let offset = input.offset.unwrap_or_default();
-    if let Some(fields) = input.fields {
+    if let Some(selection) = field_selection(input.fields, input.decode_json)? {
         ensure!(
             offset == 0 && input.snapshot.is_none(),
             "Omit offset and snapshot when selecting fields. Omit fields to page through the original text."
         );
-        let selection = projection::Selection::new(fields)?;
         if let Some(radius) = input.context {
             ensure!(ids.len() == 1, "Use one evidence ID with context.");
             ids.extend(evidence_neighbors(conn, ids[0], radius)?);
@@ -2818,6 +2857,23 @@ fn preserve_model_integers(item: &mut Value, field: &str, exact_field: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn complete_report_review(context: &mut Context<'_>, path: &str) -> Result<Value> {
+        let mut page = context.execute("case_state", &json!({"report_review":{"path":path}}))?;
+        while let Some(offset) = page["next_offset"].as_u64() {
+            page = context.execute(
+                "case_state",
+                &json!({
+                    "report_review":{"path":path, "snapshot":page["snapshot"], "offset":offset}
+                }),
+            )?;
+        }
+        ensure!(
+            page["review_token"].is_string(),
+            "Fixture review did not complete: {page}"
+        );
+        Ok(page)
+    }
     use sha2::{Digest, Sha256};
     use std::{
         fs,
@@ -2924,6 +2980,7 @@ mod tests {
             cancelled: &cancelled,
             evidence: &mut pager,
             groups: &mut groups,
+            reviews: &mut Reviews::default(),
             files: &files,
             case_id: "fixture",
         };
@@ -2987,6 +3044,7 @@ mod tests {
             cancelled: &cancelled,
             evidence: &mut pager,
             groups: &mut groups,
+            reviews: &mut Reviews::default(),
             files: &files,
             case_id: "fixture",
         };
@@ -3051,6 +3109,7 @@ mod tests {
                 cancelled: &cancelled,
                 evidence: &mut evidence,
                 groups: &mut groups,
+                reviews: &mut Reviews::default(),
                 files: &files,
                 case_id: "case",
             };
@@ -3144,9 +3203,10 @@ mod tests {
             );
             fs::remove_file(&source)?;
             context.execute("work_write", &json!({"path":"capture.md","content":body}))?;
+            let review = complete_report_review(&mut context, "capture.md")?;
             let published = context.execute(
                 "finalize_report",
-                &json!({"path":"capture.md","title":"Capture proof"}),
+                &json!({"path":"capture.md","title":"Capture proof","review_token":review["review_token"]}),
             )?;
             assert_eq!(published["query_count"], direct_queries.len() + 1);
             let report_id = published["id"].as_i64().context("Missing report ID")?;
@@ -3255,6 +3315,7 @@ mod tests {
             cancelled: &cancelled,
             evidence: &mut evidence,
             groups: &mut groups,
+            reviews: &mut Reviews::default(),
             files: &files,
             case_id: "fixture",
         };
@@ -3425,6 +3486,7 @@ mod tests {
             cancelled: &cancelled,
             evidence: &mut pager,
             groups: &mut groups,
+            reviews: &mut Reviews::default(),
             files: &files,
             case_id: "fixture-id",
         };
@@ -3603,25 +3665,34 @@ mod tests {
         assert_eq!(evidence["original_status"], "verified");
         assert_eq!(evidence["start_line"], 1);
         let finding_id = findings["id"].as_i64().unwrap();
-        let rejected = context
-            .execute(
-                "save_report",
-                &json!({
-                    "title":"Unknown evidence","path":"rejected.md",
-                    "markdown":format!("Finding [F{finding_id}] cites [E99]."),
-                    "finding_ids":[finding_id],
-                }),
-            )
-            .unwrap_err();
-        assert!(rejected.to_string().contains("[E99]"));
+        context.execute(
+            "work_write",
+            &json!({"path":"rejected.md",
+            "content":format!("Finding [F{finding_id}] cites [E99].")}),
+        )?;
+        let rejected = context.execute(
+            "case_state",
+            &json!({"report_review":{"path":"rejected.md"}}),
+        )?;
+        assert!(
+            rejected["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["citation"] == "E99" && item["status"] == "not_found")
+        );
+        assert!(rejected["review_token"].is_null());
         assert!(!root.join("reports/rejected.md").exists());
+        context.execute(
+            "work_write",
+            &json!({"path":"fixture.md",
+            "content":format!("# Synthetic report\n\nFinding [F{finding_id}] cites [E1].")}),
+        )?;
+        let review = complete_report_review(&mut context, "fixture.md")?;
         let report = context.execute(
-            "save_report",
-            &json!({
-                "title":"Fixture report","path":"fixture.md",
-                "markdown":format!("# Synthetic report\n\nFinding [F{finding_id}] cites [E1]."),
-                "finding_ids":[finding_id],
-            }),
+            "finalize_report",
+            &json!({"title":"Fixture report",
+            "path":"fixture.md","review_token":review["review_token"]}),
         )?;
         assert_eq!(report["evidence_count"], 1);
         assert_eq!(report["verified_originals"], 1);
@@ -3642,24 +3713,28 @@ mod tests {
         );
         assert!(!written.contains(evidence["sha256"].as_str().unwrap()));
         assert_eq!(crate::report::view_links(&written).len(), 2);
-        let empty_report = context.execute(
-            "save_report",
-            &json!({
-                "title":"No finding in this filter","path":"no-findings.md",
-                "markdown":"# No finding\n\nThe selected interval contained no matching records.",
-                "no_findings":true,
-            }),
+        context.execute(
+            "work_write",
+            &json!({"path":"no-findings.md",
+            "content":"# No finding\n\nThe selected interval contained no matching records."}),
         )?;
+        let empty_review = complete_report_review(&mut context, "no-findings.md")?;
+        let empty_report = context.execute("finalize_report", &json!({"title":"No finding in this filter",
+            "path":"no-findings.md","no_findings":true,"review_token":empty_review["review_token"]}))?;
         assert_eq!(empty_report["no_findings"], true);
         assert_eq!(empty_report["evidence_count"], 0);
         assert_eq!(fs::read_to_string(&source)?, original);
 
         let draft_path = "notes/staged.md";
-        let draft = format!("# Staged\n\nFinding [F{finding_id}] cites [E99].");
+        let draft = format!("# Staged\n\nFinding [F{finding_id}] cites (E99).");
         let staged = context.execute("work_write", &json!({"path":draft_path,"content":draft}))?;
         let args = json!({"path":draft_path,"title":"Staged report"});
         let error = context.execute("finalize_report", &args).unwrap_err();
-        assert!(error.to_string().contains("Unknown record 99"));
+        assert!(
+            error
+                .downcast_ref::<crate::report::InvalidCitation>()
+                .is_some()
+        );
         assert_eq!(
             fs::read_to_string(root.join("work").join(draft_path))?,
             draft
@@ -3678,10 +3753,10 @@ mod tests {
             "work_write",
             &json!({"path":draft_path,"content":corrected,"expected_sha256":staged["sha256"]}),
         )?;
-        let review =
-            context.execute("case_state", &json!({"report_review":{"path":draft_path}}))?;
+        let review = complete_report_review(&mut context, draft_path)?;
         assert_eq!(review["items"][0]["citation"], format!("F{finding_id}"));
         let mut verified_args = args.clone();
+        verified_args["review_token"] = review["review_token"].clone();
         verified_args["expected_sha256"] = json!("not-the-reviewed-draft");
         assert!(
             context
@@ -3691,7 +3766,28 @@ mod tests {
                 .contains("changed since review")
         );
         assert!(!root.join("reports").join(draft_path).exists());
-        verified_args["expected_sha256"] = review["draft_sha256"].clone();
+        let updated = context.execute(
+            "work_write",
+            &json!({"path":draft_path,"content":"\n\n追加調査は継続中。","append":true,
+                "expected_sha256":review["draft_sha256"]}),
+        )?;
+        verified_args["expected_sha256"] = updated["sha256"].clone();
+        assert!(context.execute("finalize_report", &verified_args).is_err());
+        let review = complete_report_review(&mut context, draft_path)?;
+        verified_args["review_token"] = review["review_token"].clone();
+        context.execute(
+            "edit_node",
+            &json!({"id":finding_id,"title":"Finding revised after draft review"}),
+        )?;
+        assert!(
+            context
+                .execute("finalize_report", &verified_args)
+                .unwrap_err()
+                .to_string()
+                .contains("cited Findings changed")
+        );
+        let review = complete_report_review(&mut context, draft_path)?;
+        verified_args["review_token"] = review["review_token"].clone();
         let published = context.execute("finalize_report", &verified_args)?;
         let exported = fs::read_to_string(root.join("reports").join(draft_path))?;
         assert_eq!(published["evidence_count"], 1);
@@ -3701,7 +3797,11 @@ mod tests {
         assert_eq!(crate::report::published_markdown(&stored), exported);
         assert_eq!(
             fs::read_to_string(root.join("work").join(draft_path))?,
-            corrected
+            format!("{corrected}\n\n追加調査は継続中。")
+        );
+        assert_eq!(
+            crate::report::evidence_metadata(&stored).unwrap()["mechanical_review"]["draft_sha256"],
+            updated["sha256"]
         );
         assert!(context.execute("finalize_report", &args).is_err());
         assert_eq!(
@@ -3712,13 +3812,16 @@ mod tests {
             3
         );
 
+        context.execute("work_write", &json!({"path":"blocked.md","content":"# No"}))?;
+        let blocked_review = complete_report_review(&mut context, "blocked.md")?;
         let external = CaseFiles::new(&root, Some(&inputs))?;
         context.files = &external;
         assert!(
             context
                 .execute(
-                    "save_report",
-                    &json!({"title":"Under originals","path":"blocked.md","markdown":"# No", "no_findings":true})
+                    "finalize_report",
+                    &json!({"title":"Under originals","path":"blocked.md",
+            "review_token":blocked_review["review_token"], "no_findings":true})
                 )
                 .is_err()
         );
@@ -3766,6 +3869,59 @@ mod tests {
             json!([query_id])
         );
         assert_eq!(exact["findings"]["items"][0]["evidence"], json!([1]));
+
+        let inferred = context.execute(
+            "finding",
+            &json!({"kind":"hypothesis","title":"Count linked from text",
+                    "body":format!("The comparison uses [Q{query_id}]. `[Q999]` is literal.")}),
+        )?;
+        let inferred_id = inferred["id"].as_i64().unwrap();
+        let exact = state.finding_page_by_id(inferred_id)?;
+        assert_eq!(exact["items"][0]["query_ids"], json!([query_id]));
+        assert!(
+            context
+                .execute(
+                    "edit_node",
+                    &json!({"id":inferred_id,"replace_query_ids":[],"replace_evidence":[999],
+                    "body":"The corrected record was indexed."}),
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("evidence record 999 does not exist")
+        );
+        assert_eq!(state.finding_page_by_id(inferred_id)?, exact);
+        assert!(
+            context
+                .execute(
+                    "edit_node",
+                    &json!({"id":inferred_id,"replace_query_ids":[],"replace_evidence":[1]}),
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("Finding body still cites")
+        );
+        let corrected = context.execute(
+            "edit_node",
+            &json!({"id":inferred_id,"kind":"fact","replace_query_ids":[],"replace_evidence":[1],
+                    "body":"The corrected observation is in [E1]."}),
+        )?;
+        assert_eq!(corrected["id"], inferred_id);
+        assert_eq!(corrected["kind"], "fact");
+        assert_eq!(corrected["evidence"], json!([1]));
+        assert_eq!(corrected["query_ids"], json!([]));
+        let stale = state.record_finding("finding", "Old stale link", "Original body.", &[999])?;
+        assert!(
+            context
+                .execute(
+                    "edit_node",
+                    &json!({"id":stale,"title":"An edit with stale evidence"})
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("evidence record 999 does not exist")
+        );
+        let repaired = context.execute("edit_node", &json!({"id":stale,"replace_evidence":[1]}))?;
+        assert_eq!(repaired["evidence"], json!([1]));
         Ok(())
     }
 
@@ -3805,7 +3961,7 @@ mod tests {
             concat!(
                 "{{\"timestamp\":\"2026-10-01T00:00:00Z\",\"padding\":\"{}\",",
                 "\"exact\":9007199254740993,\"nested\":{{\"slash/~\":[null,\"seen\"]}},",
-                "\"literal.dot\":true}}\n",
+                "\"literal.dot\":true,\"payload\":\"{{\\\"status\\\":503}}\"}}\n",
                 "{{\"timestamp\":\"2026-10-01T00:01:00Z\",\"exact\":42}}\n",
                 "not valid JSON\n{{\"padding\":\"{}\"}}\n{{\"timestamp\":\"{}\"}}\n"
             ),
@@ -3841,6 +3997,7 @@ mod tests {
             cancelled: &cancelled,
             evidence: &mut pager,
             groups: &mut groups,
+            reviews: &mut Reviews::default(),
             files: &files,
             case_id: "fixture",
         };
@@ -3865,6 +4022,25 @@ mod tests {
         assert!(selected.get("raw").is_none());
         assert_eq!(selected["id"], 1);
         assert_eq!(selected["ref"], "E1");
+
+        let decoding = json!({"id":1,"fields":["/payload/status"],"decode_json":["/payload"]});
+        let decoded = context.execute("query", &decoding)?;
+        let decoded_read = context.execute("read", &decoding)?;
+        for row in [&decoded["items"][0], &decoded_read] {
+            assert_eq!(row["parsed_fields"], json!({"/payload/status":503}));
+            assert_eq!(row["decode_json_status"], json!({"/payload":"decoded"}));
+            assert!(row.get("raw").is_none());
+        }
+        for tool in ["query", "read"] {
+            assert!(
+                context
+                    .execute(tool, &json!({"id":1,"decode_json":["/payload"]}))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("decode_json requires fields")
+            );
+        }
+        assert!(context.execute("count", &decoding).is_err());
 
         let result = context.execute(
             "read",
@@ -3919,6 +4095,10 @@ mod tests {
             selected["parsed_fields_json"]
         );
         let receipt = context.execute("read", &json!({"id":1,"fields":fields}))?;
+        assert_eq!(
+            context.execute("read", &decoding)?["parsed_fields"],
+            decoded_read["parsed_fields"]
+        );
         assert_eq!(receipt["original_status"], "missing");
         assert_eq!(receipt["verification_mode"], "unverified");
         assert_eq!(
@@ -3965,12 +4145,14 @@ mod tests {
             cancelled: &cancelled,
             evidence: &mut pager,
             groups: &mut groups,
+            reviews: &mut Reviews::default(),
             files: &files,
             case_id: "fixture-id",
         };
         let read = context.execute("read", &json!({"ids":[1]}))?;
         let first_page = &read["items"][0];
         assert_eq!(first_page["record_id"], 1);
+        assert_eq!(first_page["offset_unit"], "unicode_scalars");
         assert_eq!(first_page["next_offset"], 1024);
         let next = context.execute(
             "read",
@@ -4100,6 +4282,7 @@ mod tests {
             cancelled: &cancelled,
             evidence: &mut pager,
             groups: &mut groups,
+            reviews: &mut Reviews::default(),
             files: &files,
             case_id: "fixture-id",
         };
@@ -4312,6 +4495,7 @@ mod tests {
             cancelled: &cancelled,
             evidence: &mut evidence,
             groups: &mut groups,
+            reviews: &mut Reviews::default(),
             files: &files,
             case_id: "fixture-id",
         };

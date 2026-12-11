@@ -376,8 +376,58 @@ function modelResult(value: ObjectValue, isError = false) {
   return { content: [{ type: "text" as const, text }], details: undefined, isError };
 }
 
-function compactArgumentError(toolName: string, text: string, credentials: Credentials): ObjectValue | undefined {
-  const reply: ObjectValue = { status: "failed", code: "invalid_arguments" };
+function schemaAtField(parameters: ObjectValue | undefined, field: string): ObjectValue | undefined {
+  let node = parameters;
+  if (field === "root") return node;
+  for (const key of field.split(".")) {
+    if (!node) return undefined;
+    const child: unknown = /^\d+$/.test(key) ? node.items
+      : object(node.properties) && Object.hasOwn(node.properties, key) ? node.properties[key] : undefined;
+    node = object(child) ? child : undefined;
+  }
+  return node;
+}
+
+function argumentDiagnostic(field: string, reason: string, schema: ObjectValue | undefined): ObjectValue {
+  // The validator prints the received type, not the value. Keep only known
+  // type names and copy enum choices from the registered schema.
+  const mismatch = /^expected ((?:array|boolean|bytes|integer|null|number|object|string)(?: or (?:array|boolean|bytes|integer|null|number|object|string))*), got (array|boolean|bytes|integer|null|number|object|string)$/.exec(reason);
+  if (mismatch) return { field, expected: mismatch[1], actual_type: mismatch[2] };
+  if (reason.startsWith("expected one of ") && Array.isArray(schema?.enum)) {
+    const allowed = schema.enum.filter((value) => typeof value === "string" && /^[a-zA-Z0-9_-]{1,48}$/.test(value));
+    if (allowed.length === schema.enum.length && allowed.length <= 12) return { field, allowed };
+  }
+  const bound = /^expected ((?:[<>]=? -?\d{1,12})|(?:at least|at most) \d{1,8} (?:items|characters|bytes|properties)|unique items)$/.exec(reason);
+  if (bound) return { field, constraint: bound[1] };
+  return { field, constraint: "Match the field schema." };
+}
+
+function argumentRepair(toolName: string, missing: Set<string>, unknown: Set<string>): string {
+  if (toolName === "lia_query" && unknown.has("timeline")) {
+    return "Use sort for ordering and from/to or local_from/local_to for time bounds.";
+  }
+  if (["lia_query", "lia_count", "lia_group"].includes(toolName) && unknown.has("term")) {
+    return "Use text for a literal. term belongs inside a where node with op not.";
+  }
+  if (toolName === "lia_count" && unknown.has("selector")) {
+    return "Pass query filters directly on lia_count.";
+  }
+  if (toolName === "lia_query" && (unknown.has("group") || unknown.has("group_scope"))) {
+    return "Copy bucket_scope into within and add the selected row's key_sha256.";
+  }
+  if (toolName === "lia_query" && unknown.has("field_match")) {
+    return "Use where with op field, field name, and typed value or value_json.";
+  }
+  if (toolName === "lia_work_write" && missing.has("path")) {
+    return "Supply a work-relative path and omit unknown fields.";
+  }
+  return "Correct the listed arguments using the tool schema.";
+}
+
+function compactArgumentError(
+  toolName: string, text: string, credentials: Credentials, parameters?: ObjectValue,
+): ObjectValue | undefined {
+  const reply: ObjectValue = { status: "failed", code: "invalid_arguments", fix: "Send valid JSON matching the tool schema." };
   if (text.startsWith(`Invalid arguments for tool "${toolName}": `)) return reply;
   const prefix = `Validation failed for tool "${toolName}":\n`;
   if (!text.startsWith(prefix)) return undefined;
@@ -388,15 +438,22 @@ function compactArgumentError(toolName: string, text: string, credentials: Crede
   if (body < 0) return reply;
   const missing = new Set<string>();
   const unknown = new Set<string>();
+  const invalid: ObjectValue[] = [];
   const diagnostics = text.slice(prefix.length, Math.min(body, prefix.length + 4096));
   for (const line of diagnostics.split("\n")) {
-    const field = /^  - ([A-Za-z0-9_.-]{1,64}): (missing|unknown field)$/.exec(line);
+    const field = /^  - ([A-Za-z0-9_.-]{1,64}): (.{1,320})$/.exec(line);
     if (!field || credentials.inValue(field[1])) continue;
-    const names = field[2] === "missing" ? missing : unknown;
-    if (names.size < 8) names.add(field[1]);
+    if (field[2] === "missing" || field[2] === "unknown field") {
+      const names = field[2] === "missing" ? missing : unknown;
+      if (names.size < 8) names.add(field[1]);
+    } else if (invalid.length < 6) {
+      invalid.push(argumentDiagnostic(field[1], field[2], schemaAtField(parameters, field[1])));
+    }
   }
   if (missing.size) reply.missing = [...missing];
   if (unknown.size) reply.unknown = [...unknown];
+  if (invalid.length) reply.invalid = invalid;
+  reply.fix = argumentRepair(toolName, missing, unknown);
   return reply;
 }
 
@@ -793,7 +850,8 @@ export default async function lia(pi: ExtensionAPI) {
       if (!message.isError || !message.toolName.startsWith("lia_") || message.content.length !== 1) return;
       const part = message.content[0];
       if (part.type !== "text") return;
-      const error = compactArgumentError(message.toolName, part.text, credentials);
+      const parameters = tools.find((tool) => `lia_${tool.name}` === message.toolName)?.parameters;
+      const error = compactArgumentError(message.toolName, part.text, credentials, parameters);
       if (error) {
         return { message: { ...message, content: [{ type: "text", text: JSON.stringify(error) }] } };
       }

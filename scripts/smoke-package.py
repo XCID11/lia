@@ -33,7 +33,9 @@ PATTERN_CALL = "fixture-keywords"
 COUNT_CALL = "fixture-save-count"
 FINDING_CALL = "fixture-save-finding"
 INVALID_DRAFT_CALL = "fixture-invalid-draft"
+INVALID_QUERY_CALL = "fixture-invalid-query"
 DRAFT_CALL = "fixture-draft-report"
+BAD_REVIEW_CALL = "fixture-invalid-citation"
 EDIT_CALL = "fixture-edit-report"
 REVIEW_CALL = "fixture-review-report"
 REPORT_CALL = "fixture-finalize-report"
@@ -45,11 +47,17 @@ REPORT_STEPS = (
     (FINDING_CALL, "lia_finding", {"kind": "fact", "title": "Fixture count",
                                   "body": "The scoped text search returned zero rows.", "query_ids": [2]}),
     (INVALID_DRAFT_CALL, "lia_work_write", {"content": INVALID_DRAFT_TEXT, "evidence": [1]}),
-    (DRAFT_CALL, "lia_work_write", {
-        "path": REPORT_PATH, "content": REPORT_MARKDOWN.replace("[E1]", "[E9]"),
+    (INVALID_QUERY_CALL, "lia_query", {
+        "sort": "Opaque fixture sort value. " * 320,
+        "limit": {"value": "Opaque fixture limit value"},
+        "timeline": "Opaque fixture timeline value",
     }),
+    (DRAFT_CALL, "lia_work_write", {
+        "path": REPORT_PATH, "content": REPORT_MARKDOWN.replace("[E1]", "(E9)"),
+    }),
+    (BAD_REVIEW_CALL, "lia_case_state", {"report_review": {"path": REPORT_PATH}}),
     (EDIT_CALL, "lia_work_write", {
-        "path": REPORT_PATH, "replace": {"old": "[E9]", "new": "[E1]"},
+        "path": REPORT_PATH, "replace": {"old": "(E9)", "new": "[E1]"},
     }),
     (REVIEW_CALL, "lia_case_state", {"report_review": {"path": REPORT_PATH}}),
     (REPORT_CALL, "lia_finalize_report", {"path": REPORT_PATH, "title": REPORT_TITLE}),
@@ -88,7 +96,7 @@ class Provider(BaseHTTPRequestHandler):
                     args = dict(args, expected_sha256=draft["result"]["sha256"])
                 elif call == REPORT_CALL:
                     review = read_tool_reply(payload, REVIEW_CALL)
-                    args = dict(args, expected_sha256=review["result"]["draft_sha256"])
+                    args = dict(args, review_token=review["result"]["review_token"])
                 delta = {"role": "assistant", "tool_calls": [{
                     "index": 0, "id": call, "type": "function",
                     "function": {"name": tool, "arguments": json.dumps(args)},
@@ -225,7 +233,20 @@ def run_investigation(args, source, case, original_sha, env, server):
     invalid = read_tool_reply(last, INVALID_DRAFT_CALL)
     assert invalid["status"] == "failed" and invalid["code"] == "invalid_arguments", invalid
     assert invalid["missing"] == ["path"] and invalid["unknown"] == ["evidence"], invalid
+    assert "work-relative path" in invalid["fix"], invalid
     assert "Malformed fixture argument" not in json.dumps(invalid), invalid
+    invalid_query = read_tool_reply(last, INVALID_QUERY_CALL)
+    assert invalid_query["status"] == "failed" and invalid_query["code"] == "invalid_arguments", invalid_query
+    assert invalid_query["unknown"] == ["timeline"], invalid_query
+    fields = {item["field"]: item for item in invalid_query["invalid"]}
+    assert fields["sort"]["allowed"] == ["id", "timestamp", "local_timestamp"], invalid_query
+    assert fields["limit"] == {"field": "limit", "expected": "integer", "actual_type": "object"}, invalid_query
+    assert "Use sort" in invalid_query["fix"], invalid_query
+    compact = json.dumps(invalid_query)
+    assert len(compact) < 400 and "Opaque fixture" not in compact, invalid_query
+    bad_review = read_tool_reply(last, BAD_REVIEW_CALL)
+    assert bad_review["status"] == "failed" and bad_review["code"] == "invalid_report_citation", bad_review
+    assert bad_review["citation"]["line"] == 3 and bad_review["citation"]["example"] == "[E9]", bad_review
     assert read_tool_reply(last, EDIT_CALL)["status"] == "completed"
     review = read_tool_reply(last, REVIEW_CALL)
     cards = {item["citation"]: item for item in review["result"]["items"]}
@@ -246,6 +267,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     metadata = json.loads((case / "reports" / references["evidence_file"]).read_text(encoding="utf-8"))
     assert json.loads(invoke([*args, "export-report", "1", "--evidence"], env).stdout) == metadata
     assert metadata["direct_evidence"] == [1], metadata
+    assert metadata["mechanical_review"]["draft_sha256"] == review["result"]["draft_sha256"], metadata
     assert metadata["direct_queries"] == [1] and metadata["findings"][0]["query_ids"] == [2], metadata
     measurements = {query["query_id"]: query for query in metadata["queries"]}
     assert measurements[1]["measurement"]["patterns"] == patterns, measurements

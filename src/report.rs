@@ -1,9 +1,4 @@
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-    sync::LazyLock,
-};
+use std::{borrow::Cow, collections::BTreeSet, fmt, ops::Range, sync::LazyLock};
 
 use anyhow::{Context, Result, bail, ensure};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
@@ -22,6 +17,55 @@ const MAX_REPORT_EVIDENCE_BYTES: usize = 10 * 1024 * 1024;
 const QUERY_REFERENCES: &str = "query_references";
 
 static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([EFQ])([+-]?[0-9]+)\]").unwrap());
+static UNBRACKETED_MARKER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([EFQ])([+-]?[0-9]+)").unwrap());
+
+#[derive(Debug, Serialize)]
+pub(crate) struct InvalidCitation {
+    pub(crate) line: usize,
+    pub(crate) found: String,
+    pub(crate) example: String,
+}
+
+impl InvalidCitation {
+    fn at(markdown: &str, range: Range<usize>, prefix: &str, number: &str) -> Self {
+        let bytes = markdown.as_bytes();
+        let line = 1 + bytes[..range.start]
+            .iter()
+            .enumerate()
+            .filter(|&(index, byte)| {
+                *byte == b'\n' || (*byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
+            })
+            .count();
+        let fallback = match prefix {
+            "E" => 42,
+            "F" => 12,
+            _ => 3,
+        };
+        let id = number
+            .parse::<i64>()
+            .ok()
+            .filter(|&id| id > 0)
+            .unwrap_or(fallback);
+        Self {
+            line,
+            found: markdown[range].chars().take(32).collect(),
+            example: format!("[{prefix}{id}]"),
+        }
+    }
+}
+
+impl fmt::Display for InvalidCitation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Invalid report citation {} on line {}. Use {} with a positive ID and no leading zeros.",
+            self.found, self.line, self.example
+        )
+    }
+}
+
+impl std::error::Error for InvalidCitation {}
 
 #[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CitationIds {
@@ -50,9 +94,15 @@ impl Kind {
 }
 
 #[derive(Serialize)]
-pub(crate) struct CitationLine {
+pub(crate) struct CitationLine<'a> {
     pub(crate) line: usize,
-    pub(crate) text: String,
+    pub(crate) byte_start: usize,
+    pub(crate) byte_end: usize,
+    pub(crate) line_start: usize,
+    pub(crate) line_end: usize,
+    pub(crate) excerpt_start: usize,
+    pub(crate) excerpt_end: usize,
+    pub(crate) text: &'a str,
 }
 
 struct Marker {
@@ -61,23 +111,118 @@ struct Marker {
     start: usize,
 }
 
+fn escaped(markdown: &str, start: usize) -> bool {
+    markdown.as_bytes()[..start]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+fn inline_literal_tag(html: &str) -> Option<bool> {
+    let contents = html.strip_prefix('<')?;
+    let (name, closing) = contents
+        .strip_prefix('/')
+        .map_or((contents, false), |name| (name, true));
+    let name = name
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+        .next()?;
+    (["code", "kbd", "samp"]
+        .iter()
+        .any(|tag| name.eq_ignore_ascii_case(tag))
+        && !html.trim_end().ends_with("/>"))
+    .then_some(closing)
+}
+
+fn prose_citation(markdown: &str, mut marker: Range<usize>) -> Option<Range<usize>> {
+    let left = &markdown[..marker.start];
+    let right = &markdown[marker.end..];
+    if (left.ends_with('[') && (right.starts_with(']') || right.starts_with("\\]")))
+        || escaped(markdown, marker.start)
+    {
+        return None;
+    }
+
+    let preceding = left.trim_end_matches([' ', '\t']);
+    let following = right.trim_start_matches([' ', '\t']);
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        if preceding.ends_with(open) {
+            let start = preceding.len() - open.len_utf8();
+            if escaped(markdown, start) {
+                return None;
+            }
+            if following.starts_with(close) {
+                marker = start..markdown.len() - following.len() + close.len_utf8();
+            }
+            break;
+        }
+    }
+
+    let left = &markdown[..marker.start];
+    let right = &markdown[marker.end..];
+    let mut before = left.chars().rev();
+    let mut after = right.chars();
+    let previous = before.next();
+    let next = after.next();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let embedded = |c: char| word(c) || matches!(c, '-' | '/' | '\\' | '@' | '=' | '#');
+    if previous.is_some_and(embedded)
+        || next.is_some_and(embedded)
+        || matches!(previous, Some('^' | '?'))
+        || (matches!(previous, Some('.' | ':')) && before.next().is_some_and(word))
+        || (next == Some('.') && after.next().is_some_and(word))
+        || left.trim_end_matches([' ', '\t']).ends_with('=')
+        || matches!(
+            (previous, next),
+            (Some('"'), Some('"'))
+                | (Some('\''), Some('\''))
+                | (Some('“'), Some('”'))
+                | (Some('‘'), Some('’'))
+                | (Some('「'), Some('」'))
+                | (Some('『'), Some('』'))
+        )
+    {
+        return None;
+    }
+    Some(marker)
+}
+
 #[derive(Default)]
 pub(crate) struct Citations {
     pub(crate) ids: CitationIds,
     markers: Vec<Marker>,
 }
 
+#[derive(Clone, Copy)]
+enum ParseMode {
+    Draft,
+    Visible { include_queries: bool },
+}
+
 impl Citations {
     pub(crate) fn parse(markdown: &str) -> Result<Self> {
-        Self::parse_body(markdown, true)
+        Self::parse_body(markdown, ParseMode::Draft)
     }
 
-    fn parse_body(markdown: &str, include_queries: bool) -> Result<Self> {
+    pub(crate) fn parse_visible(markdown: &str) -> Result<Self> {
+        Self::parse_body(
+            markdown,
+            ParseMode::Visible {
+                include_queries: true,
+            },
+        )
+    }
+
+    fn parse_body(markdown: &str, mode: ParseMode) -> Result<Self> {
         let mut result = Self::default();
         let mut text: Option<Range<usize>> = None;
         let mut hidden = 0;
+        let mut quoted = 0;
+        let mut inline_literal = 0usize;
         for (event, range) in Parser::new(markdown).into_offset_iter() {
-            let visible = hidden == 0 && matches!(event, Event::Text(_));
+            let visible = hidden == 0 && inline_literal == 0 && matches!(event, Event::Text(_));
             if visible
                 && let Some(previous) = &mut text
                 && previous.end == range.start
@@ -86,7 +231,7 @@ impl Citations {
                 continue;
             }
             if let Some(previous) = text.take() {
-                result.scan_text(markdown, previous, include_queries)?;
+                result.scan_text(markdown, previous, mode, quoted == 0)?;
             }
             if visible {
                 text = Some(range);
@@ -98,11 +243,20 @@ impl Citations {
                 Event::End(
                     TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image | TagEnd::HtmlBlock,
                 ) => hidden -= 1,
+                Event::Start(Tag::BlockQuote(_)) => quoted += 1,
+                Event::End(TagEnd::BlockQuote(_)) => quoted -= 1,
+                Event::InlineHtml(html) if matches!(mode, ParseMode::Draft) => {
+                    match inline_literal_tag(&html) {
+                        Some(false) => inline_literal += 1,
+                        Some(true) => inline_literal = inline_literal.saturating_sub(1),
+                        None => {}
+                    }
+                }
                 _ => {}
             }
         }
         if let Some(range) = text {
-            result.scan_text(markdown, range, include_queries)?;
+            result.scan_text(markdown, range, mode, quoted == 0)?;
         }
         Ok(result)
     }
@@ -111,22 +265,22 @@ impl Citations {
         &mut self,
         markdown: &str,
         range: Range<usize>,
-        include_queries: bool,
+        mode: ParseMode,
+        unquoted: bool,
     ) -> Result<()> {
         for candidate in MARKER.captures_iter(&markdown[range.clone()]) {
-            if !include_queries && &candidate[1] == "Q" {
+            if matches!(
+                mode,
+                ParseMode::Visible {
+                    include_queries: false
+                }
+            ) && &candidate[1] == "Q"
+            {
                 continue;
             }
             let matched = candidate.get(0).unwrap();
             let start = range.start + matched.start();
-            if markdown.as_bytes()[..start]
-                .iter()
-                .rev()
-                .take_while(|&&byte| byte == b'\\')
-                .count()
-                % 2
-                == 1
-            {
+            if escaped(markdown, start) {
                 continue;
             }
             let number = &candidate[2];
@@ -134,6 +288,15 @@ impl Citations {
                 id > 0 && number.as_bytes()[0].is_ascii_digit() && !number.starts_with('0')
             });
             let Some(id) = id else {
+                if matches!(mode, ParseMode::Draft) {
+                    return Err(InvalidCitation::at(
+                        markdown,
+                        start..range.start + matched.end(),
+                        &candidate[1],
+                        number,
+                    )
+                    .into());
+                }
                 bail!(
                     "Invalid report citation {}. Use [E42], [F12] or [Q3] with a positive integer and no leading zeros.",
                     matched.as_str().chars().take(32).collect::<String>()
@@ -155,91 +318,80 @@ impl Citations {
             };
             self.markers.push(Marker { kind, id, start });
         }
+        // Quoted original text can contain standalone identifiers. Bracketed citations remain selectable there.
+        if matches!(mode, ParseMode::Draft) && unquoted {
+            for candidate in UNBRACKETED_MARKER.captures_iter(&markdown[range.clone()]) {
+                let matched = candidate.get(0).unwrap();
+                let start = range.start + matched.start();
+                let end = range.start + matched.end();
+                if let Some(unbracketed) = prose_citation(markdown, start..end) {
+                    return Err(InvalidCitation::at(
+                        markdown,
+                        unbracketed,
+                        &candidate[1],
+                        &candidate[2],
+                    )
+                    .into());
+                }
+            }
+        }
         Ok(())
     }
 
-    pub(crate) fn validate_selection(
-        &self,
-        findings: &BTreeSet<i64>,
-        direct_evidence: &BTreeSet<i64>,
-        no_findings: bool,
-    ) -> Result<()> {
+    pub(crate) fn validate_publication(&self, no_findings: bool) -> Result<()> {
         ensure!(
-            findings.iter().chain(direct_evidence).all(|&id| id > 0),
-            "Report IDs must be positive integers"
-        );
-        ensure!(
-            !no_findings || findings.is_empty(),
+            !no_findings || self.ids.findings.is_empty(),
             "no_findings cannot be combined with Finding citations"
         );
         ensure!(
             no_findings
-                || !findings.is_empty()
-                || !direct_evidence.is_empty()
+                || !self.ids.findings.is_empty()
+                || !self.ids.evidence.is_empty()
                 || !self.ids.queries.is_empty(),
             "Provide Finding, record or saved query citations, or set no_findings for an explicit no-finding report."
         );
-        if let Some(id) = self.ids.findings.difference(findings).next() {
-            bail!("Report cites [F{id}], which is missing from finding_ids");
-        }
-        if let Some(id) = findings.difference(&self.ids.findings).next() {
-            bail!(
-                "Finding {id} is listed in finding_ids but [F{id}] is missing from the report body"
-            );
-        }
-        if let Some(id) = direct_evidence.difference(&self.ids.evidence).next() {
-            bail!(
-                "Record {id} is listed as direct evidence but [E{id}] is missing from the report body"
-            );
-        }
         Ok(())
     }
 
-    pub(crate) fn validate_evidence(&self, allowed: &BTreeSet<i64>) -> Result<()> {
-        if let Some(id) = self.ids.evidence.difference(allowed).next() {
-            bail!(
-                "Report cites [E{id}], which is neither direct evidence nor linked to a cited Finding"
-            );
-        }
-        Ok(())
-    }
-
-    pub(crate) fn review_lines(&self, markdown: &str) -> BTreeMap<String, Vec<CitationLine>> {
-        let mut lines = BTreeMap::<_, Vec<CitationLine>>::new();
+    pub(crate) fn review_occurrences<'a>(
+        &'a self,
+        markdown: &'a str,
+    ) -> impl Iterator<Item = (String, CitationLine<'a>)> + 'a {
+        let mut lines = markdown.split_inclusive('\n');
+        let mut current = lines.next().unwrap_or_default();
         let mut line = 1;
-        let mut previous = 0;
-        for marker in &self.markers {
-            line += markdown.as_bytes()[previous..marker.start]
-                .iter()
-                .filter(|&&byte| byte == b'\n')
-                .count();
-            previous = marker.start;
-            let entry = lines
-                .entry(format!("{}{}", marker.kind.prefix(), marker.id))
-                .or_default();
-            if entry.len() >= 2 || entry.last().is_some_and(|quote| quote.line == line) {
-                continue;
+        let mut line_start = 0;
+        self.markers.iter().map(move |marker| {
+            while marker.start >= line_start + current.len() {
+                line_start += current.len();
+                current = lines.next().expect("citation lies on a draft line");
+                line += 1;
             }
-            let line_start = markdown[..marker.start]
-                .rfind('\n')
-                .map_or(0, |position| position + 1);
-            let line_end = markdown[marker.start..]
-                .find('\n')
-                .map_or(markdown.len(), |length| marker.start + length);
+            let label = format!("{}{}", marker.kind.prefix(), marker.id);
+            let byte_end = marker.start + label.len() + 2;
+            let line_end = line_start + current.trim_end_matches(['\r', '\n']).len();
             let mut start = line_start.max(marker.start.saturating_sub(192));
-            let mut end = line_end.min(marker.start.saturating_add(80));
+            let mut end = line_end.min(byte_end.saturating_add(80));
             while !markdown.is_char_boundary(start) {
                 start += 1;
             }
             while !markdown.is_char_boundary(end) {
                 end -= 1;
             }
-            entry.push(CitationLine {
-                line,
-                text: markdown[start..end].trim().to_owned(),
-            });
-        }
-        lines
+            (
+                label,
+                CitationLine {
+                    line,
+                    byte_start: marker.start,
+                    byte_end,
+                    line_start,
+                    line_end,
+                    excerpt_start: start,
+                    excerpt_end: end,
+                    text: &markdown[start..end],
+                },
+            )
+        })
     }
 }
 
@@ -373,7 +525,12 @@ pub(crate) fn view_links(markdown: &str) -> Vec<ReportLink> {
     if !matches!(footer.version, 2..=FOOTER_VERSION) {
         return Vec::new();
     }
-    let Ok(citations) = Citations::parse_body(body, footer.version >= 3) else {
+    let Ok(citations) = Citations::parse_body(
+        body,
+        ParseMode::Visible {
+            include_queries: footer.version >= 3,
+        },
+    ) else {
         return Vec::new();
     };
     if citations.ids != footer.citations {
@@ -411,6 +568,62 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn draft_citation_errors_report_line_and_correction() -> Result<()> {
+        for (body, line, found, example) in [
+            ("# Draft\n\nObserved E42.", 3, "E42", "[E42]"),
+            ("# Draft\r\n\r\nSee (F12).", 3, "(F12)", "[F12]"),
+            ("# Draft\r\r集計（Q3）を参照。", 3, "（Q3）", "[Q3]"),
+            ("Use **( Q3 )**.", 1, "( Q3 )", "[Q3]"),
+            ("Quoted ID [E0042].", 1, "[E0042]", "[E42]"),
+            ("Invalid finding [F0].", 1, "[F0]", "[F12]"),
+            ("Verified by [E1]. 補足Q4を参照。", 1, "Q4", "[Q4]"),
+        ] {
+            let error = Citations::parse(body)
+                .err()
+                .context("Draft accepted a malformed citation")?;
+            let citation = error
+                .downcast_ref::<InvalidCitation>()
+                .context("Expected structured citation error")?;
+            assert_eq!(
+                serde_json::to_value(citation)?,
+                json!({"line":line,"found":found,"example":example}),
+                "{body}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn draft_citations_ignore_literal_examples_and_keep_legacy_links() -> Result<()> {
+        let body = concat!(
+            "Evidence [E1] and saved search [Q3].\n\n",
+            "Examples `E42`, `(Q3)`, [F10](https://example.invalid/E42), ",
+            "[F11][record], ![E18](x), <https://example.invalid/Q99>, <code class=\"raw\">(Q99)</code>.\n\n",
+            "Escaped \\[E8], \\(F7\\), \\Q12, and [F9\\].\n\n",
+            "An error=E42 code:F0 field is shown as \"F0\", 「E14」 and CUST-E99.\n",
+            "Unset prefix code:E42 is represented as /var/log/F7, error.E42, or E42.json.\n\n",
+            "> A verbatim log example (E42) and Q3.\n\n",
+            "```text\nE42 Q11 (E12)\n```\n\n",
+            "    (F42)\n\n",
+            "<!-- E98 -->\n\n",
+            "[record]: https://example.invalid/record/F11\n",
+        );
+        let citations = Citations::parse(body)?;
+        assert_eq!(citations.ids.evidence, BTreeSet::from([1]));
+        assert_eq!(citations.ids.queries, BTreeSet::from([3]));
+        assert!(citations.ids.findings.is_empty());
+
+        let older_body = "Published text uses E42 and (Q3) alongside [F1].";
+        let citation = Citations::parse_visible(older_body)?;
+        assert_eq!(citation.ids.findings, BTreeSet::from([1]));
+        let footer = json!({"version":4,"citations":citation.ids});
+        let previous_report = format!("{older_body}{FOOTER_PREFIX}{footer}{FOOTER_SUFFIX}");
+        assert_eq!(view_links(&previous_report).len(), 1);
+        assert!(Citations::parse(older_body).is_err());
+        Ok(())
+    }
 
     #[test]
     fn old_report_download_keeps_its_existing_evidence_snapshot() -> Result<()> {
@@ -481,48 +694,17 @@ mod tests {
     }
 
     #[test]
-    fn reconciles_findings_and_direct_or_linked_records() -> Result<()> {
+    fn publication_requires_citations_or_an_explicit_no_finding_report() -> Result<()> {
         let citations = Citations::parse("[F12] covers [E108] and [E42]")?;
-        assert!(
-            citations
-                .validate_selection(&BTreeSet::from([12]), &BTreeSet::from([42]), false)
-                .is_ok()
-        );
-        assert!(
-            citations
-                .validate_evidence(&BTreeSet::from([42, 108, 133]))
-                .is_ok()
-        );
-        assert!(citations.validate_evidence(&BTreeSet::from([42])).is_err());
-        assert!(
-            citations
-                .validate_selection(&BTreeSet::new(), &BTreeSet::from([42]), false)
-                .is_err()
-        );
-        assert!(
-            citations
-                .validate_selection(&BTreeSet::from([12]), &BTreeSet::from([13]), false)
-                .is_err()
-        );
-        assert!(
-            citations
-                .validate_selection(&BTreeSet::from([12]), &BTreeSet::from([42]), true)
-                .is_err()
-        );
+        assert!(citations.validate_publication(false).is_ok());
+        assert!(citations.validate_publication(true).is_err());
         let empty = Citations::parse("We did not find an event in the covered time range.")?;
+        assert!(empty.validate_publication(true).is_ok());
+        assert!(empty.validate_publication(false).is_err());
+        assert!(Citations::parse("[E1]")?.validate_publication(true).is_ok());
         assert!(
-            empty
-                .validate_selection(&BTreeSet::new(), &BTreeSet::new(), true)
-                .is_ok()
-        );
-        assert!(
-            empty
-                .validate_selection(&BTreeSet::new(), &BTreeSet::new(), false)
-                .is_err()
-        );
-        assert!(
-            Citations::parse("[E1]")?
-                .validate_selection(&BTreeSet::new(), &BTreeSet::from([1]), true)
+            Citations::parse("[Q3]")?
+                .validate_publication(false)
                 .is_ok()
         );
         for bad in ["[E0]", "[E01]", "[F-12]", "[F+1]", "[E9223372036854775808]"] {

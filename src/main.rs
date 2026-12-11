@@ -10,6 +10,7 @@ mod projection;
 mod query;
 mod reference;
 mod report;
+mod report_receipt;
 mod report_review;
 mod runtime;
 mod skills;
@@ -1586,6 +1587,7 @@ fn case_api(
         state,
         runtime::EvidencePager::default(),
         core_tools::GroupPager::default(),
+        report_receipt::Reviews::default(),
         files,
     ));
     Ok(Arc::new(core::Api::new(
@@ -1597,7 +1599,7 @@ fn case_api(
             let mut worker = worker
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Core database lock poisoned"))?;
-            let (conn, state, evidence, groups, files) = &mut *worker;
+            let (conn, state, evidence, groups, reviews, files) = &mut *worker;
             let objective = inventory::objective_sha256(&format!("pi session {}", request.session));
             let scope = inventory::ReviewScope {
                 session: &request.session,
@@ -1610,6 +1612,7 @@ fn case_api(
                 cancelled,
                 evidence,
                 groups,
+                reviews,
                 files,
                 case_id: &case_id,
             };
@@ -1699,7 +1702,7 @@ async fn launch_pi(
     let mut command = launch.command();
     if let Some(prompt) = prompt {
         command.arg("--print").arg(format!(
-            "Investigate the user's objective below. Read the reporting skill before drafting. Save a Markdown draft with lia_work_write, then call lia_finalize_report before finishing. \
+            "Investigate the user's objective below. Read the reporting skill before drafting. Save a Markdown draft with lia_work_write, complete report_review in lia_case_state, then publish with lia_finalize_report and the review_token. \
              Cite records as [E42], findings as [F12], and saved searches or aggregates as [Q3] using their actual IDs. Record an explicit no-findings result when appropriate. \
              Include remaining scope and limitations.\n\nInvestigation objective\n{prompt}"
         ));

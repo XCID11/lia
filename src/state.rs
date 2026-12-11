@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-const SCHEMA_VERSION: i64 = 8;
-const MAX_EVIDENCE: usize = 100;
+use crate::report::Citations;
+
+const SCHEMA_VERSION: i64 = 9;
+pub(crate) const MAX_EVIDENCE: usize = 100;
 pub(crate) const MAX_QUERY_EVIDENCE: usize = 20;
 const MAX_SNAPSHOT_ITEMS: i64 = 100;
 const MAX_DASHBOARD_ACTIVITY: i64 = 20;
@@ -171,6 +173,13 @@ const ADD_ACTIVITY_ACTORS: &str = "
 ALTER TABLE activity ADD COLUMN actor TEXT NOT NULL DEFAULT 'legacy'
     CHECK (actor IN ('analyst','model','runtime','legacy'));
 CREATE INDEX activity_by_actor ON activity(actor,id);
+";
+
+// A NULL value keeps pre-v9 query links explicit without rewriting old nodes.
+const ADD_FINDING_EXPLICIT_QUERY_IDS: &str = "
+ALTER TABLE nodes ADD COLUMN explicit_query_ids TEXT
+    CHECK (explicit_query_ids IS NULL
+           OR (json_valid(explicit_query_ids) AND json_type(explicit_query_ids) = 'array'));
 ";
 
 // Older automatic and model-requested case_state calls shared the same envelope.
@@ -387,6 +396,62 @@ impl<'a> NodeCitations<'a> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct NodeEdit<'a> {
+    pub(crate) kind: Option<&'a str>,
+    pub(crate) title: Option<&'a str>,
+    pub(crate) body: Option<&'a str>,
+    pub(crate) records: CitationEdit<'a>,
+    pub(crate) queries: CitationEdit<'a>,
+}
+
+#[derive(Default)]
+pub(crate) struct CitationEdit<'a> {
+    pub(crate) add: &'a [i64],
+    pub(crate) replace: Option<&'a [i64]>,
+    pub(crate) remove: &'a [i64],
+}
+
+impl CitationEdit<'_> {
+    fn is_empty(&self) -> bool {
+        self.add.is_empty() && self.replace.is_none() && self.remove.is_empty()
+    }
+
+    fn apply(
+        &self,
+        explicit: &[i64],
+        linked: &[i64],
+        label: &str,
+        prefix: char,
+        max: usize,
+    ) -> Result<Vec<i64>> {
+        if let Some(replacement) = self.replace {
+            ensure!(
+                self.add.is_empty() && self.remove.is_empty(),
+                "Replacing {label} IDs cannot be combined with adding or removing them"
+            );
+            return merge_citation_ids(&[], replacement, label, max);
+        }
+        check_citation_ids(self.remove, label, max)?;
+        for id in self.remove {
+            ensure!(
+                linked.contains(id),
+                "{prefix}{id} is not linked to this node"
+            );
+            ensure!(
+                !self.add.contains(id),
+                "Cannot add and remove {prefix}{id} in the same edit"
+            );
+        }
+        let retained: Vec<i64> = explicit
+            .iter()
+            .copied()
+            .filter(|id| !self.remove.contains(id))
+            .collect();
+        merge_citation_ids(&retained, self.add, label, max)
+    }
+}
+
 pub struct CaseStateQuery<'a> {
     pub finding_id: Option<i64>,
     pub todo_id: Option<i64>,
@@ -456,6 +521,9 @@ impl State {
                 ),
                 [],
             )?;
+        }
+        if version < 9 {
+            transaction.execute_batch(ADD_FINDING_EXPLICIT_QUERY_IDS)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         transaction.execute_batch(&format!(
@@ -887,14 +955,7 @@ impl State {
         citations: NodeCitations<'_>,
         session: Option<&str>,
     ) -> Result<i64> {
-        ensure!(
-            matches!(kind, "fact" | "hypothesis" | "finding" | "evidence"),
-            "Finding kind must be fact, hypothesis, finding, or evidence"
-        );
-        ensure!(
-            !citations.records.is_empty() || !citations.queries.is_empty(),
-            "A Finding needs at least one evidence record or saved query."
-        );
+        validate_finding_kind(kind)?;
         self.record_node("finding", kind, title, body, citations, session)
     }
 
@@ -956,8 +1017,20 @@ impl State {
             "reviewed"
         };
         let evidence = evidence_json(citations.records, false)?;
+        let explicit_queries =
+            merge_citation_ids(&[], citations.queries, "saved query", MAX_QUERY_EVIDENCE)?;
+        let query_ids = if category == "finding" && session.is_some() {
+            let body_citations = finding_body_citations(body, citations.records)?;
+            effective_query_ids(&explicit_queries, &body_citations)?
+        } else {
+            explicit_queries.clone()
+        };
+        if category == "finding" {
+            validate_finding_support(citations.records, &query_ids)?;
+        }
         self.with_write_transaction(|db| {
-            let query_ids = serde_json::to_string(&merge_saved_query_evidence(db, &[], citations.queries)?)?;
+            validate_saved_query_ids(db, &query_ids)?;
+            let query_ids = serde_json::to_string(&query_ids)?;
             if category == "finding" && session.is_some() {
                 let duplicate = db
                     .query_row(
@@ -977,9 +1050,9 @@ impl State {
                 }
             }
             db.execute(
-                "INSERT INTO nodes(category,kind,title,body,evidence,provenance,review_status,model_session,query_ids)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![category, kind, title, body, evidence, provenance, review_status, session, query_ids],
+                "INSERT INTO nodes(category,kind,title,body,evidence,provenance,review_status,model_session,query_ids,explicit_query_ids)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![category, kind, title, body, evidence, provenance, review_status, session, query_ids, serde_json::to_string(&explicit_queries)?],
             )?;
             Ok(db.last_insert_rowid())
         })
@@ -999,76 +1072,106 @@ impl State {
         &self,
         id: i64,
         category: &str,
-        title: Option<&str>,
-        body: Option<&str>,
-        citations: NodeCitations<'_>,
+        edit: NodeEdit<'_>,
         actor: &str,
+        validate_records: impl FnOnce(&[i64]) -> Result<()>,
     ) -> Result<Value> {
         ensure!(
             matches!(category, "finding" | "entity"),
             "Node category must be finding or entity"
         );
         ensure!(id > 0, "Node ID must be positive");
+        let finding = category == "finding";
         ensure!(
-            title.is_some()
-                || body.is_some()
-                || !citations.records.is_empty()
-                || !citations.queries.is_empty(),
-            "Supply a title, body, or evidence to edit a node."
+            edit.kind.is_some()
+                || edit.title.is_some()
+                || edit.body.is_some()
+                || !edit.records.is_empty()
+                || !edit.queries.is_empty(),
+            "Supply a kind, title, body, or evidence to edit a node."
         );
         ensure!(
-            category == "finding" || citations.queries.is_empty(),
-            "Saved query evidence can be attached to a Finding."
+            finding
+                || (edit.kind.is_none()
+                    && edit.queries.is_empty()
+                    && edit.records.replace.is_none()
+                    && edit.records.remove.is_empty()),
+            "Only Findings support kind changes, saved query links, and replacing or removing evidence"
         );
         required(actor, "Edit actor", 256)?;
-        if let Some(title) = title {
+        if let Some(kind) = edit.kind {
+            validate_finding_kind(kind)?;
+        }
+        if let Some(title) = edit.title {
             required(title, "Title", 512)?;
         }
-        if let Some(body) = body {
+        if let Some(body) = edit.body {
             bounded(body, "Details", 8192)?;
         }
 
         self.with_write_transaction(|db| {
-            let (old_title, old_body, old_evidence, old_queries, mut review): (String, String, Vec<i64>, Vec<i64>, String) = db.query_row(
-                &format!("SELECT title,body,evidence,query_ids,{EFFECTIVE_REVIEW_STATUS} FROM nodes WHERE id=?1 AND category=?2"),
+            let (old_kind, old_title, old_body, old_evidence, old_queries, old_explicit, review):
+                (String, String, String, Vec<i64>, Vec<i64>, Vec<i64>, String) = db.query_row(
+                &format!("SELECT kind,title,body,evidence,query_ids,coalesce(explicit_query_ids,query_ids),
+                          {EFFECTIVE_REVIEW_STATUS} FROM nodes WHERE id=?1 AND category=?2"),
                 params![id, category],
-                |row| Ok((row.get(0)?, row.get(1)?, read_json(row, 2)?, read_json(row, 3)?, row.get(4)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, read_json(row, 3)?,
+                           read_json(row, 4)?, read_json(row, 5)?, row.get(6)?)),
             ).optional()?.with_context(|| format!("No {category} with ID {id}"))?;
-            let title = title.unwrap_or(&old_title);
-            let body = body.unwrap_or(&old_body);
-            let evidence = merge_edit_evidence(&old_evidence, citations.records)?;
-            let query_ids = merge_saved_query_evidence(db, &old_queries, citations.queries)?;
-            let title_changed = title != old_title;
-            let body_changed = body != old_body;
-            let evidence_changed = evidence != old_evidence;
-            let queries_changed = query_ids != old_queries;
-            let changed = title_changed || body_changed || evidence_changed || queries_changed;
+            let kind = edit.kind.unwrap_or(&old_kind);
+            let title = edit.title.unwrap_or(&old_title);
+            let body = edit.body.unwrap_or(&old_body);
+            let evidence = edit.records.apply(&old_evidence, &old_evidence, "evidence record", 'E', MAX_EVIDENCE)?;
+            let explicit_queries = edit.queries.apply(&old_explicit, &old_queries, "saved query", 'Q', MAX_QUERY_EVIDENCE)?;
+            let query_ids = if finding {
+                let body_citations = finding_body_citations(body, &evidence)?;
+                for id in &body_citations.ids.queries {
+                    ensure!(
+                        !edit.queries.remove.contains(id)
+                            && (edit.queries.replace.is_none() || explicit_queries.contains(id)),
+                        "Finding body still cites [Q{id}]. Update the body when removing or replacing this link."
+                    );
+                }
+                let ids = effective_query_ids(&explicit_queries, &body_citations)?;
+                validate_finding_support(&evidence, &ids)?;
+                validate_saved_query_ids(db, &ids)?;
+                ids
+            } else {
+                Vec::new()
+            };
+            validate_records(if finding { &evidence } else { edit.records.add })?;
+            let changed = kind != old_kind || title != old_title || body != old_body
+                || evidence != old_evidence || query_ids != old_queries || explicit_queries != old_explicit;
+            let mut current_review = review.as_str();
             if changed {
                 db.execute(
-                    "UPDATE nodes SET title=?2,body=?3,evidence=?4,query_ids=?5 WHERE id=?1",
-                    params![id,title,body,serde_json::to_string(&evidence)?,serde_json::to_string(&query_ids)?],
+                    "UPDATE nodes SET kind=?2,title=?3,body=?4,evidence=?5,query_ids=?6,explicit_query_ids=?7 WHERE id=?1",
+                    params![id,kind,title,body,serde_json::to_string(&evidence)?,
+                            serde_json::to_string(&query_ids)?,serde_json::to_string(&explicit_queries)?],
                 )?;
-                if category == "finding" && review != "unreviewed" {
+                if finding && review != "unreviewed" {
                     db.execute(
                         "INSERT INTO finding_reviews(finding_id,action,actor,reason)
                          VALUES (?1,'reopen',?2,'The finding changed and requires a new review.')",
                         params![id, actor],
                     )?;
-                    review = "unreviewed".into();
+                    current_review = "unreviewed";
                 }
                 record_edit_activity(db, self.activity_actor.get(), &format!("{category}_edited"), &json!({
                     "id":id,"actor":actor,"before":{
-                        "title":title_changed.then_some(old_title),
-                        "body":body_changed.then_some(old_body),
-                        "evidence":evidence_changed.then_some(old_evidence),
-                        "query_ids":queries_changed.then_some(old_queries),
+                        "kind":old_kind, "title":old_title, "body":old_body,
+                        "evidence":old_evidence, "query_ids":old_queries, "explicit_query_ids":old_explicit,
+                        "review_status":review,
                     }
                 }), &evidence)?;
             }
-            let review = (category == "finding").then_some(review);
-            let mut result = json!({"id":id,"changed":changed,"evidence_count":evidence.len(),"review_status":review});
-            if !query_ids.is_empty() {
+            let mut result = json!({"id":id, "changed":changed, "evidence_count":evidence.len(),
+                                    "review_status":finding.then_some(current_review)});
+            if finding {
+                result["kind"] = json!(kind);
+                result["evidence"] = json!(evidence);
                 result["query_ids"] = json!(query_ids);
+                result["explicit_query_ids"] = json!(explicit_queries);
             }
             Ok(result)
         })
@@ -1459,7 +1562,7 @@ impl State {
                 |row| Ok((row.get(0)?, read_json(row, 1)?)),
             ).optional()?.with_context(|| format!("Relation {id} does not exist"))?;
             let note = note.unwrap_or(&old_note);
-            let evidence = merge_edit_evidence(&old_evidence, evidence)?;
+            let evidence = merge_citation_ids(&old_evidence, evidence, "evidence record", MAX_EVIDENCE)?;
             let note_changed = note != old_note;
             let evidence_changed = evidence != old_evidence;
             let changed = note_changed || evidence_changed;
@@ -2633,52 +2736,72 @@ fn evidence_json(evidence: &[i64], required: bool) -> Result<String> {
     Ok(serde_json::to_string(evidence)?)
 }
 
-fn merge_edit_evidence(before: &[i64], extra: &[i64]) -> Result<Vec<i64>> {
-    ensure!(
-        extra.len() <= MAX_EVIDENCE,
-        "At most {MAX_EVIDENCE} evidence records are allowed"
-    );
-    ensure!(
-        extra.iter().all(|&id| id > 0),
-        "Evidence record IDs must be positive"
-    );
+fn check_citation_ids(ids: &[i64], label: &str, max: usize) -> Result<()> {
+    ensure!(ids.len() <= max, "At most {max} {label} IDs are allowed");
+    ensure!(ids.iter().all(|&id| id > 0), "{label} IDs must be positive");
+    Ok(())
+}
+
+fn merge_citation_ids(before: &[i64], extra: &[i64], label: &str, max: usize) -> Result<Vec<i64>> {
+    check_citation_ids(extra, label, max)?;
     let mut ids = before.to_vec();
     for &id in extra {
         if !ids.contains(&id) {
             ids.push(id);
         }
     }
-    ensure!(
-        ids.len() <= MAX_EVIDENCE,
-        "At most {MAX_EVIDENCE} evidence records are allowed"
-    );
+    check_citation_ids(&ids, label, max)?;
     Ok(ids)
 }
 
-fn merge_saved_query_evidence(db: &Connection, before: &[i64], extra: &[i64]) -> Result<Vec<i64>> {
+fn validate_finding_kind(kind: &str) -> Result<()> {
     ensure!(
-        extra.len() <= MAX_QUERY_EVIDENCE && extra.iter().all(|&id| id > 0),
-        "Use at most {MAX_QUERY_EVIDENCE} positive saved query IDs."
+        matches!(kind, "fact" | "hypothesis" | "finding" | "evidence"),
+        "Finding kind must be fact, hypothesis, finding, or evidence"
     );
-    let mut ids = before.to_vec();
-    if extra.is_empty() {
-        return Ok(ids);
+    Ok(())
+}
+
+fn validate_finding_support(evidence: &[i64], queries: &[i64]) -> Result<()> {
+    ensure!(
+        !evidence.is_empty() || !queries.is_empty(),
+        "A Finding needs at least one evidence record or saved query."
+    );
+    Ok(())
+}
+
+fn finding_body_citations(body: &str, evidence: &[i64]) -> Result<Citations> {
+    let citations = Citations::parse_visible(body)?;
+    if let Some(id) = citations
+        .ids
+        .evidence
+        .iter()
+        .find(|id| !evidence.contains(id))
+    {
+        bail!(
+            "Finding body cites [E{id}], which is missing from evidence. Update the body or include the record."
+        );
+    }
+    Ok(citations)
+}
+
+fn effective_query_ids(explicit: &[i64], citations: &Citations) -> Result<Vec<i64>> {
+    let from_body: Vec<i64> = citations.ids.queries.iter().copied().collect();
+    merge_citation_ids(explicit, &from_body, "saved query", MAX_QUERY_EVIDENCE)
+}
+
+fn validate_saved_query_ids(db: &Connection, ids: &[i64]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
     }
     let mut find = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM saved_queries WHERE id=?1)")?;
-    for &id in extra {
-        if !ids.contains(&id) {
-            ensure!(
-                find.query_row([id], |row| row.get::<_, bool>(0))?,
-                StateItemNotFound::SavedQuery(id)
-            );
-            ids.push(id);
-        }
+    for &id in ids {
+        ensure!(
+            find.query_row([id], |row| row.get::<_, bool>(0))?,
+            StateItemNotFound::SavedQuery(id)
+        );
     }
-    ensure!(
-        ids.len() <= MAX_QUERY_EVIDENCE,
-        "A Finding can cite at most {MAX_QUERY_EVIDENCE} saved queries."
-    );
-    Ok(ids)
+    Ok(())
 }
 
 fn record_edit_activity(
@@ -2734,6 +2857,7 @@ mod tests {
         db.execute_batch(ADD_SAVED_QUERIES)?;
         db.execute_batch(ADD_FINDING_QUERY_EVIDENCE)?;
         db.execute_batch(ADD_ACTIVITY_ACTORS)?;
+        db.execute_batch(ADD_FINDING_EXPLICIT_QUERY_IDS)?;
         db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(State {
             db,
@@ -2772,6 +2896,176 @@ mod tests {
             "session-2",
         )?;
         assert_ne!(first, separate);
+        Ok(())
+    }
+
+    #[test]
+    fn finding_corrections_keep_prior_values_and_reconcile_implicit_and_explicit_links()
+    -> Result<()> {
+        let state = in_memory()?;
+        let explicit = state.save_query("count", Utc::now(), 1, true, &json!({}))?;
+        let inferred = state.save_query("count", Utc::now(), 2, true, &json!({}))?;
+        let old_body = format!("Compared [E7] with [Q{inferred}]. `[Q999]` is a literal.");
+        let finding = state.record_model_finding(
+            "fact",
+            "Original observation",
+            &old_body,
+            NodeCitations {
+                records: &[7, 8],
+                queries: &[explicit],
+            },
+            "fixture",
+        )?;
+        state.review_finding(finding, "confirm", "analyst", "Checked original values")?;
+        let original = state.finding_page_by_id(finding)?;
+        assert_eq!(
+            original["items"][0]["query_ids"],
+            json!([explicit, inferred])
+        );
+
+        for (edit, marker) in [
+            (
+                NodeEdit {
+                    records: CitationEdit {
+                        remove: &[7],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                "[E7]".to_owned(),
+            ),
+            (
+                NodeEdit {
+                    queries: CitationEdit {
+                        remove: &[inferred],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                format!("[Q{inferred}]"),
+            ),
+        ] {
+            let error = state
+                .edit_node(finding, "finding", edit, "pi:fixture", |_| Ok(()))
+                .unwrap_err();
+            assert!(error.to_string().contains(&marker));
+            assert_eq!(state.finding_page_by_id(finding)?, original);
+        }
+        let corrected = state.edit_node(
+            finding,
+            "finding",
+            NodeEdit {
+                kind: Some("hypothesis"),
+                title: Some("Limited observation"),
+                body: Some("Only [E8] supports the narrower observation."),
+                records: CitationEdit {
+                    replace: Some(&[8]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            "pi:fixture",
+            |ids| {
+                assert_eq!(ids, &[8]);
+                Ok(())
+            },
+        )?;
+        assert_eq!(corrected["id"], finding);
+        assert_eq!(corrected["kind"], "hypothesis");
+        assert_eq!(corrected["review_status"], "unreviewed");
+        assert_eq!(corrected["evidence"], json!([8]));
+        assert_eq!(corrected["query_ids"], json!([explicit]));
+        assert_eq!(corrected["explicit_query_ids"], json!([explicit]));
+        let history = state.activity_page(10, None)?;
+        assert_eq!(history["items"][0]["tool"], "finding_edited");
+        assert_eq!(
+            history["items"][0]["arguments"]["before"],
+            json!({
+                "kind":"fact", "title":"Original observation", "body":old_body,
+                "evidence":[7,8], "query_ids":[explicit,inferred], "explicit_query_ids":[explicit],
+                "review_status":"reviewed",
+            })
+        );
+        assert_eq!(
+            state.finding_reviews(finding, 10, 0)?["items"][0]["action"],
+            "reopen"
+        );
+        let removed = state.edit_node(
+            finding,
+            "finding",
+            NodeEdit {
+                queries: CitationEdit {
+                    remove: &[explicit],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            "pi:fixture",
+            |_| Ok(()),
+        )?;
+        assert_eq!(removed["query_ids"], json!([]));
+        assert!(
+            state
+                .edit_node(
+                    finding,
+                    "finding",
+                    NodeEdit {
+                        body: Some("Unsupported assertion"),
+                        records: CitationEdit {
+                            replace: Some(&[]),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    "pi:fixture",
+                    |_| Ok(()),
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("at least one evidence record or saved query")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pre_v9_finding_links_remain_explicit_after_body_edit() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("investigation.sqlite");
+        let state = State::open(&path)?;
+        let query = state.save_query("count", Utc::now(), 1, true, &json!({}))?;
+        let finding = state.record_model_finding(
+            "fact",
+            "Old finding",
+            &format!("Previously cited [Q{query}]."),
+            NodeCitations {
+                records: &[7],
+                queries: &[query],
+            },
+            "fixture",
+        )?;
+        state.db.execute_batch(
+            "ALTER TABLE nodes DROP COLUMN explicit_query_ids; PRAGMA user_version=8;",
+        )?;
+        drop(state);
+        let old = State::open_read_only(&path)?;
+        assert_eq!(
+            old.finding_page_by_id(finding)?["items"][0]["query_ids"],
+            json!([query])
+        );
+        drop(old);
+        let state = State::open(&path)?;
+        let revised = state.edit_node(
+            finding,
+            "finding",
+            NodeEdit {
+                body: Some("Corrected old prose."),
+                ..Default::default()
+            },
+            "pi:fixture",
+            |_| Ok(()),
+        )?;
+        assert_eq!(revised["query_ids"], json!([query]));
+        assert_eq!(revised["explicit_query_ids"], json!([query]));
         Ok(())
     }
 
@@ -3388,10 +3682,16 @@ mod tests {
                 state.edit_node(
                     finding,
                     "finding",
-                    None,
-                    Some("Updated body"),
-                    NodeCitations::records(&[8, 7]),
+                    NodeEdit {
+                        body: Some("Updated body"),
+                        records: CitationEdit {
+                            add: &[8, 7],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
                     "pi:fixture",
+                    |_| Ok(()),
                 )
             },
         )?;
@@ -3416,10 +3716,15 @@ mod tests {
             state.edit_node(
                 finding,
                 "finding",
-                None,
-                None,
-                NodeCitations::records(&[7]),
-                "pi:fixture"
+                NodeEdit {
+                    records: CitationEdit {
+                        add: &[7],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                "pi:fixture",
+                |_| Ok(()),
             )?["changed"],
             false
         );
@@ -3428,10 +3733,12 @@ mod tests {
                 .edit_node(
                     finding,
                     "entity",
-                    Some("wrong category"),
-                    None,
-                    NodeCitations::records(&[]),
-                    "pi:fixture"
+                    NodeEdit {
+                        title: Some("wrong category"),
+                        ..Default::default()
+                    },
+                    "pi:fixture",
+                    |_| Ok(()),
                 )
                 .is_err()
         );
@@ -3439,10 +3746,17 @@ mod tests {
         state.edit_node(
             entity,
             "entity",
-            Some("Updated account"),
-            Some(&original_body),
-            NodeCitations::records(&[8]),
+            NodeEdit {
+                title: Some("Updated account"),
+                body: Some(&original_body),
+                records: CitationEdit {
+                    add: &[8],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
             "pi:fixture",
+            |_| Ok(()),
         )?;
         state.edit_relation(
             relation,
@@ -3797,10 +4111,12 @@ mod tests {
         state.edit_node(
             entity,
             "entity",
-            None,
-            Some("Extended explanation"),
-            NodeCitations::records(&[]),
+            NodeEdit {
+                body: Some("Extended explanation"),
+                ..Default::default()
+            },
             "analyst",
+            |_| Ok(()),
         )?;
         state.edit_relation(relation, Some("Other interpretation"), &[], "analyst")?;
         state.set_todo_status(todo, "in_progress", None)?;

@@ -13,27 +13,32 @@ use crate::{
     ingest,
     projection::{self, EvidenceProjection, Selection},
     query,
-    report::Citations,
+    report::{self, CitationLine, Citations},
     state::{State, StateItemNotFound},
 };
 
 const PAGE: usize = 16;
 const PAGE_BYTES: usize = 18 * 1024;
+const DETAIL_BYTES: usize = 2048;
+const DRAFT_PREVIEWS: usize = 2;
 const MAX_FIELDS: usize = 8;
 const MAX_CHECKS: usize = 8;
 const MAX_EXPECTED_BYTES: usize = 256;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     pub(crate) path: String,
-    offset: Option<usize>,
+    pub(crate) offset: Option<usize>,
+    pub(crate) snapshot: Option<String>,
+    pub(crate) detail: Option<String>,
+    expected_detail_sha256: Option<String>,
     fields: Option<Vec<String>>,
     #[serde(default)]
     checks: Vec<FieldCheck>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FieldCheck {
     evidence_id: i64,
@@ -67,6 +72,59 @@ pub(crate) fn draft_sha256(markdown: &str) -> String {
     format!("{:x}", Sha256::digest(markdown.as_bytes()))
 }
 
+struct ReviewScope {
+    findings: BTreeMap<i64, Value>,
+    evidence: BTreeSet<i64>,
+    queries: BTreeSet<i64>,
+}
+
+impl ReviewScope {
+    fn read(state: &State, citations: &Citations) -> Result<Self> {
+        ensure!(
+            citations.ids.findings.len() <= 20
+                && citations.ids.evidence.len() <= 20
+                && citations.ids.queries.len() <= 20,
+            "A draft accepts up to 20 distinct direct citations of each kind"
+        );
+        let mut scope = Self {
+            findings: BTreeMap::new(),
+            evidence: citations.ids.evidence.clone(),
+            queries: citations.ids.queries.clone(),
+        };
+        for &id in &citations.ids.findings {
+            let mut page = state.finding_page_by_id(id)?;
+            let finding = page["items"]
+                .as_array_mut()
+                .context("Missing Finding page")?
+                .pop()
+                .unwrap_or(Value::Null);
+            scope.evidence.extend(ids(&finding["evidence"]));
+            scope.queries.extend(ids(&finding["query_ids"]));
+            scope.findings.insert(id, finding);
+        }
+        ensure!(
+            scope.evidence.len() <= 100 && scope.queries.len() <= 100,
+            "A draft may reference at most 100 records and 100 saved queries including Finding links"
+        );
+        Ok(scope)
+    }
+
+    fn sha256(&self) -> Result<String> {
+        let dependencies = serde_json::to_vec(&(&self.findings, &self.evidence, &self.queries))?;
+        Ok(format!("{:x}", Sha256::digest(dependencies)))
+    }
+}
+
+pub(crate) fn scope_sha256(state: &State, markdown: &str) -> Result<String> {
+    ReviewScope::read(state, &Citations::parse(markdown)?)?.sha256()
+}
+
+#[derive(Default)]
+struct DraftLocations<'a> {
+    count: usize,
+    previews: Vec<CitationLine<'a>>,
+}
+
 pub(crate) fn read(
     conn: &Connection,
     state: &State,
@@ -75,33 +133,15 @@ pub(crate) fn read(
     cancelled: &AtomicBool,
 ) -> Result<Value> {
     let citations = Citations::parse(markdown)?;
-    ensure!(
-        citations.ids.findings.len() <= 20
-            && citations.ids.evidence.len() <= 20
-            && citations.ids.queries.len() <= 20,
-        "A draft accepts up to 20 direct citations of each kind"
-    );
-    let lines = citations.review_lines(markdown);
-    let mut evidence = citations.ids.evidence;
-    let mut queries = citations.ids.queries;
-    let mut findings = BTreeMap::new();
-    for id in citations.ids.findings {
-        let page = state.finding_page_by_id(id)?;
-        let card = if let Some(finding) = page["items"].as_array().and_then(|items| items.first()) {
-            let records = ids(&finding["evidence"]);
-            let linked_queries = ids(&finding["query_ids"]);
-            evidence.extend(&records);
-            queries.extend(&linked_queries);
-            json!({"title":clipped(&finding["title"],192),"review_status":finding["review_status"],
-                "linked_evidence":records,"linked_queries":linked_queries})
-        } else {
-            json!({"status":"not_found"})
-        };
-        findings.insert(id, card);
+    let scope = ReviewScope::read(state, &citations)?;
+    let scope_sha = scope.sha256()?;
+    let draft_sha = draft_sha256(markdown);
+    if let Some(detail) = request.detail.as_deref() {
+        return read_detail(state, &request, &scope, detail, &draft_sha, &scope_sha);
     }
     ensure!(
-        evidence.len() <= 100 && queries.len() <= 100,
-        "A draft may reference at most 100 records and 100 saved queries including Finding links"
+        request.expected_detail_sha256.is_none(),
+        "A detail digest requires a detail citation"
     );
     let fields = request.fields.unwrap_or_default();
     ensure!(
@@ -111,20 +151,41 @@ pub(crate) fn read(
     let selection = (!fields.is_empty())
         .then(|| Selection::new(fields.clone()))
         .transpose()?;
-    let checks = plan_checks(&evidence, &fields, request.checks)?;
-    let all = findings
+    let checks = plan_checks(&scope.evidence, &fields, request.checks)?;
+    let all = scope
+        .findings
         .keys()
         .copied()
         .map(Citation::Finding)
-        .chain(evidence.into_iter().map(Citation::Evidence))
-        .chain(queries.into_iter().map(Citation::Query))
+        .chain(scope.evidence.iter().copied().map(Citation::Evidence))
+        .chain(scope.queries.iter().copied().map(Citation::Query))
         .collect::<Vec<_>>();
     let offset = request.offset.unwrap_or_default();
+    let mut locations = BTreeMap::<String, DraftLocations<'_>>::new();
+    let mut occurrences = 0;
+    let mut extra = 0;
+    let mut additional = Vec::new();
+    let skip = offset.saturating_sub(all.len());
+    for (label, line) in citations.review_occurrences(markdown) {
+        let location = locations.entry(label.clone()).or_default();
+        location.count += 1;
+        occurrences += 1;
+        if location.count <= DRAFT_PREVIEWS {
+            location.previews.push(line);
+        } else {
+            if extra >= skip && additional.len() < PAGE {
+                additional.push((label, line));
+            }
+            extra += 1;
+        }
+    }
+    let total = all.len() + extra;
     ensure!(
-        offset == 0 || offset < all.len(),
-        "Review offset is outside the citation list"
+        offset == 0 || offset < total,
+        "Review offset is outside the citation and occurrence list"
     );
-    let requested = &all[offset..all.len().min(offset + PAGE)];
+    let card_offset = offset.min(all.len());
+    let requested = &all[card_offset..all.len().min(card_offset + PAGE)];
     let page_ids = requested
         .iter()
         .filter_map(|entry| match *entry {
@@ -136,10 +197,12 @@ pub(crate) fn read(
 
     let mut items = Vec::new();
     let mut bytes = 0;
+    let mut unresolved = 0;
+    let mut unpassed = 0;
     for citation in requested.iter().copied() {
         let label = citation.label();
         let mut card = match citation {
-            Citation::Finding(id) => findings.remove(&id).context("Missing Finding card")?,
+            Citation::Finding(id) => finding_card(&scope.findings[&id]),
             Citation::Evidence(id) => records.remove(&id).unwrap_or_else(|| {
                 let mut card = json!({"status":"not_found"});
                 if let Some(plan) = checks.get(&id) {
@@ -153,27 +216,60 @@ pub(crate) fn read(
             }),
             Citation::Query(id) => query_card(state, id)?,
         };
-        if let Some(claims) = lines.get(&label) {
-            card["draft_lines"] = json!(claims);
+        if let Some(claims) = locations.get(&label) {
+            card["draft_lines"] = json!(claims.previews);
+            card["draft_occurrences"] = json!(claims.count);
         }
         card["citation"] = json!(label);
-        let size = serde_json::to_vec(&card)?.len() + 1;
-        if bytes + size > PAGE_BYTES && !items.is_empty() {
+        card["review_item"] = json!("citation");
+        let missing = usize::from(card["status"] == "not_found");
+        let failed = card["checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|check| check["status"] != "match")
+            .count();
+        if !push_item(&mut items, &mut bytes, card)? {
             break;
         }
-        ensure!(
-            size <= PAGE_BYTES,
-            "One citation review item exceeds its response limit"
-        );
-        bytes += size;
-        items.push(card);
+        unresolved += missing;
+        unpassed += failed;
+    }
+    if items.len() == requested.len() {
+        for (label, line) in additional {
+            if !push_item(
+                &mut items,
+                &mut bytes,
+                json!({
+                    "citation":label, "review_item":"occurrence", "draft_line":line,
+                }),
+            )? {
+                break;
+            }
+        }
     }
     let next = offset + items.len();
     Ok(
-        json!({"path":request.path,"draft_sha256":draft_sha256(markdown),"references":all.len(),
-        "offset":offset,"next_offset":(next < all.len()).then_some(next),"items":items,
-        "review":"Compare draft lines with cited records, Findings and saved queries. Explicit field checks compare the supplied values. Evaluate narrative claims using the evidence."}),
+        json!({"path":request.path,"draft_sha256":draft_sha,"review_scope_sha256":scope_sha,
+        "references":all.len(),"occurrences":occurrences,"review_items":total,
+        "offset":offset,"next_offset":(next < total).then_some(next),"items":items,
+        "unresolved_citations":unresolved,"unpassed_checks":unpassed,
+        "review":"Compare each draft occurrence with its citation. Later pages include additional occurrences. Use detail with an F or Q citation to read its full saved content."}),
     )
+}
+
+fn push_item(items: &mut Vec<Value>, bytes: &mut usize, item: Value) -> Result<bool> {
+    let size = serde_json::to_vec(&item)?.len() + 1;
+    ensure!(
+        size <= PAGE_BYTES,
+        "One citation review item exceeds its response limit"
+    );
+    if items.len() >= PAGE || *bytes + size > PAGE_BYTES {
+        return Ok(false);
+    }
+    *bytes += size;
+    items.push(item);
+    Ok(true)
 }
 
 fn ids(value: &Value) -> Vec<i64> {
@@ -189,6 +285,76 @@ fn clipped(value: &Value, limit: usize) -> Value {
     value.as_str().map_or(Value::Null, |text| {
         json!(text.chars().take(limit).collect::<String>())
     })
+}
+
+fn finding_card(finding: &Value) -> Value {
+    if finding.is_null() {
+        return json!({"status":"not_found"});
+    }
+    let body = clipped(&finding["body"], 640);
+    json!({
+        "kind":finding["kind"], "title":clipped(&finding["title"],192), "body":body,
+        "body_truncated":body != finding["body"], "provenance":finding["provenance"],
+        "review_status":finding["review_status"], "linked_evidence":finding["evidence"],
+        "linked_queries":finding["query_ids"],
+    })
+}
+
+fn read_detail(
+    state: &State,
+    request: &Request,
+    scope: &ReviewScope,
+    citation: &str,
+    draft_sha: &str,
+    scope_sha: &str,
+) -> Result<Value> {
+    ensure!(
+        request.snapshot.is_none() && request.fields.is_none() && request.checks.is_empty(),
+        "Read one detail with path, detail, offset and expected_detail_sha256 only"
+    );
+    let id = citation
+        .get(1..)
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+        .context("Use a cited Finding or query such as F1 or Q1 for detail")?;
+    let content = if citation == format!("F{id}") {
+        let finding = scope
+            .findings
+            .get(&id)
+            .filter(|value| !value.is_null())
+            .context("Finding detail is unavailable or outside the draft's citations")?;
+        serde_json::to_string(finding)?
+    } else if citation == format!("Q{id}") && scope.queries.contains(&id) {
+        serde_json::to_string(&report::saved_query_evidence(state, id)?)?
+    } else {
+        anyhow::bail!("Use a Finding or saved query cited by this draft for detail");
+    };
+    let digest = draft_sha256(&content);
+    let offset = request.offset.unwrap_or_default();
+    ensure!(
+        offset == 0 || request.expected_detail_sha256.is_some(),
+        "Continue detail with next_offset and the same detail_sha256 as expected_detail_sha256"
+    );
+    ensure!(
+        request
+            .expected_detail_sha256
+            .as_deref()
+            .is_none_or(|sha| sha == digest),
+        "Citation detail changed; reread from offset zero"
+    );
+    ensure!(
+        offset < content.len() && content.is_char_boundary(offset),
+        "Detail offset must be a UTF-8 boundary within the selected citation"
+    );
+    let mut end = content.len().min(offset + DETAIL_BYTES);
+    while !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(
+        json!({"path":request.path,"draft_sha256":draft_sha,"review_scope_sha256":scope_sha,
+        "citation":citation,"detail_sha256":digest,"format":"json","content":&content[offset..end],
+        "offset":offset,"next_offset":(end < content.len()).then_some(end),"total_bytes":content.len()}),
+    )
 }
 
 fn plan_checks(
@@ -328,30 +494,66 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
 }
 
 fn query_card(state: &State, id: i64) -> Result<Value> {
-    let saved = match state.saved_query(id) {
+    let saved = match report::saved_query_evidence(state, id) {
         Ok(saved) => saved,
         Err(error) if error.downcast_ref::<StateItemNotFound>().is_some() => {
             return Ok(json!({"status":"not_found"}));
         }
         Err(error) => return Err(error),
     };
-    let measurement = &saved["payload"]["measurement"];
-    let selector = &saved["payload"]["selector"];
+    let measurement = &saved["measurement"];
     let mut card = json!({"kind":saved["kind"],"captured_at":saved["captured_at"],"result_count":saved["result_count"],
-        "complete":saved["complete"],"omitted":measurement["omitted"],"historical":true});
-    if serde_json::to_vec(selector)?.len() <= 2048 {
-        card["selector"] = selector.clone();
-    } else {
-        card["selector_omitted"] =
-            json!("Use lia_case_state with query_id for the exact saved selector");
+        "complete":saved["complete"],"omitted":measurement["omitted"],"historical":true,
+        "capture_sha256":saved["capture_sha256"]});
+    let mut extra = Vec::new();
+    for field in ["selector", "source_scope", "inventory_scope", "revision"] {
+        let value = &saved[field];
+        if value.is_null() {
+            continue;
+        }
+        if serde_json::to_vec(value)?.len() <= 1536 {
+            card[field] = value.clone();
+        } else {
+            extra.push(field);
+        }
     }
     match saved["kind"].as_str() {
-        Some("count") => card["records"] = measurement["records"].clone(),
+        Some("count") => {
+            card["measurement_basis"] = json!("matched_scope");
+            card["records"] = measurement["records"].clone();
+            if let Some(patterns) = measurement["patterns"].as_array() {
+                let shown = measurement_preview(patterns)?;
+                if shown.len() < patterns.len() {
+                    extra.push("patterns");
+                }
+                card["patterns"] = json!(shown);
+                card["pattern_count"] = json!(patterns.len());
+            }
+        }
         Some("group") => {
+            card["measurement_basis"] = json!("captured_buckets");
             card["start_offset"] = measurement["start_offset"].clone();
             card["more_uncaptured_buckets"] = measurement["more_uncaptured_buckets"].clone();
+            card["grouping"] = measurement["grouping"].clone();
+            if let Some(groups) = measurement["items"].as_array() {
+                let shown = measurement_preview(groups)?;
+                if shown.len() < groups.len() {
+                    extra.push("buckets");
+                }
+                card["buckets"] = json!(shown);
+                card["captured_buckets"] = json!(groups.len());
+            }
         }
         Some("query") => {
+            card["measurement_basis"] = json!("returned_page");
+            card["page_offset"] = measurement
+                .get("offset")
+                .unwrap_or(&saved["selector"]["offset"])
+                .clone();
+            card["page_after_id"] = saved["selector"]["after_id"].clone();
+            card["page_next_offset"] = measurement["next_offset"].clone();
+            card["page_next_after_id"] = measurement["next_after_id"].clone();
+            card["more_matching_records"] = measurement["truncated"].clone();
             card["selected_record_ids"] = json!(
                 measurement["items"]
                     .as_array()
@@ -363,7 +565,21 @@ fn query_card(state: &State, id: i64) -> Result<Value> {
         }
         _ => {}
     }
+    if !extra.is_empty() {
+        card["details_not_shown"] = json!(extra);
+    }
     Ok(card)
+}
+
+fn measurement_preview(rows: &[Value]) -> Result<&[Value]> {
+    let mut size = 0;
+    for (index, row) in rows.iter().enumerate() {
+        size += serde_json::to_vec(row)?.len() + 1;
+        if size > 3072 {
+            return Ok(&rows[..index]);
+        }
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -435,6 +651,8 @@ mod tests {
             .map(|row| (row["citation"].as_str().unwrap(), row))
             .collect();
         assert_eq!(cards["F1"]["title"], "The service returned an error");
+        assert_eq!(cards["F1"]["kind"], "fact");
+        assert_eq!(cards["F1"]["body"], "Fixture");
         assert_eq!(cards["F1"]["linked_evidence"], json!([1]));
         assert!(
             cards["F1"]["draft_lines"][0]["text"]
@@ -468,8 +686,11 @@ mod tests {
         assert_eq!(cards["E99"]["status"], "not_found");
         assert_eq!(cards["E99"]["checks"][0]["reason"], "record_not_found");
         assert_eq!(cards["Q1"]["records"], 1);
+        assert_eq!(cards["Q1"]["measurement_basis"], "matched_scope");
         assert_eq!(cards["Q1"]["selector"], json!({"source":1}));
         assert_eq!(value["draft_sha256"], draft_sha256(&markdown));
+        assert_eq!(value["unresolved_citations"], 1);
+        assert_eq!(value["unpassed_checks"], 5);
         assert_eq!(state.report_page(10, None)?["items"], json!([]));
 
         let metadata = serde_json::from_value(json!({"path":"draft.md"}))?;
@@ -492,6 +713,176 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("outside the draft's citations")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn review_keeps_every_occurrence_and_pages_exact_saved_details() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        let state = State::open(&fixture.path().join("case.sqlite"))?;
+        let buckets = (1..=29)
+            .map(|id| {
+                json!({
+                    "key":"報告".repeat(32), "count":id, "representative_id":id,
+                })
+            })
+            .collect::<Vec<_>>();
+        let saved_group = state.save_query(
+            "group",
+            chrono::Utc::now(),
+            29,
+            false,
+            &json!({
+                "selector":{"source":6,"field":"action"},
+                "revision":{"max_batch_id":3},
+                "measurement":{"start_offset":10,"more_uncaptured_buckets":true,"items":buckets,
+                "omitted":{"unavailable_records":2},"inventory_scope":{"complete":false,"stale":1}}
+            }),
+        )?;
+        let saved_page = state.save_query("query", chrono::Utc::now(), 1, true, &json!({
+            "selector":{"source":6,"after_id":30},"measurement":{"items":[{"id":31}],"truncated":true,"next_after_id":31}
+        }))?;
+        let body = "記録の詳しい説明と根拠\n".repeat(232);
+        let finding = state.record_model_finding(
+            "fact",
+            "Observed value",
+            &body,
+            crate::state::NodeCitations {
+                records: &[],
+                queries: &[saved_group, saved_page],
+            },
+            "fixture",
+        )?;
+        let visible = format!("先頭 [F{finding}] と [F{finding}] [Q{saved_group}]\n\n")
+            + &format!("検証 [F{finding}] [Q{saved_group}] [Q{saved_page}]. ").repeat(45);
+        let markdown = format!("{visible}\n\n`[F{finding}]`\n\n```\n[Q{saved_group}]\n```\n");
+        let expected_occurrences = 3 + 45 * 3;
+        let cancelled = AtomicBool::new(false);
+        let mut offset = 0;
+        let mut markers = BTreeSet::new();
+        let mut pages = 0;
+        loop {
+            let request = serde_json::from_value(json!({"path":"draft.md","offset":offset}))?;
+            let page = read(&conn, &state, request, &markdown, &cancelled)?;
+            assert_eq!(page["occurrences"], expected_occurrences);
+            assert_eq!(page["references"], 3);
+            assert_eq!(
+                page["review_scope_sha256"],
+                scope_sha256(&state, &markdown)?
+            );
+            assert_eq!(page["unresolved_citations"], 0);
+            let items = page["items"].as_array().unwrap();
+            assert!(items.len() <= PAGE && !items.is_empty());
+            for item in items {
+                let citation = item["citation"].as_str().unwrap();
+                let lines = if item["review_item"] == "occurrence" {
+                    std::slice::from_ref(&item["draft_line"])
+                } else {
+                    match citation.as_bytes()[0] {
+                        b'F' => {
+                            assert_eq!(item["kind"], "fact");
+                            assert_eq!(item["body_truncated"], true);
+                            assert_eq!(item["linked_queries"], json!([saved_group, saved_page]));
+                        }
+                        b'Q' if citation == format!("Q{saved_group}") => {
+                            assert_eq!(item["measurement_basis"], "captured_buckets");
+                            assert_eq!(item["captured_buckets"], 29);
+                            assert_eq!(item["buckets"][0]["count"], 1);
+                            assert_eq!(item["more_uncaptured_buckets"], true);
+                            assert_eq!(item["omitted"]["unavailable_records"], 2);
+                            assert_eq!(item["inventory_scope"]["stale"], 1);
+                        }
+                        _ => {
+                            assert_eq!(item["measurement_basis"], "returned_page");
+                            assert_eq!(item["page_after_id"], 30);
+                            assert_eq!(item["page_next_after_id"], 31);
+                            assert_eq!(item["more_matching_records"], true);
+                            assert_eq!(item["selected_record_ids"], json!([31]));
+                        }
+                    }
+                    item["draft_lines"].as_array().unwrap()
+                };
+                for line in lines {
+                    let start = line["byte_start"].as_u64().unwrap() as usize;
+                    let end = line["byte_end"].as_u64().unwrap() as usize;
+                    assert!(start < visible.len() && markers.insert(start));
+                    assert_eq!(&markdown[start..end], format!("[{citation}]"));
+                    assert!(line["line_start"].as_u64().unwrap() <= start as u64);
+                    assert!(line["line_end"].as_u64().unwrap() >= end as u64);
+                }
+            }
+            pages += 1;
+            let Some(next) = page["next_offset"].as_u64() else {
+                break;
+            };
+            assert_eq!(next as usize, offset + items.len());
+            offset = next as usize;
+        }
+        assert!(pages > 2);
+        assert_eq!(markers.len(), expected_occurrences);
+
+        let detail_page = |citation: &str, offset, digest: Option<&str>| -> Result<Value> {
+            let request = serde_json::from_value(json!({"path":"draft.md","detail":citation,
+                "offset":offset,"expected_detail_sha256":digest}))?;
+            read(&conn, &state, request, &markdown, &cancelled)
+        };
+        let detail = |citation: &str| -> Result<Value> {
+            let mut content = String::new();
+            let mut offset = 0;
+            let mut digest: Option<String> = None;
+            loop {
+                let page = detail_page(citation, offset, digest.as_deref())?;
+                assert_eq!(page["offset"], offset);
+                let received = page["detail_sha256"].as_str().unwrap();
+                if let Some(expected) = digest.as_deref() {
+                    assert_eq!(received, expected);
+                }
+                content.push_str(page["content"].as_str().unwrap());
+                let Some(next) = page["next_offset"].as_u64() else {
+                    assert_eq!(
+                        content.len(),
+                        page["total_bytes"].as_u64().unwrap() as usize
+                    );
+                    assert_eq!(draft_sha256(&content), received);
+                    break;
+                };
+                offset = next as usize;
+                assert_eq!(offset, content.len());
+                digest = Some(received.to_string());
+            }
+            Ok(serde_json::from_str(&content)?)
+        };
+        let finding_citation = format!("F{finding}");
+        assert_eq!(detail(&finding_citation)?["body"], body);
+        assert_eq!(
+            detail(&format!("Q{saved_group}"))?["measurement"]["items"],
+            json!(buckets)
+        );
+        let first = detail_page(&finding_citation, 0, None)?;
+        let original_scope = scope_sha256(&state, &markdown)?;
+        state.edit_node(
+            finding,
+            "finding",
+            crate::state::NodeEdit {
+                body: Some("changed"),
+                ..Default::default()
+            },
+            "fixture",
+            |_| Ok(()),
+        )?;
+        assert_ne!(scope_sha256(&state, &markdown)?, original_scope);
+        assert!(
+            detail_page(
+                &finding_citation,
+                first["next_offset"].as_u64().unwrap() as usize,
+                first["detail_sha256"].as_str()
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("changed")
         );
         Ok(())
     }

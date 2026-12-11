@@ -12,15 +12,15 @@ description: Follow a lead through nearby events and related sources, build a ti
 
 On resume, compaction, or a branch change, start from the supplied case-state summary. Use `lia_case_state` for missing Finding details and open tasks. Keep the active handoff to the objective, saved IDs, key evidence references, and next action. Check interrupted operation IDs with `lia_operation` before retrying a mutation.
 
-Before `lia_finding`, check recent Findings or search a distinctive title fragment with `lia_case_state` and `text`. Compare the observation and scope. Use `lia_edit_node` to correct the existing Finding or attach supporting `evidence` or `query_ids`. Link distinct supporting or conflicting Findings with `lia_relate`. Flag uncertain overlaps for analyst review and preserve history.
+Before `lia_finding`, check recent Findings or search a distinctive title fragment with `lia_case_state` and `text`. Compare the observation and scope. Correct an existing Finding with `lia_edit_node` using its current ID. Check that its title, revised body, and kind convey the supported claim at the same certainty. Add supporting links with `evidence` or `query_ids`. Use `replace_evidence` or `remove_evidence` for corrections to log references and `replace_query_ids` or `remove_query_ids` for saved searches. Correct visible `[Q#]` citations in the body at the same time. The correction preserves prior history and reopens review. Use `lia_relate` for distinct supporting or conflicting Findings.
 
-Use `kind: "fact"` for a directly observed event. Use `hypothesis` for an unverified explanation and record what would distinguish it from alternatives such as approved administration. State observed execution, inferred intent, and evidence of success separately.
+Use `kind: "fact"` for a directly observed event or verified scoped measurement. Use `hypothesis` for an unverified explanation and record what would distinguish it from plausible alternatives. State the observed action, inferred intent, and evidenced outcome separately.
 
 Before asserting direct process ancestry, match the parent process ID to the child's recorded parent ID. Check host, PID namespace or boot, and process lifetime or PID reuse. Session IDs and time proximity can guide the search for intermediate processes. Establish each link and verify the event that records the outcome before stating causation.
 
 ## Check counts and negative conclusions
 
-Use exact source, channel, time, and typed field selectors. Use `lia_count` for totals and `lia_group` for distributions. Set `save: true` for material counts, group measurements, or negative searches that support a Finding or report. Check existing receipts before rerunning a measurement. Review the selector, result, and omissions. Attach relevant `query_ids` to the Finding and include `evidence` for record-specific claims.
+Use exact source, channel, time, and typed field selectors. Use `lia_count` for totals and `lia_group` for distributions. Set `save: true` for material counts, group measurements, or negative searches that support a Finding or report. Check existing receipts before rerunning. Review the selector, result, omissions, and observability. Cite relevant `[Q#]` receipts in the Finding or report and include `evidence` for record-specific claims.
 
 Use timestamp bounds or interval grouping for time counts. Use `local_interval` for one source whose clock lacks a verified offset. A literal clock string in `text` counts matches anywhere in the record. Read `lia_sources` with `timeline: true` for time extrema and order reversals. The first indexed record can have a later timestamp than other records.
 

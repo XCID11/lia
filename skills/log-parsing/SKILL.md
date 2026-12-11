@@ -13,4 +13,6 @@ description: Identify record boundaries, extract searchable fields, and normaliz
 
 Preview a proposed parser and filters before applying them to a large input. Check `original_timestamp`, `timestamp_basis`, parse failures, unknown timestamps, and exclusions. Document the import settings and preserve source references for derived files.
 
+When an inspected field contains JSON encoded inside a string, select exact decoded paths in `lia_query` or `lia_read` using `fields` and their containing JSON Pointers in `decode_json`. For example, select `/details/status` with `/details` in `decode_json` after confirming that field's format. Check `decode_json_status` and distinguish decoded values, missing fields, explicit nulls, and invalid or oversized JSON. Treat decoding as a projection of the cited original record.
+
 To search as-recorded clock times for one indexed `source`, use `local_from` inclusive and `local_to` exclusive with offset-free ISO timestamps such as `2025-01-02T03:04:05`. Use `sort: "local_timestamp"` for that source's clock order. Keep these separate from UTC `from` and `to`. Check `unknown_local_timestamps` for omissions. Use source order and independent identifiers to confirm chronology when a clock hour repeats. Establish UTC offsets or cross-source alignment with independent timestamp evidence.

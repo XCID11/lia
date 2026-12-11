@@ -2073,7 +2073,7 @@ impl<'a> ProjectionArguments<'a> {
     fn at(&mut self, row: usize) -> Result<&Selection> {
         let spec = self.specs.value(row);
         if self.loaded.as_ref().is_none_or(|(key, _)| *key != spec) {
-            self.loaded = Some((spec, Selection::new(serde_json::from_str(spec)?)?));
+            self.loaded = Some((spec, Selection::from_spec(spec)?));
         }
         Ok(&self.loaded.as_ref().expect("field selection loaded").1)
     }

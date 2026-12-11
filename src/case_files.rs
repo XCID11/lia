@@ -139,6 +139,7 @@ impl CaseFiles {
         path: &str,
         offset: u64,
         limit: usize,
+        expected_sha256: Option<&str>,
         protected: &impl Fn(&Path, bool) -> Result<bool>,
     ) -> Result<Value> {
         ensure!(
@@ -154,40 +155,55 @@ impl CaseFiles {
         let (name, parents) = parts.split_last().context("Missing work file name")?;
         let directory = walk(&self.work.directory, parents, false)?;
         let (mut file, size) = open_regular(&directory, name)?;
-        ensure!(offset <= size, "Work file offset exceeds its byte size");
-        file.seek(SeekFrom::Start(offset))?;
-        let mut bytes = Vec::new();
-        (&mut file).take(limit as u64).read_to_end(&mut bytes)?;
+        if let Some(expected) = expected_sha256 {
+            validate_work_sha256(expected)?;
+        }
+        let captured = if expected_sha256.is_some() || offset == 0 && size <= WORK_BYTES as u64 {
+            let bytes = read_complete_file(&mut file, size, WORK_BYTES)?;
+            let digest = sha256(&bytes);
+            if let Some(expected) = expected_sha256 {
+                ensure!(
+                    expected.eq_ignore_ascii_case(&digest),
+                    "Work file changed. Restart at offset 0 to get the new SHA-256."
+                );
+            }
+            Some((bytes, digest))
+        } else {
+            None
+        };
         ensure!(
-            bytes.len() as u64 == (size - offset).min(limit as u64),
-            "Work file changed; read it again"
+            offset <= size,
+            "UTF-8 byte offset exceeds the work file size. Use next_offset from the previous page."
         );
-        let (text, consumed) = match std::str::from_utf8(&bytes) {
+        let count = (size - offset).min(limit as u64);
+        let mut page = Vec::new();
+        let bytes = if let Some((captured, _)) = &captured {
+            &captured[offset as usize..(offset + count) as usize]
+        } else {
+            file.seek(SeekFrom::Start(offset))?;
+            file.take(count).read_to_end(&mut page)?;
+            ensure!(
+                page.len() as u64 == count,
+                "Work file changed; read it again"
+            );
+            &page
+        };
+        let (text, consumed) = match std::str::from_utf8(bytes) {
             Ok(text) => (text, bytes.len()),
             Err(error) if error.error_len().is_none() && offset + (bytes.len() as u64) < size => {
                 let consumed = error.valid_up_to();
                 (std::str::from_utf8(&bytes[..consumed])?, consumed)
             }
             Err(error) => {
-                return Err(error)
-                    .context("Work files must be UTF-8 and offsets start at a character boundary");
+                return Err(error).context(
+                    "Work files must be UTF-8. Use next_offset to start at a character boundary.",
+                );
             }
         };
         let end = offset + consumed as u64;
-        let digest = if offset == 0 && size <= WORK_BYTES as u64 {
-            let mut hasher = Sha256::new();
-            hasher.update(&bytes);
-            let copied = io::copy(&mut file.take(size - bytes.len() as u64), &mut hasher)?;
-            ensure!(
-                copied + bytes.len() as u64 == size,
-                "Work file changed; read it again"
-            );
-            Some(format!("{:x}", hasher.finalize()))
-        } else {
-            None
-        };
+        let digest = captured.as_ref().map(|(_, digest)| digest);
         Ok(
-            json!({"path":path,"offset":offset,"text":text,"byte_size":size,
+            json!({"path":path,"offset":offset,"offset_unit":"utf8_bytes","text":text,"byte_size":size,
             "next_offset":(end < size).then_some(end), "sha256":digest}),
         )
     }
@@ -237,10 +253,7 @@ impl CaseFiles {
         let directory = walk(&self.work.directory, parents, expected_sha256.is_none())?;
         let mut previous = Vec::new();
         if let Some(expected) = expected_sha256 {
-            ensure!(
-                expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
-                "Invalid work file SHA-256"
-            );
+            validate_work_sha256(expected)?;
             previous = read_complete(&directory, name, WORK_BYTES)?;
             ensure!(
                 expected.eq_ignore_ascii_case(&sha256(&previous)),
@@ -263,7 +276,7 @@ impl CaseFiles {
                 let text = std::str::from_utf8(&previous).context("Work files must be UTF-8")?;
                 let start = text
                     .find(old)
-                    .context("Replacement old text was not found")?;
+                    .context("Replacement old text was not found. Copy a literal passage from the current file.")?;
                 ensure!(
                     text.rfind(old) == Some(start),
                     "Replacement old text must match exactly once. Include more surrounding text."
@@ -436,8 +449,20 @@ fn open_regular(directory: &Dir, name: &str) -> Result<(File, u64)> {
     Ok((file, metadata.len()))
 }
 
+fn validate_work_sha256(digest: &str) -> Result<()> {
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "Use the 64-character hexadecimal work file SHA-256 from offset 0."
+    );
+    Ok(())
+}
+
 fn read_complete(directory: &Dir, name: &str, limit: usize) -> Result<Vec<u8>> {
-    let (file, size) = open_regular(directory, name)?;
+    let (mut file, size) = open_regular(directory, name)?;
+    read_complete_file(&mut file, size, limit)
+}
+
+fn read_complete_file(file: &mut File, size: u64, limit: usize) -> Result<Vec<u8>> {
     ensure!(size <= limit as u64, "Work file exceeds its size limit");
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
@@ -542,20 +567,30 @@ mod tests {
         let original = "ab時刻";
         let written = files.write_work(path, original, None, false, &unrestricted)?;
         assert_eq!(written["sha256"], sha256(original.as_bytes()));
-        let first = files.read_work(path, 0, 4, &unrestricted)?;
+        let first = files.read_work(path, 0, 4, None, &unrestricted)?;
         assert_eq!(first["text"], "ab");
+        assert_eq!(first["offset_unit"], "utf8_bytes");
         assert_eq!(first["sha256"], written["sha256"]);
+        let first_digest = first["sha256"].as_str();
         let next = files.read_work(
             path,
             first["next_offset"].as_u64().unwrap(),
             5,
+            first_digest,
             &unrestricted,
         )?;
         assert_eq!(next["text"], "時");
+        assert_eq!(next["sha256"], first["sha256"]);
         assert_eq!(next["next_offset"], 5);
-        let last = files.read_work(path, 5, 5, &unrestricted)?;
+        let last = files.read_work(path, 5, 5, None, &unrestricted)?;
         assert_eq!(last["text"], "刻");
         assert!(last["next_offset"].is_null());
+        assert!(last["sha256"].is_null());
+        assert!(
+            files
+                .read_work(path, 3, 5, first_digest, &unrestricted)
+                .is_err()
+        );
         assert!(
             files
                 .write_work(path, "replace", None, false, &unrestricted)
@@ -580,8 +615,15 @@ mod tests {
             &unrestricted,
         )?;
         assert_eq!(
-            files.read_work(path, 0, 64, &unrestricted)?["text"],
+            files.read_work(path, 0, 64, None, &unrestricted)?["text"],
             "replace"
+        );
+        let stale = files.read_work(path, 5, 5, first_digest, &unrestricted);
+        assert!(
+            stale
+                .unwrap_err()
+                .to_string()
+                .contains("Restart at offset 0")
         );
         let current = replaced["sha256"].as_str();
         let appended = files.write_work(path, " 時刻", current, true, &unrestricted)?;
@@ -597,7 +639,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            files.read_work(path, 0, 64, &unrestricted)?["text"],
+            files.read_work(path, 0, 64, None, &unrestricted)?["text"],
             "replace 時刻"
         );
         files.write_work("derived/second.txt", "second", None, false, &unrestricted)?;
@@ -638,7 +680,7 @@ mod tests {
             "hardlink.md",
             "../../originals/source.md",
         ] {
-            assert!(files.read_work(path, 0, 64, &guard).is_err());
+            assert!(files.read_work(path, 0, 64, None, &guard).is_err());
             assert!(files.read_report_draft(path, &guard).is_err());
             assert!(
                 files

@@ -5,7 +5,7 @@ description: Group recurring events, review variation within groups, and classif
 
 # Classify records
 
-1. Rank recurring groups by volume and relevance. For structured logs, start with stable fields such as provider, event type, and status. Use UTC groups for normalized timestamps or source-local groups for one source's recorded clock.
+1. When triage serves the objective, rank relevant groups by volume. Choose available fields that distinguish behaviors, such as provider, event type, or status. Use UTC groups for normalized timestamps or source-local groups for one source's recorded clock when timing helps.
 2. Check how the selection varies across sources, time ranges, and subgroups. Regroup by fields that may expose exceptions, such as user, host, direction, outcome, or destination. Inspect variants that could change the decision.
 3. Build the exact `selector`. Select a bucket by putting its `bucket_scope` and `key_sha256` into `within`. Use `where` to test exceptions and `classification` to focus on unreviewed or undetermined records. For at most three known exact matches, use `lia_classify` with `action: "set"`, every matched `evidence` ID, and a reason. Otherwise call `action: "preview"` and use its count and representative previews.
 4. Inspect preview omissions and use sampled records as spot checks. Apply a broad decision only when the evidence and exception checks support the same reason across the selected scope. Narrow and preview again if variants remain unresolved. Set the same selector with the returned `review`, supporting `evidence` IDs, and a reason. Leave unexamined records unreviewed.
