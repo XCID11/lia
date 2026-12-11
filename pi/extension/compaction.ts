@@ -6,10 +6,17 @@ type JsonObject = Record<string, unknown>;
 const MAX_SUMMARY_BYTES = 3072;
 const CASE_READ_TIMEOUT_MS = 1500;
 const SAVED_ITEMS = 4;
+const SAVED_QUERIES = 3;
 const MAX_EVIDENCE = 12;
 const RETAINED_BYTES = 16 * 1024;
 const RETAINED_TOOL_EXCHANGES = 2;
 const RETAINED_MESSAGES = 14;
+const MEASUREMENT_LABELS = new Map([
+  ["matching_records", "records matching the base selector"],
+  ["scope_records", "records searched for patterns"],
+  ["page_rows", "rows in the saved query page"],
+  ["observed_groups", "groups in the saved window"],
+]);
 
 interface Options {
   caseId: string;
@@ -29,6 +36,10 @@ function rows(value: unknown): JsonObject[] {
 function id(value: unknown): string | undefined {
   if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value.toString();
   if (typeof value === "string" && /^[1-9]\d{0,18}$/.test(value)) return value;
+}
+
+function ids(value: unknown): string[] {
+  return Array.isArray(value) ? value.map(id).filter((item) => item !== undefined) : [];
 }
 
 function cap(text: string, bytes: number): string {
@@ -160,19 +171,35 @@ function withoutOldUnsignedReasoning(messages: Message[]): Message[] {
   return filtered ?? messages;
 }
 
+function measurement(query: JsonObject): string {
+  const count = query.result_count === 0 || query.result_count === "0" ? "0" : id(query.result_count);
+  if (count === undefined) return "";
+  const unit = typeof query.measurement_basis === "string" ? MEASUREMENT_LABELS.get(query.measurement_basis) : undefined;
+  return unit ? `${count} ${unit}${query.complete === false ? " (partial)" : ""}` : "";
+}
+
 function savedState(snapshot: unknown, operations: unknown[], redact: Options["redact"]) {
   const fields = object(snapshot) ? snapshot : {};
   const findingPage = object(fields.findings) ? fields.findings : {};
   const available = Array.isArray(findingPage.items) && Array.isArray(fields.open_todos);
   const findings = rows(findingPage.items).slice(0, SAVED_ITEMS);
   const todos = rows(fields.open_todos).slice(0, SAVED_ITEMS);
-  const evidence = findings.flatMap((finding) => Array.isArray(finding.evidence) ? finding.evidence.map(id).filter((value) => value !== undefined) : []);
-  const citedQueries = findings.flatMap((finding) => Array.isArray(finding.query_ids) ? finding.query_ids.map(id).filter((value) => value !== undefined) : []);
-  const queries = rows(fields.recent_queries).slice(0, 3).flatMap((query) => {
+  const evidence = findings.flatMap((finding) => ids(finding.evidence));
+  const citedQueries = new Set(findings.flatMap((finding) => ids(finding.query_ids)));
+  const ranked = rows(fields.recent_queries).flatMap((query) => {
     const known = id(query.id);
     if (!known || (query.kind !== "query" && query.kind !== "count" && query.kind !== "group")) return [];
-    return [`- Q${known}: saved ${query.kind === "query" ? "search" : query.kind}`];
-  });
+    const linkedFindings = ids(query.related_findings).slice(0, 2);
+    const linkedTodos = ids(query.related_todos).slice(0, 2);
+    const linked = [...linkedFindings.map((finding) => `F${finding}`), ...linkedTodos.map((todo) => `T${todo}`)];
+    const selector = line(query.selector_preview, 88, redact);
+    const scope = line(query.scope_preview, 72, redact);
+    const details = [measurement(query), linked.length ? `linked ${linked.join(", ")}` : "",
+      selector ? `selector: ${selector}` : "", scope ? `scope: ${scope}` : ""].filter(Boolean);
+    return [{ id: known, priority: linkedTodos.length ? 2 : linkedFindings.length || citedQueries.has(known) ? 1 : 0,
+      text: [`- Q${known}: saved ${query.kind === "query" ? "search" : query.kind}`, ...details].join(" | ") }];
+  }).sort((first, second) => second.priority - first.priority).slice(0, SAVED_QUERIES);
+  for (const query of ranked) citedQueries.delete(query.id);
   function itemLines(items: JsonObject[], prefix: string): string[] {
     return items.flatMap((item) => {
       const known = id(item.id);
@@ -186,21 +213,23 @@ function savedState(snapshot: unknown, operations: unknown[], redact: Options["r
     const tool = line(operation.tool, 40, redact);
     return [`- ${operation.id}${tool ? ` (${tool})` : ""}`];
   });
-  return { available, findings: itemLines(findings, "F"), todos: itemLines(todos, "T"), evidence, queries, citedQueries, uncertain };
+  return { available, findings: itemLines(findings, "F"), todos: itemLines(todos, "T"), evidence,
+    queries: ranked.map((query) => query.text), citedQueries: [...citedQueries], uncertain };
 }
 
 function outline(state: ReturnType<typeof savedState>, otherEvidence: string[] = []): string {
   const unavailable = "- Case DB state was unavailable. Retrieve it with lia_case_state.";
   const evidence = [...new Set([...state.evidence, ...otherEvidence])].slice(0, MAX_EVIDENCE);
-  const sections = [
+  const sections = [];
+  if (state.uncertain.length) sections.push("Unresolved operations (check with lia_operation before retrying):", ...state.uncertain);
+  if (state.queries.length) sections.push("Saved query previews (retrieve exact results with lia_case_state and query_id):", ...state.queries);
+  const cited = state.citedQueries.slice(0, 8);
+  if (cited.length) sections.push(`Other queries cited by findings: ${cited.map((query) => `Q${query}`).join(", ")}`);
+  sections.push(
     "Findings:", ...(state.available ? (state.findings.length ? state.findings : ["- No saved findings returned."]) : [unavailable]),
     "Pending:", ...(state.available ? (state.todos.length ? state.todos : ["- No open tasks returned."]) : [unavailable]),
     "Relevant evidence:", evidence.length ? `- ${evidence.map((record) => `E${record}`).join(", ")}` : "- None selected in this checkpoint.",
-  ];
-  if (state.queries.length) sections.push("Saved query evidence (retrieve with lia_case_state and query_id):", ...state.queries);
-  const cited = [...new Set(state.citedQueries)].slice(0, 8);
-  if (cited.length) sections.push(`Queries cited by findings: ${cited.map((query) => `Q${query}`).join(", ")}`);
-  if (state.uncertain.length) sections.push("Unresolved operations (check with lia_operation before retrying):", ...state.uncertain);
+  );
   return sections.join("\n");
 }
 
@@ -237,16 +266,17 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
       "Objective:",
       objective ? `- ${objective}` : "- No operator objective in the retained session history.",
       ...(followup ? [`Recent operator message: ${followup}`] : []),
-      outline(state, previousReads),
       ...(work.report ? [`Published in this turn: report ${work.report.id}${work.report.path ? ` at ${work.report.path}` : ""}.`]
         : work.drafts.length ? ["Recent work files:", ...work.drafts.map((path) => `- ${path}`)] : []),
+      outline(state, previousReads),
     ].join("\n");
     const next = work.report
       ? "\nNext action:\n- The report is already published for this turn. Conclude with its location and any stated limits."
-      : "\nNext action:\n- Retrieve saved details with lia_case_state and continue verification. Save supported findings and open tasks as work proceeds.";
-    candidate = outline(state);
+      : "\nNext action:\n- Continue verification. Before drafting a report, retrieve the relevant saved Findings and exact Q results with lia_case_state. Use the saved values. Save supported findings and open tasks as work proceeds.";
+    const summary = cap(start, MAX_SUMMARY_BYTES - Buffer.byteLength(next));
+    candidate = summary === start ? outline(state) : undefined;
     return { compaction: {
-      summary: cap(start, MAX_SUMMARY_BYTES - Buffer.byteLength(next)) + next,
+      summary: summary + next,
       firstKeptEntryId: kept.id,
       tokensBefore: event.preparation.tokensBefore,
       details: { policy: "lia-case-v1", case_state: state.available ? "loaded" : "unavailable",

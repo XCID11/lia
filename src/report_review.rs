@@ -14,6 +14,7 @@ use crate::{
     projection::{self, EvidenceProjection, Selection},
     query,
     report::{self, CitationLine, Citations},
+    runtime::evidence_excerpt,
     state::{State, StateItemNotFound},
 };
 
@@ -21,8 +22,10 @@ const PAGE: usize = 16;
 const PAGE_BYTES: usize = 18 * 1024;
 const DETAIL_BYTES: usize = 2048;
 const DRAFT_PREVIEWS: usize = 2;
+const RAW_PREVIEW_CHARS: usize = 256;
 const MAX_FIELDS: usize = 8;
 const MAX_CHECKS: usize = 8;
+pub(crate) const MAX_ADD_CHECKS: usize = 4;
 const MAX_EXPECTED_BYTES: usize = 256;
 
 #[derive(Clone, Deserialize)]
@@ -35,14 +38,16 @@ pub(crate) struct Request {
     expected_detail_sha256: Option<String>,
     fields: Option<Vec<String>>,
     #[serde(default)]
+    pub(crate) add_checks: bool,
+    #[serde(default)]
     pub(crate) decode_json: Vec<String>,
     #[serde(default)]
-    checks: Vec<FieldCheck>,
+    pub(crate) checks: Vec<FieldCheck>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct FieldCheck {
+pub(crate) struct FieldCheck {
     evidence_id: i64,
     field: String,
     equals: Value,
@@ -172,6 +177,16 @@ pub(crate) fn read(
         request.expected_detail_sha256.is_none(),
         "A detail digest requires a detail citation"
     );
+    if request.add_checks {
+        ensure!(
+            request.fields.is_none() && request.offset.is_none(),
+            "Supply checks to add without fields or an offset"
+        );
+        ensure!(
+            (1..=MAX_ADD_CHECKS).contains(&request.checks.len()),
+            "Add 1–{MAX_ADD_CHECKS} checks per request"
+        );
+    }
     let fields = request.fields.unwrap_or_default();
     ensure!(
         fields.len() <= MAX_FIELDS,
@@ -198,6 +213,9 @@ pub(crate) fn read(
         &request.decode_json,
         request.checks,
     )?;
+    if request.add_checks {
+        return read_check_cards(conn, checks, &draft_sha, &scope_sha, cancelled);
+    }
     let all = scope
         .findings
         .keys()
@@ -269,12 +287,7 @@ pub(crate) fn read(
         card["citation"] = json!(label);
         card["review_item"] = json!("citation");
         let missing = usize::from(card["status"] == "not_found");
-        let failed = card["checks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|check| check["status"] != "match")
-            .count();
+        let failed = check_failures(&card);
         if !push_item(&mut items, &mut bytes, card)? {
             break;
         }
@@ -304,6 +317,75 @@ pub(crate) fn read(
         result["citation_warnings"] = json!(citations.warnings());
     }
     Ok(result)
+}
+
+fn check_failures(card: &Value) -> usize {
+    card["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|check| check["status"] != "match")
+        .count()
+}
+
+fn read_check_cards(
+    conn: &Connection,
+    checks: BTreeMap<i64, RecordChecks>,
+    draft_sha: &str,
+    scope_sha: &str,
+    cancelled: &AtomicBool,
+) -> Result<Value> {
+    let mut cards = record_cards(
+        conn,
+        checks.keys().copied().collect(),
+        None,
+        &checks,
+        cancelled,
+    )?;
+    let mut items = Vec::with_capacity(checks.len());
+    let mut unresolved = 0;
+    let mut unpassed = 0;
+    let mut bytes = 0;
+    for (id, plan) in checks {
+        let mut card = cards.remove(&id).unwrap_or_else(|| {
+            unresolved += 1;
+            let mut card = json!({"status":"not_found"});
+            attach_checks(
+                &mut card,
+                &plan.checks,
+                &projection::unavailable("record_not_found"),
+            );
+            card
+        });
+        card["citation"] = json!(format!("E{id}"));
+        card["review_item"] = json!("citation");
+        unpassed += check_failures(&card);
+        card.as_object_mut()
+            .expect("review card is an object")
+            .retain(|name, _| {
+                matches!(
+                    name.as_str(),
+                    "citation"
+                        | "review_item"
+                        | "record_id"
+                        | "status"
+                        | "checks"
+                        | "content_origin"
+                        | "original_status"
+                        | "materialized"
+                        | "indexed_sha256"
+                        | "verified_sha256"
+                )
+            });
+        ensure!(
+            push_item(&mut items, &mut bytes, card)?,
+            "Added checks exceed the review response limit. Send fewer checks at once."
+        );
+    }
+    Ok(
+        json!({"draft_sha256":draft_sha,"review_scope_sha256":scope_sha,"items":items,
+        "unresolved_citations":unresolved,"unpassed_checks":unpassed}),
+    )
 }
 
 fn push_item(items: &mut Vec<Value>, bytes: &mut usize, item: Value) -> Result<bool> {
@@ -357,7 +439,8 @@ fn read_detail(
     scope_sha: &str,
 ) -> Result<Value> {
     ensure!(
-        request.snapshot.is_none()
+        !request.add_checks
+            && request.snapshot.is_none()
             && request.fields.is_none()
             && request.decode_json.is_empty()
             && request.checks.is_empty(),
@@ -491,12 +574,7 @@ fn record_cards(
     }
     let mut projector = EvidenceProjection::default();
     let mut records = BTreeMap::new();
-    let reread = if selection.is_some() || known.iter().any(|id| checks.contains_key(id)) {
-        ingest::read_citation_review(conn, &known, cancelled)?
-    } else {
-        ingest::read_citation_metadata(conn, &known, cancelled)?
-    };
-    for record in reread {
+    for record in ingest::read_citation_review(conn, &known, cancelled)? {
         let id = record.record_id;
         let mut card = times
             .remove(&id)
@@ -524,6 +602,18 @@ fn record_cards(
             _ => "unavailable",
         };
         card["content_origin"] = json!(content_origin);
+        if selection.is_none() {
+            card["raw_preview"] = Value::Null;
+            if record.payload_available {
+                let (preview, next) = evidence_excerpt(&record.raw_message, 0, RAW_PREVIEW_CHARS)?;
+                card["raw_preview"] = json!(preview);
+                card["raw_preview_truncated"] = json!(
+                    next.is_some()
+                        || record.truncated
+                        || record.byte_length > ingest::MAX_CITATION_REVIEW_RECORD_BYTES
+                );
+            }
+        }
         let plan = checks.get(&id);
         if let Some(selection) = plan.map(|plan| &plan.selection).or(selection) {
             let selected = if record.byte_length > ingest::MAX_CITATION_REVIEW_RECORD_BYTES {
@@ -817,6 +907,22 @@ mod tests {
         assert!(item.get("parsed_fields").is_none());
         assert!(item.get("checks").is_none());
         assert_eq!(item["content_origin"], "verified_original");
+        assert!(
+            item["raw_preview"]
+                .as_str()
+                .unwrap()
+                .starts_with("{\"large\":\"")
+        );
+        assert_eq!(item["raw_preview_truncated"], true);
+        let items = data["items"].as_array().unwrap();
+        assert_eq!(
+            items.iter().find(|item| item["citation"] == "E2").unwrap()["raw_preview"],
+            "carol,denied"
+        );
+        assert_eq!(
+            items.iter().find(|item| item["citation"] == "E3").unwrap()["raw_preview"],
+            "job=nightly state=ready"
+        );
 
         let uncited = serde_json::from_value(json!({"path":"draft.md","checks":[
             {"evidence_id":4,"field":"outcome","equals":"denied"}
@@ -827,6 +933,27 @@ mod tests {
                 .to_string()
                 .contains("outside the draft's citations")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn review_previews_an_oversized_record_with_a_utf8_safe_prefix() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let original = fixture.path().join("long.log");
+        std::fs::write(&original, format!("ordinary {}\n", "界".repeat(46_000)))?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        ingest::import(&mut conn, &[original], &ImportOptions::default())?;
+        let state = State::open(&fixture.path().join("case.sqlite"))?;
+        let request = serde_json::from_value(json!({"path":"draft.md"}))?;
+        let review = read(&conn, &state, request, "See [E1].", &AtomicBool::new(false))?;
+        let item = &review["items"][0];
+        assert_eq!(item["original_status"], "verified");
+        assert_eq!(
+            item["raw_preview"],
+            format!("ordinary {}", "界".repeat(RAW_PREVIEW_CHARS - 9))
+        );
+        assert_eq!(item["raw_preview_truncated"], true);
         Ok(())
     }
 

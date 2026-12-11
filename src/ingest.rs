@@ -2862,8 +2862,9 @@ fn load_evidence_records(
     let mut statement = conn.prepare(&format!(
         "SELECT r.id, r.source_id, s.path, s.sha256, s.compressed, r.byte_offset,
                 r.byte_length, r.start_line, r.end_line,
-                CASE WHEN ? OR (? AND r.byte_length > {MAX_CITATION_REVIEW_RECORD_BYTES})
-                       THEN LEFT(r.raw_message, 1)
+                CASE WHEN ? THEN LEFT(r.raw_message, 1)
+                     WHEN ? AND r.byte_length > {MAX_CITATION_REVIEW_RECORD_BYTES}
+                       THEN LEFT(r.raw_message, {cached_preview_chars})
                      WHEN r.id <> ? THEN LEFT(r.raw_message, {cached_preview_chars}) ELSE r.raw_message END,
                 r.truncated,
                 s.byte_size, s.options, coalesce(rev.sha256, s.sha256),
@@ -2925,7 +2926,7 @@ fn load_evidence_records(
         let metadata_only = matches!(mode, EvidenceMode::CitationMetadata)
             || (matches!(mode, EvidenceMode::CitationReview)
                 && byte_length > MAX_CITATION_REVIEW_RECORD_BYTES);
-        let capture_limit = if metadata_only {
+        let capture_limit = if matches!(mode, EvidenceMode::CitationMetadata) {
             1
         } else {
             NEIGHBOR_CAPTURE_BYTES

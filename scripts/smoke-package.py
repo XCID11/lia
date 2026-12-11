@@ -29,6 +29,7 @@ REPORT_MARKDOWN = (
     "The keyword counts are recorded in [Q1]. Finding [F1] cites the zero-match search. "
     "Q4 maintenance is a literal label."
 )
+REPORT_DRAFT = REPORT_MARKDOWN + "\n\n{{lia:count Q2}}\n"
 EXPIRED_CALL = "fixture-expired-evidence"
 PATTERN_CALL = "fixture-keywords"
 COUNT_CALL = "fixture-save-count"
@@ -43,8 +44,8 @@ REPORT_CALL = "fixture-finalize-report"
 INVALID_DRAFT_TEXT = "Malformed fixture argument. " * 320
 REPORT_STEPS = (
     (EXPIRED_CALL, "lia_read", {"id": 1, "offset": 8, "snapshot": "expired"}),
-    (PATTERN_CALL, "lia_count", {"source": 1, "patterns": ["ORIGINAL", "absent fixture"], "save": True}),
-    (COUNT_CALL, "lia_count", {"text": COUNT_TEXT, "save": True}),
+    (PATTERN_CALL, "lia_count", {"source": 1, "patterns": ["ORIGINAL", "absent fixture"]}),
+    (COUNT_CALL, "lia_count", {"text": COUNT_TEXT}),
     (FINDING_CALL, "lia_finding", {"kind": "fact", "title": "Fixture count",
                                   "body": "The scoped text search returned zero rows.", "query_ids": [2]}),
     (INVALID_DRAFT_CALL, "lia_work_write", {"content": INVALID_DRAFT_TEXT, "evidence": [1]}),
@@ -54,7 +55,7 @@ REPORT_STEPS = (
         "timeline": "Opaque fixture timeline value",
     }),
     (DRAFT_CALL, "lia_work_write", {
-        "path": REPORT_PATH, "content": REPORT_MARKDOWN.replace("[E1]", "(E9)"),
+        "path": REPORT_PATH, "content": REPORT_DRAFT.replace("[E1]", "(E9)"),
     }),
     (BAD_REVIEW_CALL, "lia_case_state", {"report_review": {"path": REPORT_PATH}}),
     (EDIT_CALL, "lia_work_write", {
@@ -259,10 +260,11 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert saved["result"]["query_count"] == 2, saved
 
     report = (case / "reports" / REPORT_PATH).read_text(encoding="utf-8")
-    assert (case / "work" / REPORT_PATH).read_text(encoding="utf-8") == REPORT_MARKDOWN
+    assert (case / "work" / REPORT_PATH).read_text(encoding="utf-8") == REPORT_DRAFT
     assert invoke([*args, "export-report", "1"], env).stdout == report
     body, footer = report.split("\n\n## LIA case and evidence references\n\n```json\n", 1)
-    assert body == REPORT_MARKDOWN, body
+    assert body.startswith(REPORT_MARKDOWN) and "Matching records: 0 [Q2]." in body, body
+    assert "{{lia:count" not in body, body
     references = json.loads(footer.removesuffix("\n```\n"))
     assert set(references) == {"version", "citations", "evidence_file"}, references
     assert references["evidence_file"] == "package-evidence.evidence.json", references
@@ -275,7 +277,8 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert audit["evidence_state_changes"] == audit["unverified_at_review"] == audit["unverified_at_publication"] == 0, audit
     assert not metadata["evidence"][0]["original_state_changed_since_review"], metadata
     assert metadata["evidence"][0]["reviewed_original"]["verified_sha256"] == original_sha, metadata
-    assert metadata["direct_queries"] == [1] and metadata["findings"][0]["query_ids"] == [2], metadata
+    assert metadata["published_body_sha256"] == review["result"]["reviewed_markdown_sha256"] == sha256(body.encode()).hexdigest(), metadata
+    assert metadata["direct_queries"] == [1, 2] and metadata["findings"][0]["query_ids"] == [2], metadata
     assert metadata["findings"][0]["kind"] == "fact", metadata
     assert metadata["findings"][0]["body"] == "The scoped text search returned zero rows.", metadata
     measurements = {query["query_id"]: query for query in metadata["queries"]}

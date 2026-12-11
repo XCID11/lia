@@ -20,7 +20,7 @@ Before asserting direct process ancestry, match the parent process ID to the chi
 
 ## Check counts and negative conclusions
 
-Use exact source, channel, time, and typed field selectors. Use `lia_count` for totals and `lia_group` for distributions. Set `save: true` for material counts, group measurements, or negative searches that support a Finding or report. Check existing receipts before rerunning. Review the selector, result, omissions, and observability. Cite relevant `[Q#]` receipts in the Finding or report and include `evidence` for record-specific claims.
+Use exact source, channel, time, and typed field selectors. `lia_count` and `lia_group` save measurements by default. Use `save: false` for temporary measurements and `save: true` when retaining a `lia_query` page. Verify the returned `query_id` before citing a result. `persistence.status: "unsaved"` leaves the measurement temporary. Reopen saved results before repeating measurements and check selector, count basis, omissions, and observability. Cite relevant `[Q#]` receipts and include `evidence` for record-specific claims.
 
 Use timestamp bounds or interval grouping for time counts. Use `local_interval` for one source whose clock lacks a verified offset. A literal clock string in `text` counts matches anywhere in the record. Read `lia_sources` with `timeline: true` for time extrema and order reversals. The first indexed record can have a later timestamp than other records.
 

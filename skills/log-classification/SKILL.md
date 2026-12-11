@@ -13,4 +13,4 @@ description: Group recurring events, review variation within groups, and classif
 
 Preserve the exact selector and evidence behind each decision so another investigator can reconstruct its coverage.
 
-Use a saved `lia_count` or `lia_group` measurement only for a material claim. Recover it with `lia_case_state` and its `query_id`, or list with `queries: true`. Page saved group rows using the returned offset as `query_offset`. A saved group covers its captured window.
+`lia_count` and `lia_group` save measurements by default. Find the `query_id` in the result, including pages of a continued saved group. Reopen the saved window with `lia_case_state` and `query_id`, then continue with `query_offset` as needed. Use the saved window and its scope when making a material claim.

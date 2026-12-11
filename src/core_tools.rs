@@ -50,14 +50,28 @@ pub(crate) struct Tool {
     pub(crate) mutating: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) mutating_if: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mutating_unless: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) read_only_if_string: Option<&'static str>,
 }
 
 impl Tool {
     pub(crate) fn mutates(&self, arguments: &Value) -> bool {
+        if self
+            .read_only_if_string
+            .and_then(|field| arguments.get(field))
+            .is_some_and(Value::is_string)
+        {
+            return false;
+        }
         self.mutating
             || self
                 .mutating_if
                 .is_some_and(|field| arguments.get(field) == Some(&Value::Bool(true)))
+            || self
+                .mutating_unless
+                .is_some_and(|field| arguments.get(field) != Some(&Value::Bool(false)))
     }
 }
 
@@ -75,13 +89,6 @@ pub(crate) struct Context<'a> {
 
 impl Context<'_> {
     pub(crate) fn execute(&mut self, name: &str, args: &Value) -> Result<Value> {
-        if matches!(
-            name,
-            "inspect_source" | "index_source" | "materialize" | "unmaterialize"
-        ) || name == "classify" && args["action"] != "preview"
-        {
-            self.groups.capture = None;
-        }
         let protected =
             |path: &Path, include_roots| inventory::protected_path(self.conn, path, include_roots);
         match name {
@@ -135,8 +142,10 @@ impl Context<'_> {
             }
             "finalize_report" => {
                 let input: FinalizeReportArgs = tool_arguments(args.clone())?;
-                let markdown = self.files.read_report_draft(&input.path, &protected)?;
-                let draft_sha256 = crate::report_review::draft_sha256(&markdown);
+                let draft = self.files.read_report_draft(&input.path, &protected)?;
+                let markdown = crate::report_measurement::render(self.state, &draft)?;
+                let draft_sha256 = crate::report_review::draft_sha256(&draft);
+                let rendered_sha256 = crate::report_review::draft_sha256(&markdown);
                 let scope_sha256 = crate::report_review::scope_sha256(self.state, &markdown)?;
                 if let Some(expected) = input.expected_sha256.as_deref() {
                     ensure!(
@@ -152,6 +161,7 @@ impl Context<'_> {
                     )?,
                     &draft_sha256,
                     &scope_sha256,
+                    &rendered_sha256,
                 )?;
                 return self.publish_report(input, &markdown, receipt, &protected);
             }
@@ -162,15 +172,21 @@ impl Context<'_> {
                 );
                 let request: crate::report_review::Request =
                     tool_arguments(args["report_review"].clone())?;
-                let markdown = self.files.read_report_draft(&request.path, &protected)?;
+                let draft = self.files.read_report_draft(&request.path, &protected)?;
+                let markdown = crate::report_measurement::render(self.state, &draft)?;
+                let draft_sha256 = crate::report_review::draft_sha256(&draft);
+                let rendered_sha256 = crate::report_review::draft_sha256(&markdown);
                 let read = |request| {
-                    crate::report_review::read(
+                    let mut page = crate::report_review::read(
                         self.conn,
                         self.state,
                         request,
                         &markdown,
                         self.cancelled,
-                    )
+                    )?;
+                    page["draft_sha256"] = json!(draft_sha256);
+                    page["reviewed_markdown_sha256"] = json!(rendered_sha256);
+                    Ok(page)
                 };
                 if request.detail.is_some() {
                     ensure!(
@@ -179,7 +195,17 @@ impl Context<'_> {
                     );
                     return read(request);
                 }
-                if request.snapshot.is_some() {
+                if request.add_checks {
+                    ensure!(
+                        args["report_review"]
+                            .as_object()
+                            .is_some_and(|options| options.keys().all(|key| matches!(
+                                key.as_str(),
+                                "path" | "snapshot" | "add_checks" | "checks" | "decode_json"
+                            ))),
+                        "Add checks using path, snapshot, add_checks, checks and optional decode_json."
+                    );
+                } else if request.snapshot.is_some() {
                     ensure!(
                         args["report_review"]
                             .as_object()
@@ -189,10 +215,13 @@ impl Context<'_> {
                         "Continue report_review with only path, snapshot and next_offset as offset."
                     );
                 }
-                let draft_sha256 = crate::report_review::draft_sha256(&markdown);
-                return self
-                    .reviews
-                    .page(self.scope.session, request, &draft_sha256, read);
+                return self.reviews.page(
+                    self.scope.session,
+                    request,
+                    &draft_sha256,
+                    &rendered_sha256,
+                    read,
+                );
             }
             "export_records" => {
                 return self.export_records(tool_arguments(args.clone())?, &protected);
@@ -209,6 +238,14 @@ impl Context<'_> {
             self.cancelled,
             self.evidence,
         )?;
+        if matches!(
+            name,
+            "inspect_source" | "index_source" | "materialize" | "unmaterialize"
+        ) || name == "classify" && args["action"] != "preview"
+        {
+            self.groups
+                .retire("The source or classification state changed.");
+        }
         if name == "overview" {
             result["case_id"] = json!(self.case_id);
         }
@@ -217,7 +254,6 @@ impl Context<'_> {
 
     fn group(&mut self, args: &Value) -> Result<Value> {
         let group: GroupArgs = tool_arguments(args.clone())?;
-        let offset = group.offset.unwrap_or_default();
         if let Some(token) = group.snapshot {
             ensure!(
                 args.as_object().is_some_and(|args| args
@@ -225,10 +261,14 @@ impl Context<'_> {
                     .all(|name| matches!(name.as_str(), "snapshot" | "offset"))),
                 "Continue a group capture with only snapshot and next_offset as offset"
             );
+            let offset = group
+                .offset
+                .context("Pass next_offset as offset with the snapshot")?;
             return self
                 .groups
                 .page(self.conn, self.scope.session, &token, offset);
         }
+        let offset = group.offset.unwrap_or_default();
         let mut replay = args.clone();
         replay
             .as_object_mut()
@@ -240,7 +280,7 @@ impl Context<'_> {
                 ) && !value.is_null()
             });
         let capture = group.capture.unwrap_or_default();
-        let save = group.save.unwrap_or_default();
+        let save = group.save.unwrap_or(true);
         let details = group.details.unwrap_or_default();
         let (mut search, mode) = group.selector()?;
         let _filter = coverage::prepare_filter(self.conn, self.state, &mut search)?;
@@ -259,7 +299,7 @@ impl Context<'_> {
             query::explain_empty_field_group(self.conn, &search, &mode, &mut coverage)?;
         }
         let coverage = with_inventory_coverage(self.conn, &search, coverage)?;
-        let capture = GroupCapture {
+        let mut capture = GroupCapture {
             token: crate::core::secret()?,
             session: self.scope.session.to_owned(),
             captured_at: Utc::now(),
@@ -270,6 +310,7 @@ impl Context<'_> {
             coverage,
             replay,
             details,
+            persistence: None,
         };
         let mut first = capture.page(self.conn, offset)?;
         if save {
@@ -277,20 +318,39 @@ impl Context<'_> {
                 !self.cancelled.load(Ordering::Relaxed),
                 "Aggregate capture cancelled"
             );
-            let measurement = capture.measurement(self.conn)?;
-            let count = i64::try_from(capture.rows.len().min(GROUP_CAPTURE_ROWS))?;
-            let revision =
-                aggregate_revision(self.conn, self.state, search.classification.is_some())?;
-            let id = self.state.save_query(
-                "group",
-                capture.captured_at,
-                count,
-                measurement["complete"] == true,
-                &json!({"selector":capture.replay,"revision":revision,"measurement":measurement}),
-            )?;
-            first["query_id"] = json!(id);
+            let persistence = match capture.measurement(self.conn) {
+                Ok(measurement) => {
+                    let count = i64::try_from(capture.rows.len().min(GROUP_CAPTURE_ROWS))?;
+                    let revision =
+                        aggregate_revision(self.conn, self.state, search.classification.is_some())?;
+                    ensure!(
+                        !self.cancelled.load(Ordering::Relaxed),
+                        "Aggregate capture cancelled"
+                    );
+                    AggregatePersistence::from_save(self.state.save_aggregate(
+                        "group",
+                        capture.captured_at,
+                        count,
+                        measurement["complete"] == true,
+                        &json!({"selector":capture.replay,"revision":revision,"measurement":measurement}),
+                    ))?
+                }
+                Err(_) => {
+                    ensure!(
+                        !self.cancelled.load(Ordering::Relaxed),
+                        "Aggregate capture cancelled"
+                    );
+                    AggregatePersistence::Unsaved("capture_unavailable")
+                }
+            };
+            persistence.describe(&mut first);
+            capture.persistence = Some(persistence);
         }
-        self.groups.capture = first["snapshot"].is_string().then_some(capture);
+        if first["snapshot"].is_string() {
+            self.groups
+                .retire("A newer group snapshot replaced this snapshot.");
+            self.groups.capture = Some(capture);
+        }
         Ok(first)
     }
 
@@ -401,7 +461,7 @@ impl Context<'_> {
             !draft.trim().is_empty() && draft.len() <= MAX_REPORT_BYTES,
             "Report Markdown is empty or exceeds its size limit"
         );
-        let markdown = draft.trim_end();
+        let markdown = draft;
         let citations = Citations::parse(markdown)?;
         citations.validate_publication(args.no_findings)?;
         let direct_evidence = &citations.ids.evidence;
@@ -492,6 +552,7 @@ impl Context<'_> {
             "direct_evidence":direct_evidence,"direct_queries":citations.ids.queries,"findings":findings,"evidence":evidence,
         });
         details["queries"] = Value::Array(queries);
+        details["published_body_sha256"] = json!(crate::report_review::draft_sha256(markdown));
         let mut audit = serde_json::to_value(review)?;
         audit["evidence_state_changes"] = json!(changed_evidence_ids.len());
         audit["unverified_at_publication"] = json!(unverified_evidence_ids.len());
@@ -534,9 +595,28 @@ impl Context<'_> {
 #[derive(Default)]
 pub(crate) struct GroupPager {
     capture: Option<GroupCapture>,
+    retired: Option<RetiredGroupCapture>,
+}
+
+struct RetiredGroupCapture {
+    token: String,
+    session: String,
+    persistence: Option<AggregatePersistence>,
+    reason: &'static str,
 }
 
 impl GroupPager {
+    fn retire(&mut self, reason: &'static str) {
+        if let Some(capture) = self.capture.take() {
+            self.retired = Some(RetiredGroupCapture {
+                token: capture.token,
+                session: capture.session,
+                persistence: capture.persistence,
+                reason,
+            });
+        }
+    }
+
     fn page(
         &mut self,
         conn: &Connection,
@@ -549,12 +629,73 @@ impl GroupPager {
             .as_ref()
             .is_some_and(|capture| Instant::now() >= capture.expires_at)
         {
-            self.capture = None;
+            self.retire("The group snapshot expired.");
         }
-        self.capture.as_ref()
-            .filter(|capture| capture.token == token && capture.session == session)
-            .context("Group capture is unavailable. Repeat the group request with its selectors to start again.")?
-            .page(conn, offset)
+        if let Some(capture) = self
+            .capture
+            .as_ref()
+            .filter(|capture| capture.token == token)
+        {
+            ensure!(
+                capture.session == session,
+                "The group snapshot belongs to another session."
+            );
+            return capture.page(conn, offset);
+        }
+        if let Some(retired) = self
+            .retired
+            .as_ref()
+            .filter(|capture| capture.token == token)
+        {
+            ensure!(
+                retired.session == session,
+                "The group snapshot belongs to another session."
+            );
+            if let Some(AggregatePersistence::Saved { id, .. }) = retired.persistence {
+                bail!(
+                    "{} Recover Q{id} with lia_case_state using query_id and query_offset.",
+                    retired.reason
+                );
+            }
+            bail!(
+                "{} Repeat the group request with the original filters.",
+                retired.reason
+            );
+        }
+        bail!(
+            "Unknown group snapshot. Recover the prior query_id with lia_case_state, or repeat the group request with the original filters."
+        )
+    }
+}
+
+enum AggregatePersistence {
+    Saved { id: i64, captured_at: DateTime<Utc> },
+    Unsaved(&'static str),
+}
+
+impl AggregatePersistence {
+    fn from_save(saved: Result<(i64, DateTime<Utc>)>) -> Result<Self> {
+        use crate::state::SavedQueryLimit;
+        match saved {
+            Ok((id, captured_at)) => Ok(Self::Saved { id, captured_at }),
+            Err(error) => match error.downcast_ref::<SavedQueryLimit>() {
+                Some(SavedQueryLimit::CaptureBytes) => Ok(Self::Unsaved("capture_size_limit")),
+                Some(SavedQueryLimit::Capacity) => Ok(Self::Unsaved("case_storage_full")),
+                None => Err(error.context("Measurement could not be saved")),
+            },
+        }
+    }
+
+    fn describe(&self, result: &mut Value) {
+        match self {
+            Self::Saved { id, captured_at } => {
+                result["query_id"] = json!(id);
+                result["saved_captured_at"] = json!(captured_at);
+            }
+            Self::Unsaved(reason) => {
+                result["persistence"] = json!({"status":"unsaved","reason":reason});
+            }
+        }
     }
 }
 
@@ -569,6 +710,7 @@ struct GroupCapture {
     coverage: Value,
     replay: Value,
     details: bool,
+    persistence: Option<AggregatePersistence>,
 }
 
 impl GroupCapture {
@@ -642,6 +784,13 @@ impl GroupCapture {
         let mut data = model_group_page(data, self.replay.clone(), self.details);
         data["captured_at"] = json!(self.captured_at);
         data["captured_buckets"] = json!(captured);
+        data["capture_start_offset"] = json!(self.start);
+        if self.rows.len() > captured {
+            data["more_uncaptured_buckets"] = json!(true);
+        }
+        if let Some(persistence) = &self.persistence {
+            persistence.describe(&mut data);
+        }
         if data["next_offset"]
             .as_u64()
             .is_some_and(|next| next < (self.start + captured) as u64)
@@ -719,17 +868,103 @@ fn saved_query(conn: &Connection, state: &State, id: i64, offset: Option<usize>)
     Ok(json!({"saved_query":saved}))
 }
 
-fn save_selection(args: &Value) -> Result<(Value, bool)> {
+fn query_list_preview(state: &State, limit: usize, before: Option<i64>) -> Result<Value> {
+    let mut page = state.saved_queries(limit, before)?;
+    let rows = page["items"]
+        .as_array_mut()
+        .context("Missing saved query list")?;
+    for row in rows {
+        let id = row["id"].as_i64().context("Missing saved query ID")?;
+        *row = crate::report_measurement::summarize(&state.saved_query(id)?);
+    }
+    Ok(page)
+}
+
+fn checkpoint_query_previews(state: &State, case: &Value) -> Result<Vec<Value>> {
+    const LIMIT: usize = 4;
+    let mut findings = BTreeMap::new();
+    for finding in case["findings"]["items"].as_array().into_iter().flatten() {
+        if let Some(id) = finding["id"].as_i64() {
+            findings.insert(id, (finding["query_ids"].clone(), Vec::new()));
+        }
+    }
+    for task in case["open_todos"].as_array().into_iter().flatten() {
+        if let (Some(finding), Some(task)) = (task["finding_id"].as_i64(), task["id"].as_i64()) {
+            let (_, tasks) = match findings.entry(finding) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let saved = state.finding_page_by_id(finding)?;
+                    entry.insert((saved["items"][0]["query_ids"].clone(), Vec::new()))
+                }
+            };
+            tasks.push(task);
+        }
+    }
+    let mut links = BTreeMap::<i64, (Vec<i64>, Vec<i64>)>::new();
+    for (finding, (queries, tasks)) in findings {
+        for id in queries
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+        {
+            let (related_findings, related_todos) = links.entry(id).or_default();
+            related_findings.push(finding);
+            related_todos.extend_from_slice(&tasks);
+        }
+    }
+    let mut linked: Vec<_> = links.into_iter().collect();
+    linked.sort_by_key(|(id, (_, todos))| (todos.is_empty(), std::cmp::Reverse(*id)));
+    let mut previews = Vec::new();
+    for (id, (findings, tasks)) in linked.into_iter().take(LIMIT) {
+        let mut summary = crate::report_measurement::summarize(&state.saved_query(id)?);
+        summary["related_findings"] = json!(findings);
+        summary["related_todos"] = json!(tasks);
+        previews.push(summary);
+    }
+    if previews.len() < LIMIT {
+        let page = query_list_preview(state, LIMIT, None)?;
+        for summary in page["items"].as_array().into_iter().flatten() {
+            if !previews.iter().any(|item| item["id"] == summary["id"]) {
+                previews.push(summary.clone());
+            }
+            if previews.len() == LIMIT {
+                break;
+            }
+        }
+    }
+    Ok(previews)
+}
+
+fn save_selection(args: &Value, default: bool) -> Result<(Value, bool)> {
     let mut replay = args.clone();
     let save = replay
         .as_object_mut()
         .context("Query arguments must be an object")?
         .remove("save")
-        .map(serde_json::from_value::<Option<bool>>)
+        .map(tool_arguments::<Option<bool>>)
         .transpose()?
         .flatten()
-        .unwrap_or_default();
+        .unwrap_or(default);
     Ok((replay, save))
+}
+
+fn count_replay(mut replay: Value) -> Result<Value> {
+    let filters = replay
+        .as_object_mut()
+        .context("Count arguments must be an object")?;
+    filters.remove("details");
+    if let Some(selector) = filters.remove("selector") {
+        let mut selector = match selector {
+            Value::Null => serde_json::Map::new(),
+            Value::Object(selector) => selector,
+            _ => bail!("Count selector must be an object"),
+        };
+        selector.append(filters);
+        *filters = selector;
+    }
+    filters.retain(|_, value| !value.is_null());
+    Ok(replay)
 }
 
 fn model_group_page(mut data: Value, replay: Value, details: bool) -> Value {
@@ -959,12 +1194,12 @@ pub(crate) fn tools() -> Vec<Tool> {
     group_properties["offset"] = json!({"type":"integer","minimum":0,"description":"Use next_offset, which counts ranked buckets."});
     group_properties["capture"] =
         json!({"type":"boolean","description":"Keep up to 40 ranked buckets for paging."});
-    group_properties["snapshot"] =
-        json!({"type":"string","description":"Continue a capture with snapshot and offset only."});
+    group_properties["snapshot"] = json!({"type":"string","description":"Continue the same capture using only snapshot and its next_offset as offset. For an expired saved capture, read its query_id and query_offset in case_state."});
     let details = json!({"type":"boolean","description":"Expand metadata and coverage."});
     let save = json!({"type":"boolean","description":"Save this measurement and return its query_id for a [Q] citation."});
+    let automatic_save = json!({"type":"boolean","description":"Saves by default and returns a query_id for [Q]. Set false to calculate without saving."});
     group_properties["details"] = details.clone();
-    group_properties["save"] = save.clone();
+    group_properties["save"] = automatic_save.clone();
     let options = json!({
         "type":"object","additionalProperties":false,"description":"Complete import options. Omit to use the registered defaults.","properties":{
             "format":{"type":"string","enum":["text","csv","tsv","jsonl","json"]},
@@ -992,7 +1227,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         "items":{"type":"string","minLength":1,"maxLength":crate::reference::MAX_LITERAL_PATTERN_BYTES},
         "description":"Case-insensitive literals. Return each record count and a representative ref; matches can overlap."});
     count_properties["details"] = details.clone();
-    count_properties["save"] = save.clone();
+    count_properties["save"] = automatic_save;
     let mut query_properties = search_filters;
     query_properties["id"] = json!({"type":"integer","minimum":1});
     query_properties["text"]["description"] =
@@ -1079,8 +1314,8 @@ pub(crate) fn tools() -> Vec<Tool> {
             "queries":{"type":"boolean","description":"List saved searches, counts and groups. Use next_before as before to continue that list."},
             "report_review":{"type":"object","additionalProperties":false,"required":["path"],"description":"Read a draft's E/F/Q citations together. Compare cited evidence with draft lines before publishing.","properties":{
                 "path":{"type":"string","description":"Relative .md draft path under work/."},
-                "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Optional source fields or JSON pointers selected for review."},
-                "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"JSON Pointers to JSON-encoded strings containing selected fields or check fields. Specify on the first review page."},
+                "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact fields or JSON Pointers. Defaults to a short record excerpt."},
+                "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"JSON Pointers to JSON-encoded strings containing selected fields or check fields. Use on the first page or with add_checks."},
                 "checks":{"type":"array","maxItems":8,"description":"Compare explicit expected values with cited evidence fields using exact JSON types.","items":{
                     "type":"object","additionalProperties":false,"required":["evidence_id","field","equals"],"properties":{
                         "evidence_id":{"type":"integer","minimum":1},
@@ -1089,7 +1324,8 @@ pub(crate) fn tools() -> Vec<Tool> {
                     }
                 }},
                 "offset":{"type":"integer","minimum":0,"description":"Use next_offset with snapshot for review, or with the detail citation and its digest for JSON detail."},
-                "snapshot":{"type":"string","description":"Copy from the prior review page. Continue with path and offset only."},
+                "snapshot":{"type":"string","description":"Use with path and offset to continue pages, or with add_checks to check more fields after completion."},
+                "add_checks":{"type":"boolean","description":"With a completed snapshot, add up to four checks against unchanged cited records. Omit offset and fields. A failed added check blocks publication."},
                 "detail":{"type":"string","description":"Read full saved Finding or Q details by citation, e.g. F3 or Q2. Does not advance the review."},
                 "expected_detail_sha256":{"type":"string","description":"Copy detail_sha256 when continuing a detail response."}
             }},
@@ -1101,8 +1337,8 @@ pub(crate) fn tools() -> Vec<Tool> {
             "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
         ("query", "Search indexed records. Results include an evidence ref, excerpts or selected fields, omissions and next_after_id for continuation.", query_properties, json!([])),
-        ("count", "Count indexed records with the same filters as lia_query. Check complete and omissions.", count_properties, json!([])),
-        ("group", "Group indexed records with lia_query filters. Choose one grouping option, or omit it for normalized messages. For replay add the row's key_sha256 to bucket_scope in within.", group_properties, json!([])),
+        ("count", "Count indexed records with lia_query filters and save the measurement as Q by default. Check complete and omissions.", count_properties, json!([])),
+        ("group", "Group indexed records with lia_query filters and save a window of up to 40 ranked buckets by default. Choose one grouping option or omit it for normalized messages. For replay add the row's key_sha256 to bucket_scope in within.", group_properties, json!([])),
         ("read", "Read verified evidence by ID or copied E ref. Set fields for typed values without raw text. Omit fields to page original text with next_offset and snapshot.", json!({
             "id":read_id,
             "ids":{"type":"array","minItems":1,"maxItems":8,"items":read_id,
@@ -1193,12 +1429,15 @@ pub(crate) fn tools() -> Vec<Tool> {
             "no_findings":{"type":"boolean","description":"Set true for a report without Finding citations when reporting no findings."}
         }), json!(["path","title","review_token"])),
     ].into_iter().map(|(name, description, properties, required)| {
-        let mutating_if = matches!(name, "query" | "count" | "group").then_some("save");
+        let mutating_if = (name == "query").then_some("save");
+        let mutating_unless = matches!(name, "count" | "group").then_some("save");
         Tool {
             name: name.into(), description: description.into(),
             mutating: matches!(name, "inspect_source" | "index_source" | "source_no_finding" | "work_write" | "finalize_report" | "export_records" | "materialize" | "unmaterialize")
-                || (mutating_if.is_none() && sqlite_mutation(name)),
+                || (mutating_if.is_none() && mutating_unless.is_none() && sqlite_mutation(name)),
             mutating_if,
+            mutating_unless,
+            read_only_if_string: (name == "group").then_some("snapshot"),
             parameters: json!({"type":"object","additionalProperties":false,"properties":properties,"required":required}),
         }
     }).collect()
@@ -2229,7 +2468,7 @@ fn execute(
                     (1..=10).contains(&limit),
                     "Saved query page size must be 1–10"
                 );
-                return state.saved_queries(limit, input.before);
+                return query_list_preview(state, limit, input.before);
             }
             let evidence = finding_scope(conn, state, input.source)?;
             let recent_queries = fields.keys().all(|key| key == "limit");
@@ -2247,12 +2486,9 @@ fn execute(
                 },
             )?;
             if recent_queries {
-                let page = state.saved_queries(3, None)?;
-                if page["items"]
-                    .as_array()
-                    .is_some_and(|items| !items.is_empty())
-                {
-                    result["recent_queries"] = page["items"].clone();
+                let queries = checkpoint_query_previews(state, &result)?;
+                if !queries.is_empty() {
+                    result["recent_queries"] = json!(queries);
                 }
             }
             Ok(result)
@@ -2267,7 +2503,7 @@ fn execute(
                     .is_none_or(|value| value.is_null() || value.is_boolean()),
                 "Use sort with id or timestamp for order. Put RFC3339 bounds in from or to."
             );
-            let (replay, save) = save_selection(args)?;
+            let (replay, save) = save_selection(args, false)?;
             let mut query: QueryArgs = tool_arguments(replay.clone())?;
             let offset = query.offset.unwrap_or_default();
             let after_id = query.after_id;
@@ -2312,18 +2548,19 @@ fn execute(
                 }
                 let count = i64::try_from(items.len())?;
                 let revision = aggregate_revision(conn, state, search.classification.is_some())?;
-                result["query_id"] = json!(state.save_query(
+                let captured_at = Utc::now();
+                AggregatePersistence::from_save(state.save_query(
                     "query",
-                    Utc::now(),
+                    captured_at,
                     count,
                     measurement["complete"] == true,
                     &json!({"selector":replay,"revision":revision,"measurement":measurement}),
-                )?);
+                ).map(|id| (id, captured_at)))?.describe(&mut result);
             }
             Ok(model_query_page(result, details, selection.is_some()))
         }
         "count" => {
-            let (replay, save) = save_selection(args)?;
+            let (replay, save) = save_selection(args, true)?;
             let (mut search, details, patterns) = CountArgs::read(&replay)?;
             let _filter = coverage::prepare_filter(conn, state, &mut search)?;
             let measured = match patterns {
@@ -2338,13 +2575,15 @@ fn execute(
                 );
                 let count = result["records"].as_i64().context("Missing record count")?;
                 let revision = aggregate_revision(conn, state, search.classification.is_some())?;
-                result["query_id"] = json!(state.save_query(
+                let selector = count_replay(replay)?;
+                AggregatePersistence::from_save(state.save_aggregate(
                     "count",
                     Utc::now(),
                     count,
                     result["complete"] == true,
-                    &json!({"selector":replay,"revision":revision,"measurement":result}),
-                )?);
+                    &json!({"selector":selector,"revision":revision,"measurement":result}),
+                ))?
+                .describe(&mut result);
             }
             if !details {
                 compact_model_coverage(&mut result);
@@ -3116,13 +3355,16 @@ mod tests {
             session: "fixture",
             objective_sha256: "fixture",
         };
-        let group = json!({"source":1,"paths":["/event/code"],"save":true});
-        let descriptor = tools()
-            .into_iter()
-            .find(|tool| tool.name == "group")
-            .unwrap();
-        assert!(descriptor.mutates(&group));
-        assert!(!descriptor.mutates(&json!({"source":1,"paths":["/event/code"]})));
+        let group = json!({"source":1,"paths":["/event/code"]});
+        let catalog = tools();
+        for name in ["count", "group", "query"] {
+            let tool = catalog.iter().find(|tool| tool.name == name).unwrap();
+            assert_eq!(tool.mutates(&json!({})), name != "query");
+            assert!(tool.mutates(&json!({"save":true})));
+            assert!(!tool.mutates(&json!({"save":false})));
+        }
+        let group_tool = catalog.iter().find(|tool| tool.name == "group").unwrap();
+        assert!(!group_tool.mutates(&json!({"snapshot":"token","offset":10})));
         {
             let mut evidence = EvidencePager::default();
             let mut groups = GroupPager::default();
@@ -3161,12 +3403,33 @@ mod tests {
                 state.activity_page(5, None)?["items"][0]["result"]["query_id"],
                 1
             );
+            let continuation = context.execute(
+                "group",
+                &json!({"snapshot":receipt["snapshot"],"offset":receipt["next_offset"]}),
+            )?;
+            assert_eq!(continuation["query_id"], receipt["query_id"]);
             assert_eq!(
+                continuation["saved_captured_at"],
+                receipt["saved_captured_at"]
+            );
+            assert_eq!(continuation["items"][0]["representative_id"], 11);
+            assert_eq!(context.execute("group", &group)?["query_id"], 1);
+            assert!(
                 context.execute(
-                    "count",
-                    &json!({"source":1,"patterns":["CODE","absent-fixture"],"save":true})
-                )?["query_id"],
-                2
+                    "group",
+                    &json!({"source":1,"paths":["/event/code"],"save":false})
+                )?["query_id"]
+                    .is_null()
+            );
+            let count = json!({"source":1,"patterns":["CODE","absent-fixture"]});
+            assert_eq!(context.execute("count", &count)?["query_id"], 2);
+            let repeat_count = json!({"selector":{"source":1},"patterns":count["patterns"],"details":true,"save":true});
+            assert_eq!(context.execute("count", &repeat_count)?["query_id"], 2);
+            assert!(
+                context.execute("count", &json!({"source":1,"save":false}))?["query_id"].is_null()
+            );
+            assert!(
+                context.execute("query", &json!({"source":1,"limit":2}))?["query_id"].is_null()
             );
             assert_eq!(
                 context.execute("query", &json!({"source":1,"save":true,"limit":2}))?["query_id"],
@@ -3262,6 +3525,20 @@ mod tests {
                 "E1"
             );
             assert_eq!(sidecar["queries"][2]["measurement"]["items"][1]["id"], 2);
+
+            let sqlite = rusqlite::Connection::open(&path)?;
+            sqlite.execute(
+                "INSERT INTO saved_queries(kind,captured_at,result_count,complete,payload,payload_bytes)
+                 VALUES ('count','2026-12-01T00:00:00Z',0,1,'{}',32*1024*1024)",
+                [],
+            )?;
+            let capacity = context.execute("count", &json!({"id":1}))?;
+            assert_eq!(capacity["records"], 1);
+            assert!(capacity.get("query_id").is_none());
+            assert_eq!(
+                capacity["persistence"],
+                json!({"status":"unsaved","reason":"case_storage_full"})
+            );
         }
         drop(state);
         let state = State::open_read_only(&path)?;
@@ -3378,7 +3655,9 @@ mod tests {
         )?;
         let token = first["snapshot"].as_str().context("first capture token")?;
         assert_eq!(first["captured_buckets"], 40);
+        assert_eq!(first["more_uncaptured_buckets"], true);
         assert_eq!(first["next_offset"], 10);
+        assert_eq!(first["query_id"], full_group["query_id"]);
         assert!(first.get("group_scope").is_none());
         assert_eq!(
             full_group["group_scope"],
@@ -3395,11 +3674,17 @@ mod tests {
             "Pi group/10 buckets: {full_bytes} bytes with details, {compact_bytes} bytes compact with snapshot"
         );
         assert!(compact_bytes * 4 < full_bytes * 3);
+        let wrong_session = context
+            .groups
+            .page(&conn, "different-session", token, 10)
+            .unwrap_err();
+        assert!(wrong_session.to_string().contains("another session"));
         assert!(
             context
-                .groups
-                .page(&conn, "different-session", token, 10)
-                .is_err()
+                .execute("group", &json!({"snapshot":token}))
+                .unwrap_err()
+                .to_string()
+                .contains("next_offset")
         );
         assert!(
             context
@@ -3411,6 +3696,7 @@ mod tests {
                 .execute("group", &json!({"snapshot":token,"offset":40}))
                 .is_err()
         );
+        assert!(context.execute("index_source", &json!({"id":999})).is_err());
 
         fs::remove_file(&source)?;
         let next = context.execute(
@@ -3418,6 +3704,7 @@ mod tests {
             &json!({"snapshot":token,"offset":first["next_offset"]}),
         )?;
         assert_eq!(next["captured_at"], first["captured_at"]);
+        assert_eq!(next["query_id"], first["query_id"]);
         assert_eq!(next["inventory_scope"], first["inventory_scope"]);
         assert_eq!(next["bucket_scope"], first["bucket_scope"]);
         assert_eq!(next["items"][0]["representative_id"], 11);
@@ -3440,20 +3727,22 @@ mod tests {
         assert_eq!(last["items"].as_array().unwrap().len(), 10);
         assert_eq!(last["next_offset"], 40);
         assert!(last.get("snapshot").is_none());
+        assert_eq!(last["query_id"], first["query_id"]);
 
         fs::write(&source, &content)?;
         context.execute("index_source", &json!({"id":1}))?;
-        assert!(
-            context
-                .execute("group", &json!({"snapshot":token,"offset":10}))
-                .is_err()
-        );
+        let changed = context
+            .execute("group", &json!({"snapshot":token,"offset":10}))
+            .unwrap_err();
+        assert!(changed.to_string().contains("state changed"));
+        assert!(changed.to_string().contains("Recover Q"));
         let tail = context.execute(
             "group",
             &json!({"field":"action","source":1,"capture":true,"offset":40}),
         )?;
         assert_eq!(tail["items"].as_array().unwrap().len(), 5);
         assert!(tail["next_offset"].is_null());
+        assert_ne!(tail["query_id"], first["query_id"]);
         let first = context.execute("group", &json!({"field":"action","capture":true}))?;
         context
             .groups
@@ -3461,10 +3750,59 @@ mod tests {
             .as_mut()
             .context("expected capture")?
             .expires_at = Instant::now();
+        let expired = context
+            .execute("group", &json!({"snapshot":first["snapshot"],"offset":10}))
+            .unwrap_err();
+        assert!(expired.to_string().contains("expired"));
+        assert!(expired.to_string().contains("Recover Q"));
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_prioritizes_measurements_linked_through_open_tasks() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let state = State::open(&fixture.path().join("case.sqlite"))?;
+        let checked = state.save_query("count", Utc::now(), 6, true, &json!({
+            "selector":{"source":1,"text":"scoped sample"},"revision":{},"measurement":{"records":6},
+        }))?;
+        let prior_finding = state.record_model_finding(
+            "fact",
+            "Saved measurement",
+            "Uses a scoped result.",
+            NodeCitations {
+                records: &[],
+                queries: &[checked],
+            },
+            "fixture",
+        )?;
+        let todo = state.record_todo(
+            "Revisit the saved scope",
+            "Inspect the linked count.",
+            Some(prior_finding),
+        )?;
+        let recent = state.save_query("query", Utc::now(), 3, true, &json!({
+            "selector":{"source":2},"revision":{},"measurement":{"items":[{},{},{}],"offset":10,"truncated":true},
+        }))?;
+        let case =
+            json!({"findings":{"items":[]},"open_todos":[{"finding_id":prior_finding,"id":todo}]});
+        let items = checkpoint_query_previews(&state, &case)?;
+        assert_eq!(items[0]["id"], checked);
+        assert_eq!(items[0]["related_findings"], json!([prior_finding]));
+        assert_eq!(items[0]["related_todos"], json!([todo]));
+        assert_eq!(items[0]["measurement_basis"], "matching_records");
         assert!(
-            context
-                .execute("group", &json!({"snapshot":first["snapshot"],"offset":10}))
-                .is_err()
+            items[0]["selector_preview"]
+                .as_str()
+                .unwrap()
+                .contains("scoped sample")
+        );
+        assert_eq!(items[1]["id"], recent);
+        assert_eq!(items[1]["measurement_basis"], "page_rows");
+        assert!(
+            items[1]["scope_preview"]
+                .as_str()
+                .unwrap()
+                .contains("offset 10")
         );
         Ok(())
     }

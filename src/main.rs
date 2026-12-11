@@ -10,6 +10,7 @@ mod projection;
 mod query;
 mod reference;
 mod report;
+mod report_measurement;
 mod report_receipt;
 mod report_review;
 mod runtime;

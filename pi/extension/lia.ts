@@ -32,6 +32,8 @@ interface CoreTool {
   parameters: ObjectValue;
   mutating: boolean;
   mutatingIf?: string;
+  mutatingUnless?: string;
+  readOnlyIfString?: string;
 }
 
 interface Operation {
@@ -625,6 +627,8 @@ export default async function lia(pi: ExtensionAPI) {
         || typeof tool.description !== "string" || !object(tool.parameters) || tool.parameters.type !== "object"
         || typeof tool.mutating !== "boolean"
         || (tool.mutating_if !== undefined && typeof tool.mutating_if !== "string")
+        || (tool.mutating_unless !== undefined && typeof tool.mutating_unless !== "string")
+        || (tool.read_only_if_string !== undefined && typeof tool.read_only_if_string !== "string")
         || names.has(`lia_${tool.name}`)) {
         throw new Error("LIA Core returned incompatible tool declarations.");
       }
@@ -632,7 +636,8 @@ export default async function lia(pi: ExtensionAPI) {
       names.add(`lia_${tool.name}`);
       tools.push({
         name: tool.name, description: tool.description, parameters: tool.parameters,
-        mutating: tool.mutating, mutatingIf: tool.mutating_if,
+        mutating: tool.mutating, mutatingIf: tool.mutating_if, mutatingUnless: tool.mutating_unless,
+        readOnlyIfString: tool.read_only_if_string,
       });
     }
   } catch {
@@ -952,10 +957,13 @@ export default async function lia(pi: ExtensionAPI) {
       label: `LIA ${tool.name.replaceAll("_", " ")}`,
       description: tool.description,
       parameters: Type.Unsafe<ObjectValue>(tool.parameters),
-      annotations: { readOnlyHint: !tool.mutating && !tool.mutatingIf },
+      annotations: { readOnlyHint: !tool.mutating && !tool.mutatingIf && !tool.mutatingUnless },
       executionMode: "sequential",
       async execute(toolCallId, args, signal, _onUpdate, ctx) {
-        const mutating = tool.mutating || (tool.mutatingIf !== undefined && args[tool.mutatingIf] === true);
+        const readOnly = tool.readOnlyIfString !== undefined && typeof args[tool.readOnlyIfString] === "string";
+        const mutating = !readOnly && (tool.mutating
+          || (tool.mutatingIf !== undefined && args[tool.mutatingIf] === true)
+          || (tool.mutatingUnless !== undefined && args[tool.mutatingUnless] !== false));
         const id = mutating ? mutationId(caseId, toolCallId, ctx) : randomUUID();
         const operation = { id, tool: tool.name, provider_call_sha256: sha256(toolCallId), status: "submitted" };
         if (mutating) saveOperation(operation);

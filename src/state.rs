@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::report::Citations;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 pub(crate) const MAX_EVIDENCE: usize = 100;
 pub(crate) const MAX_QUERY_EVIDENCE: usize = 20;
 const MAX_SNAPSHOT_ITEMS: i64 = 100;
@@ -164,6 +164,15 @@ CREATE TABLE saved_queries (
     payload TEXT NOT NULL CHECK (json_valid(payload)),
     payload_bytes INTEGER NOT NULL CHECK (payload_bytes > 0)
 );
+";
+
+const ADD_SAVED_AGGREGATE_KEYS: &str = "
+CREATE TABLE saved_aggregate_keys (
+    kind TEXT NOT NULL CHECK (kind IN ('count','group')),
+    fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
+    query_id INTEGER NOT NULL REFERENCES saved_queries(id),
+    PRIMARY KEY (kind, fingerprint)
+) WITHOUT ROWID;
 ";
 
 const ADD_FINDING_QUERY_EVIDENCE: &str = "
@@ -384,6 +393,26 @@ impl fmt::Display for StateItemNotFound {
 
 impl std::error::Error for StateItemNotFound {}
 
+#[derive(Debug)]
+pub(crate) enum SavedQueryLimit {
+    CaptureBytes,
+    Capacity,
+}
+
+impl fmt::Display for SavedQueryLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CaptureBytes => write!(f, "Saved query exceeds the 96 KiB capture limit"),
+            Self::Capacity => write!(
+                f,
+                "Saved query storage is full. Read previous captures or run a live query without saving."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SavedQueryLimit {}
+
 pub(crate) struct NodeCitations<'a> {
     pub(crate) records: &'a [i64],
     pub(crate) queries: &'a [i64],
@@ -526,6 +555,12 @@ impl State {
         }
         if version < 9 {
             transaction.execute_batch(ADD_FINDING_EXPLICIT_QUERY_IDS)?;
+        }
+        if version < 10 {
+            transaction.execute_batch(ADD_SAVED_AGGREGATE_KEYS)?;
+            if version >= 6 {
+                index_existing_aggregates(&transaction)?;
+            }
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         transaction.execute_batch(&format!(
@@ -571,29 +606,51 @@ impl State {
         complete: bool,
         payload: &Value,
     ) -> Result<i64> {
-        let payload = serde_json::to_string(payload)?;
-        ensure!(
-            payload.len() <= MAX_AGGREGATE_BYTES,
-            "Saved query exceeds the 96 KiB capture limit"
-        );
-        let bytes = i64::try_from(payload.len())?;
+        let payload = encode_saved_query(payload)?;
         self.with_write_transaction(|db| {
-            let (count, stored): (i64, i64) = db.query_row(
-                "SELECT count(*), coalesce(sum(payload_bytes),0) FROM saved_queries",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            ensure!(
-                count < MAX_SAVED_AGGREGATES
-                    && stored.saturating_add(bytes) <= MAX_AGGREGATE_STORAGE_BYTES,
-                "Saved query storage is full. Read previous captures or run a live query without saving."
-            );
+            insert_saved_query(db, kind, captured_at, result_count, complete, &payload)
+        })
+    }
+
+    pub(crate) fn save_aggregate(
+        &self,
+        kind: &str,
+        captured_at: DateTime<Utc>,
+        result_count: i64,
+        complete: bool,
+        payload: &Value,
+    ) -> Result<(i64, DateTime<Utc>)> {
+        ensure!(
+            matches!(kind, "count" | "group"),
+            "Invalid saved aggregate kind"
+        );
+        ensure!(
+            has_aggregate_scope(payload),
+            "A saved aggregate needs its selector, data revision and measurement"
+        );
+        let (payload, fingerprint) = encode_aggregate(payload.clone(), result_count, complete)?;
+        self.with_write_transaction(|db| {
+            let prior: Option<(i64, String)> = db
+                .query_row(
+                    "SELECT q.id,q.captured_at FROM saved_aggregate_keys k
+                 JOIN saved_queries q ON q.id=k.query_id
+                 WHERE k.kind=?1 AND k.fingerprint=?2",
+                    params![kind, fingerprint.as_slice()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((id, captured)) = prior {
+                return Ok((
+                    id,
+                    DateTime::parse_from_rfc3339(&captured)?.with_timezone(&Utc),
+                ));
+            }
+            let id = insert_saved_query(db, kind, captured_at, result_count, complete, &payload)?;
             db.execute(
-                "INSERT INTO saved_queries(kind,captured_at,result_count,complete,payload,payload_bytes)
-                 VALUES (?1,?2,?3,?4,?5,?6)",
-                params![kind, captured_at.to_rfc3339(), result_count, complete, payload, bytes],
+                "INSERT INTO saved_aggregate_keys(kind,fingerprint,query_id) VALUES (?1,?2,?3)",
+                params![kind, fingerprint.as_slice(), id],
             )?;
-            Ok(db.last_insert_rowid())
+            Ok((id, captured_at))
         })
     }
 
@@ -2387,6 +2444,103 @@ fn schema_version(db: &Connection) -> Result<i64> {
     Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
+fn encode_saved_query(payload: &Value) -> Result<String> {
+    let payload = serde_json::to_string(payload)?;
+    ensure!(
+        payload.len() <= MAX_AGGREGATE_BYTES,
+        SavedQueryLimit::CaptureBytes
+    );
+    Ok(payload)
+}
+
+fn has_aggregate_scope(payload: &Value) -> bool {
+    payload["selector"].is_object()
+        && payload["revision"]
+            .as_object()
+            .is_some_and(|fields| !fields.is_empty())
+        && payload["measurement"].is_object()
+}
+
+fn encode_aggregate(
+    mut payload: Value,
+    result_count: i64,
+    complete: bool,
+) -> Result<(String, [u8; 32])> {
+    payload.sort_all_objects();
+    let payload = encode_saved_query(&payload)?;
+    let mut hash = Sha256::new();
+    hash.update(result_count.to_be_bytes());
+    hash.update([u8::from(complete)]);
+    hash.update(payload.as_bytes());
+    Ok((payload, hash.finalize().into()))
+}
+
+fn insert_saved_query(
+    db: &Connection,
+    kind: &str,
+    captured_at: DateTime<Utc>,
+    result_count: i64,
+    complete: bool,
+    payload: &str,
+) -> Result<i64> {
+    let bytes = i64::try_from(payload.len())?;
+    let (count, stored): (i64, i64) = db.query_row(
+        "SELECT count(*), coalesce(sum(payload_bytes),0) FROM saved_queries",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    ensure!(
+        count < MAX_SAVED_AGGREGATES && stored.saturating_add(bytes) <= MAX_AGGREGATE_STORAGE_BYTES,
+        SavedQueryLimit::Capacity
+    );
+    db.execute(
+        "INSERT INTO saved_queries(kind,captured_at,result_count,complete,payload,payload_bytes)
+         VALUES (?1,?2,?3,?4,?5,?6)",
+        params![
+            kind,
+            captured_at.to_rfc3339(),
+            result_count,
+            complete,
+            payload,
+            bytes
+        ],
+    )?;
+    Ok(db.last_insert_rowid())
+}
+
+fn index_existing_aggregates(db: &Connection) -> Result<()> {
+    // Examine bounded old captures once. Never rewrite their payloads or IDs.
+    let mut read = db.prepare(
+        "SELECT id,kind,result_count,complete,payload FROM saved_queries
+         WHERE kind IN ('count','group') AND payload_bytes<=?1
+           AND length(CAST(payload AS BLOB))<=?1
+         ORDER BY id LIMIT ?2",
+    )?;
+    let mut rows = read.query(params![MAX_AGGREGATE_BYTES, MAX_SAVED_AGGREGATES])?;
+    let mut index = db.prepare(
+        "INSERT INTO saved_aggregate_keys(kind,fingerprint,query_id) VALUES (?1,?2,?3)
+         ON CONFLICT(kind,fingerprint) DO NOTHING",
+    )?;
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(4)?;
+        let Ok(payload) = serde_json::from_str(&raw) else {
+            continue;
+        };
+        if !has_aggregate_scope(&payload) {
+            continue;
+        }
+        let Ok((_, fingerprint)) = encode_aggregate(payload, row.get(2)?, row.get(3)?) else {
+            continue;
+        };
+        index.execute(params![
+            row.get::<_, String>(1)?,
+            fingerprint.as_slice(),
+            row.get::<_, i64>(0)?,
+        ])?;
+    }
+    Ok(())
+}
+
 fn membership_flag(db: &Connection) -> Result<&'static str> {
     Ok(if schema_version(db)? == 1 {
         "0"
@@ -2864,11 +3018,161 @@ mod tests {
         db.execute_batch(ADD_FINDING_QUERY_EVIDENCE)?;
         db.execute_batch(ADD_ACTIVITY_ACTORS)?;
         db.execute_batch(ADD_FINDING_EXPLICIT_QUERY_IDS)?;
+        db.execute_batch(ADD_SAVED_AGGREGATE_KEYS)?;
         db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(State {
             db,
             activity_actor: Cell::default(),
         })
+    }
+
+    fn aggregate_fixture() -> Value {
+        json!({
+            "selector":{"source":1,"field":"result"},
+            "revision":{"max_batch_id":12,"classifications":null},
+            "measurement":{
+                "start_offset":0,"items":[{"key":"valid","count":7}],
+                "more_uncaptured_buckets":true,"omitted":{"unavailable_records":1},
+            },
+        })
+    }
+
+    #[test]
+    fn saved_aggregate_reuses_only_the_same_measurement_and_preserves_its_time() -> Result<()> {
+        let state = in_memory()?;
+        let first_time = Utc::now();
+        let later = first_time + chrono::Duration::minutes(5);
+        let capture = aggregate_fixture();
+        let (id, saved_time) = state.save_aggregate("group", first_time, 1, false, &capture)?;
+        assert_eq!(saved_time, first_time);
+        assert_eq!(
+            state.save_aggregate("group", later, 1, false, &capture)?,
+            (id, first_time)
+        );
+        assert_eq!(state.saved_query(id)?["payload"], capture);
+
+        for (part, key, value) in [
+            ("selector", "source", json!(2)),
+            ("revision", "max_batch_id", json!(13)),
+            ("measurement", "start_offset", json!(10)),
+            ("measurement", "items", json!([{"key":"valid","count":8}])),
+            ("measurement", "more_uncaptured_buckets", json!(false)),
+            ("measurement", "omitted", json!({})),
+        ] {
+            let mut distinct = capture.clone();
+            distinct[part][key] = value;
+            let (new_id, new_time) = state.save_aggregate("group", later, 1, false, &distinct)?;
+            assert_ne!(id, new_id);
+            assert_eq!(new_time, later);
+        }
+        assert_ne!(
+            state.save_aggregate("count", later, 1, false, &capture)?.0,
+            id
+        );
+        assert_ne!(
+            state.save_aggregate("group", later, 2, false, &capture)?.0,
+            id
+        );
+        assert_ne!(
+            state.save_aggregate("group", later, 1, true, &capture)?.0,
+            id
+        );
+        let query1 = state.save_query("query", first_time, 1, true, &capture)?;
+        let query2 = state.save_query("query", later, 1, true, &capture)?;
+        assert_ne!(query1, query2);
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_key_rolls_back_with_receipt_and_reuse_survives_capacity() -> Result<()> {
+        let state = in_memory()?;
+        let capture = aggregate_fixture();
+        let first_time = Utc::now();
+        let receipt = state.run_operation(
+            "failed.capture",
+            "count",
+            &json!({}),
+            OperationKind::Sqlite,
+            || {
+                state.save_aggregate("count", first_time, 7, false, &capture)?;
+                bail!("Fixture aborts capture");
+            },
+        )?;
+        assert_eq!(receipt.status, OperationStatus::Failed);
+        assert_eq!(state.saved_queries(1, None)?["items"], json!([]));
+        let (id, _) = state.save_aggregate("count", first_time, 7, false, &capture)?;
+        state.db.execute(
+            "WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM rows WHERE n<?1)
+             INSERT INTO saved_queries(kind,captured_at,result_count,complete,payload,payload_bytes)
+             SELECT 'query',?2,1,1,'{}',2 FROM rows",
+            params![MAX_SAVED_AGGREGATES - 1, first_time.to_rfc3339()],
+        )?;
+        assert_eq!(
+            state.save_aggregate("count", Utc::now(), 7, false, &capture)?,
+            (id, first_time)
+        );
+        let error = state
+            .save_aggregate("count", Utc::now(), 6, false, &capture)
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<SavedQueryLimit>(),
+            Some(SavedQueryLimit::Capacity)
+        ));
+        let mut oversized = capture;
+        oversized["measurement"]["fixture"] = json!("a".repeat(MAX_AGGREGATE_BYTES));
+        let error = state
+            .save_aggregate("group", Utc::now(), 6, false, &oversized)
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<SavedQueryLimit>(),
+            Some(SavedQueryLimit::CaptureBytes)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_index_upgrade_reuses_exact_old_captures_and_keeps_duplicate_ids() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("investigation.sqlite");
+        let capture = aggregate_fixture();
+        let first_time = Utc::now();
+        let later = first_time + chrono::Duration::minutes(5);
+        let old = State::open(&path)?;
+        let first = old.save_query("group", first_time, 1, false, &capture)?;
+        let duplicate = old.save_query("group", later, 1, false, &capture)?;
+        let mut no_revision = capture.clone();
+        no_revision["revision"] = Value::Null;
+        let unknown_scope = old.save_query("group", later, 1, false, &no_revision)?;
+        let query = old.save_query("query", first_time, 1, false, &capture)?;
+        old.db
+            .execute_batch("DROP TABLE saved_aggregate_keys; PRAGMA user_version=9;")?;
+        drop(old);
+
+        let read = State::open_read_only(&path)?;
+        let original = read.saved_queries(10, None)?;
+        drop(read);
+
+        let state = State::open(&path)?;
+        assert_eq!(schema_version(&state.db)?, SCHEMA_VERSION);
+        assert_eq!(state.saved_queries(10, None)?, original);
+        assert_eq!(
+            state.save_aggregate("group", later, 1, false, &capture)?,
+            (first, first_time)
+        );
+        assert_eq!(
+            state.saved_query(duplicate)?["captured_at"],
+            later.to_rfc3339()
+        );
+        assert_eq!(state.saved_query(unknown_scope)?["payload"], no_revision);
+        assert_eq!(state.saved_query(query)?["payload"], capture);
+        let keys: i64 =
+            state
+                .db
+                .query_row("SELECT count(*) FROM saved_aggregate_keys", [], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(keys, 1);
+        Ok(())
     }
 
     #[test]
@@ -3050,7 +3354,9 @@ mod tests {
             "fixture",
         )?;
         state.db.execute_batch(
-            "ALTER TABLE nodes DROP COLUMN explicit_query_ids; PRAGMA user_version=8;",
+            "DROP TABLE saved_aggregate_keys;
+             ALTER TABLE nodes DROP COLUMN explicit_query_ids;
+             PRAGMA user_version=8;",
         )?;
         drop(state);
         let old = State::open_read_only(&path)?;
