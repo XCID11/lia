@@ -5588,7 +5588,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("events.capture");
         let data = json!([
-            {"winlog":{"a/b":[null, "甲".repeat(40)], "~":9007199254740993_u64}},
+            {"winlog":{"a/b":[null, "€".repeat(40)], "~":9007199254740993_u64}},
             {"winlog":{"a/b":[true]}},
             {"other":"missing"},
         ]);
@@ -5611,7 +5611,7 @@ mod tests {
             ])
         );
         let clipped = &field("/winlog/a~1b/1")["sample_values"][0];
-        assert_eq!(clipped["value"], "甲".repeat(32));
+        assert_eq!(clipped["value"], "€".repeat(32));
         assert_eq!(clipped["truncated"], true);
         assert_eq!(
             field("/winlog/~0")["sample_values"][0]["value"],
@@ -6299,7 +6299,7 @@ mod tests {
     fn import_scope_details_bound_long_filters_and_mark_legacy_options() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("app.log");
-        let contains = format!("{}あ", "z".repeat(MAX_IMPORT_SCOPE_FILTER_BYTES - 1));
+        let contains = format!("{}€", "z".repeat(MAX_IMPORT_SCOPE_FILTER_BYTES - 1));
         fs::write(&path, format!("{contains}\n"))?;
         let mut conn = database()?;
         let options = ImportOptions {

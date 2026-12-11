@@ -732,18 +732,18 @@ mod tests {
             &json!({"selector":{},"revision":{},"measurement":{"records":2}}),
         )?;
         let draft = concat!(
-            "調査 [E1]\r\n\r\n",
+            "€ draft [E1]\r\n\r\n",
             "{{lia:count Q1}}\r\n\r\n",
-            "| 引用 [E4–E6] |\r\n\r\n",
+            "| Source [E4–E6] |\r\n\r\n",
             "{{lia:count Q1}}\r\n\r\n",
-            "元の文章 E7  \r\n",
+            "Résumé note E7  \r\n",
         );
         let rendered = render_with_map(&state, draft)?;
         assert_eq!(render(&state, draft)?, rendered.markdown);
         let scan = crate::report::Citations::scan(&rendered.markdown);
         for (warning, (token, draft_line, line_text)) in scan.warnings().iter().zip([
-            ("[E4–E6]", 5, "| 引用 [E4–E6] |"),
-            ("E7", 9, "元の文章 E7  "),
+            ("[E4–E6]", 5, "| Source [E4–E6] |"),
+            ("E7", 9, "Résumé note E7  "),
         ]) {
             assert_eq!(warning.candidate, token);
             assert!(warning.line > draft_line);

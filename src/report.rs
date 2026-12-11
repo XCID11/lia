@@ -21,14 +21,17 @@ static UNBRACKETED_MARKER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([EFQ])([+-]?[0-9]+)").unwrap());
 static COMPOUND_MARKER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?x)(?P<open>[\[(（［][\x20\t]*)? (?P<first>[EFQ][0-9]+)",
-        r"(?P<tail>(?:(?:[\x20\t]*(?:\.{2,3}|[-–—−~〜～…,、，;；/／])[\x20\t]*|[\x20\t]+)[EFQ]?[0-9]+)+)",
-        r"(?P<close>[\x20\t]*[\])）］])?",
+        r"(?x)(?P<open>[\[(\x{FF08}\x{FF3B}][\x20\t]*)? (?P<first>[EFQ][0-9]+)",
+        r"(?P<tail>(?:(?:[\x20\t]*(?:\.{2,3}|[-–—−~\x{301C}\x{FF5E}…,\x{3001}\x{FF0C};\x{FF1B}/\x{FF0F}])[\x20\t]*|[\x20\t]+)[EFQ]?[0-9]+)+)",
+        r"(?P<close>[\x20\t]*[\])\x{FF09}\x{FF3D}])?",
     )).unwrap()
 });
 static COMPOUND_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[EFQ]?[0-9]+").unwrap());
 static BRACKETED_RANGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\[[EFQ][0-9]+\](?:[ \t]*(?:\.{2,3}|[-–—−~〜～…])[ \t]*\[[EFQ][0-9]+\])+").unwrap()
+    Regex::new(
+        r"\[[EFQ][0-9]+\](?:[ \t]*(?:\.{2,3}|[-–—−~\x{301C}\x{FF5E}…])[ \t]*\[[EFQ][0-9]+\])+",
+    )
+    .unwrap()
 });
 
 #[derive(Debug, Serialize)]
@@ -215,7 +218,7 @@ fn prose_citation(markdown: &str, mut marker: Range<usize>) -> Option<Range<usiz
 
     let preceding = left.trim_end_matches([' ', '\t']);
     let following = right.trim_start_matches([' ', '\t']);
-    for (open, close) in [('(', ')'), ('（', '）')] {
+    for (open, close) in [('(', ')'), ('\u{FF08}', '\u{FF09}')] {
         if preceding.ends_with(open) {
             let start = preceding.len() - open.len_utf8();
             if escaped(markdown, start) {
@@ -248,8 +251,8 @@ fn prose_citation(markdown: &str, mut marker: Range<usize>) -> Option<Range<usiz
                 | (Some('\''), Some('\''))
                 | (Some('“'), Some('”'))
                 | (Some('‘'), Some('’'))
-                | (Some('「'), Some('」'))
-                | (Some('『'), Some('』'))
+                | (Some('\u{300C}'), Some('\u{300D}'))
+                | (Some('\u{300E}'), Some('\u{300F}'))
         )
     {
         return None;
@@ -267,14 +270,14 @@ fn compound_syntax(candidate: &regex::Captures<'_>) -> Option<(CitationWarningKi
     let wrapped = match (open, close) {
         (Some('['), Some(']'))
         | (Some('('), Some(')'))
-        | (Some('（'), Some('）'))
-        | (Some('［'), Some('］')) => true,
+        | (Some('\u{FF08}'), Some('\u{FF09}'))
+        | (Some('\u{FF3B}'), Some('\u{FF3D}')) => true,
         (None, None) => false,
         _ => return None,
     };
     let tail = &candidate["tail"];
     if !wrapped
-        && (tail.contains(['/', '／'])
+        && (tail.contains(['/', '\u{FF0F}'])
             || parse_reference(&candidate["first"]).is_none()
             || !COMPOUND_ID
                 .find_iter(tail)
@@ -282,7 +285,8 @@ fn compound_syntax(candidate: &regex::Captures<'_>) -> Option<(CitationWarningKi
     {
         return None;
     }
-    let kind = if tail.contains("..") || tail.contains(['-', '–', '—', '−', '~', '〜', '～', '…'])
+    let kind = if tail.contains("..")
+        || tail.contains(['-', '–', '—', '−', '~', '\u{301C}', '\u{FF5E}', '…'])
     {
         CitationWarningKind::Range
     } else {
@@ -764,7 +768,12 @@ mod tests {
     fn draft_citation_errors_report_line_and_correction() -> Result<()> {
         for (body, line, found, example) in [
             ("# Draft\r\n\r\nSee (F12).", 3, "(F12)", Some("[F12]")),
-            ("# Draft\r\r集計（Q3）を参照。", 3, "（Q3）", Some("[Q3]")),
+            (
+                "# Draft\r\rSee \u{FF08}Q3\u{FF09}.",
+                3,
+                "\u{FF08}Q3\u{FF09}",
+                Some("[Q3]"),
+            ),
             ("Use **( Q3 )**.", 1, "( Q3 )", Some("[Q3]")),
             ("Quoted ID [E0042].", 1, "[E0042]", Some("[E42]")),
             ("Invalid finding [F0].", 1, "[F0]", None),
@@ -802,7 +811,7 @@ mod tests {
             "Error E123 restarted the process.\r\n",
             "Press the F1 key.\r\n",
             "The Q4 maintenance is scheduled.\r\n",
-            "Verification [E1]. 補足Q3を参照。\r\n",
+            "Verification [E1]. caféQ3é.\r\n",
             "Identifiers E008, F0, Q-3, E9223372036854775808.\r\n",
         );
         let parsed = Citations::parse(body)?;
@@ -832,9 +841,9 @@ mod tests {
     #[test]
     fn compound_citations_keep_exact_spans_and_never_select_members() -> Result<()> {
         let body = concat!(
-            "# 調査メモ\r\n\r\n",
-            "| 時刻 | 参照 |\r\n| --- | --- |\r\n| 一 | [E48290–E48293] |\r\n",
-            "| 二 | [F1-3] |\r\n| 三 | ［Q5、F7／E8］ |\r\n",
+            "# Café review\r\n\r\n",
+            "| Time | Reference |\r\n| --- | --- |\r\n| One | [E48290–E48293] |\r\n",
+            "| Two | [F1-3] |\r\n| Three | \u{FF3B}Q5\u{3001}F7\u{FF0F}E8\u{FF3D} |\r\n",
             "\r\nBare Q5..Q8. Grouped (F4, E6). Malformed [E00]. Valid [Q3].\r\n",
             "\r\n`[E1-E5]` [F3–F7](https://example.test/) \\[E8, E9] and ‘[Q10, Q11]’.\r\n",
             "Existing identifiers are CUST-E1-E4, /var/log/E1/E2, and error:E1-E2.\r\n",
@@ -850,7 +859,7 @@ mod tests {
         for (warning, (fragment, kind, blocking)) in warnings.iter().zip([
             ("[E48290–E48293]", "range", true),
             ("[F1-3]", "range", true),
-            ("［Q5、F7／E8］", "group", true),
+            ("\u{FF3B}Q5\u{3001}F7\u{FF0F}E8\u{FF3D}", "group", true),
             ("Q5..Q8", "range", false),
             ("(F4, E6)", "group", true),
             ("[E00]", "malformed", true),
@@ -915,7 +924,7 @@ mod tests {
             "Examples `E42`, `(Q3)`, [F10](https://example.invalid/E42), ",
             "[F11][record], ![E18](x), <https://example.invalid/Q99>, <code class=\"raw\">(Q99)</code>.\n\n",
             "Escaped \\[E8], \\(F7\\), \\Q12, and [F9\\].\n\n",
-            "An error=E42 code:F0 field is shown as \"F0\", 「E14」 and CUST-E99.\n",
+            "An error=E42 code:F0 field is shown as \"F0\", \u{300C}E14\u{300D} and CUST-E99.\n",
             "Unset prefix code:E42 is represented as /var/log/F7, error.E42, or E42.json.\n\n",
             "> A verbatim log example (E42) and Q3.\n\n",
             "```text\nE42 Q11 (E12)\n```\n\n",

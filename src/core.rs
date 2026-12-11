@@ -689,7 +689,7 @@ mod tests {
             _selector: Filter,
         }
 
-        let body = "private report text with 日本語".repeat(1000);
+        let body = "private report text with €—…".repeat(1000);
         for (input, hint) in [
             (
                 json!({"order":"first","before":body}),
@@ -778,7 +778,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let files = CaseFiles::new(directory.path(), None)?;
         let unprotected = |_: &std::path::Path, _: bool| Ok(false);
-        files.write_work("draft.md", "ab日本語", None, false, &unprotected)?;
+        files.write_work("draft.md", "ab€—…", None, false, &unprotected)?;
         let api = Arc::new(Api::new(
             "fixture".to_owned(),
             directory.path().join(crate::trace::FILE_NAME),
@@ -823,7 +823,7 @@ mod tests {
         let next = api
             .call(request("next", first["result"]["next_args"].clone()))
             .await?;
-        assert_eq!(next["result"]["text"], "日");
+        assert_eq!(next["result"]["text"], "€");
         assert_eq!(next["result"]["sha256"], first["result"]["sha256"]);
         Ok(())
     }

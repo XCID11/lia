@@ -31,7 +31,7 @@ REPORT_MARKDOWN = (
 )
 REPORT_DRAFT = REPORT_MARKDOWN + "\n\n{{lia:count Q2}}\n\n{{lia:table Q3 rows=1}}\n"
 INITIAL_DRAFT = (
-    REPORT_DRAFT.replace("# Packaged evidence report", "# 下書き C:\\logs")
+    REPORT_DRAFT.replace("# Packaged evidence report", "# Draft — C:\\logs")
     .replace("[E1]", "[E1–E9]")
 )
 EXPIRED_CALL = "fixture-expired-evidence"
@@ -280,7 +280,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     compact = json.dumps(invalid_query)
     assert len(compact) < 400 and "Opaque fixture" not in compact, invalid_query
     lines = read_tool_reply(last, LINE_READ_CALL)["result"]
-    assert lines["lines"][0]["line"] == 1 and lines["lines"][0]["text"] == "# 下書き C:\\logs", lines
+    assert lines["lines"][0]["line"] == 1 and lines["lines"][0]["text"] == "# Draft — C:\\logs", lines
     for call in MISSING_REPLACEMENT_CALLS:
         failed = read_tool_reply(last, call)
         assert failed["status"] == "failed" and failed["code"] == "work_replace_not_found", failed
@@ -409,7 +409,7 @@ def verify_append(args, source, raw, evidence, env):
 
 
 def verify_local_clock(binary, root, env):
-    source = root / "ログ時計.csv"
+    source = root / "local clock – test.csv"
     source.write_bytes(
         b"TimeCreated,EventId\n"
         b"2026-10-01 07:00:00.000000002,4624\n"
@@ -438,8 +438,8 @@ def main():
     with TemporaryDirectory(prefix="lia zip smoke ") as temp:
         root = Path(temp)
         binary = verify_archive(archive, root)
-        case = root / "調査 case"
-        source = root / "監査 evidence.log"
+        case = root / "investigation – case"
+        source = root / "audit – evidence.log"
         raw = b"2026-10-01T06:00:00Z fixture original line\n"
         source.write_bytes(raw)
         portable_profile = binary.parent / "config"

@@ -137,7 +137,7 @@ Open the localhost link printed by `view`. In **Files**, you can see inventory e
 
 ## Incident report format
 
-LIA's reporting Skill starts a report with a **5W1H summary**. The reader should be able to answer these questions before reading the full findings.
+LIA writes investigation reports in plain English by default and follows an explicit request for another language. The reporting Skill leads with a short **5W1H summary** that states the conclusion, key evidence, and material limits. It uses short sentences and leaves detailed evidence to the body.
 
 | Question | What to report |
 | --- | --- |
@@ -148,7 +148,7 @@ LIA's reporting Skill starts a report with a **5W1H summary**. The reader should
 | Why | Established causes or contributing factors, with hypotheses and unknowns marked |
 | How | The supported sequence or mechanism, including gaps between events |
 
-The body gives **Scope and coverage**, a cited **Timeline**, **Findings and assessment**, **Impact and response**, and **Open questions and next steps**. A preliminary or no-finding report can use the same outline with brief entries. For example, record which sources were searched before stating that nothing matched. If the required source is absent, state that the activity could not be observed in the collection.
+Use **Scope and coverage**, a cited **Timeline**, **Findings and assessment**, **Impact and response**, or **Open questions** where they add information. A short report can cover the checked sources, result, and limits in a few bullets. State the searched scope before reporting zero matches and identify any source gaps that limit the conclusion.
 
 The outline draws on the impact, timeline, and follow-up sections in public incident templates and the event attributes used in application logging. [PagerDuty postmortem template](https://github.com/PagerDuty/incident-response-docs/blob/master/docs/after/post_mortem_template.md) · [GitLab production incident template](https://gitlab.com/gitlab-com/gl-infra/production/-/blob/master/.gitlab/issue_templates/incident.md) · [OWASP logging guidance](https://github.com/OWASP/CheatSheetSeries/blob/master/cheatsheets/Logging_Cheat_Sheet.md#event-attributes)
 

@@ -847,7 +847,7 @@ mod tests {
     fn evidence_pages_keep_one_verified_capture_and_expire_its_token() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let source = folder.path().join("evidence.log");
-        let text = format!("{}\u{1F6AA}tail", "甲".repeat(EVIDENCE_POSITION_STEP));
+        let text = format!("{}\u{1F6AA}tail", "€".repeat(EVIDENCE_POSITION_STEP));
         fs::write(&source, format!("{text}\n"))?;
         let mut conn = Connection::open_in_memory()?;
         ingest::init(&conn)?;

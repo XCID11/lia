@@ -2734,7 +2734,7 @@ mod tests {
         let source = folder.path().join("wide.log");
         let mut raw = "🪵".as_bytes().to_vec();
         raw.resize(READ_CHUNK - 1, b'x');
-        raw.extend_from_slice("İKeNd 認証İΣǅ𐐀\r\n".as_bytes());
+        raw.extend_from_slice("İKeNd 인증İΣǅ𐐀\r\n".as_bytes());
         fs::write(&source, &raw)?;
         let source = source.canonicalize()?;
         let path = source.to_str().context("source path is UTF-8")?;
@@ -2757,9 +2757,9 @@ mod tests {
         let sql = "SELECT lia_reference_contains(?, ?, false, ?, 0, ?, ?, ?, ?, ?)";
         for needle in [
             "XikEnd",
-            "認証iσǆ𐐨",
-            "認証İς",
-            "END 認証",
+            "인증iσǆ𐐨",
+            "인증İς",
+            "END 인증",
             "\r",
             "\n",
             "xikendx",
@@ -2832,16 +2832,16 @@ mod tests {
         let conn = Connection::open_in_memory()?;
         register(&conn)?;
         for (pattern, text) in [
-            (r"\w+", "認証User_1"),
-            (r"[\w]+", "認証User_1"),
+            (r"\w+", "인증User_1"),
+            (r"[\w]+", "인증User_1"),
             (r"\d+", "٣４5"),
             (r"[\D]+", "٣４5"),
             (r"\s+", "\u{000B} "),
             (r"\S+", " \u{000B}"),
-            (r"\bUser", "認証User_1"),
-            (r"\B認証", "認証User_1"),
-            (r"\b認証", "認証User_1"),
-            (r".+", "認証しました"),
+            (r"\bUser", "인증User_1"),
+            (r"\B인증", "인증User_1"),
+            (r"\b인증", "인증User_1"),
+            (r".+", "인증했습니다"),
             (r"\\w+", r"\ww"),
         ] {
             let actual = grouping_pattern(pattern)?
@@ -2857,7 +2857,7 @@ mod tests {
 
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("text.log");
-        let text = "前置き 認証しました";
+        let text = "접두사 인증했습니다";
         fs::write(&path, text)?;
         let path = path.canonicalize()?;
         let file = File::open(&path)?;
@@ -2869,7 +2869,7 @@ mod tests {
         let digest = format!("{:x}", Sha256::digest(text));
 
         let arguments = params![
-            path, size, mtime, size, size, digest, identity, "認証.*", text, "認証.*"
+            path, size, mtime, size, size, digest, identity, "인증.*", text, "인증.*"
         ];
         let matched: bool = conn.query_row(
             "SELECT lia_reference_pattern_sha256(?, ?, false, ?, 0, ?, ?, ?, ?, ?)
@@ -2880,14 +2880,14 @@ mod tests {
         assert!(matched);
         let preview: Option<String> = conn.query_row(
             "SELECT lia_reference_pattern_preview(?, ?, false, ?, 0, ?, ?, ?, ?, ?, 3)",
-            params![path, size, mtime, size, size, digest, identity, "認証.*"],
+            params![path, size, mtime, size, size, digest, identity, "인증.*"],
             |row| row.get(0),
         )?;
-        assert_eq!(preview.as_deref(), Some("認証し"));
+        assert_eq!(preview.as_deref(), Some("인증했"));
 
         let no_match: Option<String> = conn.query_row(
             "SELECT lia_reference_pattern_sha256(?, ?, false, ?, 0, ?, ?, ?, ?, ?)",
-            params![path, size, mtime, size, size, digest, identity, "失敗"],
+            params![path, size, mtime, size, size, digest, identity, "실패"],
             |row| row.get(0),
         )?;
         assert_eq!(no_match.as_deref(), Some(""));

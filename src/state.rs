@@ -3645,7 +3645,7 @@ mod tests {
     #[test]
     fn task_pages_and_dashboard_find_old_open_tasks_and_exact_model_detail() -> Result<()> {
         let state = in_memory()?;
-        let description = "作".repeat(500);
+        let description = "€".repeat(500);
         let first = state.record_todo("Check historical window", &description, None)?;
         let second = state.record_todo("Verify matching record", "", None)?;
         state.set_todo_status(second, "in_progress", None)?;
@@ -3695,7 +3695,7 @@ mod tests {
                 ..Default::default()
             },
         )?;
-        assert_eq!(exact["todo"]["description"], "作".repeat(341));
+        assert_eq!(exact["todo"]["description"], "€".repeat(341));
         assert_eq!(exact["todo"]["description_truncated"], true);
         assert!(exact.get("findings").is_none());
         assert!(
@@ -4255,7 +4255,7 @@ mod tests {
     fn case_edits_keep_identity_citations_and_prior_review_history() -> Result<()> {
         let state = in_memory()?;
         let title = "Analyst observation";
-        let original_body = format!("Original interpretation {}", "続".repeat(500));
+        let original_body = format!("Original interpretation {}", "€".repeat(500));
         let finding = state.record_finding("fact", title, &original_body, &[7])?;
         let entity = state.record_entity(
             "account",
@@ -4651,7 +4651,7 @@ mod tests {
             "reviewed"
         );
 
-        let dismissal_reason = "あ".repeat(400);
+        let dismissal_reason = "€".repeat(400);
         let dismissed =
             state.review_finding(model, "dismiss", "another analyst", &dismissal_reason)?;
         assert_eq!(dismissed["review_status"], "dismissed");
@@ -4668,7 +4668,7 @@ mod tests {
         )?;
         let latest = &exact["findings"]["items"][0]["latest_review"];
         assert_eq!(latest["action"], "dismiss");
-        assert_eq!(latest["reason"], "あ".repeat(341));
+        assert_eq!(latest["reason"], "€".repeat(341));
         assert_eq!(latest["reason_truncated"], true);
 
         state.review_finding(model, "reopen", "reviewer", "New context to evaluate")?;
@@ -4917,7 +4917,7 @@ mod tests {
         let model = write.record_model_finding(
             "hypothesis",
             "Check this",
-            &"あ".repeat(700),
+            &"€".repeat(700),
             NodeCitations::records(&[7, 11]),
             "session a",
         )?;
@@ -5021,7 +5021,7 @@ mod tests {
     fn case_state_recovers_older_findings_and_open_tasks_with_bounded_pages() -> Result<()> {
         let state = in_memory()?;
         let evidence: Vec<_> = (1..=30).collect();
-        let body = format!("{} Literal_%Case", "あ".repeat(400));
+        let body = format!("{} Literal_%Case", "€".repeat(400));
         let earlier = state.record_finding("hypothesis", "Earlier evidence", &body, &evidence)?;
         let first_todo = state.record_todo("Older open task", "", Some(earlier))?;
         for index in 0..12 {

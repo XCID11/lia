@@ -1315,7 +1315,7 @@ mod tests {
             &json!({"measurement":{"records":2,"patterns":[{"pattern":"fixture","records":2}]}}),
         )?;
         let draft = format!(
-            "# 依頼\r\n\r\n{{{{lia:table Q{query} rows=1}}}}\r\n\r\n{}\r\n[E20–E22] [F7, Q9] `E80`\r\n",
+            "# Café:\r\n\r\n{{{{lia:table Q{query} rows=1}}}}\r\n\r\n{}\r\n[E20–E22] [F7, Q9] `E80`\r\n",
             "Error E123. ".repeat(17)
         );
         let cancelled = AtomicBool::new(false);
@@ -1617,7 +1617,7 @@ mod tests {
     fn review_previews_an_oversized_record_with_a_utf8_safe_prefix() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let original = fixture.path().join("long.log");
-        std::fs::write(&original, format!("ordinary {}\n", "界".repeat(46_000)))?;
+        std::fs::write(&original, format!("ordinary {}\n", "€".repeat(46_000)))?;
         let mut conn = Connection::open_in_memory()?;
         ingest::init(&conn)?;
         ingest::import(&mut conn, &[original], &ImportOptions::default())?;
@@ -1628,7 +1628,7 @@ mod tests {
         assert_eq!(item["original_status"], "verified");
         assert_eq!(
             item["raw_preview"],
-            format!("ordinary {}", "界".repeat(RAW_PREVIEW_CHARS - 9))
+            format!("ordinary {}", "€".repeat(RAW_PREVIEW_CHARS - 9))
         );
         assert_eq!(item["raw_preview_truncated"], true);
         Ok(())
@@ -1808,7 +1808,7 @@ mod tests {
         let buckets = (1..=29)
             .map(|id| {
                 json!({
-                    "key":"報告".repeat(32), "count":id, "representative_id":id,
+                    "key":"€☁".repeat(32), "count":id, "representative_id":id,
                 })
             })
             .collect::<Vec<_>>();
@@ -1827,7 +1827,7 @@ mod tests {
         let saved_page = state.save_query("query", chrono::Utc::now(), 1, true, &json!({
             "selector":{"source":6,"after_id":30},"measurement":{"items":[{"id":31}],"truncated":true,"next_after_id":31}
         }))?;
-        let body = "記録の詳しい説明と根拠\n".repeat(232);
+        let body = "Check details and evidence €€\n".repeat(232);
         let finding = state.record_model_finding(
             "fact",
             "Observed value",
@@ -1838,8 +1838,8 @@ mod tests {
             },
             "fixture",
         )?;
-        let visible = format!("先頭 [F{finding}] と [F{finding}] [Q{saved_group}]\n\n")
-            + &format!("検証 [F{finding}] [Q{saved_group}] [Q{saved_page}]. ").repeat(45);
+        let visible = format!("Café: [F{finding}] and [F{finding}] [Q{saved_group}]\n\n")
+            + &format!("Café: [F{finding}] [Q{saved_group}] [Q{saved_page}]. ").repeat(45);
         let markdown = format!("{visible}\n\n`[F{finding}]`\n\n```\n[Q{saved_group}]\n```\n");
         let expected_occurrences = 3 + 45 * 3;
         let cancelled = AtomicBool::new(false);

@@ -4001,7 +4001,7 @@ mod tests {
         let root = fixture.path().join("case");
         fs::create_dir(&root)?;
         let source = fixture.path().join("events.jsonl");
-        let label = "界".repeat(61);
+        let label = "가".repeat(61);
         let contents = (0..45)
             .map(|code| {
                 let event = json!({"event":{"code":code},"message":"RAW_LOG_SENTINEL",
@@ -4594,7 +4594,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         let draft = format!(
-            "# 調査\n\n{{{{lia:table Q{query} rows=1}}}}\n\n{labels}\n\n証拠 [E1–E8] and [E1/Q{query}]. \\path\\F2 and `Q7`.\n"
+            "# Investigation\n\n{{{{lia:table Q{query} rows=1}}}}\n\n{labels}\n\nEvidence — [E1–E8] and [E1/Q{query}]. \\path\\F2 and `Q7`.\n"
         );
         let initial = context.execute("work_write", &json!({"path":path,"content":draft}))?;
         let first = context.execute("report_review", &json!({"path":path}))?;
@@ -4877,7 +4877,7 @@ mod tests {
             files: &files,
             case_id: "fixture",
         };
-        let original_body = "未検証の可能性。".repeat(200);
+        let original_body = "Unconfirmed finding — ".repeat(200);
         let finding = context.execute(
             "finding",
             &json!({"kind":"hypothesis","title":"Possible issue",
@@ -5297,7 +5297,7 @@ mod tests {
         assert!(!root.join("reports").join(draft_path).exists());
         let updated = context.execute(
             "work_write",
-            &json!({"path":draft_path,"content":"\n\n追加調査は継続中。","append":true,
+            &json!({"path":draft_path,"content":"\n\nFollow-up remains open — investigation continues.","append":true,
                 "expected_sha256":review["draft_sha256"]}),
         )?;
         verified_args["expected_sha256"] = updated["sha256"].clone();
@@ -5326,7 +5326,7 @@ mod tests {
         assert_eq!(crate::report::published_markdown(&stored), exported);
         assert_eq!(
             fs::read_to_string(root.join("work").join(draft_path))?,
-            format!("{corrected}\n\n追加調査は継続中。")
+            format!("{corrected}\n\nFollow-up remains open — investigation continues.")
         );
         assert_eq!(
             crate::report::evidence_metadata(&stored).unwrap()["mechanical_review"]["draft_sha256"],
@@ -5647,7 +5647,7 @@ mod tests {
         let case = fixture.path().join("case");
         fs::create_dir(&case)?;
         let original = fixture.path().join("source.log");
-        let record = format!("2026-10-01T00:00:00Z {}\n", "界".repeat(2200));
+        let record = format!("2026-10-01T00:00:00Z {}\n", "가".repeat(2200));
         let text = record.repeat(100);
         let sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
         fs::write(&original, &text)?;

@@ -1076,7 +1076,7 @@ mod tests {
         let fixture = tempfile::tempdir()?;
         let files = CaseFiles::new(fixture.path(), None)?;
         let path = "daily/draft.md";
-        let content = "見出し\r\n\r\nquoted\n末尾";
+        let content = "“Log”\r\n\r\nquoted\nEnd…";
         let written = files.write_work(path, content, None, false, &unrestricted)?;
         let digest = written["sha256"].as_str().unwrap();
         let read = |start_line, limit, expected| {
@@ -1098,7 +1098,7 @@ mod tests {
         assert_eq!(
             first["lines"],
             json!([
-                {"line":1,"text":"見出し","ending":"crlf"},
+                {"line":1,"text":"“Log”","ending":"crlf"},
                 {"line":2,"text":"","ending":"crlf"},
             ])
         );
@@ -1111,7 +1111,7 @@ mod tests {
             second["lines"],
             json!([
                 {"line":3,"text":"quoted","ending":"lf"},
-                {"line":4,"text":"末尾","ending":null},
+                {"line":4,"text":"End…","ending":null},
             ])
         );
         assert_eq!(second["ends_with_newline"], false);
@@ -1152,7 +1152,7 @@ mod tests {
             let files = CaseFiles::new(fixture.path(), None)?;
             let path = "draft.md";
             let written =
-                files.write_work(path, &format!("日\n{body}\n"), None, false, &unrestricted)?;
+                files.write_work(path, &format!("€\n{body}\n"), None, false, &unrestricted)?;
             let hash = written["sha256"].as_str().unwrap();
             let read = |start_line, limit| {
                 files.read_work(
@@ -1189,7 +1189,7 @@ mod tests {
         let fixture = tempfile::tempdir()?;
         let files = CaseFiles::new(fixture.path(), None)?;
         let path = "draft.md";
-        let original = "見出し\r\n古い\\引用\r\n\r\n中間\nEOF";
+        let original = "“Log”\r\nOld\\quoted…\r\n\r\nMiddle\nEOF";
         let written = files.write_work(path, original, None, false, &unrestricted)?;
         let digest = written["sha256"].as_str().unwrap();
         let replacement = WorkLineReplacement {
@@ -1242,12 +1242,12 @@ mod tests {
             WorkLineReplacement {
                 start_line: 5,
                 end_line: 5,
-                content: "末尾\n続き\n",
+                content: "End…\nFollow\n",
             },
             WorkLineReplacement {
                 start_line: 2,
                 end_line: 3,
-                content: "訂正\n\n追加",
+                content: "Fix…\n\nAdd…",
             },
         ];
         let missing = files
@@ -1263,7 +1263,7 @@ mod tests {
             Some(digest),
             &unrestricted,
         )?;
-        let final_text = "見出し\r\n訂正\r\n\r\n追加\r\n中間\n末尾\n続き";
+        let final_text = "“Log”\r\nFix…\r\n\r\nAdd…\r\nMiddle\nEnd…\nFollow";
         assert_eq!(files.read_report_draft(path, &unrestricted)?, final_text);
         assert_eq!(edited["sha256"], sha256(final_text.as_bytes()));
         let stale = files
@@ -1302,7 +1302,7 @@ mod tests {
         let fixture = tempfile::tempdir()?;
         let files = CaseFiles::new(fixture.path(), None)?;
         let path = "draft.md";
-        let text = "序文 [E01] 終了\r\n# (Q1)";
+        let text = "€… [E01] End…\r\n# (Q1)";
         let written = files.write_work(path, text, None, false, &unrestricted)?;
         let digest = written["sha256"].as_str().unwrap();
         let e = text.find("[E01]").unwrap();
@@ -1350,7 +1350,7 @@ mod tests {
         )?;
         assert_eq!(
             files.read_report_draft(path, &unrestricted)?,
-            "序文 [E1] 終了\r\n# [Q1]"
+            "€… [E1] End…\r\n# [Q1]"
         );
         Ok(())
     }
@@ -1359,7 +1359,7 @@ mod tests {
     fn partial_work_edit_requires_a_current_digest_and_a_unique_literal_match() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let files = CaseFiles::new(directory.path(), None)?;
-        let draft = "事実 [E12]\n繰り返し 繰り返し\naaa\n";
+        let draft = "Fact: [E12]\necho “x” echo “x”\naaa\n";
         let path = "draft.md";
         let current = files.write_work(path, draft, None, false, &unrestricted)?;
         let digest = current["sha256"].as_str();
@@ -1371,7 +1371,7 @@ mod tests {
                 &unrestricted,
             )
         };
-        for old in ["", "Absent", "繰り返し", "aa"] {
+        for old in ["", "Absent", "echo “x”", "aa"] {
             assert!(edit(old, "changed", digest).is_err());
         }
         assert!(edit("[E12]", "[E42]", None).is_err());
@@ -1394,7 +1394,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let files = CaseFiles::new(directory.path(), None)?;
         let path = "derived/sample.txt";
-        let original = "ab時刻";
+        let original = "ab€…";
         let written = files.write_work(path, original, None, false, &unrestricted)?;
         assert_eq!(written["sha256"], sha256(original.as_bytes()));
         let first = files.read_work(path, WorkReadTarget::Offset(0), 4, None, &unrestricted)?;
@@ -1414,11 +1414,11 @@ mod tests {
             first_digest,
             &unrestricted,
         )?;
-        assert_eq!(next["text"], "時");
+        assert_eq!(next["text"], "€");
         assert_eq!(next["sha256"], first["sha256"]);
         assert_eq!(next["next_offset"], 5);
         let last = files.read_work(path, WorkReadTarget::Offset(5), 5, None, &unrestricted)?;
-        assert_eq!(last["text"], "刻");
+        assert_eq!(last["text"], "…");
         assert!(last["next_offset"].is_null());
         assert!(last["next_args"].is_null());
         assert_eq!(last["sha256"], first["sha256"]);
@@ -1482,8 +1482,8 @@ mod tests {
             json!({"path":path,"offset":0,"limit":5})
         );
         let current = replaced["sha256"].as_str();
-        let appended = files.write_work(path, " 時刻", current, true, &unrestricted)?;
-        assert_eq!(appended["sha256"], sha256("replace 時刻".as_bytes()));
+        let appended = files.write_work(path, " €…", current, true, &unrestricted)?;
+        assert_eq!(appended["sha256"], sha256("replace €…".as_bytes()));
         assert!(
             files
                 .write_work(path, " twice", current, true, &unrestricted)
@@ -1496,7 +1496,7 @@ mod tests {
         );
         assert_eq!(
             files.read_work(path, WorkReadTarget::Offset(0), 64, None, &unrestricted)?["text"],
-            "replace 時刻"
+            "replace €…"
         );
         files.write_work("derived/second.txt", "second", None, false, &unrestricted)?;
         let list = files.list_work("derived", None, 1, &unrestricted)?;
@@ -1515,22 +1515,22 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let files = CaseFiles::new(directory.path(), None)?;
         let path = "draft.md";
-        let context = "周囲の文章を保持\n".repeat(400);
-        let original = format!("{context}変更対象は旧値です。\n{context}");
+        let context = "Keep surrounding text…\n".repeat(400);
+        let original = format!("{context}Change value to €10 now…\n{context}");
         let written = files.write_work(path, &original, None, false, &unrestricted)?;
         let excerpt = files.read_work(
             path,
-            WorkReadTarget::Anchor("変更対象は旧値"),
+            WorkReadTarget::Anchor("Change value to €10"),
             31,
             written["sha256"].as_str(),
             &unrestricted,
         )?;
         let old = excerpt["text"].as_str().unwrap();
-        assert!(old.contains("変更対象は旧値"));
+        assert!(old.contains("Change value to €10"));
         assert!(old.len() <= 31);
         assert!(excerpt["offset"].as_u64().unwrap() > 4096);
         assert_eq!(excerpt["sha256"], written["sha256"]);
-        let new = old.replace("旧値", "新値");
+        let new = old.replace("€10", "€20");
         files.edit_work(
             path,
             WorkEdit::Replace { old, new: &new },
@@ -1539,10 +1539,10 @@ mod tests {
         )?;
         assert_eq!(
             files.read_report_draft(path, &unrestricted)?,
-            original.replace("旧値", "新値")
+            original.replace("€10", "€20")
         );
 
-        for anchor in ["", "存在しない", "周囲の文章"] {
+        for anchor in ["", "Absent passage", "surrounding text"] {
             assert!(
                 files
                     .read_work(
@@ -1559,7 +1559,7 @@ mod tests {
             files
                 .read_work(
                     path,
-                    WorkReadTarget::Anchor("変更対象は新値"),
+                    WorkReadTarget::Anchor("Change value to €20"),
                     4,
                     None,
                     &unrestricted
@@ -1569,7 +1569,7 @@ mod tests {
         let stale = files
             .read_work(
                 path,
-                WorkReadTarget::Anchor("変更対象は新値"),
+                WorkReadTarget::Anchor("Change value to €20"),
                 31,
                 written["sha256"].as_str(),
                 &unrestricted,
@@ -1578,7 +1578,7 @@ mod tests {
         let response = stale.downcast_ref::<WorkReadError>().unwrap().response();
         assert_eq!(
             response["restart_args"],
-            json!({"path":path,"limit":31,"anchor":"変更対象は新値"})
+            json!({"path":path,"limit":31,"anchor":"Change value to €20"})
         );
         Ok(())
     }
