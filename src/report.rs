@@ -1,6 +1,6 @@
 use std::{borrow::Cow, collections::BTreeSet, fmt, ops::Range, sync::LazyLock};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ pub(crate) const FOOTER_SUFFIX: &str = "\n```\n";
 pub(crate) const FOOTER_VERSION: u8 = 4;
 pub(crate) const MAX_REPORT_SAVED_QUERIES: usize = 100;
 const MAX_REPORT_EVIDENCE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_CITATION_WARNINGS: usize = 16;
 const QUERY_REFERENCES: &str = "query_references";
 
 static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([EFQ])([+-]?[0-9]+)\]").unwrap());
@@ -24,33 +25,16 @@ static UNBRACKETED_MARKER: LazyLock<Regex> =
 pub(crate) struct InvalidCitation {
     pub(crate) line: usize,
     pub(crate) found: String,
-    pub(crate) example: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) example: Option<String>,
 }
 
 impl InvalidCitation {
     fn at(markdown: &str, range: Range<usize>, prefix: &str, number: &str) -> Self {
-        let bytes = markdown.as_bytes();
-        let line = 1 + bytes[..range.start]
-            .iter()
-            .enumerate()
-            .filter(|&(index, byte)| {
-                *byte == b'\n' || (*byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
-            })
-            .count();
-        let fallback = match prefix {
-            "E" => 42,
-            "F" => 12,
-            _ => 3,
-        };
-        let id = number
-            .parse::<i64>()
-            .ok()
-            .filter(|&id| id > 0)
-            .unwrap_or(fallback);
         Self {
-            line,
+            line: line_number(markdown, range.start),
             found: markdown[range].chars().take(32).collect(),
-            example: format!("[{prefix}{id}]"),
+            example: positive_id(number).map(|id| format!("[{prefix}{id}]")),
         }
     }
 }
@@ -59,13 +43,47 @@ impl fmt::Display for InvalidCitation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "Invalid report citation {} on line {}. Use {} with a positive ID and no leading zeros.",
-            self.found, self.line, self.example
-        )
+            "Invalid report citation {} on line {}.",
+            self.found, self.line
+        )?;
+        if let Some(example) = &self.example {
+            write!(formatter, " Use {example}.")
+        } else {
+            formatter.write_str(
+                " Use the bracketed reference for a valid positive ID without leading zeros.",
+            )
+        }
     }
 }
 
 impl std::error::Error for InvalidCitation {}
+
+#[derive(Serialize)]
+pub(crate) struct CitationWarning {
+    line: usize,
+    candidate: String,
+    suggested: String,
+}
+
+fn positive_id(number: &str) -> Option<i64> {
+    number.parse::<i64>().ok().filter(|&id| id > 0)
+}
+
+fn citation_id(number: &str) -> Option<i64> {
+    positive_id(number)
+        .filter(|_| number.as_bytes()[0].is_ascii_digit() && !number.starts_with('0'))
+}
+
+fn line_number(markdown: &str, index: usize) -> usize {
+    let bytes = markdown.as_bytes();
+    1 + bytes[..index]
+        .iter()
+        .enumerate()
+        .filter(|&(index, byte)| {
+            *byte == b'\n' || (*byte == b'\r' && bytes.get(index + 1) != Some(&b'\n'))
+        })
+        .count()
+}
 
 #[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CitationIds {
@@ -193,6 +211,7 @@ fn prose_citation(markdown: &str, mut marker: Range<usize>) -> Option<Range<usiz
 pub(crate) struct Citations {
     pub(crate) ids: CitationIds,
     markers: Vec<Marker>,
+    warnings: Vec<CitationWarning>,
 }
 
 #[derive(Clone, Copy)]
@@ -204,6 +223,10 @@ enum ParseMode {
 impl Citations {
     pub(crate) fn parse(markdown: &str) -> Result<Self> {
         Self::parse_body(markdown, ParseMode::Draft)
+    }
+
+    pub(crate) fn warnings(&self) -> &[CitationWarning] {
+        &self.warnings
     }
 
     pub(crate) fn parse_visible(markdown: &str) -> Result<Self> {
@@ -284,23 +307,14 @@ impl Citations {
                 continue;
             }
             let number = &candidate[2];
-            let id = number.parse::<i64>().ok().filter(|&id| {
-                id > 0 && number.as_bytes()[0].is_ascii_digit() && !number.starts_with('0')
-            });
-            let Some(id) = id else {
-                if matches!(mode, ParseMode::Draft) {
-                    return Err(InvalidCitation::at(
-                        markdown,
-                        start..range.start + matched.end(),
-                        &candidate[1],
-                        number,
-                    )
-                    .into());
-                }
-                bail!(
-                    "Invalid report citation {}. Use [E42], [F12] or [Q3] with a positive integer and no leading zeros.",
-                    matched.as_str().chars().take(32).collect::<String>()
-                );
+            let Some(id) = citation_id(number) else {
+                return Err(InvalidCitation::at(
+                    markdown,
+                    start..range.start + matched.end(),
+                    &candidate[1],
+                    number,
+                )
+                .into());
             };
             let kind = match &candidate[1] {
                 "E" => {
@@ -324,7 +338,10 @@ impl Citations {
                 let matched = candidate.get(0).unwrap();
                 let start = range.start + matched.start();
                 let end = range.start + matched.end();
-                if let Some(unbracketed) = prose_citation(markdown, start..end) {
+                let Some(unbracketed) = prose_citation(markdown, start..end) else {
+                    continue;
+                };
+                if unbracketed.start < start {
                     return Err(InvalidCitation::at(
                         markdown,
                         unbracketed,
@@ -332,6 +349,17 @@ impl Citations {
                         &candidate[2],
                     )
                     .into());
+                }
+                // Standalone identifiers can be ordinary prose, so highlight only
+                // plausible references and leave the decision to the reviewer.
+                if self.warnings.len() < MAX_CITATION_WARNINGS
+                    && citation_id(&candidate[2]).is_some()
+                {
+                    self.warnings.push(CitationWarning {
+                        line: line_number(markdown, start),
+                        candidate: matched.as_str().to_owned(),
+                        suggested: format!("[{}]", matched.as_str()),
+                    });
                 }
             }
         }
@@ -572,13 +600,19 @@ mod tests {
     #[test]
     fn draft_citation_errors_report_line_and_correction() -> Result<()> {
         for (body, line, found, example) in [
-            ("# Draft\n\nObserved E42.", 3, "E42", "[E42]"),
-            ("# Draft\r\n\r\nSee (F12).", 3, "(F12)", "[F12]"),
-            ("# Draft\r\r集計（Q3）を参照。", 3, "（Q3）", "[Q3]"),
-            ("Use **( Q3 )**.", 1, "( Q3 )", "[Q3]"),
-            ("Quoted ID [E0042].", 1, "[E0042]", "[E42]"),
-            ("Invalid finding [F0].", 1, "[F0]", "[F12]"),
-            ("Verified by [E1]. 補足Q4を参照。", 1, "Q4", "[Q4]"),
+            ("# Draft\r\n\r\nSee (F12).", 3, "(F12)", Some("[F12]")),
+            ("# Draft\r\r集計（Q3）を参照。", 3, "（Q3）", Some("[Q3]")),
+            ("Use **( Q3 )**.", 1, "( Q3 )", Some("[Q3]")),
+            ("Quoted ID [E0042].", 1, "[E0042]", Some("[E42]")),
+            ("Invalid finding [F0].", 1, "[F0]", None),
+            ("No negative ID [Q-3].", 1, "[Q-3]", None),
+            (
+                "No out-of-range ID [E9223372036854775808].",
+                1,
+                "[E9223372036854775808]",
+                None,
+            ),
+            ("Invalid query (Q0).", 1, "(Q0)", None),
         ] {
             let error = Citations::parse(body)
                 .err()
@@ -586,12 +620,47 @@ mod tests {
             let citation = error
                 .downcast_ref::<InvalidCitation>()
                 .context("Expected structured citation error")?;
-            assert_eq!(
-                serde_json::to_value(citation)?,
-                json!({"line":line,"found":found,"example":example}),
-                "{body}"
-            );
+            let serialized = serde_json::to_value(citation)?;
+            let mut expected = json!({"line":line,"found":found});
+            if let Some(example) = example {
+                expected["example"] = json!(example);
+            } else {
+                assert!(!citation.to_string().contains(" Use ["), "{body}");
+            }
+            assert_eq!(serialized, expected, "{body}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_identifiers_are_bounded_review_warnings() -> Result<()> {
+        let body = concat!(
+            "Error E123 restarted the process.\r\n",
+            "Press the F1 key.\r\n",
+            "The Q4 maintenance is scheduled.\r\n",
+            "Verification [E1]. 補足Q3を参照。\r\n",
+            "Identifiers E008, F0, Q-3, E9223372036854775808.\r\n",
+        );
+        let parsed = Citations::parse(body)?;
+        parsed.validate_publication(false)?;
+        assert_eq!(parsed.ids.evidence, BTreeSet::from([1]));
+        assert!(parsed.ids.findings.is_empty());
+        assert!(parsed.ids.queries.is_empty());
+        assert_eq!(
+            serde_json::to_value(parsed.warnings())?,
+            json!([
+                {"line":1,"candidate":"E123","suggested":"[E123]"},
+                {"line":2,"candidate":"F1","suggested":"[F1]"},
+                {"line":3,"candidate":"Q4","suggested":"[Q4]"},
+                {"line":4,"candidate":"Q3","suggested":"[Q3]"}
+            ])
+        );
+        let large = "E1\n".repeat(MAX_CITATION_WARNINGS + 2);
+        assert_eq!(
+            Citations::parse(&large)?.warnings().len(),
+            MAX_CITATION_WARNINGS
+        );
+        assert!(Citations::parse(&(large + "Reference (E1)")).is_err());
         Ok(())
     }
 
@@ -614,10 +683,12 @@ mod tests {
         assert_eq!(citations.ids.evidence, BTreeSet::from([1]));
         assert_eq!(citations.ids.queries, BTreeSet::from([3]));
         assert!(citations.ids.findings.is_empty());
+        assert!(citations.warnings().is_empty());
 
         let older_body = "Published text uses E42 and (Q3) alongside [F1].";
         let citation = Citations::parse_visible(older_body)?;
         assert_eq!(citation.ids.findings, BTreeSet::from([1]));
+        assert!(citation.warnings().is_empty());
         let footer = json!({"version":4,"citations":citation.ids});
         let previous_report = format!("{older_body}{FOOTER_PREFIX}{footer}{FOOTER_SUFFIX}");
         assert_eq!(view_links(&previous_report).len(), 1);

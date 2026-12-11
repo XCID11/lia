@@ -10,7 +10,7 @@ use cap_std::fs::{Dir, File, OpenOptions};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::state::{MAX_REPORT_BYTES, OperationUncertain};
+use crate::state::{MAX_REPORT_BYTES, MAX_STORED_REPORT_BYTES, OperationUncertain};
 
 const WORK_BYTES: usize = 512 * 1024;
 const READ_BYTES: usize = 64 * 1024;
@@ -319,7 +319,7 @@ impl CaseFiles {
         protected: &impl Fn(&Path, bool) -> Result<bool>,
     ) -> Result<Value> {
         ensure!(
-            !markdown.trim().is_empty() && markdown.len() <= MAX_REPORT_BYTES,
+            !markdown.trim().is_empty() && markdown.len() <= MAX_STORED_REPORT_BYTES,
             "Report Markdown is empty or exceeds its size limit"
         );
         let parts = relative_parts(path, false)?;

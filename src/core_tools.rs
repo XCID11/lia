@@ -17,7 +17,7 @@ use crate::{
     },
     state::{
         CaseStateQuery, CitationEdit, MAX_EVIDENCE, MAX_QUERY_EVIDENCE, MAX_REPORT_BYTES,
-        NodeCitations, NodeEdit, OperationUncertain, State,
+        MAX_STORED_REPORT_BYTES, NodeCitations, NodeEdit, OperationUncertain, State,
     },
 };
 use anyhow::{Context as _, Result, bail, ensure};
@@ -429,7 +429,10 @@ impl Context<'_> {
                 .filter_map(Value::as_i64)
                 .collect::<Vec<_>>();
             query_ids.extend(linked_queries.iter().copied());
-            findings.push(json!({"finding_id":id, "title":found["title"], "review_status":found["review_status"], "evidence":evidence,"query_ids":linked_queries}));
+            findings.push(json!({
+                "finding_id":id,"title":found["title"],"kind":found["kind"],"body":found["body"],
+                "review_status":found["review_status"],"evidence":evidence,"query_ids":linked_queries,
+            }));
         }
         ensure!(
             query_ids.len() <= MAX_REPORT_SAVED_QUERIES,
@@ -443,26 +446,34 @@ impl Context<'_> {
         let mut evidence = Vec::new();
         let mut verified = 0;
         let mut verified_sources = BTreeSet::new();
+        let mut changed_evidence_ids = Vec::new();
+        let mut unverified_evidence_ids = Vec::new();
         if !ids.is_empty() {
             for citation in ingest::read_citation_metadata(
                 self.conn,
                 &ids.into_iter().collect::<Vec<_>>(),
                 self.cancelled,
             )? {
-                let authentic = matches!(
-                    citation.original_status,
-                    "verified" | "verified_indexed" | "verified_prefix"
-                );
+                let reviewed = review.reviewed_original(citation.record_id)?;
+                let current = crate::report_review::evidence_audit(&citation);
+                let changed = reviewed != &current;
+                if changed {
+                    changed_evidence_ids.push(citation.record_id);
+                }
+                let authentic = current.is_verified();
                 verified += usize::from(authentic);
                 if authentic {
                     verified_sources.insert(citation.source_id);
+                } else {
+                    unverified_evidence_ids.push(citation.record_id);
                 }
                 evidence.push(json!({
                     "record_id": citation.record_id,"source_id":citation.source_id,"path":citation.path,
-                    "indexed_sha256":citation.indexed_sha256,"verified_sha256":authentic.then_some(citation.sha256),
-                    "original_status":citation.original_status,"materialized":citation.materialized,
+                    "indexed_sha256":current.indexed_sha256,"verified_sha256":current.verified_sha256,
+                    "original_status":current.original_status,"materialized":current.materialized,
                     "offset_space":citation.offset_space,"byte_offset":citation.byte_offset,"byte_length":citation.byte_length,
                     "start_line":citation.start_line,"end_line":citation.end_line,
+                    "reviewed_original":reviewed,"original_state_changed_since_review":changed,
                 }));
             }
         }
@@ -481,13 +492,16 @@ impl Context<'_> {
             "direct_evidence":direct_evidence,"direct_queries":citations.ids.queries,"findings":findings,"evidence":evidence,
         });
         details["queries"] = Value::Array(queries);
-        details["mechanical_review"] = serde_json::to_value(review)?;
+        let mut audit = serde_json::to_value(review)?;
+        audit["evidence_state_changes"] = json!(changed_evidence_ids.len());
+        audit["unverified_at_publication"] = json!(unverified_evidence_ids.len());
+        details["mechanical_review"] = audit;
         let evidence_json = report::encode_evidence(&details)?;
         report::retain_query_references(&mut details);
         let footer = serde_json::to_string(&details)?;
         let full_report = format!("{markdown}{FOOTER_PREFIX}{footer}{FOOTER_SUFFIX}");
         ensure!(
-            full_report.len() <= MAX_REPORT_BYTES,
+            full_report.len() <= MAX_STORED_REPORT_BYTES,
             "Report and evidence metadata exceed the size limit"
         );
         let rendered = report::published_markdown(&full_report);
@@ -502,6 +516,15 @@ impl Context<'_> {
         receipt["evidence_count"] = json!(evidence.len());
         receipt["verified_originals"] = json!(verified_sources.len());
         receipt["verified_evidence"] = json!(verified);
+        for field in [
+            "evidence_state_changes",
+            "unverified_at_review",
+            "unverified_at_publication",
+        ] {
+            receipt[field] = details["mechanical_review"][field].clone();
+        }
+        receipt["changed_evidence_ids"] = json!(changed_evidence_ids);
+        receipt["unverified_evidence_ids"] = json!(unverified_evidence_ids);
         receipt["query_count"] = json!(query_count);
         receipt["no_findings"] = json!(args.no_findings);
         Ok(receipt)
@@ -1057,6 +1080,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "report_review":{"type":"object","additionalProperties":false,"required":["path"],"description":"Read a draft's E/F/Q citations together. Compare cited evidence with draft lines before publishing.","properties":{
                 "path":{"type":"string","description":"Relative .md draft path under work/."},
                 "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Optional source fields or JSON pointers selected for review."},
+                "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"JSON Pointers to JSON-encoded strings containing selected fields or check fields. Specify on the first review page."},
                 "checks":{"type":"array","maxItems":8,"description":"Compare explicit expected values with cited evidence fields using exact JSON types.","items":{
                     "type":"object","additionalProperties":false,"required":["evidence_id","field","equals"],"properties":{
                         "evidence_id":{"type":"integer","minimum":1},
@@ -3442,6 +3466,128 @@ mod tests {
                 .execute("group", &json!({"snapshot":first["snapshot"],"offset":10}))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn published_report_retains_checks_evidence_state_and_original_finding() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("case");
+        fs::create_dir(&root)?;
+        let source = fixture.path().join("records.jsonl");
+        let record = json!({"detail":"{\"count\":12,\"note\":null}"});
+        fs::write(&source, format!("{record}\n"))?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        crate::reference::register(&conn)?;
+        ingest::import(
+            &mut conn,
+            std::slice::from_ref(&source),
+            &ImportOptions::default(),
+        )?;
+        let state = State::open(&root.join("investigation.sqlite"))?;
+        let files = CaseFiles::new(&root, None)?;
+        let cancelled = AtomicBool::new(false);
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &scope,
+            cancelled: &cancelled,
+            evidence: &mut EvidencePager::default(),
+            groups: &mut GroupPager::default(),
+            reviews: &mut Reviews::default(),
+            files: &files,
+            case_id: "fixture",
+        };
+        let original_body = "未検証の可能性。".repeat(200);
+        let finding = context.execute(
+            "finding",
+            &json!({"kind":"hypothesis","title":"Possible issue",
+            "body":original_body,"evidence":[1]}),
+        )?["id"]
+            .as_i64()
+            .unwrap();
+        let draft =
+            format!("# Report\n\n[F{finding}] cites [E1]. Error E123 and F1 key are labels.");
+        context.execute("work_write", &json!({"path":"audit.md","content":draft}))?;
+        let reviewed = context.execute(
+            "case_state",
+            &json!({"report_review":{
+                "path":"audit.md","decode_json":["/detail"],"checks":[
+                    {"evidence_id":1,"field":"/detail/count","equals":12},
+                    {"evidence_id":1,"field":"/detail/note","equals":null},
+                ]
+            }}),
+        )?;
+        assert!(reviewed["review_token"].is_string(), "{reviewed}");
+        assert_eq!(reviewed["review_progress"]["check_count"], 2);
+        assert_eq!(reviewed["citation_warnings"].as_array().unwrap().len(), 2);
+        fs::remove_file(&source)?;
+        let published = context.execute(
+            "finalize_report",
+            &json!({"path":"audit.md","title":"Archived audit",
+            "review_token":reviewed["review_token"]}),
+        )?;
+        assert_eq!(published["changed_evidence_ids"], json!([1]));
+        assert_eq!(published["unverified_at_review"], 0);
+        assert_eq!(published["unverified_at_publication"], 1);
+
+        context.execute(
+            "edit_node",
+            &json!({"id":finding,"kind":"fact","title":"Revised finding",
+            "body":"The action was authorized."}),
+        )?;
+        let stored = state.report_markdown(published["id"].as_i64().unwrap())?;
+        let archived = report::report_evidence(&state, &stored)?.unwrap();
+        let companion: Value =
+            serde_json::from_slice(&fs::read(root.join("reports/audit.evidence.json"))?)?;
+        assert_eq!(archived, companion);
+        assert_eq!(archived["findings"][0]["body"], original_body);
+        assert_eq!(archived["findings"][0]["kind"], "hypothesis");
+        assert_eq!(archived["evidence"][0]["original_status"], "missing");
+        assert!(archived["evidence"][0]["verified_sha256"].is_null());
+        assert_eq!(
+            archived["evidence"][0]["reviewed_original"]["original_status"],
+            "verified"
+        );
+        assert_eq!(
+            archived["evidence"][0]["original_state_changed_since_review"],
+            true
+        );
+        let audit = &archived["mechanical_review"];
+        assert_eq!(audit["decode_json"], json!(["/detail"]));
+        assert_eq!(audit["check_count"], 2);
+        assert_eq!(audit["evidence_state_changes"], 1);
+        assert_eq!(audit["narrative_assessed_by_core"], false);
+        assert_eq!(audit["checks"][0]["record_id"], 1);
+        assert_eq!(audit["checks"][0]["field"], "/detail/count");
+        assert_eq!(audit["checks"][0]["expected"], 12);
+        assert_eq!(audit["checks"][0]["actual"], 12);
+        assert_eq!(audit["checks"][0]["status"], "match");
+        assert_eq!(audit["checks"][1].get("actual"), Some(&Value::Null));
+
+        context.execute(
+            "work_write",
+            &json!({"path":"missing.md","content":"The index references [E1]."}),
+        )?;
+        let review = complete_report_review(&mut context, "missing.md")?;
+        let published = context.execute(
+            "finalize_report",
+            &json!({"path":"missing.md","title":"Missing original",
+            "review_token":review["review_token"]}),
+        )?;
+        let stored = state.report_markdown(published["id"].as_i64().unwrap())?;
+        let evidence = report::report_evidence(&state, &stored)?.unwrap();
+        assert_eq!(evidence["mechanical_review"]["checks"], json!([]));
+        assert_eq!(evidence["mechanical_review"]["check_count"], 0);
+        assert_eq!(evidence["mechanical_review"]["unverified_at_review"], 1);
+        assert_eq!(published["evidence_state_changes"], 0);
+        assert_eq!(published["unverified_evidence_ids"], json!([1]));
         Ok(())
     }
 

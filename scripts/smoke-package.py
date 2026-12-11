@@ -26,7 +26,8 @@ REPORT_PATH = "package-evidence.md"
 COUNT_TEXT = "text absent from the fixture"
 REPORT_MARKDOWN = (
     "# Packaged evidence report\n\nThe fixture original line is recorded in [E1]. "
-    "The keyword counts are recorded in [Q1]. Finding [F1] cites the zero-match search."
+    "The keyword counts are recorded in [Q1]. Finding [F1] cites the zero-match search. "
+    "Q4 maintenance is a literal label."
 )
 EXPIRED_CALL = "fixture-expired-evidence"
 PATTERN_CALL = "fixture-keywords"
@@ -252,6 +253,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     cards = {item["citation"]: item for item in review["result"]["items"]}
     assert set(cards) == {"E1", "F1", "Q1", "Q2"}, cards
     assert cards["E1"]["original_status"] == "verified", cards
+    assert [warning["candidate"] for warning in review["result"]["citation_warnings"]] == ["Q4"], review
     saved = read_tool_reply(last, REPORT_CALL)
     assert saved["status"] == "completed" and saved["result"]["verified_evidence"] == 1, saved
     assert saved["result"]["query_count"] == 2, saved
@@ -267,8 +269,15 @@ def run_investigation(args, source, case, original_sha, env, server):
     metadata = json.loads((case / "reports" / references["evidence_file"]).read_text(encoding="utf-8"))
     assert json.loads(invoke([*args, "export-report", "1", "--evidence"], env).stdout) == metadata
     assert metadata["direct_evidence"] == [1], metadata
-    assert metadata["mechanical_review"]["draft_sha256"] == review["result"]["draft_sha256"], metadata
+    audit = metadata["mechanical_review"]
+    assert audit["draft_sha256"] == review["result"]["draft_sha256"], metadata
+    assert audit["check_count"] == 0 and audit["checks"] == [], audit
+    assert audit["evidence_state_changes"] == audit["unverified_at_review"] == audit["unverified_at_publication"] == 0, audit
+    assert not metadata["evidence"][0]["original_state_changed_since_review"], metadata
+    assert metadata["evidence"][0]["reviewed_original"]["verified_sha256"] == original_sha, metadata
     assert metadata["direct_queries"] == [1] and metadata["findings"][0]["query_ids"] == [2], metadata
+    assert metadata["findings"][0]["kind"] == "fact", metadata
+    assert metadata["findings"][0]["body"] == "The scoped text search returned zero rows.", metadata
     measurements = {query["query_id"]: query for query in metadata["queries"]}
     assert measurements[1]["measurement"]["patterns"] == patterns, measurements
     measurement = measurements[2]

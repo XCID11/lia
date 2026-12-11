@@ -1,11 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::report_review::Request;
+use crate::report_review::{EvidenceState, Request};
 
 const MAX_REVIEWS: usize = 8;
 
@@ -25,6 +25,8 @@ struct Capture {
     page: Value,
     unresolved_citations: u64,
     unpassed_checks: u64,
+    evidence: BTreeMap<i64, EvidenceState>,
+    checks: Vec<Value>,
     completed_at: Option<DateTime<Utc>>,
 }
 
@@ -33,6 +35,21 @@ pub(crate) struct Receipt<'a> {
     draft_sha256: &'a str,
     scope_sha256: &'a str,
     completed_at: DateTime<Utc>,
+    check_count: usize,
+    checks: &'a [Value],
+    decode_json: &'a [String],
+    unverified_at_review: usize,
+    narrative_assessed_by_core: bool,
+    #[serde(skip)]
+    evidence: &'a BTreeMap<i64, EvidenceState>,
+}
+
+impl Receipt<'_> {
+    pub(crate) fn reviewed_original(&self, id: i64) -> Result<&EvidenceState> {
+        self.evidence.get(&id).with_context(|| {
+            format!("Original state for [E{id}] is missing from review. Review the draft again.")
+        })
+    }
 }
 
 impl Reviews {
@@ -84,6 +101,8 @@ impl Reviews {
             page: Value::Null,
             unresolved_citations: 0,
             unpassed_checks: 0,
+            evidence: BTreeMap::new(),
+            checks: Vec::new(),
             completed_at: None,
         };
         capture.accept(offset, page)?;
@@ -122,6 +141,12 @@ impl Reviews {
             draft_sha256: &capture.draft_sha256,
             scope_sha256: &capture.scope_sha256,
             completed_at,
+            check_count: capture.checks.len(),
+            checks: &capture.checks,
+            decode_json: &capture.request.decode_json,
+            unverified_at_review: capture.unverified_at_review(),
+            narrative_assessed_by_core: false,
+            evidence: &capture.evidence,
         })
     }
 }
@@ -147,6 +172,23 @@ impl Capture {
         let unpassed = page["unpassed_checks"]
             .as_u64()
             .context("Missing field check counts")?;
+        let originals = page["items"]
+            .as_array()
+            .context("Missing report review items")?
+            .iter()
+            .filter_map(|item| item["record_id"].as_i64().map(|id| (id, item)))
+            .map(|(id, item)| Ok((id, serde_json::from_value(item.clone())?, item)))
+            .collect::<Result<Vec<_>>>()?;
+        for (id, original, item) in originals {
+            self.evidence.insert(id, original);
+            if let Some(checks) = item["checks"].as_array() {
+                self.checks.extend(checks.iter().cloned().map(|mut check| {
+                    check["record_id"] = json!(id);
+                    check["content_origin"] = item["content_origin"].clone();
+                    check
+                }));
+            }
+        }
         self.next_offset = next_offset;
         self.unresolved_citations += unresolved;
         self.unpassed_checks += unpassed;
@@ -154,6 +196,7 @@ impl Capture {
         page["snapshot"] = json!(self.token);
         page["review_progress"] = json!({
             "unresolved_citations":self.unresolved_citations,"unpassed_checks":self.unpassed_checks,
+            "check_count":self.checks.len(), "unverified_at_review":self.unverified_at_review(),
             "all_pages_read":next_offset.is_none()
         });
         if next_offset.is_none() && self.unresolved_citations == 0 && self.unpassed_checks == 0 {
@@ -162,6 +205,13 @@ impl Capture {
         }
         self.page = page;
         Ok(())
+    }
+
+    fn unverified_at_review(&self) -> usize {
+        self.evidence
+            .values()
+            .filter(|record| !record.is_verified())
+            .count()
     }
 }
 
@@ -179,12 +229,22 @@ mod tests {
             }
             Ok(serde_json::from_value(data)?)
         };
-        let page = |next, unpassed| {
+        let page = |next, unpassed, items| {
             json!({"draft_sha256":"abc", "review_scope_sha256":"scope", "next_offset":next,
-                "unresolved_citations":0, "unpassed_checks":unpassed})
+                "unresolved_citations":0, "unpassed_checks":unpassed, "items":items})
+        };
+        let record = |id, status, verified_sha256, origin| {
+            json!({"record_id":id, "original_status":status,"indexed_sha256":"digest",
+                "verified_sha256":verified_sha256,"materialized":origin == "cached_excerpt",
+                "content_origin":origin,"checks":[{"field":"status","expected":200,"actual":200,"status":"match"}]})
         };
         let first = reviews.page("session-a", request(None, 0)?, "abc", |_| {
-            Ok(page(Some(2), 0))
+            Ok(page(
+                Some(2),
+                0,
+                json!([record(1, "verified", Some("digest"), "verified_original"),
+                {"citation":"E1","review_item":"occurrence"}]),
+            ))
         })?;
         let snapshot = &first["snapshot"];
         let token = snapshot.as_str().context("First page has no snapshot")?;
@@ -214,14 +274,21 @@ mod tests {
             first
         );
         let last = reviews.page("session-a", request(Some(snapshot), 2)?, "abc", |_| {
-            Ok(page(None, 0))
+            Ok(page(
+                None,
+                0,
+                json!([record(2, "missing", None, "cached_excerpt")]),
+            ))
         })?;
         assert_eq!(last["review_token"], *snapshot);
-        assert!(
-            reviews
-                .completed("session-a", "capture.md", token, "abc", "scope")
-                .is_ok()
-        );
+        let complete = reviews.completed("session-a", "capture.md", token, "abc", "scope")?;
+        assert!(!complete.reviewed_original(2)?.is_verified());
+        let audit = serde_json::to_value(complete)?;
+        assert_eq!(audit["check_count"], 2);
+        assert_eq!(audit["unverified_at_review"], 1);
+        assert_eq!(audit["checks"][0]["record_id"], 1);
+        assert_eq!(audit["checks"][1]["record_id"], 2);
+        assert_eq!(audit["checks"][1]["content_origin"], "cached_excerpt");
         assert!(
             reviews
                 .completed("session-a", "capture.md", token, "abc", "revised")
@@ -234,7 +301,9 @@ mod tests {
                 .is_err()
         );
 
-        let blocked = reviews.page("session-a", request(None, 0)?, "abc", |_| Ok(page(None, 1)))?;
+        let blocked = reviews.page("session-a", request(None, 0)?, "abc", |_| {
+            Ok(page(None, 1, json!([])))
+        })?;
         assert_eq!(blocked["review_progress"]["all_pages_read"], true);
         assert_eq!(blocked["review_progress"]["unpassed_checks"], 1);
         assert!(blocked["review_token"].is_null());

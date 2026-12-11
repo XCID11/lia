@@ -24,6 +24,8 @@ const MAX_SNAPSHOT_REPORTS: i64 = 10;
 const MAX_CASE_ITEMS: usize = 10;
 const FINDING_PREVIEW_BYTES: usize = 1024;
 pub(crate) const MAX_REPORT_BYTES: usize = 262_144;
+// Stored reports also contain the bounded, escaped publication snapshot.
+pub(crate) const MAX_STORED_REPORT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RECEIPT_BYTES: usize = 65_536;
 const MAX_OPERATION_AUDIT_INPUT_BYTES: usize = 16_000;
 const MAX_AGGREGATE_BYTES: usize = 96 * 1024;
@@ -2369,7 +2371,11 @@ fn before_page(mut items: Vec<Value>, limit: usize) -> Value {
 
 fn insert_report(db: &Connection, title: &str, markdown: &str) -> Result<i64> {
     required(title, "Title", 512)?;
-    required(markdown, "Report Markdown", MAX_REPORT_BYTES)?;
+    required(
+        markdown,
+        "Report Markdown and publication metadata",
+        MAX_STORED_REPORT_BYTES,
+    )?;
     db.execute(
         "INSERT INTO reports(title,markdown) VALUES (?1,?2)",
         params![title, markdown],

@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use duckdb::Connection;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -35,6 +35,8 @@ pub(crate) struct Request {
     expected_detail_sha256: Option<String>,
     fields: Option<Vec<String>>,
     #[serde(default)]
+    pub(crate) decode_json: Vec<String>,
+    #[serde(default)]
     checks: Vec<FieldCheck>,
 }
 
@@ -49,6 +51,33 @@ struct FieldCheck {
 struct RecordChecks {
     selection: Selection,
     checks: Vec<FieldCheck>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct EvidenceState {
+    pub(crate) original_status: String,
+    pub(crate) indexed_sha256: String,
+    pub(crate) verified_sha256: Option<String>,
+    pub(crate) materialized: bool,
+}
+
+impl EvidenceState {
+    pub(crate) fn is_verified(&self) -> bool {
+        self.verified_sha256.is_some()
+    }
+}
+
+pub(crate) fn evidence_audit(record: &ingest::Evidence) -> EvidenceState {
+    let authenticated = matches!(
+        record.original_status,
+        "verified" | "verified_indexed" | "verified_prefix"
+    );
+    EvidenceState {
+        original_status: record.original_status.to_owned(),
+        indexed_sha256: record.indexed_sha256.clone(),
+        verified_sha256: authenticated.then(|| record.sha256.clone()),
+        materialized: record.materialized,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -148,10 +177,27 @@ pub(crate) fn read(
         fields.len() <= MAX_FIELDS,
         "Report review accepts up to {MAX_FIELDS} selected fields"
     );
+    ensure!(
+        request.decode_json.len() <= projection::MAX_DECODE_JSON_PATHS,
+        "Select at most {} JSON-string decode paths",
+        projection::MAX_DECODE_JSON_PATHS
+    );
+    ensure!(
+        request.decode_json.iter().all(|path| fields
+            .iter()
+            .chain(request.checks.iter().map(|check| &check.field))
+            .any(|field| decoder_applies(field, path))),
+        "Every JSON-string decode path must be a selected preview or check field or its ancestor"
+    );
     let selection = (!fields.is_empty())
-        .then(|| Selection::new(fields.clone()))
+        .then(|| scoped_selection(fields.clone(), &request.decode_json))
         .transpose()?;
-    let checks = plan_checks(&scope.evidence, &fields, request.checks)?;
+    let checks = plan_checks(
+        &scope.evidence,
+        &fields,
+        &request.decode_json,
+        request.checks,
+    )?;
     let all = scope
         .findings
         .keys()
@@ -249,13 +295,15 @@ pub(crate) fn read(
         }
     }
     let next = offset + items.len();
-    Ok(
-        json!({"path":request.path,"draft_sha256":draft_sha,"review_scope_sha256":scope_sha,
+    let mut result = json!({"path":request.path,"draft_sha256":draft_sha,"review_scope_sha256":scope_sha,
         "references":all.len(),"occurrences":occurrences,"review_items":total,
         "offset":offset,"next_offset":(next < total).then_some(next),"items":items,
         "unresolved_citations":unresolved,"unpassed_checks":unpassed,
-        "review":"Compare each draft occurrence with its citation. Later pages include additional occurrences. Use detail with an F or Q citation to read its full saved content."}),
-    )
+        "review":"Compare each draft occurrence with its citation. Later pages include additional occurrences. Use detail with an F or Q citation to read its full saved content."});
+    if offset == 0 && !citations.warnings().is_empty() {
+        result["citation_warnings"] = json!(citations.warnings());
+    }
+    Ok(result)
 }
 
 fn push_item(items: &mut Vec<Value>, bytes: &mut usize, item: Value) -> Result<bool> {
@@ -309,7 +357,10 @@ fn read_detail(
     scope_sha: &str,
 ) -> Result<Value> {
     ensure!(
-        request.snapshot.is_none() && request.fields.is_none() && request.checks.is_empty(),
+        request.snapshot.is_none()
+            && request.fields.is_none()
+            && request.decode_json.is_empty()
+            && request.checks.is_empty(),
         "Read one detail with path, detail, offset and expected_detail_sha256 only"
     );
     let id = citation
@@ -357,9 +408,35 @@ fn read_detail(
     )
 }
 
+fn decoder_applies(field: &str, path: &str) -> bool {
+    let escaped;
+    let field = if field.starts_with('/') {
+        field
+    } else {
+        escaped = format!("/{}", field.replace('~', "~0").replace('/', "~1"));
+        &escaped
+    };
+    field == path
+        || field
+            .strip_prefix(path)
+            .is_some_and(|tail| tail.starts_with('/'))
+}
+
+fn scoped_selection(fields: Vec<String>, decode_json: &[String]) -> Result<Selection> {
+    // A decoder used by a check on one record should not affect another
+    // record selected only for a different check or for the shared preview.
+    let decoders = decode_json
+        .iter()
+        .filter(|path| fields.iter().any(|field| decoder_applies(field, path)))
+        .cloned()
+        .collect();
+    Selection::with_decode_json(fields, decoders)
+}
+
 fn plan_checks(
     evidence: &BTreeSet<i64>,
     fields: &[String],
+    decode_json: &[String],
     checks: Vec<FieldCheck>,
 ) -> Result<BTreeMap<i64, RecordChecks>> {
     ensure!(
@@ -391,7 +468,7 @@ fn plan_checks(
                     names.push(name.clone());
                 }
             }
-            let selection = Selection::new(names)?;
+            let selection = scoped_selection(names, decode_json)?;
             Ok((id, RecordChecks { selection, checks }))
         })
         .collect()
@@ -428,8 +505,19 @@ fn record_cards(
         card["original_timestamp"] = clipped(&card["original_timestamp"], 128);
         card["source_id"] = json!(record.source_id);
         card["path"] = clipped(&json!(record.path), 256);
+        card["offset_space"] = json!(record.offset_space);
+        card["byte_offset"] = json!(record.byte_offset);
+        card["byte_length"] = json!(record.byte_length);
         card["start_line"] = json!(record.start_line);
-        card["original_status"] = json!(record.original_status);
+        card["end_line"] = json!(record.end_line);
+        card["indexed_byte_size"] = json!(record.indexed_byte_size);
+        card["verified_byte_size"] = json!(record.verified_byte_size);
+        let Value::Object(audit) = serde_json::to_value(evidence_audit(&record))? else {
+            unreachable!("Evidence state serializes as an object");
+        };
+        card.as_object_mut()
+            .context("Invalid evidence review card")?
+            .extend(audit);
         let content_origin = match (record.original_status, record.materialized) {
             ("verified" | "verified_prefix" | "verified_indexed", false) => "verified_original",
             (_, true) => "cached_excerpt",
@@ -449,7 +537,12 @@ fn record_cards(
             } else {
                 card["parsed_fields"] = values.clone();
             }
-            for name in ["projection_status", "missing_fields", "omitted_fields"] {
+            for name in [
+                "projection_status",
+                "missing_fields",
+                "omitted_fields",
+                "decode_json_status",
+            ] {
                 if let Some(value) = selected.get(name) {
                     card[name] = value.clone();
                 }
@@ -467,7 +560,15 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
     let mut results = Vec::with_capacity(checks.len());
     for check in checks {
         let mut row = json!({"field":check.field,"expected":check.equals});
-        let status = match selected["parsed_fields"].get(&check.field) {
+        let actual = selected["parsed_fields"].get(&check.field);
+        if let Some(actual) = actual {
+            if query::has_unsafe_json_integer(actual) {
+                row["actual_json"] = json!(actual.to_string());
+            } else {
+                row["actual"] = actual.clone();
+            }
+        }
+        let status = match actual {
             Some(actual) if actual == &check.equals => "match",
             Some(_) => "mismatch",
             None if selected["missing_fields"].as_array().is_some_and(|fields| {
@@ -479,9 +580,21 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
                 "missing_field"
             }
             None => {
+                let decode_status =
+                    selected["decode_json_status"]
+                        .as_object()
+                        .and_then(|statuses| {
+                            statuses.iter().find_map(|(path, status)| {
+                                let reason = status.as_str()?;
+                                (matches!(reason, "invalid_json" | "byte_limit")
+                                    && decoder_applies(&check.field, path))
+                                .then_some(reason)
+                            })
+                        });
                 row["reason"] = json!(
                     selected["projection_status"]
                         .as_str()
+                        .or(decode_status)
                         .unwrap_or("field_omitted")
                 );
                 "not_checked"
@@ -667,9 +780,9 @@ mod tests {
         assert_eq!(
             cards["E1"]["checks"],
             json!([
-                {"field":"/response/code","expected":200,"status":"mismatch"},
-                {"field":"/response/code","expected":"503","status":"mismatch"},
-                {"field":"retry","expected":null,"status":"match"},
+                {"field":"/response/code","expected":200,"status":"mismatch","actual":503},
+                {"field":"/response/code","expected":"503","status":"mismatch","actual":503},
+                {"field":"retry","expected":null,"status":"match","actual":null},
                 {"field":"missing","expected":null,"status":"missing_field"},
                 {"field":"large","expected":"x","status":"not_checked","reason":"field_omitted"}
             ])
@@ -714,6 +827,115 @@ mod tests {
                 .to_string()
                 .contains("outside the draft's citations")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn review_decodes_only_requested_records_and_preserves_evidence_state() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let original = fixture.path().join("records.jsonl");
+        let verified = json!({"a/b":"{\"status\":200,\"empty\":null,\"exact\":9007199254740993}"});
+        let records = format!(
+            "{verified}\n{}\n{}\n{}\n",
+            json!({"bad":"invalid-json"}),
+            json!({"large":serde_json::to_string(&"x".repeat(17 * 1024))?}),
+            json!({"status":true})
+        );
+        std::fs::write(&original, &records)?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        ingest::import(
+            &mut conn,
+            std::slice::from_ref(&original),
+            &ImportOptions::default(),
+        )?;
+        let state = State::open(&fixture.path().join("case.sqlite"))?;
+        let markdown = "Error E123. Compare cited values [E1], [E2], [E3] and [E4].";
+        let request: Request = serde_json::from_value(json!({"path":"draft.md",
+        "decode_json":["/a~1b","/bad","/large"],"checks":[
+            {"evidence_id":1,"field":"/a~1b/status","equals":200},
+            {"evidence_id":1,"field":"/a~1b/empty","equals":null},
+            {"evidence_id":1,"field":"/a~1b/exact","equals":"9007199254740993"},
+            {"evidence_id":2,"field":"/bad/status","equals":200},
+            {"evidence_id":2,"field":"unrelated","equals":true},
+            {"evidence_id":3,"field":"/large/status","equals":200},
+            {"evidence_id":4,"field":"status","equals":true},
+        ]}))?;
+        let cancelled = AtomicBool::new(false);
+        let reviewed = read(&conn, &state, request.clone(), markdown, &cancelled)?;
+        let cards = reviewed["items"].as_array().unwrap();
+        assert_eq!(reviewed["references"], 4);
+        assert_eq!(
+            reviewed["citation_warnings"],
+            json!([{ "line":1,"candidate":"E123","suggested":"[E123]" }])
+        );
+        assert_eq!(cards[0]["decode_json_status"], json!({"/a~1b":"decoded"}));
+        assert_eq!(
+            cards[0]["checks"],
+            json!([
+                {"field":"/a~1b/status","expected":200,"status":"match","actual":200},
+                {"field":"/a~1b/empty","expected":null,"status":"match","actual":null},
+                {"field":"/a~1b/exact","expected":"9007199254740993","status":"mismatch","actual_json":"9007199254740993"},
+            ])
+        );
+        assert_eq!(
+            cards[1]["decode_json_status"],
+            json!({"/bad":"invalid_json"})
+        );
+        assert_eq!(cards[1]["checks"][0]["reason"], "invalid_json");
+        assert_eq!(cards[1]["checks"][1]["status"], "missing_field");
+        assert_eq!(
+            cards[2]["decode_json_status"],
+            json!({"/large":"byte_limit"})
+        );
+        assert_eq!(cards[2]["checks"][0]["reason"], "byte_limit");
+        assert!(cards[3].get("decode_json_status").is_none());
+        assert_eq!(cards[3]["checks"][0]["status"], "match");
+        assert_eq!(reviewed["unpassed_checks"], 4);
+        let live: EvidenceState = serde_json::from_value(cards[0].clone())?;
+        assert!(live.is_verified());
+        assert_eq!(
+            live.verified_sha256.as_deref(),
+            Some(draft_sha256(&records).as_str())
+        );
+        assert_eq!(live.indexed_sha256, draft_sha256(&records));
+        assert_eq!(cards[0]["byte_offset"], 0);
+        assert_eq!(cards[0]["byte_length"], verified.to_string().len() + 1);
+        assert_eq!(cards[0]["indexed_byte_size"], records.len());
+        assert_eq!(cards[0]["verified_byte_size"], records.len());
+        assert_eq!(cards[0]["offset_space"], "original");
+
+        let preview = serde_json::from_value(json!({"path":"draft.md","fields":["/a~1b/status"],
+            "decode_json":["/a~1b"]}))?;
+        assert_eq!(
+            read(&conn, &state, preview, markdown, &cancelled)?["items"][0]["parsed_fields"]["/a~1b/status"],
+            200
+        );
+        let unused = serde_json::from_value(json!({"path":"draft.md","fields":["/a~1b/status"],
+            "decode_json":["/unknown"]}))?;
+        assert!(
+            read(&conn, &state, unused, markdown, &cancelled)
+                .unwrap_err()
+                .to_string()
+                .contains("selected preview or check field")
+        );
+
+        conn.execute(
+            "UPDATE records SET raw_message = ? WHERE id = 1",
+            [verified.to_string()],
+        )?;
+        std::fs::remove_file(&original)?;
+        let reviewed = read(&conn, &state, request, markdown, &cancelled)?;
+        let cached = &reviewed["items"][0];
+        let offline: EvidenceState = serde_json::from_value(cached.clone())?;
+        assert!(!offline.is_verified());
+        assert!(offline.materialized);
+        assert_eq!(offline.original_status, "missing");
+        assert_eq!(offline.indexed_sha256, live.indexed_sha256);
+        assert_eq!(cached["content_origin"], "cached_excerpt");
+        assert_eq!(cached["checks"][0]["status"], "match");
+        assert_eq!(reviewed["items"][1]["content_origin"], "unavailable");
+        assert_eq!(reviewed["items"][1]["checks"][0]["reason"], "unavailable");
         Ok(())
     }
 
