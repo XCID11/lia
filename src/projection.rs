@@ -144,9 +144,13 @@ impl Selection {
         let Some(fields) = parser.projectable_fields(record) else {
             return Ok(unavailable("parse_failed"));
         };
+        self.project_fields(&fields)
+    }
+
+    pub(crate) fn project_fields(&self, fields: &Value) -> Result<Value> {
         self.select(|name, pointer| {
             let value = match pointer {
-                Some(path) => value_at(&fields, path),
+                Some(path) => value_at(fields, path),
                 None => fields.get(name),
             };
             Ok(value.map(SelectedValue::Parsed))
@@ -322,6 +326,57 @@ pub(crate) struct EvidenceProjection {
 }
 
 impl EvidenceProjection {
+    pub(crate) fn parser_for(
+        &mut self,
+        conn: &Connection,
+        source_id: i64,
+    ) -> Result<&ReferenceParser> {
+        Ok(match self.parsers.entry(source_id) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let (format, options, headers) = conn.query_row(
+                    "SELECT format, options, coalesce(headers, '') FROM sources WHERE id = ?",
+                    [source_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )?;
+                entry.insert(ReferenceParser::new(&options, &format, &headers)?)
+            }
+        })
+    }
+
+    pub(crate) fn fields(
+        &mut self,
+        conn: &Connection,
+        evidence: &Evidence,
+    ) -> Result<std::result::Result<Value, &'static str>> {
+        if !evidence.payload_available {
+            return Ok(Err("unavailable"));
+        }
+        if evidence.truncated {
+            return Ok(Err("record_truncated"));
+        }
+        let malformed: bool = conn
+            .query_row(
+                "SELECT malformed OR parse_failed IS TRUE FROM records WHERE id = ?",
+                [evidence.record_id],
+                |row| row.get(0),
+            )
+            .context("Read indexed record parse status")?;
+        if malformed {
+            return Ok(Err("parse_failed"));
+        }
+        Ok(self
+            .parser_for(conn, evidence.source_id)?
+            .projectable_fields(&evidence.raw_message)
+            .ok_or("parse_failed"))
+    }
+
     pub(crate) fn apply(
         &mut self,
         conn: &Connection,
@@ -329,34 +384,9 @@ impl EvidenceProjection {
         selection: &Selection,
     ) -> Result<Value> {
         let mut result = evidence_metadata(evidence);
-        let projected = if !evidence.payload_available {
-            unavailable("unavailable")
-        } else if evidence.truncated {
-            unavailable("record_truncated")
-        } else {
-            let malformed: bool = conn
-                .query_row(
-                    "SELECT malformed OR parse_failed IS TRUE FROM records WHERE id = ?",
-                    [evidence.record_id],
-                    |row| row.get(0),
-                )
-                .context("Read indexed record parse status")?;
-            if malformed {
-                unavailable("parse_failed")
-            } else {
-                let parser = match self.parsers.entry(evidence.source_id) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let (format, options, headers) = conn.query_row(
-                            "SELECT format, options, coalesce(headers, '') FROM sources WHERE id = ?",
-                            [evidence.source_id],
-                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
-                        )?;
-                        entry.insert(ReferenceParser::new(&options, &format, &headers)?)
-                    }
-                };
-                selection.project_record(parser, &evidence.raw_message)?
-            }
+        let projected = match self.fields(conn, evidence)? {
+            Ok(fields) => selection.project_fields(&fields)?,
+            Err(reason) => unavailable(reason),
         };
         attach_projection(&mut result, projected);
         Ok(result)

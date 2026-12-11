@@ -158,6 +158,7 @@ The outline draws on the impact, timeline, and follow-up sections in public inci
 - **Preserve counts and search scope.** Pi's count and group tools save bounded measurements by default. It can save a query page explicitly, then reopen the saved result and cite it with a `[Q#]` reference. Check the selector, covered time range, excluded records, and captured page before reporting a total.
 - **Keep findings and hypotheses up to date.** Ask Pi to record what the logs show, distinguish uncertain explanations, and save concrete next steps. Use `findings`, `review-finding`, or `todo list --status open` from the CLI to inspect or review saved work. Preview the affected records before applying a broad classification.
 - **Review the current draft.** Pi saves the draft under `work/` and can compare selected fields with expected values during report review. After a change to the draft or a cited finding, review the updated version before publication. The receipt preserves which field checks ran and what the cited findings said at publication.
+- **Correct the draft in place.** Pi can read its physical lines and replace several ranges in one revision. Citation review lists suspect references and points to their editable draft positions. Pi can fix confirmed citations in a batch by choosing the exact existing references. Expanded measurement content is marked separately.
 
 ## Case files and recovery
 

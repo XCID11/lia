@@ -19,6 +19,12 @@ interface ResponseShape {
   structured_tool_calls: number;
 }
 
+interface ResponseRetry {
+  reason: "no_visible_response";
+  attempt: number;
+  previous_request: number;
+}
+
 interface ProviderRequest {
   ordinal: number;
   started: number;
@@ -52,9 +58,10 @@ const MAX_SKILL_PAGE_BYTES = 16 * 1024;
 const MAX_CORE_REPLY_BYTES = 320 * 1024;
 const MAX_TRACE_BODY_BYTES = 128 * 1024;
 const MAX_TRACE_RUN_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_RESPONSE_RETRIES = 2;
 const TRACE_BODY_LIMIT = Symbol("trace body limit");
 const REPEAT_WINDOW = 32;
-const REPEAT_TOOLS = new Set(["read", "work_read", "query", "count", "group", "case_state", "report_review"]);
+const REPEAT_TOOLS = new Set(["read", "work_read", "work_write", "query", "count", "group", "case_state", "report_review"]);
 
 interface TraceBody {
   full: ObjectValue;
@@ -340,6 +347,7 @@ class CaseTrace {
         this.#deliveryErrors += 1;
       }
     });
+    return this.#tail;
   }
 
   async finish(data: ObjectValue) {
@@ -427,67 +435,187 @@ function repeatedObservation(tool: string, args: ObjectValue, reply: ObjectValue
 interface RepeatedCall {
   observation: string;
   occurrences: number;
+  argumentDigest: string | undefined;
+  varied: boolean;
   operationId?: string;
+}
+
+interface ReviewStage {
+  path: string;
+  revision: string;
+  state: string;
+  unresolvedChecks: unknown;
+  unresolvedCitations: unknown;
+  failedChecks: unknown[];
+}
+
+function remember<K, V>(map: Map<K, V>, key: K, value: V) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > REPEAT_WINDOW) {
+    const oldest = map.keys().next();
+    if (!oldest.done) map.delete(oldest.value);
+  }
+}
+
+function fileRevision(value: unknown): string | undefined {
+  return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value) ? value.toLowerCase() : undefined;
+}
+
+function observationAction(tool: string, request: ObjectValue): string {
+  if (tool === "work_write") {
+    if (Object.hasOwn(request, "citation_fixes")) return "fix_citations";
+    if (Object.hasOwn(request, "replace_lines")) return "replace_lines";
+    if (Object.hasOwn(request, "replace")) return "replace_text";
+    return request.append === true ? "append" : "write";
+  }
+  if (tool === "work_read") {
+    if (Object.hasOwn(request, "anchor")) return "read_anchor";
+    return Object.hasOwn(request, "start_line") ? "read_lines" : "read_page";
+  }
+  if (tool === "report_review") {
+    if (request.add_checks === true) return "add_checks";
+    if (Object.hasOwn(request, "resolve_checks")) return "resolve_checks";
+    if (Object.hasOwn(request, "warning_offset")) return "read_warnings";
+    if (Object.hasOwn(request, "detail")) return "read_detail";
+    return request.snapshot === undefined ? "resume_review" : "review_page";
+  }
+  return tool;
+}
+
+function failureCause(tool: string, reply: ObjectValue): string | undefined {
+  if (reply.status !== "failed") return;
+  if (reply.code === "invalid_arguments") return "invalid_arguments";
+  if (tool !== "work_write" && tool !== "work_read") return;
+  if (typeof reply.code === "string" && /^(?:work_(?:revision_required|revision_changed|replace_not_found|replace_ambiguous|line_exceeds_limit)|(?:invalid|overlapping)_work_(?:line_ranges?|spans?)|invalid_work_(?:line|offset))$/.test(reply.code)) {
+    return reply.code;
+  }
+  // Older Core operation receipts returned only the original error text.
+  if (typeof reply.error !== "string") return;
+  if (reply.error.startsWith("Replacement old text was not found.")) return "work_replace_not_found";
+  if (reply.error.startsWith("Replacement old text must match exactly once.")) return "work_replace_ambiguous";
+  if (reply.error.startsWith("Work file changed.")) return "work_revision_changed";
+}
+
+function reportStage(path: string, revision: string, data: ObjectValue): ReviewStage | undefined {
+  const state = typeof data.review_state === "string" ? data.review_state
+    : typeof data.review_token === "string" ? "publishable" : undefined;
+  if (!state) return;
+  const progress = object(data.review_progress) ? data.review_progress : {};
+  const failedChecks = Array.isArray(data.failed_checks) ? data.failed_checks.slice(0, 4)
+    .flatMap((check) => object(check) && Number.isSafeInteger(check.check_id) ? [check.check_id] : []) : [];
+  return { path, revision, state, unresolvedChecks: progress.unpassed_checks,
+    unresolvedCitations: progress.unresolved_citations, failedChecks };
 }
 
 class ProgressObserver {
   #calls = new Map<string, RepeatedCall>();
+  #failures = new Map<string, RepeatedCall>();
   #drafts = new Map<string, string>();
+  #stage?: ReviewStage;
+  #indexedRevision = 0;
 
   reset() {
     this.#calls.clear();
+    this.#failures.clear();
     this.#drafts.clear();
+    this.#stage = undefined;
+    this.#indexedRevision = 0;
   }
 
-  observe(tool: string, args: ObjectValue, reply: ObjectValue, mutating: boolean, operationId?: string): ObjectValue | undefined {
+  #record(map: Map<string, RepeatedCall>, key: string, observation: string, argumentDigest: string | undefined, operationId?: string) {
+    const previous = map.get(key);
+    const same = previous?.observation === observation;
+    const occurrences = same ? previous.occurrences + 1 : 1;
+    const varied = same && (previous.varied || previous.argumentDigest !== argumentDigest);
+    remember(map, key, { observation, occurrences, argumentDigest, varied, operationId });
+    return { occurrences, varied, previousOperation: previous?.operationId };
+  }
+
+  observe(tool: string, args: ObjectValue | undefined, reply: ObjectValue, mutating: boolean, operationId?: string): ObjectValue | undefined {
     const data = object(reply.result) ? reply.result : {};
-    const review = reviewCall(tool, args);
+    const input = args ?? {};
+    const operation = reviewCall(tool, input) ? "report_review" : tool;
+    const request = operation === "report_review" && object(input.report_review) ? input.report_review : input;
+    const action = observationAction(operation, request);
+    const work = operation === "report_review" || tool === "work_read" || tool === "work_write" || tool === "finalize_report";
+    const targetPath = request.path ?? data.path;
+    const path = work && typeof targetPath === "string" && Buffer.byteLength(targetPath) <= 1024 ? targetPath : undefined;
+    const restart = object(reply.restart_args) ? reply.restart_args : {};
+    const observed = work ? fileRevision(operation === "report_review" ? data.draft_sha256 : data.sha256)
+      ?? fileRevision(reply.current_sha256) ?? fileRevision(restart.expected_sha256) : undefined;
+    if (path && observed) {
+      if (this.#stage?.path === path && this.#stage.revision !== observed) this.#stage = undefined;
+      remember(this.#drafts, path, observed);
+    }
+    const revision = observed ?? (path ? this.#drafts.get(path) : undefined) ?? fileRevision(request.expected_sha256);
     if (reply.status === "completed" && !reply.replayed) {
-      const digest = review ? data.draft_sha256 : data.sha256;
-      if ((review || tool === "work_read" || tool === "work_write")
-          && typeof data.path === "string" && typeof digest === "string") {
-        const previous = this.#drafts.get(data.path);
-        if (previous !== digest && (previous !== undefined || tool === "work_write")) this.#calls.clear();
-        this.#drafts.delete(data.path);
-        this.#drafts.set(data.path, digest);
-        if (this.#drafts.size > REPEAT_WINDOW) this.#drafts.delete(this.#drafts.keys().next().value!);
-      } else if (mutating && !REPEAT_TOOLS.has(tool) && data.changed !== false
-          && !(tool === "index_source" && data.sources === 0 && data.skipped_sources === 1)) {
-        this.#calls.clear();
+      if (path && observed && operation === "report_review" && action !== "read_warnings" && action !== "read_detail") {
+        this.#stage = reportStage(path, observed, data) ?? this.#stage;
+      } else if (tool === "finalize_report" && this.#stage?.path === path) {
+        this.#stage = undefined;
+      }
+      if (mutating && ["index_source", "materialize", "unmaterialize", "classify"].includes(tool)
+        && data.changed !== false && !(tool === "classify" && request.action === "preview")
+        && !(tool === "index_source" && data.sources === 0 && data.skipped_sources === 1)) {
+        this.#indexedRevision += 1;
       }
     }
     if (reply.status !== "failed" && (reply.status !== "completed" || !REPEAT_TOOLS.has(tool))) return;
-    const invalid = reply.code === "invalid_arguments";
-    const observation = canonicalDigest(repeatedObservation(tool, args, reply));
-    const key = canonicalDigest([tool, invalid ? observation : args]);
-    const previous = this.#calls.get(key);
-    const occurrences = previous?.observation === observation ? previous.occurrences + 1 : 1;
-    this.#calls.delete(key);
-    this.#calls.set(key, { observation, occurrences, operationId });
-    if (this.#calls.size > REPEAT_WINDOW) this.#calls.delete(this.#calls.keys().next().value!);
-    if (occurrences !== 3 && occurrences % 6 !== 0) return;
+    const observation = canonicalDigest(repeatedObservation(tool, input, reply));
+    const indexRevision = ["query", "group", "count"].includes(tool) ? this.#indexedRevision : undefined;
+    const scope = [operation, action, path, revision, indexRevision];
+    const argumentDigest = args && canonicalDigest(request);
+    const exact = argumentDigest ? this.#record(this.#calls, canonicalDigest([...scope, argumentDigest]), observation, argumentDigest, operationId) : undefined;
+    const cause = failureCause(tool, reply);
+    const related = cause && (path || cause === "invalid_arguments")
+      ? this.#record(this.#failures, canonicalDigest([...scope, cause]), cause === "invalid_arguments" ? observation : cause, argumentDigest, operationId)
+      : undefined;
+    const due = (count: number) => count === 3 || count % 6 === 0;
+    const exactMatch = exact !== undefined && due(exact.occurrences);
+    const match = exactMatch ? exact : related && (related.varied || args === undefined) && due(related.occurrences) ? related : undefined;
+    if (!match) return;
 
-    const progress = object(data.review_progress) ? data.review_progress : {};
-    const failedChecks = Array.isArray(data.failed_checks) ? data.failed_checks.slice(0, 4)
-      .flatMap((check) => object(check) && Number.isSafeInteger(check.check_id) ? [check.check_id] : []) : [];
+    const latest = !path || path === this.#stage?.path ? this.#stage : undefined;
     return {
-      code: invalid ? "repeated_argument_error" : "repeated_result",
-      occurrences,
-      previous_operation_id: previous?.operationId,
-      unresolved_checks: progress.unpassed_checks,
-      unresolved_citations: progress.unresolved_citations,
-      failed_check_ids: failedChecks.length ? failedChecks : undefined,
-      next: repeatedNext(tool, args, reply, data),
-      if_unresolved: occurrences >= 6
+      code: cause === "invalid_arguments" ? "repeated_argument_error" : exactMatch ? "repeated_result" : "repeated_failure",
+      match: exactMatch ? "exact" : "same_failure",
+      occurrences: match.occurrences,
+      previous_operation_id: match.previousOperation,
+      action, failure_code: cause,
+      report_state: latest?.state,
+      report_path: latest?.path,
+      report_sha256: latest?.revision,
+      unresolved_checks: latest?.unresolvedChecks,
+      unresolved_citations: latest?.unresolvedCitations,
+      failed_check_ids: latest?.failedChecks.length ? latest.failedChecks : undefined,
+      next: repeatedNext(tool, input, reply, data, cause),
+      report_guidance: operation !== "report_review" ? reportGuidance(latest) : undefined,
+      if_unresolved: match.occurrences >= 6
         ? "If useful verification is exhausted, keep the draft, save open questions with lia_todo, and report an incomplete investigation that can be resumed."
         : undefined,
     };
   }
 }
 
-function repeatedNext(tool: string, args: ObjectValue, reply: ObjectValue, data: ObjectValue): string {
+function reportGuidance(review?: ReviewStage): string | undefined {
+  if (review?.state === "publishable") return "The draft has reached publication review. Identify the specific unresolved claim before more reads or edits. If no material issue remains, resume the current draft review by path and use its publication arguments.";
+  if (review?.state === "checks_pending" || review?.state === "citations_pending") {
+    return "Resume the draft review and resolve its specific checks or citations. If the issue remains material and cannot be verified, keep the draft for a later investigation.";
+  }
+}
+
+function repeatedNext(tool: string, args: ObjectValue, reply: ObjectValue, data: ObjectValue, cause?: string): string {
   const resultTool = `lia_${tool}`;
   if (reply.status === "failed") {
+    if (tool === "work_write" && ["work_replace_not_found", "work_replace_ambiguous", "invalid_work_line_range", "overlapping_work_line_ranges", "invalid_work_span", "overlapping_work_spans"].includes(cause ?? "")) {
+      const read = object(reply.restart_args) ? "Copy restart_args into lia_work_read or select the affected source draft lines with start_line and line_count."
+        : "Read the affected source draft lines with lia_work_read using start_line and line_count.";
+      return `${read} Use the returned SHA-256 and source lines in replace_lines.`;
+    }
+    if (tool === "work_write" && (cause === "work_revision_changed" || cause === "work_revision_required")) {
+      return "Use the returned restart_args with lia_work_read to get the current SHA-256, then apply the intended line edit against that revision.";
+    }
     if (tool === "work_read" && object(reply.restart_args)) return "Restart lia_work_read with the returned restart_args to read the current revision.";
     if (object(reply.next_args)) return `Use the returned next_args with ${resultTool}.`;
     return typeof reply.fix === "string" ? reply.fix.slice(0, 200)
@@ -514,7 +642,21 @@ function repeatedNext(tool: string, args: ObjectValue, reply: ObjectValue, data:
 
 function repetitionTrace(advisory?: ObjectValue): ObjectValue | undefined {
   if (advisory) return { code: advisory.code, occurrences: advisory.occurrences,
-    previous_operation_id: advisory.previous_operation_id };
+    previous_operation_id: advisory.previous_operation_id, match: advisory.match, action: advisory.action,
+    failure_code: advisory.failure_code, report_state: advisory.report_state };
+}
+
+function rejectedCallArguments(ctx: ExtensionContext, callId: string): ObjectValue | undefined {
+  const session = ctx.sessionManager;
+  let entry = session.getLeafEntry();
+  while (entry) {
+    if (entry.type === "message" && entry.message.role === "assistant") {
+      const call = entry.message.content.find((part) => part.type === "toolCall" && part.id === callId);
+      return call?.type === "toolCall" && object(call.arguments) ? call.arguments : undefined;
+    }
+    if (entry.type === "message" && entry.message.role === "user") return;
+    entry = entry.parentId ? session.getEntry(entry.parentId) : undefined;
+  }
 }
 
 function schemaAtField(parameters: ObjectValue | undefined, field: string): ObjectValue | undefined {
@@ -800,6 +942,8 @@ export default async function lia(pi: ExtensionAPI) {
   let traceOutcome: TraceOutcome = "completed";
   let activeRequest: ProviderRequest | undefined;
   let lastResponse: ResponseShape | undefined;
+  let responseRetries = 0;
+  let pendingResponseRetry: ResponseRetry | undefined;
   let pendingCompaction: { metadata: ObjectValue; recordedBy?: CaseTrace } | undefined;
   const toolReceipts = new Map<string, ObjectValue>();
   const validationReplies = new Map<string, ObjectValue>();
@@ -829,8 +973,9 @@ export default async function lia(pi: ExtensionAPI) {
   }
 
   function traceEvent(event: string, data: ObjectValue, detail?: TraceBody) {
-    trace?.record(event, data, detail);
+    const delivery = trace?.record(event, data, detail);
     pi.appendEntry(`lia.${event}`, data);
+    return delivery;
   }
 
   function compactionMetadata(entry: CompactionEntry) {
@@ -861,10 +1006,12 @@ export default async function lia(pi: ExtensionAPI) {
   async function finishTrace(status: TraceOutcome) {
     const previous = trace;
     trace = undefined;
-    const counts = { provider_requests: providerRequests, stream_events: streamEvents };
+    const stalled = status === "incomplete" && noVisibleResponse();
     const outcome = {
-      status, ...counts, ...lastResponse,
-      termination_reason: status === "incomplete" && noVisibleResponse() ? "no_visible_response" : undefined,
+      status, ...lastResponse,
+      provider_requests: providerRequests, stream_events: streamEvents, response_retries: responseRetries,
+      termination_reason: stalled ? "no_visible_response" : undefined,
+      response_retry_blocked_by: stalled && possible.size > 0 ? "unsettled_operation" : undefined,
     };
     const traceRunId = await previous?.finish(outcome);
     pi.appendEntry("lia.provider-settled", { ...outcome, trace_run_id: traceRunId });
@@ -926,6 +1073,8 @@ export default async function lia(pi: ExtensionAPI) {
     traceOutcome = "completed";
     activeRequest = undefined;
     lastResponse = undefined;
+    responseRetries = 0;
+    pendingResponseRetry = undefined;
     toolReceipts.clear();
     validationReplies.clear();
     progress.reset();
@@ -938,18 +1087,24 @@ export default async function lia(pi: ExtensionAPI) {
   });
 
   pi.on("before_provider_headers", (event) => { credentials.headers(event.headers); });
-  pi.on("before_provider_request", (event, ctx) => {
+  pi.on("before_provider_request", async (event, ctx) => {
     const started = performance.now();
     const startedAt = new Date().toISOString();
     const payload = object(event.payload) ? event.payload : {};
     const system = ctx.getSystemPrompt();
     const ordinal = ++providerRequests;
     activeRequest = { ordinal, started, httpResponses: 0, streamEvents: 0 };
+    const responseRetry = pendingResponseRetry;
+    if (responseRetry) {
+      responseRetries = responseRetry.attempt;
+      pendingResponseRetry = undefined;
+    }
     const compaction = pendingCompaction;
     pendingCompaction = undefined;
     if (compaction && compaction.recordedBy !== trace) trace?.record("session.compacted", compaction.metadata);
-    traceEvent("provider.request", {
+    const delivery = traceEvent("provider.request", {
       request: ordinal, started_at: startedAt, after_compaction_id: compaction?.metadata.compaction_id ?? null,
+      response_retry: responseRetry ?? null,
       provider: credentials.text(ctx.model?.provider ?? ""),
       model: credentials.text(ctx.model?.id ?? ""),
       api: ctx.model?.api,
@@ -961,6 +1116,8 @@ export default async function lia(pi: ExtensionAPI) {
       full: { system_prompt: system, provider_request: event.payload },
       preview: () => requestPreview(system, event.payload, credentials),
     });
+    // Record why a retry was sent even if an interruption kills Pi during the request.
+    if (responseRetry) await delivery;
   });
   pi.on("after_provider_response", (event) => {
     traceEvent("provider.response", {
@@ -1081,7 +1238,7 @@ export default async function lia(pi: ExtensionAPI) {
     if (!credentials.inValue(event.content)) return;
     return { content: event.content.map((part) => part.type === "text" ? { ...part, text: credentials.text(part.text) } : part) };
   });
-  pi.on("tool_execution_end", (event) => {
+  pi.on("tool_execution_end", (event, ctx) => {
     const receipt = toolReceipts.get(event.toolCallId);
     toolReceipts.delete(event.toolCallId);
     const tool = names.has(event.toolName) ? event.toolName.slice("lia_".length) : "unavailable";
@@ -1089,7 +1246,7 @@ export default async function lia(pi: ExtensionAPI) {
       ? validationReply(event.toolName, event.result.content) : undefined;
     let advisory: ObjectValue | undefined;
     if (error) {
-      advisory = progress.observe(tool, {}, error, false);
+      advisory = progress.observe(tool, rejectedCallArguments(ctx, event.toolCallId), error, false);
       validationReplies.set(event.toolCallId, advisory ? { ...error, progress_advisory: advisory } : error);
       if (validationReplies.size > REPEAT_WINDOW) validationReplies.delete(validationReplies.keys().next().value!);
     }
@@ -1108,11 +1265,32 @@ export default async function lia(pi: ExtensionAPI) {
     if (event.outcome === "aborted" || stopReason === "aborted") traceOutcome = "cancelled";
     else if (event.outcome === "error" || stopReason === "error") traceOutcome = "failed";
     else traceOutcome = stopReason === "length" || noVisibleResponse() ? "incomplete" : "completed";
+
+    const previousRequest = lastResponse?.request;
+    if (event.outcome !== "completed" || !noVisibleResponse() || previousRequest === undefined
+      || possible.size > 0 || pendingResponseRetry || responseRetries >= MAX_RESPONSE_RETRIES
+      || event.continue || event.context.pendingMessages.length > 0) return;
+
+    // A hidden custom message gives Pi a runnable context tail within this same turn.
+    pendingResponseRetry = {
+      reason: "no_visible_response", attempt: responseRetries + 1, previous_request: previousRequest,
+    };
+    return {
+      entries: [...event.entries, {
+        type: "custom_message",
+        customType: "lia.response-retry",
+        content: "Resume the current request from the saved case and conversation state. Reuse existing drafts and review results. Use registered tool calls for remaining work or give a visible answer.",
+        display: false,
+        details: pendingResponseRetry,
+      }],
+      continue: true,
+    };
   });
   pi.on("agent_settled", async (event, ctx) => {
     const outcome = event.aborted ? "cancelled" : traceOutcome;
     if (ctx.hasUI && outcome === "incomplete" && noVisibleResponse()) {
-      ctx.ui.notify("The model returned no visible response. Your case is still open. Send another message to continue.", "warning");
+      const next = possible.size > 0 ? "Check unfinished operations before continuing." : "Send another message to continue.";
+      ctx.ui.notify(`The model returned no visible response. Your case is still open. ${next}`, "warning");
     }
     await finishTrace(outcome);
   });

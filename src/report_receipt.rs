@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -6,13 +9,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    report_review::{EvidenceState, MAX_ADD_CHECKS, Request, ResolveCheck},
+    report_review::{
+        EvidenceState, MAX_ADD_CHECKS, Request, ResolveCheck, WARNING_AUDIT_KEY, WarningAudit,
+        warning_args, warning_summary,
+    },
     state::State,
 };
 
 const MAX_REVIEWS: usize = 8;
 const MAX_TOTAL_CHECKS: usize = 16;
 const MAX_FAILED_VALUE_BYTES: usize = 256;
+const MAX_FAILED_SUMMARY_BYTES: usize = 6 * 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ReviewRevision<'a> {
@@ -143,8 +150,13 @@ impl CheckLedger {
         self.checks.iter().filter(|check| check.pending(draft)).map(|check| {
             let result = &check.current().result;
             let mut failed = json!({"check_id":check.check_id,"record_id":check.record_id,
-                "field":result["field"],"status":result["status"],"reason":result["reason"],
+                "status":result["status"],"reason":result["reason"],
                 "expected":result["expected"],"recovery":"replace_check_or_amend_draft_and_resolve_unverified"});
+            for name in ["field", "clock", "actual_origin"] {
+                if let Some(value) = result.get(name) {
+                    failed[name] = value.clone();
+                }
+            }
             for name in ["actual", "actual_json", "expected_type", "actual_type", "next_action"] {
                 if let Some(actual) = result.get(name) {
                     if actual.to_string().len() <= MAX_FAILED_VALUE_BYTES {
@@ -280,6 +292,7 @@ struct Capture {
     last_offset: usize,
     page: Value,
     unresolved_citations: u64,
+    citation_warnings: Option<Arc<WarningAudit>>,
     evidence: BTreeMap<i64, EvidenceState>,
     paged_at: Option<DateTime<Utc>>,
     invalidated: bool,
@@ -297,6 +310,8 @@ pub(crate) struct Receipt<'a> {
     unverified_at_review: usize,
     resolved_unverified_checks: usize,
     narrative_assessed_by_core: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    citation_warnings: Option<&'a WarningAudit>,
     #[serde(skip)]
     evidence: &'a BTreeMap<i64, EvidenceState>,
 }
@@ -502,6 +517,7 @@ impl Reviews {
             last_offset: 0,
             page: Value::Null,
             unresolved_citations: 0,
+            citation_warnings: None,
             evidence: BTreeMap::new(),
             paged_at: None,
             invalidated: false,
@@ -601,6 +617,7 @@ impl Reviews {
                 .filter(|check| check.resolution(revision.draft_sha256).is_some())
                 .count(),
             narrative_assessed_by_core: false,
+            citation_warnings: capture.citation_warnings.as_deref(),
             evidence: &capture.evidence,
         })
     }
@@ -652,6 +669,12 @@ impl Capture {
         self.unresolved_citations += page["unresolved_citations"]
             .as_u64()
             .context("Missing citation review counts")?;
+        if let Some(audit) = page
+            .as_object_mut()
+            .and_then(|page| page.remove(WARNING_AUDIT_KEY))
+        {
+            self.citation_warnings = Some(Arc::new(serde_json::from_value(audit)?));
+        }
         self.next_offset = next_offset;
         self.last_offset = offset;
         if self.next_offset.is_none() {
@@ -665,6 +688,7 @@ impl Capture {
         self.paged_at.is_some()
             && !self.invalidated
             && self.unresolved_citations == 0
+            && self.blocking_warnings() == 0
             && !ledger
                 .checks
                 .iter()
@@ -679,7 +703,17 @@ impl Capture {
 
     fn decorate(&self, page: &mut Value, ledger: &CheckLedger) {
         let path = &self.request.path;
-        let failed = ledger.failed(&self.revision.draft_sha256);
+        let mut failed = ledger.failed(&self.revision.draft_sha256);
+        for item in &mut failed {
+            let mut check = json!({"check_id":item["check_id"],"evidence_id":item["record_id"]});
+            for name in ["field", "clock"] {
+                if let Some(value) = item.get(name) {
+                    check[name] = value.clone();
+                }
+            }
+            item["replace_check"] =
+                json!({"path":path,"snapshot":self.token,"add_checks":true,"checks":[check]});
+        }
         let ready = self.can_publish(ledger);
         let (review_state, next_tool, next_args) = if ready {
             (
@@ -695,6 +729,12 @@ impl Capture {
             )
         } else if !failed.is_empty() {
             ("checks_pending", "lia_report_review", json!({"path":path}))
+        } else if self.blocking_warnings() > 0 {
+            (
+                "citations_pending",
+                "lia_report_review",
+                warning_args(path, &self.revision.draft_sha256, 0),
+            )
         } else {
             (
                 "citations_pending",
@@ -703,22 +743,47 @@ impl Capture {
             )
         };
         page["path"] = json!(path);
+        page["draft_revision_sha256"] = json!(self.revision.draft_sha256);
         page["snapshot"] = json!(self.token);
         page["next_offset"] = json!(self.next_offset);
         page["review_state"] = json!(review_state);
         page["next_tool"] = json!(next_tool);
         page["next_args"] = next_args;
         page["publishable"] = json!(ready);
+        if let Some(audit) = self.citation_warnings.as_ref() {
+            if page.get("citation_warning_summary").is_none() {
+                page["citation_warning_summary"] = warning_summary(audit.total, 0, audit.blocking);
+                page["citation_warning_next_args"] =
+                    warning_args(path, &self.revision.draft_sha256, 0);
+            }
+            if audit.blocking > 0 {
+                page["citation_repair"] = json!({"tool":"lia_work_write","arguments":{"path":path,
+                    "expected_sha256":self.revision.draft_sha256},"instruction":"Supply citation_fixes using an editable warning's byte_offset and the individual existing IDs that the draft intends to cite."});
+            }
+        }
         page["review_progress"] = json!({"unresolved_citations":self.unresolved_citations,
+            "blocking_citation_warnings":self.blocking_warnings(),
             "unpassed_checks":failed.len(),"check_count":ledger.checks.len(),
             "resolved_unverified_checks":ledger.checks.iter().filter(|check| check.resolution(&self.revision.draft_sha256).is_some()).count(),
             "unverified_at_review":self.unverified_at_review(),"all_pages_read":self.paged_at.is_some()});
         if !failed.is_empty() {
+            if limit_failed_details(&mut failed) {
+                page["failed_check_details_limited"] = json!(true);
+            }
             page["failed_checks"] = json!(failed);
+            page["check_repair"] = json!(
+                "Use replace_check and add equals from the corrected draft claim. If the claim cannot be confirmed, revise the draft to state the uncertainty and use resolve_checks."
+            );
         }
         if ready {
             page["review_token"] = json!(self.token);
         }
+    }
+
+    fn blocking_warnings(&self) -> usize {
+        self.citation_warnings
+            .as_ref()
+            .map_or(0, |audit| audit.blocking)
     }
 
     fn unverified_at_review(&self) -> usize {
@@ -729,16 +794,52 @@ impl Capture {
     }
 }
 
+fn limit_failed_details(failed: &mut [Value]) -> bool {
+    let fits = |items: &[Value]| {
+        serde_json::to_vec(items).is_ok_and(|bytes| bytes.len() <= MAX_FAILED_SUMMARY_BYTES)
+    };
+    if fits(failed) {
+        return false;
+    }
+    for item in failed.iter_mut().filter_map(Value::as_object_mut) {
+        for detail in [
+            "replace_check",
+            "expected",
+            "actual",
+            "actual_json",
+            "actual_origin",
+            "actual_type",
+            "expected_type",
+            "next_action",
+            "actual_omitted_due_to_limit",
+        ] {
+            item.remove(detail);
+        }
+    }
+    if !fits(failed) {
+        for item in failed.iter_mut().filter_map(Value::as_object_mut) {
+            item.remove("field");
+        }
+    }
+    true
+}
+
 fn restart_page(
     path: &str,
     revision: ReviewRevision<'_>,
     ledger: &CheckLedger,
     reason: &str,
 ) -> Value {
-    json!({"path":path,"draft_sha256":revision.draft_sha256,"review_scope_sha256":revision.scope_sha256,
+    let mut failed = ledger.failed(revision.draft_sha256);
+    let limited = limit_failed_details(&mut failed);
+    let mut page = json!({"path":path,"draft_sha256":revision.draft_sha256,"draft_revision_sha256":revision.draft_sha256,"review_scope_sha256":revision.scope_sha256,
         "reviewed_markdown_sha256":revision.rendered_sha256,"review_state":"restart_required",
         "publishable":false,"next_offset":null,"recovery_reason":reason,"next_tool":"lia_report_review","next_args":{"path":path},
-        "failed_checks":ledger.failed(revision.draft_sha256)})
+        "failed_checks":failed});
+    if limited {
+        page["failed_check_details_limited"] = json!(true);
+    }
+    page
 }
 
 fn reviewed_records(page: &Value) -> Result<Vec<(i64, EvidenceState)>> {

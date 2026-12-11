@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
@@ -16,6 +17,11 @@ use crate::state::{MAX_REPORT_BYTES, MAX_STORED_REPORT_BYTES, OperationUncertain
 const WORK_BYTES: usize = 512 * 1024;
 const READ_BYTES: usize = 64 * 1024;
 pub(crate) const WORK_ANCHOR_BYTES: usize = 512;
+pub(crate) const WORK_LINE_READ_COUNT: usize = 128;
+pub(crate) const WORK_LINE_READ_BYTES: usize = 8192;
+const WORK_LINE_JSON_BYTES: usize = 18 * 1024;
+pub(crate) const WORK_LINE_EDITS: usize = 32;
+pub(crate) const WORK_SPAN_EDITS: usize = 128;
 const STAGING_PREFIX: &str = ".lia-tmp-";
 
 struct Area {
@@ -27,29 +33,64 @@ pub(crate) enum WorkEdit<'a> {
     Write(&'a str),
     Append(&'a str),
     Replace { old: &'a str, new: &'a str },
+    ReplaceLines(&'a [WorkLineReplacement<'a>]),
+    ReplaceSpans(&'a [WorkSpanReplacement<'a>]),
+}
+
+pub(crate) struct WorkLineReplacement<'a> {
+    pub(crate) start_line: usize,
+    pub(crate) end_line: usize,
+    pub(crate) content: &'a str,
+}
+
+pub(crate) struct WorkSpanReplacement<'a> {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) content: &'a str,
 }
 
 pub(crate) enum WorkReadTarget<'a> {
     Offset(u64),
     Anchor(&'a str),
+    Lines {
+        start_line: usize,
+        line_count: usize,
+    },
 }
 
 #[derive(Debug)]
 pub(crate) enum WorkReadError {
-    InvalidOffset { restart_args: Value },
-    RevisionChanged { restart_args: Value },
+    InvalidOffset {
+        restart_args: Value,
+    },
+    InvalidLine {
+        restart_args: Value,
+        total_lines: usize,
+    },
+    LineExceedsLimit {
+        restart_args: Value,
+        line: usize,
+        bytes: usize,
+    },
+    RevisionChanged {
+        restart_args: Value,
+    },
 }
 
 impl fmt::Display for WorkReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+        match self {
             Self::InvalidOffset { .. } => {
-                "The UTF-8 byte offset is outside the file or starts inside a character. Copy the last next_args or use restart_args."
+                f.write_str("The UTF-8 byte offset is outside the file or starts inside a character. Copy the last next_args or use restart_args.")
             }
             Self::RevisionChanged { .. } => {
-                "Work file changed. Use restart_args to read the current revision and get its SHA-256."
+                f.write_str("Work file changed. Use restart_args to read the current revision and get its SHA-256.")
             }
-        })
+            Self::InvalidLine { total_lines, .. } => write!(f,
+                "The requested start_line is outside this file, which has {total_lines} physical lines. Use restart_args to read its first page."),
+            Self::LineExceedsLimit { line, bytes, .. } => write!(f,
+                "Physical line {line} ({bytes} file bytes) does not fit this line page. Use restart_args to read it."),
+        }
     }
 }
 
@@ -57,13 +98,74 @@ impl std::error::Error for WorkReadError {}
 
 impl WorkReadError {
     pub(crate) fn response(&self) -> Value {
-        let (code, restart_args) = match self {
-            Self::InvalidOffset { restart_args } => ("invalid_work_offset", restart_args),
-            Self::RevisionChanged { restart_args } => ("work_revision_changed", restart_args),
-        };
-        json!({"code":code,"error":self.to_string(),"restart_args":restart_args})
+        match self {
+            Self::InvalidOffset { restart_args } => {
+                json!({"code":"invalid_work_offset","error":self.to_string(),"restart_args":restart_args})
+            }
+            Self::InvalidLine {
+                restart_args,
+                total_lines,
+            } => {
+                json!({"code":"invalid_work_line","error":self.to_string(),"restart_args":restart_args,"total_lines":total_lines})
+            }
+            Self::LineExceedsLimit {
+                restart_args,
+                line,
+                bytes,
+            } => {
+                json!({"code":"work_line_exceeds_limit","error":self.to_string(),"restart_args":restart_args,"line":line,"line_bytes":bytes})
+            }
+            Self::RevisionChanged { restart_args } => {
+                json!({"code":"work_revision_changed","error":self.to_string(),"restart_args":restart_args})
+            }
+        }
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct WorkEditError {
+    code: &'static str,
+    message: String,
+    restart_args: Value,
+}
+
+impl WorkEditError {
+    fn new(code: &'static str, message: impl Into<String>, restart_args: Value) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            restart_args,
+        }
+    }
+
+    pub(crate) fn response(&self) -> Value {
+        json!({"code":self.code,"error":self.message,"restart_args":self.restart_args})
+    }
+
+    pub(crate) fn required_revision(path: &str) -> Self {
+        Self::new(
+            "work_revision_required",
+            "Append and partial replacement require expected_sha256. Read the current passage with lia_work_read before editing.",
+            work_line_args(path, 1, 32, 4096, None),
+        )
+    }
+
+    pub(crate) fn changed_revision(path: &str) -> Self {
+        Self::new(
+            "work_revision_changed",
+            "Work file changed. Use restart_args with lia_work_read to read the current revision before editing.",
+            work_line_args(path, 1, 32, 4096, None),
+        )
+    }
+}
+
+impl fmt::Display for WorkEditError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for WorkEditError {}
 
 pub struct CaseFiles {
     case_root: PathBuf,
@@ -180,9 +282,14 @@ impl CaseFiles {
         expected_sha256: Option<&str>,
         protected: &impl Fn(&Path, bool) -> Result<bool>,
     ) -> Result<Value> {
+        let max = if matches!(target, WorkReadTarget::Lines { .. }) {
+            WORK_LINE_READ_BYTES
+        } else {
+            READ_BYTES
+        };
         ensure!(
-            (4..=READ_BYTES).contains(&limit),
-            "Work read limit must be 4–65536 bytes"
+            (4..=max).contains(&limit),
+            "Work read limit must be 4–{max} bytes"
         );
         if let WorkReadTarget::Anchor(anchor) = &target {
             ensure!(
@@ -192,6 +299,12 @@ impl CaseFiles {
             ensure!(
                 anchor.len() <= limit,
                 "Increase limit to fit the anchor in the excerpt."
+            );
+        }
+        if let WorkReadTarget::Lines { line_count, .. } = &target {
+            ensure!(
+                (1..=WORK_LINE_READ_COUNT).contains(line_count),
+                "Work line count must be 1–{WORK_LINE_READ_COUNT}"
             );
         }
         let parts = relative_parts(path, false)?;
@@ -217,6 +330,8 @@ impl CaseFiles {
                             WorkReadTarget::Offset(_) => work_page_args(path, 0, limit, None),
                             WorkReadTarget::Anchor(anchor) =>
                                 json!({"path":path,"limit":limit,"anchor":anchor}),
+                            WorkReadTarget::Lines { line_count, .. } =>
+                                work_line_args(path, 1, *line_count, limit, None),
                         }
                     }
                 );
@@ -243,6 +358,17 @@ impl CaseFiles {
                     json!({"path":path,"offset":start,"offset_unit":"utf8_bytes",
                     "text":&text[start..end],"byte_size":size,"sha256":digest,"mode":"anchor"}),
                 );
+            }
+            WorkReadTarget::Lines {
+                start_line,
+                line_count,
+            } => {
+                let (bytes, digest) = captured
+                    .as_ref()
+                    .context("Line reads are limited to work files of up to 512 KiB. Read this file by byte offset.")?;
+                let text =
+                    std::str::from_utf8(bytes).context("Line reads require UTF-8 work files")?;
+                return work_line_page(path, text, start_line, line_count, limit, digest);
             }
         };
         let invalid_offset = || WorkReadError::InvalidOffset {
@@ -317,6 +443,20 @@ impl CaseFiles {
         let supplied_bytes = match edit {
             WorkEdit::Write(content) | WorkEdit::Append(content) => content.len(),
             WorkEdit::Replace { old, new } => old.len().max(new.len()),
+            WorkEdit::ReplaceLines(edits) => {
+                ensure!(
+                    (1..=WORK_LINE_EDITS).contains(&edits.len()),
+                    "Supply 1–{WORK_LINE_EDITS} work line replacements"
+                );
+                edits.iter().map(|edit| edit.content.len()).sum()
+            }
+            WorkEdit::ReplaceSpans(edits) => {
+                ensure!(
+                    (1..=WORK_SPAN_EDITS).contains(&edits.len()),
+                    "Supply 1–{WORK_SPAN_EDITS} work byte-span replacements"
+                );
+                edits.iter().map(|edit| edit.content.len()).sum()
+            }
         };
         ensure!(
             supplied_bytes <= WORK_BYTES,
@@ -324,7 +464,7 @@ impl CaseFiles {
         );
         ensure!(
             matches!(edit, WorkEdit::Write(_)) || expected_sha256.is_some(),
-            "Append and partial replacement require expected_sha256. Read the current passage with lia_work_read before editing."
+            WorkEditError::required_revision(path)
         );
         let parts = relative_parts(path, false)?;
         self.work.require_current()?;
@@ -340,11 +480,12 @@ impl CaseFiles {
             previous = read_complete(&directory, name, WORK_BYTES)?;
             ensure!(
                 expected.eq_ignore_ascii_case(&sha256(&previous)),
-                "Work file changed. Read the current file or use an anchor with lia_work_read before editing."
+                WorkEditError::changed_revision(path)
             );
         }
-        let bytes = match edit {
-            WorkEdit::Write(content) => content.as_bytes(),
+        let recovery_args = || work_line_args(path, 1, 32, 4096, expected_sha256);
+        let bytes: Cow<'_, [u8]> = match edit {
+            WorkEdit::Write(content) => Cow::Borrowed(content.as_bytes()),
             WorkEdit::Append(content) => {
                 std::str::from_utf8(&previous).context("Work files must be UTF-8")?;
                 ensure!(
@@ -352,27 +493,53 @@ impl CaseFiles {
                     "Combined work file text exceeds the 512 KiB limit"
                 );
                 previous.extend_from_slice(content.as_bytes());
-                previous.as_slice()
+                Cow::Owned(previous)
             }
             WorkEdit::Replace { old, new } => {
                 ensure!(!old.is_empty(), "Replacement old text must be nonempty");
                 let text = std::str::from_utf8(&previous).context("Work files must be UTF-8")?;
-                let start = text
-                    .find(old)
-                    .context("Replacement old text was not found. Use an unchanged anchor with lia_work_read to copy the current passage.")?;
+                let start = text.find(old).ok_or_else(|| WorkEditError::new(
+                    "work_replace_not_found",
+                    "Replacement old text was not found. Use restart_args with lia_work_read, then replace_lines.",
+                    recovery_args(),
+                ))?;
                 ensure!(
                     text.rfind(old) == Some(start),
-                    "Replacement old text must match exactly once. Use a longer literal passage with surrounding text."
+                    WorkEditError::new(
+                        "work_replace_ambiguous",
+                        "Replacement old text must match exactly once. Use restart_args with lia_work_read, then replace_lines.",
+                        recovery_args(),
+                    )
                 );
                 ensure!(
                     previous.len() - old.len() + new.len() <= WORK_BYTES,
                     "Edited work file text exceeds the 512 KiB limit"
                 );
                 previous.splice(start..start + old.len(), new.bytes());
-                previous.as_slice()
+                Cow::Owned(previous)
+            }
+            WorkEdit::ReplaceLines(edits) => {
+                let text = std::str::from_utf8(&previous).context("Work files must be UTF-8")?;
+                Cow::Owned(replace_work_lines(text, edits, &recovery_args)?.into_bytes())
+            }
+            WorkEdit::ReplaceSpans(edits) => {
+                let text = std::str::from_utf8(&previous).context("Work files must be UTF-8")?;
+                let spans = edits
+                    .iter()
+                    .map(|edit| ReplacementSpan {
+                        start: edit.start,
+                        end: edit.end,
+                        content: Cow::Borrowed(edit.content),
+                    })
+                    .collect();
+                Cow::Owned(apply_work_spans(text, spans, &recovery_args)?.into_bytes())
             }
         };
-        if let Err(error) = persist(&directory, name, bytes, expected_sha256.is_some()) {
+        ensure!(
+            bytes.len() <= WORK_BYTES,
+            "Edited work file text exceeds the 512 KiB limit"
+        );
+        if let Err(error) = persist(&directory, name, &bytes, expected_sha256.is_some()) {
             if expected_sha256.is_none()
                 && error
                     .downcast_ref::<io::Error>()
@@ -382,7 +549,7 @@ impl CaseFiles {
             }
             return Err(error);
         }
-        Ok(json!({"path":path,"bytes":bytes.len(),"sha256":sha256(bytes)}))
+        Ok(json!({"path":path,"bytes":bytes.len(),"sha256":sha256(&bytes)}))
     }
 
     pub fn read_report_draft(
@@ -549,6 +716,266 @@ fn work_page_args(path: &str, offset: u64, limit: usize, expected_sha256: Option
     args
 }
 
+fn work_line_args(
+    path: &str,
+    start_line: usize,
+    line_count: usize,
+    limit: usize,
+    expected_sha256: Option<&str>,
+) -> Value {
+    let mut args =
+        json!({"path":path,"start_line":start_line,"line_count":line_count,"limit":limit});
+    if let Some(digest) = expected_sha256 {
+        args["expected_sha256"] = json!(digest);
+    }
+    args
+}
+
+fn physical_line(line: &str) -> (&str, &'static str) {
+    if let Some(body) = line.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = line.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (line, "")
+    }
+}
+
+fn work_line_page(
+    path: &str,
+    text: &str,
+    start_line: usize,
+    line_count: usize,
+    limit: usize,
+    digest: &str,
+) -> Result<Value> {
+    let mut input = text.split_inclusive('\n');
+    let total_lines = input.clone().count();
+    ensure!(
+        (1..=total_lines.max(1)).contains(&start_line),
+        WorkReadError::InvalidLine {
+            restart_args: work_line_args(path, 1, line_count, limit, Some(digest)),
+            total_lines,
+        }
+    );
+    let start_offset: usize = input.by_ref().take(start_line - 1).map(str::len).sum();
+    let mut lines = Vec::new();
+    let mut consumed = 0;
+    let mut json_bytes = 0;
+    for (index, full_line) in input.take(line_count).enumerate() {
+        let line = start_line + index;
+        let record = if full_line.len() <= WORK_LINE_READ_BYTES {
+            let (body, ending) = physical_line(full_line);
+            let ending = match ending {
+                "\r\n" => Some("crlf"),
+                "\n" => Some("lf"),
+                _ => None,
+            };
+            let record = json!({"line":line,"text":body,"ending":ending});
+            let record_bytes = serde_json::to_vec(&record)?.len() + 1;
+            (record_bytes <= WORK_LINE_JSON_BYTES).then_some((record, record_bytes))
+        } else {
+            None
+        };
+        if consumed + full_line.len() > limit
+            || record
+                .as_ref()
+                .is_none_or(|(_, bytes)| json_bytes + bytes > WORK_LINE_JSON_BYTES)
+        {
+            if !lines.is_empty() {
+                break;
+            }
+            let restart_args = if record.is_some() {
+                work_line_args(path, line, line_count, full_line.len(), Some(digest))
+            } else {
+                // Even fully JSON-escaped bytes fit the model result limit.
+                work_page_args(path, start_offset as u64, 2048, Some(digest))
+            };
+            return Err(WorkReadError::LineExceedsLimit {
+                restart_args,
+                line,
+                bytes: full_line.len(),
+            }
+            .into());
+        }
+        let (record, record_bytes) = record.expect("page size validated");
+        consumed += full_line.len();
+        json_bytes += record_bytes;
+        lines.push(record);
+    }
+    let end_line = (!lines.is_empty()).then(|| start_line + lines.len() - 1);
+    let next_line = end_line
+        .filter(|&line| line < total_lines)
+        .map(|line| line + 1);
+    let next_args =
+        next_line.map(|line| work_line_args(path, line, line_count, limit, Some(digest)));
+    Ok(
+        json!({"path":path,"mode":"lines","coordinate_space":"work_file",
+              "start_line":start_line,"end_line":end_line,"total_lines":total_lines,"lines":lines,
+              "byte_size":text.len(),"sha256":digest,"next_line":next_line,"next_args":next_args,
+              "ends_with_newline":text.ends_with('\n')}),
+    )
+}
+
+struct ReplacementSpan<'a> {
+    start: usize,
+    end: usize,
+    content: Cow<'a, str>,
+}
+
+fn apply_work_spans(
+    text: &str,
+    mut edits: Vec<ReplacementSpan<'_>>,
+    recovery: &impl Fn() -> Value,
+) -> Result<String> {
+    edits.sort_unstable_by_key(|edit| edit.start);
+    let mut edited_size = text.len();
+    let mut prior_end = 0;
+    for edit in &edits {
+        ensure!(
+            edit.start < edit.end
+                && text.is_char_boundary(edit.start)
+                && text.is_char_boundary(edit.end),
+            WorkEditError::new(
+                "invalid_work_span",
+                format!(
+                    "Byte span {}..{} must be inside the file and end on UTF-8 character boundaries.",
+                    edit.start, edit.end
+                ),
+                recovery(),
+            )
+        );
+        ensure!(
+            edit.start >= prior_end,
+            WorkEditError::new(
+                "overlapping_work_spans",
+                "Work byte spans overlap.",
+                recovery()
+            )
+        );
+        edited_size = edited_size - (edit.end - edit.start) + edit.content.len();
+        prior_end = edit.end;
+    }
+    let mut prior_end = 0;
+    let mut result = String::with_capacity(edited_size);
+    for edit in edits {
+        result.push_str(&text[prior_end..edit.start]);
+        result.push_str(&edit.content);
+        prior_end = edit.end;
+    }
+    result.push_str(&text[prior_end..]);
+    Ok(result)
+}
+
+fn replace_work_lines(
+    text: &str,
+    edits: &[WorkLineReplacement<'_>],
+    recovery: &impl Fn() -> Value,
+) -> Result<String> {
+    let mut lines = text.split_inclusive('\n');
+    let line_count = lines.clone().count();
+    let mut ordered = edits.iter().collect::<Vec<_>>();
+    ordered.sort_unstable_by_key(|edit| edit.start_line);
+    let mut spans = Vec::with_capacity(edits.len());
+    let mut prior_line = 0;
+    let mut offset = 0;
+    for edit in ordered {
+        ensure!(
+            edit.start_line > 0 && edit.start_line <= edit.end_line && edit.end_line <= line_count,
+            WorkEditError::new(
+                "invalid_work_line_range",
+                format!(
+                    "Line range {}–{} is outside this file, which has {line_count} physical lines.",
+                    edit.start_line, edit.end_line
+                ),
+                recovery(),
+            )
+        );
+        ensure!(
+            edit.start_line > prior_line,
+            WorkEditError::new(
+                "overlapping_work_line_ranges",
+                format!(
+                    "Line range {}–{} overlaps an earlier replacement.",
+                    edit.start_line, edit.end_line
+                ),
+                recovery(),
+            )
+        );
+        let start = offset
+            + lines
+                .by_ref()
+                .take(edit.start_line - prior_line - 1)
+                .map(str::len)
+                .sum::<usize>();
+        let end = start
+            + lines
+                .by_ref()
+                .take(edit.end_line - edit.start_line + 1)
+                .map(str::len)
+                .sum::<usize>();
+        let content = replace_line_text(
+            edit.content,
+            &text[start..end],
+            physical_line(&text[..start]).1,
+        );
+        spans.push(ReplacementSpan {
+            start,
+            end,
+            content: Cow::Owned(content),
+        });
+        offset = end;
+        prior_line = edit.end_line;
+    }
+    let mut result = apply_work_spans(text, spans, recovery)?;
+    if !text.ends_with('\n') && result.ends_with('\n') {
+        // Removing the last unterminated line can expose its predecessor's separator.
+        // A final blank line needs that separator to exist as a physical line.
+        let start = result[..result.len() - 1]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1);
+        let (body, ending) = physical_line(&result[start..]);
+        if !body.is_empty() {
+            result.truncate(result.len() - ending.len());
+        }
+    }
+    Ok(result)
+}
+
+fn replace_line_text(replacement: &str, target: &str, previous_ending: &str) -> String {
+    let mut original = target.split_inclusive('\n');
+    let mut incoming = replacement.split_inclusive('\n').peekable();
+    let ending = |line: Option<&str>| line.map(|line| physical_line(line).1).unwrap_or_default();
+    let fallback = [
+        ending(original.clone().next()),
+        previous_ending,
+        ending(incoming.peek().copied()),
+        "\n",
+    ]
+    .into_iter()
+    .find(|ending| !ending.is_empty())
+    .expect("LF fallback");
+    let (_, final_ending) = physical_line(target);
+    let mut result = String::with_capacity(replacement.len());
+    while let Some(line) = incoming.next() {
+        let (body, _) = physical_line(line);
+        let original_ending = ending(original.next());
+        result.push_str(body);
+        result.push_str(if incoming.peek().is_none() {
+            if body.is_empty() && final_ending.is_empty() {
+                fallback
+            } else {
+                final_ending
+            }
+        } else if original_ending.is_empty() {
+            fallback
+        } else {
+            original_ending
+        });
+    }
+    result
+}
+
 fn work_excerpt(text: &str, anchor: &str, limit: usize) -> Result<(usize, usize)> {
     let matched = text
         .find(anchor)
@@ -568,10 +995,10 @@ fn work_excerpt(text: &str, anchor: &str, limit: usize) -> Result<(usize, usize)
     Ok((start, end))
 }
 
-fn validate_work_sha256(digest: &str) -> Result<()> {
+pub(crate) fn validate_work_sha256(digest: &str) -> Result<()> {
     ensure!(
         digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "Use the 64-character hexadecimal work file SHA-256 from offset 0."
+        "Use the 64-character hexadecimal SHA-256 returned by lia_work_read."
     );
     Ok(())
 }
@@ -642,6 +1069,290 @@ mod tests {
 
     fn unrestricted(_: &Path, _: bool) -> Result<bool> {
         Ok(false)
+    }
+
+    #[test]
+    fn work_line_pages_keep_physical_numbers_blank_lines_and_current_hash() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let files = CaseFiles::new(fixture.path(), None)?;
+        let path = "daily/draft.md";
+        let content = "見出し\r\n\r\nquoted\n末尾";
+        let written = files.write_work(path, content, None, false, &unrestricted)?;
+        let digest = written["sha256"].as_str().unwrap();
+        let read = |start_line, limit, expected| {
+            files.read_work(
+                path,
+                WorkReadTarget::Lines {
+                    start_line,
+                    line_count: 4,
+                },
+                limit,
+                expected,
+                &unrestricted,
+            )
+        };
+        let first = read(1, 13, None)?;
+        assert_eq!(first["coordinate_space"], "work_file");
+        assert_eq!(first["total_lines"], 4);
+        assert_eq!(first["end_line"], 2);
+        assert_eq!(
+            first["lines"],
+            json!([
+                {"line":1,"text":"見出し","ending":"crlf"},
+                {"line":2,"text":"","ending":"crlf"},
+            ])
+        );
+        assert_eq!(
+            first["next_args"],
+            work_line_args(path, 3, 4, 13, Some(digest))
+        );
+        let second = read(3, 13, Some(digest))?;
+        assert_eq!(
+            second["lines"],
+            json!([
+                {"line":3,"text":"quoted","ending":"lf"},
+                {"line":4,"text":"末尾","ending":null},
+            ])
+        );
+        assert_eq!(second["ends_with_newline"], false);
+        assert!(second["next_args"].is_null());
+        let invalid = read(5, 13, Some(digest)).unwrap_err();
+        let invalid = invalid.downcast_ref::<WorkReadError>().unwrap().response();
+        assert_eq!(invalid["code"], "invalid_work_line");
+        assert_eq!(invalid["total_lines"], 4);
+        files.write_work(path, "new draft\n", Some(digest), false, &unrestricted)?;
+        let stale = read(3, 13, Some(digest)).unwrap_err();
+        let stale = stale.downcast_ref::<WorkReadError>().unwrap().response();
+        assert_eq!(stale["code"], "work_revision_changed");
+        assert_eq!(stale["restart_args"], work_line_args(path, 1, 4, 13, None));
+        let empty = files.write_work("empty.md", "", None, false, &unrestricted)?;
+        let empty = files.read_work(
+            "empty.md",
+            WorkReadTarget::Lines {
+                start_line: 1,
+                line_count: 4,
+            },
+            16,
+            empty["sha256"].as_str(),
+            &unrestricted,
+        )?;
+        assert_eq!(empty["total_lines"], 0);
+        assert_eq!(empty["lines"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn work_line_reads_never_split_a_physical_line() -> Result<()> {
+        for (body, fits_line_mode) in [
+            ("x".repeat(100), true),
+            ("x".repeat(WORK_LINE_READ_BYTES), false),
+            ("\0".repeat(4000), false),
+        ] {
+            let fixture = tempfile::tempdir()?;
+            let files = CaseFiles::new(fixture.path(), None)?;
+            let path = "draft.md";
+            let written =
+                files.write_work(path, &format!("日\n{body}\n"), None, false, &unrestricted)?;
+            let hash = written["sha256"].as_str().unwrap();
+            let read = |start_line, limit| {
+                files.read_work(
+                    path,
+                    WorkReadTarget::Lines {
+                        start_line,
+                        line_count: 10,
+                    },
+                    limit,
+                    Some(hash),
+                    &unrestricted,
+                )
+            };
+            let first = read(1, 16)?;
+            assert_eq!(first["next_line"], 2);
+            assert_eq!(first["total_lines"], 2);
+            let error = read(2, 16).unwrap_err();
+            let metadata = error.downcast_ref::<WorkReadError>().unwrap().response();
+            assert_eq!(metadata["code"], "work_line_exceeds_limit");
+            assert_eq!(metadata["line_bytes"], body.len() + 1);
+            let retry = &metadata["restart_args"];
+            if fits_line_mode {
+                assert_eq!(retry["limit"], body.len() + 1);
+                assert_eq!(read(2, body.len() + 1)?["lines"][0]["text"], body);
+            } else {
+                assert_eq!(retry, &work_page_args(path, 4, 2048, Some(hash)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn work_line_replacements_apply_atomically_against_the_same_base_lines() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let files = CaseFiles::new(fixture.path(), None)?;
+        let path = "draft.md";
+        let original = "見出し\r\n古い\\引用\r\n\r\n中間\nEOF";
+        let written = files.write_work(path, original, None, false, &unrestricted)?;
+        let digest = written["sha256"].as_str().unwrap();
+        let replacement = WorkLineReplacement {
+            start_line: 1,
+            end_line: 2,
+            content: "discarded",
+        };
+        for (invalid, code) in [
+            (
+                WorkLineReplacement {
+                    start_line: 2,
+                    end_line: 3,
+                    content: "bad",
+                },
+                "overlapping_work_line_ranges",
+            ),
+            (
+                WorkLineReplacement {
+                    start_line: 0,
+                    end_line: 1,
+                    content: "bad",
+                },
+                "invalid_work_line_range",
+            ),
+            (
+                WorkLineReplacement {
+                    start_line: 5,
+                    end_line: 6,
+                    content: "bad",
+                },
+                "invalid_work_line_range",
+            ),
+        ] {
+            let lines = [WorkLineReplacement { ..replacement }, invalid];
+            let error = files
+                .edit_work(
+                    path,
+                    WorkEdit::ReplaceLines(&lines),
+                    Some(digest),
+                    &unrestricted,
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<WorkEditError>().unwrap().response()["code"],
+                code
+            );
+            assert_eq!(files.read_report_draft(path, &unrestricted)?, original);
+        }
+        let edits = [
+            WorkLineReplacement {
+                start_line: 5,
+                end_line: 5,
+                content: "末尾\n続き\n",
+            },
+            WorkLineReplacement {
+                start_line: 2,
+                end_line: 3,
+                content: "訂正\n\n追加",
+            },
+        ];
+        let missing = files
+            .edit_work(path, WorkEdit::ReplaceLines(&edits), None, &unrestricted)
+            .unwrap_err();
+        assert_eq!(
+            missing.downcast_ref::<WorkEditError>().unwrap().response()["code"],
+            "work_revision_required"
+        );
+        let edited = files.edit_work(
+            path,
+            WorkEdit::ReplaceLines(&edits),
+            Some(digest),
+            &unrestricted,
+        )?;
+        let final_text = "見出し\r\n訂正\r\n\r\n追加\r\n中間\n末尾\n続き";
+        assert_eq!(files.read_report_draft(path, &unrestricted)?, final_text);
+        assert_eq!(edited["sha256"], sha256(final_text.as_bytes()));
+        let stale = files
+            .edit_work(
+                path,
+                WorkEdit::ReplaceLines(&edits),
+                Some(digest),
+                &unrestricted,
+            )
+            .unwrap_err();
+        assert_eq!(
+            stale.downcast_ref::<WorkEditError>().unwrap().response()["code"],
+            "work_revision_changed"
+        );
+        assert_eq!(files.read_report_draft(path, &unrestricted)?, final_text);
+        let replace_last = |old, line, new| {
+            replace_work_lines(
+                old,
+                &[WorkLineReplacement {
+                    start_line: line,
+                    end_line: line,
+                    content: new,
+                }],
+                &|| Value::Null,
+            )
+        };
+        assert_eq!(replace_last("a\r\nb\r\n", 2, "new")?, "a\r\nnew\r\n");
+        assert_eq!(replace_last("a\r\nb", 2, "")?, "a");
+        assert_eq!(replace_last("a\r\n\r\nb", 3, "")?, "a\r\n\r\n");
+        assert_eq!(replace_last("a\r\nb", 2, "\n")?, "a\r\n\r\n");
+        Ok(())
+    }
+
+    #[test]
+    fn work_byte_spans_require_exact_utf8_ranges_and_a_current_hash() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let files = CaseFiles::new(fixture.path(), None)?;
+        let path = "draft.md";
+        let text = "序文 [E01] 終了\r\n# (Q1)";
+        let written = files.write_work(path, text, None, false, &unrestricted)?;
+        let digest = written["sha256"].as_str().unwrap();
+        let e = text.find("[E01]").unwrap();
+        let q = text.find("(Q1)").unwrap();
+        for (ranges, code) in [
+            ([(e, e + 5), (1, 2)], "invalid_work_span"),
+            ([(e, e + 5), (e + 1, e + 4)], "overlapping_work_spans"),
+        ] {
+            let spans = ranges.map(|(start, end)| WorkSpanReplacement {
+                start,
+                end,
+                content: "?",
+            });
+            let invalid = files
+                .edit_work(
+                    path,
+                    WorkEdit::ReplaceSpans(&spans),
+                    Some(digest),
+                    &unrestricted,
+                )
+                .unwrap_err();
+            assert_eq!(
+                invalid.downcast_ref::<WorkEditError>().unwrap().response()["code"],
+                code
+            );
+            assert_eq!(files.read_report_draft(path, &unrestricted)?, text);
+        }
+        let edits = [
+            WorkSpanReplacement {
+                start: q,
+                end: q + 4,
+                content: "[Q1]",
+            },
+            WorkSpanReplacement {
+                start: e,
+                end: e + 5,
+                content: "[E1]",
+            },
+        ];
+        files.edit_work(
+            path,
+            WorkEdit::ReplaceSpans(&edits),
+            Some(digest),
+            &unrestricted,
+        )?;
+        assert_eq!(
+            files.read_report_draft(path, &unrestricted)?,
+            "序文 [E1] 終了\r\n# [Q1]"
+        );
+        Ok(())
     }
 
     #[test]

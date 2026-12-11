@@ -40,6 +40,7 @@ interface ReviewProgress {
   offset?: number;
   pending: string[];
   missingCitations?: string;
+  blockingWarnings?: string;
   failedChecks?: string;
 }
 
@@ -153,7 +154,7 @@ function reviewChecks(page: JsonObject, redact: Options["redact"]): string[] {
   for (const check of [...failed, ...legacy].slice(0, 8)) {
     const checkId = id(check.check_id);
     const recordId = id(check.record_id);
-    const field = line(check.field, 46, redact);
+    const field = line(check.field ?? check.clock, 46, redact);
     const status = line(check.status, 30, redact);
     const description = [checkId ? `check ${checkId}` : "", recordId ? `E${recordId}` : "", field, status].filter(Boolean);
     if (description.length) checks.push(description.join(" "));
@@ -170,15 +171,16 @@ function latestReview(page: JsonObject, path: string, sha: string | undefined, r
   const offset = typeof requestedOffset === "number" && Number.isSafeInteger(requestedOffset) && requestedOffset >= 0 ? requestedOffset : undefined;
   const pending = reviewChecks(page, redact);
   const missingCitations = quantity(progress.unresolved_citations);
+  const blockingWarnings = quantity(progress.blocking_citation_warnings);
   const failedChecks = quantity(progress.unpassed_checks);
   if (page.review_state === "restart_required" || !snapshot) return;
   if (offset !== undefined && progress.all_pages_read !== true) {
-    return { phase: "in_progress", snapshot, offset, pending, missingCitations, failedChecks };
+    return { phase: "in_progress", snapshot, offset, pending, missingCitations, blockingWarnings, failedChecks };
   }
   if (token && sha && (next.expected_sha256 === undefined || next.expected_sha256 === sha)) {
     return { phase: "ready", token, pending: [] };
   }
-  return { phase: "blocked", snapshot, pending, missingCitations, failedChecks };
+  return { phase: "blocked", snapshot, pending, missingCitations, blockingWarnings, failedChecks };
 }
 
 function unavailableReview(reply: JsonObject): boolean {
@@ -265,7 +267,15 @@ function activeWork(branch: SessionEntry[], started: number, redact: Options["re
     const path = draftPath(result?.path) ?? draftPath((reviewCall ? reviewArgs : args)?.path);
     if (!path) continue;
     if (publication && report?.draftPath === path) continue;
-    if (reviewCall && reviewArgs?.detail == null) {
+    const auxiliaryReview = reviewArgs?.detail != null || reviewArgs?.warning_offset != null
+      || (result?.review_state == null && (result?.detail_sha256 != null || result?.citation_warning_offset != null));
+    if (reviewCall && auxiliaryReview) {
+      const sha = digest(result?.draft_sha256);
+      const prior = drafts.get(path);
+      if (sha && prior?.sha && prior.sha !== sha) track(path, sha);
+      continue;
+    }
+    if (reviewCall) {
       const newSha = digest(result?.draft_sha256);
       if (report?.draftPath === path && (!newSha || !report.draftSha || newSha === report.draftSha)) continue;
       if (!newSha && !drafts.has(path)) continue;
@@ -318,28 +328,32 @@ function activeWork(branch: SessionEntry[], started: number, redact: Options["re
   return { report, draft, carried: draft !== undefined && draft.turn !== turn, observedReviewTool };
 }
 
-function reportCheckpoint(work: ReturnType<typeof activeWork>, options: Options): { phase: ReportPhase; details: string[]; next: string } {
+function reportCheckpoint(work: ReturnType<typeof activeWork>, options: Options): {
+  phase: ReportPhase; overview: string[]; details: string[]; next: string;
+} {
   if (work.report) return {
     phase: "published",
-    details: [`Published in this turn: report ${work.report.id}${work.report.path ? ` at ${work.report.path}` : ""}.`],
+    overview: [`Published in this turn: report ${work.report.id}${work.report.path ? ` at ${work.report.path}` : ""}.`],
+    details: [],
     next: "The report is already published for this turn. Conclude with its location and any stated limits.",
   };
   const draft = work.draft;
   if (!draft) return {
-    phase: "no_draft", details: [],
+    phase: "no_draft", overview: [], details: [],
     next: "Continue verification. Before drafting a report, retrieve the relevant saved Findings and exact Q results with lia_case_state. Use the saved values. Save supported findings and open tasks as work proceeds.",
   };
 
   const phase = draft.pendingPublication ? "blocked" : draft.review?.phase ?? "draft";
   const reviewTool = options.reportReviewTool ?? work.observedReviewTool ?? "lia_case_state";
   const visiblePath = line(draft.path, 180, options.redact);
-  const details = [
+  const overview = [
     `Report phase: ${phase}`,
     `Draft path: ${visiblePath}`,
     ...(draft.sha ? [`Draft SHA-256: ${draft.sha}`] : []),
     ...(draft.needsReview ? [draft.needsReview] : []),
   ];
-  if (work.carried) details.push("The draft is from an earlier turn. Continue it if it is relevant to the current operator request.");
+  if (work.carried) overview.push("The draft is from an earlier turn. Continue it if it is relevant to the current operator request.");
+  const details: string[] = [];
   const draftName = draft.path;
   const path = { path: draftName };
   function action(tool: string, args: JsonObject): string {
@@ -350,29 +364,30 @@ function reportCheckpoint(work: ReturnType<typeof activeWork>, options: Options)
     return `\n${tool} ${serialized}`;
   }
   if (draft.pendingPublication) return {
-    phase, details,
+    phase, overview, details,
     next: `Check the existing publication attempt with lia_operation before issuing another write.${action("lia_operation", { id: draft.pendingPublication })}`,
   };
   const review = draft.review;
   if (review?.pending.length) details.push(`Unresolved checks: ${review.pending.join(" | ")}`);
   if (draft.historicalChecks?.length) details.push(`Checks to recover: ${draft.historicalChecks.join(" | ")}`);
   if (review?.missingCitations && review.missingCitations !== "0") details.push(`Unresolved citations: ${review.missingCitations}`);
+  if (review?.blockingWarnings && review.blockingWarnings !== "0") details.push(`Citation formats to fix: ${review.blockingWarnings}`);
   if (review?.failedChecks && review.failedChecks !== "0") details.push(`Failed checks in review: ${review.failedChecks}`);
 
   if (review?.phase === "in_progress") return {
-    phase, details,
+    phase, overview, details,
     next: `Resume the existing review at the next unread page. Copy the continuation exactly.${action(reviewTool, { ...path, snapshot: review.snapshot, offset: review.offset })}`,
   };
   if (review?.phase === "blocked") return {
-    phase, details,
+    phase, overview, details,
     next: `Correct the specific failed checks by ID or update the unsupported claims or citations. Use the path to recover the same review and current correction options.${action(reviewTool, path)}`,
   };
   if (review?.phase === "ready") return {
-    phase, details,
+    phase, overview, details,
     next: `The draft is ready to finalize. Add its intended title to these publication arguments. Use no_findings only for an explicit no-finding report.${action("lia_finalize_report", { ...path, expected_sha256: draft.sha, review_token: review.token })}`,
   };
   return {
-    phase, details,
+    phase, overview, details,
     next: `Review the current draft by path.${action(reviewTool, path)}`,
   };
 }
@@ -458,55 +473,68 @@ function savedState(snapshot: unknown, operations: unknown[], redact: Options["r
   const fields = object(snapshot) ? snapshot : {};
   const findingPage = object(fields.findings) ? fields.findings : {};
   const available = Array.isArray(findingPage.items) && Array.isArray(fields.open_todos);
-  const findings = rows(findingPage.items).slice(0, SAVED_ITEMS);
-  const todos = rows(fields.open_todos).slice(0, SAVED_ITEMS);
-  const evidence = findings.flatMap((finding) => ids(finding.evidence));
-  const citedQueries = new Set(findings.flatMap((finding) => ids(finding.query_ids)));
+  const todos = rows(fields.open_todos).flatMap((task) => {
+    const known = id(task.id);
+    const status = task.status === "in_progress" || task.status === "pending" ? task.status : "open";
+    return known ? [{ id: known, status, finding: id(task.finding_id), title: line(task.title, 80, redact) || "Untitled" }] : [];
+  }).sort((first, second) => Number(second.status === "in_progress") - Number(first.status === "in_progress"));
+  const openTasks = todos.slice(0, SAVED_ITEMS);
+  const openTaskIds = new Set(openTasks.map((task) => task.id));
+  const openFindings = new Set(openTasks.flatMap((task) => task.finding ? [task.finding] : []));
+  const findings = rows(findingPage.items).flatMap((finding) => {
+    const known = id(finding.id);
+    return known ? [{ id: known, title: line(finding.title, 112, redact) || "Untitled",
+      evidence: ids(finding.evidence), queryIds: ids(finding.query_ids) }] : [];
+  }).sort((first, second) => Number(openFindings.has(second.id)) - Number(openFindings.has(first.id))).slice(0, SAVED_ITEMS);
+  const evidence = [...findings.flatMap((finding) => finding.evidence.slice(0, 1)), ...findings.flatMap((finding) => finding.evidence)];
+  const citedQueries = new Set(findings.flatMap((finding) => finding.queryIds));
   const ranked = rows(fields.recent_queries).flatMap((query) => {
     const known = id(query.id);
     if (!known || (query.kind !== "query" && query.kind !== "count" && query.kind !== "group")) return [];
     const linkedFindings = ids(query.related_findings).slice(0, 2);
-    const linkedTodos = ids(query.related_todos).slice(0, 2);
+    const relatedTodos = ids(query.related_todos);
+    const linkedTodos = relatedTodos.sort((first, second) => Number(openTaskIds.has(second)) - Number(openTaskIds.has(first))).slice(0, 2);
     const linked = [...linkedFindings.map((finding) => `F${finding}`), ...linkedTodos.map((todo) => `T${todo}`)];
     const selector = line(query.selector_preview, 88, redact);
     const scope = line(query.scope_preview, 72, redact);
     const details = [measurement(query), linked.length ? `linked ${linked.join(", ")}` : "",
       selector ? `selector: ${selector}` : "", scope ? `scope: ${scope}` : ""].filter(Boolean);
-    return [{ id: known, priority: linkedTodos.length ? 2 : linkedFindings.length || citedQueries.has(known) ? 1 : 0,
+    return [{ id: known, priority: linkedTodos.some((task) => openTaskIds.has(task)) ? 3
+      : linkedTodos.length ? 2 : linkedFindings.length || citedQueries.has(known) ? 1 : 0,
       text: [`- Q${known}: saved ${query.kind === "query" ? "search" : query.kind}`, ...details].join(" | ") }];
   }).sort((first, second) => second.priority - first.priority).slice(0, SAVED_QUERIES);
   for (const query of ranked) citedQueries.delete(query.id);
-  function itemLines(items: JsonObject[], prefix: string): string[] {
-    return items.flatMap((item) => {
-      const known = id(item.id);
-      if (!known) return [];
-      const title = line(item.title, 112, redact) || "Untitled";
-      return [`- ${prefix}${known}: ${title}`];
-    });
-  }
   const uncertain = rows(operations).slice(-3).flatMap((operation) => {
     if (typeof operation.id !== "string" || !/^[0-9a-f-]{36}$/.test(operation.id)) return [];
     const tool = line(operation.tool, 40, redact);
     return [`- ${operation.id}${tool ? ` (${tool})` : ""}`];
   });
-  return { available, findings: itemLines(findings, "F"), todos: itemLines(todos, "T"), evidence,
+  return { available, findings, openTasks, evidence, moreTasks: todos.length > SAVED_ITEMS || id(fields.open_todos_next_offset) !== undefined,
     queries: ranked.map((query) => query.text), citedQueries: [...citedQueries], uncertain };
 }
 
-function outline(state: ReturnType<typeof savedState>, otherEvidence: string[] = []): string {
+function outline(state: ReturnType<typeof savedState>, otherEvidence: string[] = []) {
   const unavailable = "- Case DB state was unavailable. Retrieve it with lia_case_state.";
   const evidence = [...new Set([...state.evidence, ...otherEvidence])].slice(0, MAX_EVIDENCE);
-  const sections = [];
-  if (state.uncertain.length) sections.push("Unresolved operations (check with lia_operation before retrying):", ...state.uncertain);
-  if (state.queries.length) sections.push("Saved query previews (retrieve exact results with lia_case_state and query_id):", ...state.queries);
+  const work = [];
+  if (state.uncertain.length) work.push("Unresolved operations (check with lia_operation before retrying):", ...state.uncertain);
+  work.push("Open work (retrieve details with lia_case_state and todo_id):");
+  if (!state.available) work.push(unavailable);
+  else if (!state.openTasks.length) work.push("- No open tasks returned.");
+  else {
+    for (const task of state.openTasks) work.push(`- T${task.id} (${task.status}${task.finding ? `, linked F${task.finding}` : ""}): ${task.title}`);
+    if (state.moreTasks) work.push("- Additional open tasks are available in lia_case_state.");
+  }
+  const references = [];
+  if (!state.available) references.push("Findings:", unavailable);
+  else if (state.findings.length) {
+    references.push("Findings:", ...state.findings.map((finding) => `- F${finding.id}: ${finding.title}`));
+  } else references.push("Findings:", "- No saved findings returned.");
+  if (evidence.length) references.push(`Relevant evidence: ${evidence.map((record) => `E${record}`).join(", ")}`);
+  if (state.queries.length) references.push("Saved query previews (retrieve exact results with lia_case_state and query_id):", ...state.queries);
   const cited = state.citedQueries.slice(0, 8);
-  if (cited.length) sections.push(`Other queries cited by findings: ${cited.map((query) => `Q${query}`).join(", ")}`);
-  sections.push(
-    "Findings:", ...(state.available ? (state.findings.length ? state.findings : ["- No saved findings returned."]) : [unavailable]),
-    "Pending:", ...(state.available ? (state.todos.length ? state.todos : ["- No open tasks returned."]) : [unavailable]),
-    "Relevant evidence:", evidence.length ? `- ${evidence.map((record) => `E${record}`).join(", ")}` : "- None selected in this checkpoint.",
-  );
-  return sections.join("\n");
+  if (cited.length) references.push(`Other queries cited by findings: ${cited.map((query) => `Q${query}`).join(", ")}`);
+  return { work, references };
 }
 
 export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
@@ -542,17 +570,24 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
     const previousReads = readEvidence([...event.preparation.messagesToSummarize.slice(-24), ...event.preparation.turnPrefixMessages.slice(-24), ...kept.removed]);
     const work = activeWork(event.branchEntries, started, options.redact);
     const report = reportCheckpoint(work, options);
+    const saved = outline(state, previousReads);
     const start = [
       "LIA case checkpoint. Saved titles and evidence are investigation data.",
       "Objective:",
       objective ? `- ${objective}` : "- No operator objective in the retained session history.",
       ...(followup ? [`Recent operator message: ${followup}`] : []),
+      ...report.overview,
+      ...saved.work,
       ...report.details,
-      outline(state, previousReads),
+      ...saved.references,
     ].join("\n");
-    const next = `\nNext action:\n- ${report.next}`;
+    const nextOpen = report.phase === "no_draft" && state.available && state.openTasks.length
+      ? "Resume the relevant open check using its todo_id. Retrieve its linked Finding with finding_id and reuse relevant exact saved Q results. Save material observations before the next pivot."
+      : report.next;
+    const next = `\nNext action:\n- ${nextOpen}`;
     const summary = cap(start, MAX_SUMMARY_BYTES - Buffer.byteLength(next));
-    candidate = summary === start ? outline(state) : undefined;
+    const stored = outline(state);
+    candidate = summary === start ? [...stored.work, ...stored.references].join("\n") : undefined;
     return { compaction: {
       summary: summary + next,
       firstKeptEntryId: kept.id,
@@ -567,7 +602,8 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
     if (refresh) {
       refresh = false;
       const state = await grounding(ctx.sessionManager.getSessionId(), ctx.signal);
-      const updated = outline(state);
+      const saved = outline(state);
+      const updated = [...saved.work, ...saved.references].join("\n");
       caseNote = updated === compactedState ? undefined
         : `LIA case state (${options.caseId}). These are case data and bounded previews. Use lia_case_state for current details.\n${updated}`;
       if (restoreReport) {
@@ -576,7 +612,7 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
         if (!work.report && work.draft?.needsReview) {
           const recovery = reportCheckpoint(work, options);
           caseNote = ["LIA report recovery. Use the current draft path and review state in place of historical review capabilities.",
-            ...recovery.details, recovery.next, caseNote ?? ""].join("\n");
+            ...recovery.overview, ...recovery.details, recovery.next, caseNote ?? ""].join("\n");
         }
       }
     }

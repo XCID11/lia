@@ -4732,6 +4732,26 @@ impl ReferenceParser {
         (!parsed.failed).then_some(parsed.fields)
     }
 
+    pub(crate) fn indexed_timestamp_basis(&self, original: &str, indexed: &str) -> &'static str {
+        let clock = resolve_timestamp(
+            original,
+            self.parser.timestamp_format(),
+            self.parser.timestamp_offset,
+        );
+        let indexed = DateTime::parse_from_rfc3339(indexed)
+            .ok()
+            .map(|value| value.to_utc());
+        match clock.basis {
+            TimestampBasis::Source if indexed.is_some() && indexed == clock.normalized => "source",
+            TimestampBasis::ConfiguredOffset
+                if indexed.is_some() && indexed == clock.normalized =>
+            {
+                "configured_offset"
+            }
+            _ => "unknown",
+        }
+    }
+
     pub(crate) fn normalize(&self, raw: &str) -> String {
         self.parser.normalize(raw)
     }

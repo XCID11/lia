@@ -30,6 +30,10 @@ REPORT_MARKDOWN = (
     "Q4 maintenance is a literal label."
 )
 REPORT_DRAFT = REPORT_MARKDOWN + "\n\n{{lia:count Q2}}\n\n{{lia:table Q3 rows=1}}\n"
+INITIAL_DRAFT = (
+    REPORT_DRAFT.replace("# Packaged evidence report", "# 下書き C:\\logs")
+    .replace("[E1]", "[E1–E9]")
+)
 EXPIRED_CALL = "fixture-expired-evidence"
 PATTERN_CALL = "fixture-keywords"
 COUNT_CALL = "fixture-save-count"
@@ -39,6 +43,9 @@ FINDING_CALL = "fixture-save-finding"
 INVALID_DRAFT_CALL = "fixture-invalid-draft"
 INVALID_QUERY_CALL = "fixture-invalid-query"
 DRAFT_CALL = "fixture-draft-report"
+LINE_READ_CALL = "fixture-read-draft-lines"
+MISSING_REPLACEMENT_CALLS = tuple(f"fixture-missing-replacement-{n}" for n in range(3))
+LINE_EDIT_CALL = "fixture-edit-draft-lines"
 BAD_REVIEW_CALL = "fixture-invalid-citation"
 EDIT_CALL = "fixture-edit-report"
 REVIEW_CALL = "fixture-review-report"
@@ -59,12 +66,18 @@ REPORT_STEPS = (
         "timeline": "Opaque fixture timeline value",
     }),
     (DRAFT_CALL, "lia_work_write", {
-        "path": REPORT_PATH, "content": REPORT_DRAFT.replace("[E1]", "(E9)"),
+        "path": REPORT_PATH, "content": INITIAL_DRAFT,
+    }),
+    (LINE_READ_CALL, "lia_work_read", {"path": REPORT_PATH, "start_line": 1, "line_count": 2}),
+    *((call, "lia_work_write", {
+        "path": REPORT_PATH, "replace": {"old": f"Absent literal {n}", "new": "unused"},
+    }) for n, call in enumerate(MISSING_REPLACEMENT_CALLS)),
+    (LINE_EDIT_CALL, "lia_work_write", {
+        "path": REPORT_PATH,
+        "replace_lines": [{"start_line": 1, "end_line": 1, "content": "# Packaged evidence report"}],
     }),
     (BAD_REVIEW_CALL, "lia_report_review", {"path": REPORT_PATH}),
-    (EDIT_CALL, "lia_work_write", {
-        "path": REPORT_PATH, "replace": {"old": "(E9)", "new": "[E1]"},
-    }),
+    (EDIT_CALL, "lia_work_write", {"path": REPORT_PATH}),
     (REVIEW_CALL, "lia_report_review", {"path": REPORT_PATH}),
     (REPORT_CALL, "lia_finalize_report", {"path": REPORT_PATH, "title": REPORT_TITLE}),
 )
@@ -97,9 +110,15 @@ class Provider(BaseHTTPRequestHandler):
                 delta = {"role": "assistant", "content": INVESTIGATION_ANSWER}
             else:
                 call, tool, args = next(step for step in REPORT_STEPS if step[0] not in calls)
-                if call == EDIT_CALL:
-                    draft = read_tool_reply(payload, DRAFT_CALL)
-                    args = dict(args, expected_sha256=draft["result"]["sha256"])
+                if call in MISSING_REPLACEMENT_CALLS or call == LINE_EDIT_CALL:
+                    source_lines = read_tool_reply(payload, LINE_READ_CALL)["result"]
+                    args = dict(args, expected_sha256=source_lines["sha256"])
+                elif call == EDIT_CALL:
+                    review = read_tool_reply(payload, BAD_REVIEW_CALL)["result"]
+                    issue = next(warning for warning in review["citation_warnings"] if warning["blocking"])
+                    args = dict(args, expected_sha256=review["draft_sha256"], citation_fixes=[{
+                        "byte_offset": issue["byte_offset"], "references": ["E1"],
+                    }])
                 elif call == REPORT_CALL:
                     review = read_tool_reply(payload, REVIEW_CALL)
                     args = dict(args, review_token=review["result"]["review_token"])
@@ -260,10 +279,23 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert "Use sort" in invalid_query["fix"], invalid_query
     compact = json.dumps(invalid_query)
     assert len(compact) < 400 and "Opaque fixture" not in compact, invalid_query
+    lines = read_tool_reply(last, LINE_READ_CALL)["result"]
+    assert lines["lines"][0]["line"] == 1 and lines["lines"][0]["text"] == "# 下書き C:\\logs", lines
+    for call in MISSING_REPLACEMENT_CALLS:
+        failed = read_tool_reply(last, call)
+        assert failed["status"] == "failed" and failed["code"] == "work_replace_not_found", failed
+        assert "result" not in failed and failed["restart_args"]["path"] == REPORT_PATH, failed
+    repetition = failed["progress_advisory"]
+    assert repetition["match"] == "same_failure" and repetition["occurrences"] == 3, repetition
+    assert "replace_lines" in repetition["next"], repetition
+    assert read_tool_reply(last, LINE_EDIT_CALL)["status"] == "completed"
     bad_review = read_tool_reply(last, BAD_REVIEW_CALL)
-    assert bad_review["status"] == "failed" and bad_review["code"] == "invalid_report_citation", bad_review
-    assert bad_review["citation"]["line"] == 3 and bad_review["citation"]["example"] == "[E9]", bad_review
-    assert read_tool_reply(last, EDIT_CALL)["status"] == "completed"
+    assert bad_review["status"] == "completed", bad_review
+    assert bad_review["result"]["review_state"] == "citations_pending", bad_review
+    issue = next(warning for warning in bad_review["result"]["citation_warnings"] if warning["blocking"])
+    assert issue["kind"] == "range" and issue["draft_line"] == 3, issue
+    edited = read_tool_reply(last, EDIT_CALL)
+    assert edited["status"] == "completed" and edited["result"]["citation_fixes_applied"] == 1, edited
     review = read_tool_reply(last, REVIEW_CALL)
     assert review["result"]["review_state"] == "publishable", review
     cards = {item["citation"]: item for item in review["result"]["items"]}
@@ -324,9 +356,10 @@ def run_investigation(args, source, case, original_sha, env, server):
     before = len(server.fixture_requests)
     stalled = invoke([*args, "investigate", str(source), "--prompt", INVESTIGATION_PROMPT], env, check=False)
     assert stalled.returncode == 2 and "without a visible response or tool call" in stalled.stderr, stalled
-    assert len(server.fixture_requests) == before + 1, server.fixture_requests[before:]
+    assert len(server.fixture_requests) == before + 3, server.fixture_requests[before:]
     details = verify_incomplete_trace(args, env, "stop")
     assert details["termination_reason"] == "no_visible_response", details
+    assert details["response_retries"] == 2, details
     assert details["has_thinking"] is True and details["structured_tool_calls"] == 0, details
     assert not (case / "work" / "from-thought.md").exists()
     assert not (case / ".lia-web.json").exists()

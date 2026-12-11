@@ -1,5 +1,9 @@
 use crate::{
-    case_files::{CaseFiles, WORK_ANCHOR_BYTES, WorkEdit, WorkReadTarget, report_evidence_name},
+    case_files::{
+        CaseFiles, WORK_ANCHOR_BYTES, WORK_LINE_EDITS, WORK_LINE_READ_BYTES, WORK_LINE_READ_COUNT,
+        WORK_SPAN_EDITS, WorkEdit, WorkEditError, WorkLineReplacement, WorkReadTarget,
+        WorkSpanReplacement, report_evidence_name,
+    },
     core::tool_arguments,
     coverage,
     ingest::{self, ImportOptions, LogFormat, ParserDefinition, ParserRule},
@@ -11,6 +15,7 @@ use crate::{
     report::{
         self, Citations, FOOTER_PREFIX, FOOTER_SUFFIX, FOOTER_VERSION, MAX_REPORT_SAVED_QUERIES,
     },
+    report_measurement::{self, ReportPosition},
     report_receipt::{Receipt, Reviews},
     runtime::{
         EvidencePager, evidence_page, finding_scope, utc_day_window, with_inventory_coverage,
@@ -41,6 +46,7 @@ const SOURCE_SCHEMA_PAGE_SIZE: usize = 5;
 const GROUP_PAGE_SIZE: usize = 10;
 const GROUP_CAPTURE_ROWS: usize = 40;
 const GROUP_CAPTURE_TTL: Duration = Duration::from_secs(300);
+const MAX_CITATION_FIX_REFERENCES: usize = 20;
 
 #[derive(Serialize)]
 pub(crate) struct Tool {
@@ -106,16 +112,24 @@ impl Context<'_> {
             "work_read" => {
                 let input: WorkReadArgs = tool_arguments(args.clone())?;
                 let limit = input.limit.unwrap_or(4096);
+                let line_mode = input.start_line.is_some() || input.line_count.is_some();
+                let max_limit = if line_mode {
+                    WORK_LINE_READ_BYTES
+                } else {
+                    4096
+                };
                 ensure!(
-                    (4..=4096).contains(&limit),
-                    "Work read limit must be 4–4096 bytes"
+                    (4..=max_limit).contains(&limit),
+                    "Work read limit must be 4–{max_limit} bytes"
                 );
-                let target = match (input.offset, input.anchor.as_deref()) {
-                    (None, Some(anchor)) => WorkReadTarget::Anchor(anchor),
-                    (offset, None) => WorkReadTarget::Offset(offset.unwrap_or_default()),
-                    (Some(_), Some(_)) => bail!(
-                        "Omit offset for an anchor excerpt. To page the file, omit anchor and copy next_args."
-                    ),
+                let target = match (line_mode, input.offset, input.anchor.as_deref()) {
+                    (true, None, None) => WorkReadTarget::Lines {
+                        start_line: input.start_line.unwrap_or(1),
+                        line_count: input.line_count.unwrap_or(32),
+                    },
+                    (false, None, Some(anchor)) => WorkReadTarget::Anchor(anchor),
+                    (false, offset, None) => WorkReadTarget::Offset(offset.unwrap_or_default()),
+                    _ => bail!("Choose physical lines, a UTF-8 byte offset, or an anchor."),
                 };
                 return self.files.read_work(
                     &input.path,
@@ -127,35 +141,13 @@ impl Context<'_> {
             }
             "work_write" => {
                 let input: WorkWriteArgs = tool_arguments(args.clone())?;
-                let edit = match (input.content.as_deref(), &input.replace, input.append) {
-                    (Some(text), None, false) => WorkEdit::Write(text),
-                    (Some(text), None, true) => WorkEdit::Append(text),
-                    (None, Some(replace), false) => WorkEdit::Replace {
-                        old: &replace.old,
-                        new: &replace.new,
-                    },
-                    (_, Some(_), _) => bail!(
-                        "For a partial replacement use replace with old and new. Omit content and append."
-                    ),
-                    _ => bail!(
-                        "Supply content for a full write or append, or use replace for a partial edit."
-                    ),
-                };
-                let result = self.files.edit_work(
-                    &input.path,
-                    edit,
-                    input.expected_sha256.as_deref(),
-                    &protected,
-                )?;
-                if let Some(digest) = result["sha256"].as_str() {
-                    self.reviews.changed(&input.path, digest);
-                }
-                return Ok(result);
+                return self.write_work(input, &protected);
             }
             "finalize_report" => {
                 let input: FinalizeReportArgs = tool_arguments(args.clone())?;
                 let draft = self.files.read_report_draft(&input.path, &protected)?;
                 let markdown = crate::report_measurement::render(self.state, &draft)?;
+                let citations = Citations::parse(&markdown)?;
                 let draft_sha256 = crate::report_review::draft_sha256(&draft);
                 let rendered_sha256 = crate::report_review::draft_sha256(&markdown);
                 let scope_sha256 = crate::report_review::scope_sha256(self.state, &markdown)?;
@@ -178,7 +170,7 @@ impl Context<'_> {
                         rendered_sha256: &rendered_sha256,
                     },
                 )?;
-                return self.publish_report(input, &markdown, receipt, &protected);
+                return self.publish_report(input, &markdown, citations, receipt, &protected);
             }
             "report_review" => return self.review_report(args, &protected),
             "case_state" if args.get("report_review").is_some() => {
@@ -217,6 +209,153 @@ impl Context<'_> {
         Ok(result)
     }
 
+    fn write_work(
+        &mut self,
+        input: WorkWriteArgs,
+        protected: &impl Fn(&Path, bool) -> Result<bool>,
+    ) -> Result<Value> {
+        let expected = input.expected_sha256.as_deref();
+        let apply = |edit| self.files.edit_work(&input.path, edit, expected, protected);
+        let mut result = match (
+            input.content.as_deref(),
+            input.append,
+            input.replace.as_ref(),
+            input.replace_lines.as_deref(),
+            input.citation_fixes.as_deref(),
+        ) {
+            (Some(text), false, None, None, None) => apply(WorkEdit::Write(text)),
+            (Some(text), true, None, None, None) => apply(WorkEdit::Append(text)),
+            (None, false, Some(replace), None, None) => apply(WorkEdit::Replace {
+                old: &replace.old,
+                new: &replace.new,
+            }),
+            (None, false, None, Some(lines), None) => {
+                let replacements = lines
+                    .iter()
+                    .map(|line| WorkLineReplacement {
+                        start_line: line.start_line,
+                        end_line: line.end_line,
+                        content: &line.content,
+                    })
+                    .collect::<Vec<_>>();
+                apply(WorkEdit::ReplaceLines(&replacements))
+            }
+            (None, false, None, None, Some(fixes)) => {
+                let expected =
+                    expected.ok_or_else(|| WorkEditError::required_revision(&input.path))?;
+                let replacements =
+                    self.citation_replacements(&input.path, expected, fixes, protected)?;
+                let spans = replacements
+                    .iter()
+                    .map(|(start, end, text)| WorkSpanReplacement {
+                        start: *start,
+                        end: *end,
+                        content: text,
+                    })
+                    .collect::<Vec<_>>();
+                apply(WorkEdit::ReplaceSpans(&spans))
+            }
+            _ => bail!(
+                "Choose one of content, replace, replace_lines, or citation_fixes. Use append only with content."
+            ),
+        }?;
+        if let Some(digest) = result["sha256"].as_str() {
+            self.reviews.changed(&input.path, digest);
+        }
+        if let Some(fixes) = input.citation_fixes {
+            result["citation_fixes_applied"] = json!(fixes.len());
+        }
+        Ok(result)
+    }
+
+    fn citation_replacements(
+        &self,
+        path: &str,
+        expected: &str,
+        fixes: &[CitationFix],
+        protected: &impl Fn(&Path, bool) -> Result<bool>,
+    ) -> Result<Vec<(usize, usize, String)>> {
+        ensure!(
+            (1..=WORK_SPAN_EDITS).contains(&fixes.len()),
+            "Supply 1–{WORK_SPAN_EDITS} citation fixes"
+        );
+        crate::case_files::validate_work_sha256(expected)?;
+        let draft = self.files.read_report_draft(path, protected)?;
+        ensure!(
+            crate::report_review::draft_sha256(&draft).eq_ignore_ascii_case(expected),
+            WorkEditError::changed_revision(path)
+        );
+        let rendered = report_measurement::render_with_map(self.state, &draft)?;
+        let candidates = Citations::scan(&rendered.markdown);
+        let spans: BTreeMap<usize, usize> = candidates
+            .warnings()
+            .iter()
+            .filter_map(
+                |warning| match rendered.position(warning.byte_start..warning.byte_end) {
+                    Some(ReportPosition::Draft {
+                        byte_start,
+                        byte_end,
+                        ..
+                    }) => Some((byte_start, byte_end)),
+                    _ => None,
+                },
+            )
+            .collect();
+        let mut replacements = Vec::with_capacity(fixes.len());
+        let mut seen = BTreeSet::new();
+        let mut evidence = BTreeSet::new();
+        let mut findings = BTreeSet::new();
+        let mut queries = BTreeSet::new();
+        for fix in fixes {
+            let start = fix.byte_offset;
+            ensure!(
+                seen.insert(start),
+                "Two citation fixes select the same draft location"
+            );
+            let end = *spans.get(&start).with_context(|| {
+                format!("No editable citation candidate at draft byte offset {start}. Read the warning page for this revision.")
+            })?;
+            ensure!(
+                (1..=MAX_CITATION_FIX_REFERENCES).contains(&fix.references.len()),
+                "Supply 1–{MAX_CITATION_FIX_REFERENCES} explicit E, F or Q references for each fix"
+            );
+            let mut references = Vec::with_capacity(fix.references.len());
+            let mut unique = BTreeSet::new();
+            for reference in &fix.references {
+                let (kind, id) = report::parse_reference(reference).context(
+                    "Use explicit references like E12, F2 or Q3 without brackets or a range",
+                )?;
+                ensure!(
+                    unique.insert((kind, id)),
+                    "Repeat a reference only at a different citation location"
+                );
+                match kind {
+                    'E' => evidence.insert(id),
+                    'F' => findings.insert(id),
+                    _ => queries.insert(id),
+                };
+                references.push(format!("[{kind}{id}]"));
+            }
+            replacements.push((start, end, references.join(" ")));
+        }
+        for ids in evidence.into_iter().collect::<Vec<_>>().chunks(100) {
+            query::validate_evidence(self.conn, ids)?;
+        }
+        for id in findings {
+            let page = self.state.finding_page_by_id(id)?;
+            ensure!(
+                page["items"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty()),
+                "Finding F{id} does not exist"
+            );
+        }
+        for id in queries {
+            self.state.saved_query(id)?;
+        }
+        Ok(replacements)
+    }
+
     fn review_report(
         &mut self,
         args: &Value,
@@ -227,7 +366,12 @@ impl Context<'_> {
             .as_object()
             .context("Review arguments must be an object")?;
         let only = |allowed: &[&str]| options.keys().all(|key| allowed.contains(&key.as_str()));
-        if request.detail.is_some() {
+        if request.warning_offset.is_some() {
+            ensure!(
+                only(&["path", "warning_offset", "expected_sha256"]),
+                "List citation warnings using path and warning_offset. Copy citation_warning_next_args for the same revision."
+            );
+        } else if request.detail.is_some() {
             ensure!(
                 only(&["path", "detail", "offset", "expected_detail_sha256"]),
                 "Read a citation detail with path and detail, then use its next_args."
@@ -251,7 +395,8 @@ impl Context<'_> {
             );
         }
         let draft = self.files.read_report_draft(&request.path, protected)?;
-        let markdown = crate::report_measurement::render(self.state, &draft)?;
+        let rendered = report_measurement::render_with_map(self.state, &draft)?;
+        let markdown = rendered.markdown.as_ref();
         for resolution in &request.resolve_checks {
             let reason = resolution.reason.trim();
             ensure!(
@@ -260,19 +405,23 @@ impl Context<'_> {
             );
         }
         let draft_sha256 = crate::report_review::draft_sha256(&draft);
-        let rendered_sha256 = crate::report_review::draft_sha256(&markdown);
+        let rendered_sha256 = crate::report_review::draft_sha256(markdown);
         let read = |request| {
             let mut page = crate::report_review::read(
                 self.conn,
                 self.state,
                 request,
-                &markdown,
+                &draft,
+                &rendered,
                 self.cancelled,
             )?;
             page["draft_sha256"] = json!(draft_sha256);
             page["reviewed_markdown_sha256"] = json!(rendered_sha256);
             Ok(page)
         };
+        if request.warning_offset.is_some() {
+            return read(request);
+        }
         if let Some(detail) = request.detail.clone() {
             let path = request.path.clone();
             let mut page = read(request)?;
@@ -282,7 +431,7 @@ impl Context<'_> {
             }
             return Ok(page);
         }
-        let scope_sha256 = crate::report_review::scope_sha256(self.state, &markdown)?;
+        let scope_sha256 = crate::report_review::scope_sha256(self.state, markdown)?;
         self.reviews.page(
             self.state,
             self.scope.session,
@@ -516,6 +665,7 @@ impl Context<'_> {
         &self,
         args: FinalizeReportArgs,
         draft: &str,
+        citations: Citations,
         review: Receipt<'_>,
         protected: &impl Fn(&Path, bool) -> Result<bool>,
     ) -> Result<Value> {
@@ -528,7 +678,6 @@ impl Context<'_> {
             "Report Markdown is empty or exceeds its size limit"
         );
         let markdown = draft;
-        let citations = Citations::parse(markdown)?;
         citations.validate_publication(args.no_findings)?;
         let direct_evidence = &citations.ids.evidence;
         let search = args
@@ -1429,17 +1578,18 @@ pub(crate) fn tools() -> Vec<Tool> {
             "body_offset":{"type":"integer","minimum":0,"description":"For one finding, pass its body_next_offset to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
-        ("report_review", "Review or resume a saved report draft. Use next_args for pages or finalization. Correct pending checks by check_id. Evidence checks are mechanical. Evaluate the claims against the evidence.", json!({
+        ("report_review", "Review a draft's evidence and claims. Copy next_args for continuation or publication. Use citation_warning_next_args to locate more citation issues. Add the draft's expected value to a field or clock check template.", json!({
             "path":{"type":"string","description":"Relative .md draft path under work/."},
             "restart":{"type":"boolean","description":"Recheck citation pages from the beginning. Existing failed checks and their history are preserved."},
             "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact source fields or JSON Pointers. Defaults to a short evidence excerpt."},
             "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"Pointers to JSON-encoded strings for fields or checks."},
             "checks":{"type":"array","maxItems":8,"items":{
-                "type":"object","additionalProperties":false,"required":["evidence_id","field","equals"],"properties":{
+                "type":"object","additionalProperties":false,"required":["evidence_id","equals"],"properties":{
                     "check_id":{"type":"integer","minimum":1,"description":"Copy one unresolved check ID when correcting that check."},
                     "evidence_id":{"type":"integer","minimum":1},
-                    "field":{"type":"string","description":"Exact field name or JSON Pointer."},
-                    "equals":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"}]}
+                    "field":{"type":"string","description":"Exact field name or JSON Pointer. Supply field or clock."},
+                    "clock":{"type":"string","enum":["original_timestamp","local_timestamp","normalized_timestamp","timestamp_basis"],"description":"Select one indexed clock attribute instead of a field."},
+                    "equals":{"description":"Value claimed by the draft.","anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"}]}
                 }
             }},
             "offset":{"type":"integer","minimum":0,"description":"Copy from next_args. Omit to resume by path."},
@@ -1452,7 +1602,9 @@ pub(crate) fn tools() -> Vec<Tool> {
                 }
             }},
             "detail":{"type":"string","description":"Read saved Finding or Q details by citation. Does not advance review."},
-            "expected_detail_sha256":{"type":"string","description":"Copy from next_args when continuing citation details."}
+            "expected_detail_sha256":{"type":"string","description":"Copy from next_args when continuing citation details."},
+            "warning_offset":{"type":"integer","minimum":0,"description":"List citation warnings only. Start at 0 or copy citation_warning_next_args."},
+            "expected_sha256":{"type":"string","description":"Raw draft SHA-256 for warning continuation."}
         }), json!(["path"])),
         ("query", "Search indexed records. Results include an evidence ref, excerpts or selected fields, omissions and next_after_id for continuation.", query_properties, json!([])),
         ("count", "Count indexed records with lia_query filters and save the measurement as Q by default. Check complete and omissions.", count_properties, json!([])),
@@ -1518,19 +1670,32 @@ pub(crate) fn tools() -> Vec<Tool> {
             "path":{"type":"string"}, "after":{"type":"string","description":"Use the previous next_after to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":20}
         }), json!([])),
-        ("work_read", "Read a UTF-8 case work file. Copy next_args to continue the same revision. Set anchor to locate a passage for an edit without paging.", json!({
+        ("work_read", "Read a UTF-8 work file. Use start_line for physical lines before editing. Copy next_args to continue the same revision.", json!({
             "path":{"type":"string"},
             "offset":{"type":"integer","minimum":0,"description":"Start at 0 or copy the UTF-8 byte offset returned in next_args."},
-            "limit":{"type":"integer","minimum":4,"maximum":4096,"description":"Page size in bytes; a UTF-8 character is never split."},
+            "limit":{"type":"integer","minimum":4,"maximum":WORK_LINE_READ_BYTES,"description":"UTF-8 byte budget. Up to 4096 for offset or anchor reads."},
             "expected_sha256":{"type":"string","description":"Use the SHA-256 in next_args, or use a known SHA-256 when requesting an anchor in that revision."},
+            "start_line":{"type":"integer","minimum":1,"description":"First 1-based physical work-file line. Omit offset and anchor."},
+            "line_count":{"type":"integer","minimum":1,"maximum":WORK_LINE_READ_COUNT,"description":"Maximum complete lines to return. Defaults to 32 in line mode."},
             "anchor":{"type":"string","minLength":1,"maxLength":WORK_ANCHOR_BYTES,"description":"Exact unique literal to locate, up to 512 UTF-8 bytes. Omit offset."}
         }), json!(["path"])),
-        ("work_write", "Write content, append content, or replace one exact passage. Edits require the current SHA-256.", json!({
+        ("work_write", "Write, append or edit a work file. Use replace_lines for line edits and citation_fixes for confirmed references. Edits require the current SHA-256.", json!({
             "path":{"type":"string"}, "content":{"type":"string"},
             "expected_sha256":{"type":"string","description":"Current digest from work_read or the last successful edit."},
             "append":{"type":"boolean"},
             "replace":{"type":"object","additionalProperties":false,"required":["old","new"],"description":"Copy a literal passage that occurs exactly once. Use work_read with anchor to locate it. Omit content and append.",
-                "properties":{"old":{"type":"string","minLength":1},"new":{"type":"string"}}}
+                "properties":{"old":{"type":"string","minLength":1},"new":{"type":"string"}}},
+            "replace_lines":{"type":"array","minItems":1,"maxItems":WORK_LINE_EDITS,"description":"Replace non-overlapping inclusive physical ranges in one revision. Empty content deletes a range.","items":{
+                "type":"object","additionalProperties":false,"required":["start_line","end_line","content"],"properties":{
+                    "start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"content":{"type":"string"}
+                }
+            }},
+            "citation_fixes":{"type":"array","minItems":1,"maxItems":WORK_SPAN_EDITS,"description":"Confirm citation candidates by draft byte offset and exact existing IDs. Specify each ID separately.","items":{
+                "type":"object","additionalProperties":false,"required":["byte_offset","references"],"properties":{
+                    "byte_offset":{"type":"integer","minimum":0,"description":"Copy the editable warning's byte_offset."},
+                    "references":{"type":"array","minItems":1,"maxItems":MAX_CITATION_FIX_REFERENCES,"items":{"type":"string","pattern":"^[EFQ][1-9][0-9]*$"}}
+                }
+            }}
         }), json!(["path"])),
         ("export_records", "Write one bounded page of indexed excerpts as a new case work JSONL file with evidence IDs, hashes, and original coordinates. Use next_after_id with the same filters and order for the next file.", json!({
             "path":{"type":"string","description":"Relative .jsonl path for a new work file."},
@@ -1923,6 +2088,8 @@ struct WorkReadArgs {
     limit: Option<usize>,
     expected_sha256: Option<String>,
     anchor: Option<String>,
+    start_line: Option<usize>,
+    line_count: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -1932,6 +2099,8 @@ struct WorkWriteArgs {
     content: Option<String>,
     expected_sha256: Option<String>,
     replace: Option<WorkReplacement>,
+    replace_lines: Option<Vec<LineReplacement>>,
+    citation_fixes: Option<Vec<CitationFix>>,
     #[serde(default)]
     append: bool,
 }
@@ -1941,6 +2110,21 @@ struct WorkWriteArgs {
 struct WorkReplacement {
     old: String,
     new: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LineReplacement {
+    start_line: usize,
+    end_line: usize,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CitationFix {
+    byte_offset: usize,
+    references: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -4248,6 +4432,120 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("offset 10")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repair_warning_pages_map_to_work_lines_after_expanding_a_measurement() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let source = root.join("events.log");
+        fs::write(&source, "2024-01-01T00:00:00Z fixture observation\n")?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        crate::reference::register(&conn)?;
+        ingest::import(&mut conn, &[source], &ImportOptions::default())?;
+        let state = State::open(&root.join("case.sqlite"))?;
+        let files = CaseFiles::new(root, None)?;
+        let cancelled = AtomicBool::new(false);
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &scope,
+            cancelled: &cancelled,
+            evidence: &mut EvidencePager::default(),
+            groups: &mut GroupPager::default(),
+            reviews: &mut Reviews::default(),
+            files: &files,
+            case_id: "fixture",
+        };
+        let group = context.execute("group", &json!({"source":1}))?;
+        let query = group["query_id"].as_i64().context("Missing saved group")?;
+        let path = "warning-pages.md";
+        let labels = (100..117)
+            .map(|id| format!("E{id} is a label."))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let draft = format!(
+            "# 調査\n\n{{{{lia:table Q{query} rows=1}}}}\n\n{labels}\n\n証拠 [E1–E8] and [E1/Q{query}]. \\path\\F2 and `Q7`.\n"
+        );
+        let initial = context.execute("work_write", &json!({"path":path,"content":draft}))?;
+        let first = context.execute("report_review", &json!({"path":path}))?;
+        assert_eq!(first["review_state"], "citations_pending", "{first}");
+        assert_eq!(first["citation_warning_summary"]["total"], 19);
+        assert_eq!(first["citation_warning_summary"]["shown"], 16);
+        assert_eq!(first["citation_warning_summary"]["omitted"], 3);
+        let tail = context.execute("report_review", &first["citation_warning_next_args"])?;
+        let issue = &tail["citation_warnings"][1];
+        assert_eq!(issue["kind"], "range", "{tail}");
+        assert_eq!(issue["draft_line"], 7, "{issue}");
+        assert!(issue["line"].as_u64().unwrap() > 7, "{issue}");
+        let byte_offset = issue["byte_offset"].as_u64().unwrap();
+        let group = &tail["citation_warnings"][2];
+        assert_eq!(group["kind"], "group", "{group}");
+        let group_offset = group["byte_offset"].as_u64().unwrap();
+        assert_eq!(
+            &draft.as_bytes()[byte_offset as usize..][.."[E1–E8]".len()],
+            "[E1–E8]".as_bytes()
+        );
+
+        let request = |hash: &Value, references: Value| {
+            json!({
+                "path":path,"expected_sha256":hash,"citation_fixes":[
+                    {"byte_offset":byte_offset,"references":["E1"]},
+                    {"byte_offset":group_offset,"references":references},
+                ],
+            })
+        };
+        assert!(
+            context
+                .execute("work_write", &request(&initial["sha256"], json!(["E8"])))
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(root.join("work").join(path))?, draft);
+        assert!(
+            context
+                .execute(
+                    "work_write",
+                    &request(&json!("0".repeat(64)), json!(["E1"]))
+                )
+                .unwrap_err()
+                .is::<WorkEditError>()
+        );
+        let fixed = context.execute(
+            "work_write",
+            &request(&initial["sha256"], json!(["E1", format!("Q{query}")])),
+        )?;
+        assert_eq!(fixed["citation_fixes_applied"], 2);
+        assert!(
+            context
+                .execute("report_review", &first["citation_warning_next_args"])
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("work").join(path))?,
+            draft
+                .replace("[E1–E8]", "[E1]")
+                .replace(&format!("[E1/Q{query}]"), &format!("[E1] [Q{query}]"))
+        );
+        let reviewed = complete_report_review(&mut context, path)?;
+        let published = context.execute(
+            "finalize_report",
+            &json!({
+                "path":path,"title":"Warnings retained","review_token":reviewed["review_token"],
+            }),
+        )?;
+        let saved = state.report_markdown(published["id"].as_i64().unwrap())?;
+        let evidence = report::report_evidence(&state, &saved)?.unwrap();
+        assert_eq!(
+            evidence["mechanical_review"]["citation_warnings"]["total"], 17,
+            "{evidence}"
         );
         Ok(())
     }

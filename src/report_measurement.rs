@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::ops::Range;
 
 use anyhow::{Context, Result, bail, ensure};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
@@ -154,15 +155,110 @@ pub(crate) fn annotate_capture_rows(rows: &mut [Value]) {
     }
 }
 
+pub(crate) struct RenderedReport<'a> {
+    pub(crate) markdown: Cow<'a, str>,
+    draft: &'a str,
+    draft_lines: Vec<usize>,
+    inserts: Vec<MeasurementInsert>,
+}
+
+struct MeasurementInsert {
+    draft: Range<usize>,
+    rendered: Range<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ReportPosition {
+    Draft {
+        line: usize,
+        byte_start: usize,
+        byte_end: usize,
+        line_start: usize,
+        line_end: usize,
+    },
+    Generated {
+        directive_line: usize,
+        directive_byte_start: usize,
+        directive_byte_end: usize,
+    },
+}
+
+impl RenderedReport<'_> {
+    pub(crate) fn position(&self, span: Range<usize>) -> Option<ReportPosition> {
+        if span.start >= span.end
+            || !self.markdown.is_char_boundary(span.start)
+            || !self.markdown.is_char_boundary(span.end)
+        {
+            return None;
+        }
+        let mut draft_after = 0;
+        let mut rendered_after = 0;
+        for insert in &self.inserts {
+            if span.end <= insert.rendered.start {
+                break;
+            }
+            if span.start < insert.rendered.end {
+                return Some(ReportPosition::Generated {
+                    directive_line: self
+                        .draft_lines
+                        .partition_point(|&start| start <= insert.draft.start),
+                    directive_byte_start: insert.draft.start,
+                    directive_byte_end: insert.draft.end,
+                });
+            }
+            draft_after = insert.draft.end;
+            rendered_after = insert.rendered.end;
+        }
+        let byte_start = draft_after + (span.start - rendered_after);
+        let byte_end = draft_after + (span.end - rendered_after);
+        let line = self
+            .draft_lines
+            .partition_point(|&start| start <= byte_start);
+        let line_start = self.draft_lines[line - 1];
+        let next_line = self
+            .draft_lines
+            .get(line)
+            .copied()
+            .unwrap_or(self.draft.len());
+        let physical = &self.draft[line_start..next_line];
+        let body = physical
+            .strip_suffix("\r\n")
+            .or_else(|| physical.strip_suffix('\n'))
+            .unwrap_or(physical);
+        let line_end = line_start + body.len();
+        Some(ReportPosition::Draft {
+            line,
+            byte_start,
+            byte_end,
+            line_start,
+            line_end,
+        })
+    }
+}
+
 pub(crate) fn render<'a>(state: &State, draft: &'a str) -> Result<Cow<'a, str>> {
+    Ok(render_with_map(state, draft)?.markdown)
+}
+
+pub(crate) fn render_with_map<'a>(state: &State, draft: &'a str) -> Result<RenderedReport<'a>> {
     let body = draft.trim_end();
+    let mut result = RenderedReport {
+        markdown: Cow::Borrowed(body),
+        draft,
+        // Work-file line edits split at LF (including CRLF). The Markdown parser
+        // may also treat a bare CR as a rendered line break.
+        draft_lines: std::iter::once(0)
+            .chain(draft.match_indices('\n').map(|(offset, _)| offset + 1))
+            .collect(),
+        inserts: Vec::new(),
+    };
     if !body.contains(DIRECTIVE_PREFIX) {
-        return Ok(Cow::Borrowed(body));
+        return Ok(result);
     }
 
     let mut rendered = String::new();
     let mut copied = 0;
-    let mut inserts = 0;
     let mut nested = 0;
     for (event, range) in Parser::new(body).into_offset_iter() {
         match event {
@@ -174,19 +270,23 @@ pub(crate) fn render<'a>(state: &State, draft: &'a str) -> Result<Cow<'a, str>> 
                 let Some(directive) = paragraph.trim().strip_prefix(DIRECTIVE_PREFIX) else {
                     continue;
                 };
-                inserts += 1;
                 ensure!(
-                    inserts <= MAX_INSERTS,
+                    result.inserts.len() < MAX_INSERTS,
                     "A report accepts up to {MAX_INSERTS} measurement inserts"
                 );
                 let start = range.start + leading;
                 let end = range.start + paragraph.trim_end().len();
-                let line = body[..start].bytes().filter(|&byte| byte == b'\n').count() + 1;
+                let line = result.draft_lines.partition_point(|&index| index <= start);
                 let block = render_insert(state, directive).with_context(|| {
                     format!("Invalid saved measurement insert on draft line {line}")
                 })?;
                 rendered.push_str(&body[copied..start]);
+                let insert_start = rendered.len();
                 rendered.push_str(&block);
+                result.inserts.push(MeasurementInsert {
+                    draft: start..end,
+                    rendered: insert_start..rendered.len(),
+                });
                 copied = end;
                 ensure!(
                     rendered.len() <= MAX_REPORT_BYTES,
@@ -196,15 +296,16 @@ pub(crate) fn render<'a>(state: &State, draft: &'a str) -> Result<Cow<'a, str>> 
             _ => {}
         }
     }
-    if inserts == 0 {
-        return Ok(Cow::Borrowed(body));
+    if result.inserts.is_empty() {
+        return Ok(result);
     }
     rendered.push_str(&body[copied..]);
     ensure!(
         rendered.len() <= MAX_REPORT_BYTES,
         "Rendered report exceeds its size limit"
     );
-    Ok(Cow::Owned(rendered))
+    result.markdown = Cow::Owned(rendered);
+    Ok(result)
 }
 
 fn render_insert(state: &State, directive: &str) -> Result<String> {
@@ -616,6 +717,71 @@ mod tests {
                 .unwrap()
                 .contains("offset")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rendered_positions_distinguish_copied_citations_from_measurement_inserts() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let state = State::open(&fixture.path().join("fixture.sqlite"))?;
+        state.save_query(
+            "count",
+            chrono::Utc::now(),
+            2,
+            true,
+            &json!({"selector":{},"revision":{},"measurement":{"records":2}}),
+        )?;
+        let draft = concat!(
+            "調査 [E1]\r\n\r\n",
+            "{{lia:count Q1}}\r\n\r\n",
+            "| 引用 [E4–E6] |\r\n\r\n",
+            "{{lia:count Q1}}\r\n\r\n",
+            "元の文章 E7  \r\n",
+        );
+        let rendered = render_with_map(&state, draft)?;
+        assert_eq!(render(&state, draft)?, rendered.markdown);
+        let scan = crate::report::Citations::scan(&rendered.markdown);
+        for (warning, (token, draft_line, line_text)) in scan.warnings().iter().zip([
+            ("[E4–E6]", 5, "| 引用 [E4–E6] |"),
+            ("E7", 9, "元の文章 E7  "),
+        ]) {
+            assert_eq!(warning.candidate, token);
+            assert!(warning.line > draft_line);
+            let byte_start = draft.find(token).unwrap();
+            let line_start = draft.find(line_text).unwrap();
+            let position = rendered
+                .position(warning.byte_start..warning.byte_end)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(position)?,
+                json!({"kind":"draft","line":draft_line,
+                "byte_start":byte_start,"byte_end":byte_start+token.len(),
+                "line_start":line_start,"line_end":line_start+line_text.len()})
+            );
+        }
+        assert_eq!(scan.warnings().len(), 2);
+        let occurrences = scan
+            .review_occurrences(&rendered.markdown)
+            .collect::<Vec<_>>();
+        assert_eq!(occurrences.len(), 3);
+        for ((label, occurrence), (source_line, (directive_start, directive))) in
+            occurrences[1..].iter().zip(
+                [3, 7]
+                    .into_iter()
+                    .zip(draft.match_indices("{{lia:count Q1}}")),
+            )
+        {
+            assert_eq!(label, "Q1");
+            let position = rendered
+                .position(occurrence.byte_start..occurrence.byte_end)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(position)?,
+                json!({"kind":"generated","directive_line":source_line,
+                "directive_byte_start":directive_start,"directive_byte_end":directive_start+directive.len()})
+            );
+        }
+        assert!(rendered.position(1..4).is_none());
         Ok(())
     }
 

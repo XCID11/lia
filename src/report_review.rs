@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     sync::atomic::AtomicBool,
 };
 
@@ -13,20 +14,63 @@ use crate::{
     ingest,
     projection::{self, EvidenceProjection, Selection},
     query,
-    report::{self, CitationLine, Citations},
+    report::{self, CitationWarning, CitationWarningKind, Citations},
+    report_measurement::RenderedReport,
     runtime::evidence_excerpt,
     state::{State, StateItemNotFound},
 };
 
 const PAGE: usize = 16;
-const PAGE_BYTES: usize = 18 * 1024;
+const PAGE_BYTES: usize = 14 * 1024;
+const PAGE_WITH_WARNINGS_BYTES: usize = 16 * 1024;
+const WARNING_PAGE_BYTES: usize = 8 * 1024;
 const DETAIL_BYTES: usize = 2048;
 const DRAFT_PREVIEWS: usize = 2;
 const RAW_PREVIEW_CHARS: usize = 256;
+const WARNING_PAGE: usize = 16;
+const OBSERVED_FIELDS: usize = 6;
+const OBSERVED_NODES: usize = 32;
+const OBSERVED_VALUE_BYTES: usize = 160;
 const MAX_FIELDS: usize = 8;
 const MAX_CHECKS: usize = 8;
 pub(crate) const MAX_ADD_CHECKS: usize = 4;
 const MAX_EXPECTED_BYTES: usize = 256;
+pub(crate) const WARNING_AUDIT_KEY: &str = "_citation_warning_audit";
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct WarningAudit {
+    pub(crate) total: usize,
+    pub(crate) blocking: usize,
+    kinds: [String; 4],
+    // Offsets count bytes in the exact published body, bound by the review hash.
+    rendered_byte_spans_delta: Vec<(usize, usize, usize)>,
+}
+
+impl WarningAudit {
+    fn new(warnings: &[CitationWarning]) -> Self {
+        let mut previous = 0;
+        let rendered_byte_spans_delta = warnings
+            .iter()
+            .map(|warning| {
+                let kind = match warning.kind {
+                    CitationWarningKind::Bare => 0,
+                    CitationWarningKind::Malformed => 1,
+                    CitationWarningKind::Range => 2,
+                    CitationWarningKind::Group => 3,
+                };
+                let delta = warning.byte_start - previous;
+                previous = warning.byte_start;
+                (delta, warning.byte_end - warning.byte_start, kind)
+            })
+            .collect();
+        Self {
+            total: warnings.len(),
+            blocking: warnings.iter().filter(|warning| warning.blocking).count(),
+            kinds: ["bare", "malformed", "range", "group"].map(str::to_owned),
+            rendered_byte_spans_delta,
+        }
+    }
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +80,8 @@ pub(crate) struct Request {
     pub(crate) snapshot: Option<String>,
     pub(crate) detail: Option<String>,
     expected_detail_sha256: Option<String>,
+    pub(crate) warning_offset: Option<usize>,
+    pub(crate) expected_sha256: Option<String>,
     pub(crate) fields: Option<Vec<String>>,
     #[serde(default)]
     pub(crate) restart: bool,
@@ -54,8 +100,36 @@ pub(crate) struct Request {
 pub(crate) struct FieldCheck {
     pub(crate) check_id: Option<u64>,
     pub(crate) evidence_id: i64,
-    pub(crate) field: String,
+    pub(crate) field: Option<String>,
+    pub(crate) clock: Option<ReviewClock>,
     pub(crate) equals: Value,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReviewClock {
+    OriginalTimestamp,
+    LocalTimestamp,
+    NormalizedTimestamp,
+    TimestampBasis,
+}
+
+impl ReviewClock {
+    const ALL: [Self; 4] = [
+        Self::OriginalTimestamp,
+        Self::LocalTimestamp,
+        Self::NormalizedTimestamp,
+        Self::TimestampBasis,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::OriginalTimestamp => "original_timestamp",
+            Self::LocalTimestamp => "local_timestamp",
+            Self::NormalizedTimestamp => "normalized_timestamp",
+            Self::TimestampBasis => "timestamp_basis",
+        }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -66,7 +140,7 @@ pub(crate) struct ResolveCheck {
 }
 
 struct RecordChecks {
-    selection: Selection,
+    selection: Option<Selection>,
     checks: Vec<FieldCheck>,
 }
 
@@ -162,26 +236,35 @@ impl ReviewScope {
 }
 
 pub(crate) fn scope_sha256(state: &State, markdown: &str) -> Result<String> {
-    ReviewScope::read(state, &Citations::parse(markdown)?)?.sha256()
+    ReviewScope::read(state, &Citations::scan(markdown))?.sha256()
 }
 
 #[derive(Default)]
-struct DraftLocations<'a> {
+struct DraftLocations {
     count: usize,
-    previews: Vec<CitationLine<'a>>,
+    previews: Vec<Value>,
 }
 
 pub(crate) fn read(
     conn: &Connection,
     state: &State,
     request: Request,
-    markdown: &str,
+    draft: &str,
+    rendered: &RenderedReport<'_>,
     cancelled: &AtomicBool,
 ) -> Result<Value> {
-    let citations = Citations::parse(markdown)?;
+    let markdown = rendered.markdown.as_ref();
+    let citations = Citations::scan(markdown);
+    let draft_sha = draft_sha256(draft);
+    if let Some(offset) = request.warning_offset {
+        return read_warning_page(&request, &draft_sha, rendered, &citations, offset);
+    }
+    ensure!(
+        request.expected_sha256.is_none(),
+        "Use expected_sha256 with warning_offset"
+    );
     let scope = ReviewScope::read(state, &citations)?;
     let scope_sha = scope.sha256()?;
-    let draft_sha = draft_sha256(markdown);
     if let Some(detail) = request.detail.as_deref() {
         return read_detail(state, &request, &scope, detail, &draft_sha, &scope_sha);
     }
@@ -212,7 +295,12 @@ pub(crate) fn read(
     ensure!(
         request.decode_json.iter().all(|path| fields
             .iter()
-            .chain(request.checks.iter().map(|check| &check.field))
+            .chain(
+                request
+                    .checks
+                    .iter()
+                    .filter_map(|check| check.field.as_ref())
+            )
             .any(|field| decoder_applies(field, path))),
         "Every JSON-string decode path must be a selected preview or check field or its ancestor"
     );
@@ -237,7 +325,7 @@ pub(crate) fn read(
         .chain(scope.queries.iter().copied().map(Citation::Query))
         .collect::<Vec<_>>();
     let offset = request.offset.unwrap_or_default();
-    let mut locations = BTreeMap::<String, DraftLocations<'_>>::new();
+    let mut locations = BTreeMap::<String, DraftLocations>::new();
     let mut occurrences = 0;
     let mut extra = 0;
     let mut additional = Vec::new();
@@ -247,10 +335,17 @@ pub(crate) fn read(
         location.count += 1;
         occurrences += 1;
         if location.count <= DRAFT_PREVIEWS {
-            location.previews.push(line);
+            location.previews.push(with_position(
+                &line,
+                line.byte_start..line.byte_end,
+                rendered,
+            )?);
         } else {
             if extra >= skip && additional.len() < PAGE {
-                additional.push((label, line));
+                additional.push((
+                    label,
+                    with_position(&line, line.byte_start..line.byte_end, rendered)?,
+                ));
             }
             extra += 1;
         }
@@ -269,7 +364,7 @@ pub(crate) fn read(
             _ => None,
         })
         .collect::<Vec<_>>();
-    let mut records = record_cards(conn, page_ids, selection.as_ref(), &checks, cancelled)?;
+    let mut records = record_cards(conn, page_ids, selection.as_ref(), &checks, true, cancelled)?;
 
     let mut items = Vec::new();
     let mut bytes = 0;
@@ -320,15 +415,126 @@ pub(crate) fn read(
         }
     }
     let next = offset + items.len();
-    let mut result = json!({"path":request.path,"draft_sha256":draft_sha,"review_scope_sha256":scope_sha,
+    let mut result = json!({"path":request.path,"draft_sha256":draft_sha,"draft_revision_sha256":draft_sha,"review_scope_sha256":scope_sha,
         "references":all.len(),"occurrences":occurrences,"review_items":total,
         "offset":offset,"next_offset":(next < total).then_some(next),"items":items,
         "unresolved_citations":unresolved,"unpassed_checks":unpassed,
-        "review":"Compare each draft occurrence with its citation. Later pages include additional occurrences. Use detail with an F or Q citation to read its full saved content."});
-    if offset == 0 && !citations.warnings().is_empty() {
-        result["citation_warnings"] = json!(citations.warnings());
+        "review":"Compare important draft claims with cited evidence using the relevant fields or clock. Supply the expected value from the draft. Page completion confirms citation review coverage. Use detail with an F or Q citation for its full saved content."});
+    if offset == 0 {
+        let budget = PAGE_WITH_WARNINGS_BYTES.saturating_sub(serde_json::to_vec(&result)?.len());
+        add_warning_page(
+            &mut result,
+            &request.path,
+            &draft_sha,
+            rendered,
+            citations.warnings(),
+            0,
+            budget,
+        )?;
+        if !citations.warnings().is_empty() {
+            result[WARNING_AUDIT_KEY] =
+                serde_json::to_value(WarningAudit::new(citations.warnings()))?;
+        }
     }
     Ok(result)
+}
+
+fn with_position(
+    item: &impl Serialize,
+    span: Range<usize>,
+    rendered: &RenderedReport<'_>,
+) -> Result<Value> {
+    let mut value = serde_json::to_value(item)?;
+    value["rendered_line"] = value["line"].clone();
+    if let Some(position) = rendered.position(span) {
+        let position = serde_json::to_value(position)?;
+        if position["kind"] == "draft" {
+            value["draft_line"] = position["line"].clone();
+            value["byte_offset"] = position["byte_start"].clone();
+        }
+        value["position"] = position;
+    }
+    Ok(value)
+}
+
+fn read_warning_page(
+    request: &Request,
+    draft_sha: &str,
+    rendered: &RenderedReport<'_>,
+    citations: &Citations,
+    offset: usize,
+) -> Result<Value> {
+    ensure!(
+        offset == 0 || request.expected_sha256.is_some(),
+        "Continue citation warnings with the returned citation_warning_next_args"
+    );
+    ensure!(
+        request
+            .expected_sha256
+            .as_deref()
+            .is_none_or(|expected| expected == draft_sha),
+        "The draft changed. Restart citation warnings with warning_offset zero"
+    );
+    let mut page = json!({"path":request.path,"draft_sha256":draft_sha,"draft_revision_sha256":draft_sha,
+        "reviewed_markdown_sha256":draft_sha256(&rendered.markdown)});
+    add_warning_page(
+        &mut page,
+        &request.path,
+        draft_sha,
+        rendered,
+        citations.warnings(),
+        offset,
+        WARNING_PAGE_BYTES,
+    )?;
+    Ok(page)
+}
+
+fn add_warning_page(
+    page: &mut Value,
+    path: &str,
+    draft_sha: &str,
+    rendered: &RenderedReport<'_>,
+    warnings: &[CitationWarning],
+    offset: usize,
+    budget: usize,
+) -> Result<()> {
+    ensure!(
+        offset == 0 || offset < warnings.len(),
+        "Warning offset is outside the citation warnings"
+    );
+    let mut shown = Vec::new();
+    let mut remaining = budget.saturating_sub(512);
+    for warning in warnings.iter().skip(offset).take(WARNING_PAGE) {
+        let item = with_position(warning, warning.byte_start..warning.byte_end, rendered)?;
+        let bytes = serde_json::to_vec(&item)?.len() + 1;
+        if bytes > remaining {
+            break;
+        }
+        remaining -= bytes;
+        shown.push(item);
+    }
+    let next = offset + shown.len();
+    page["citation_warning_summary"] = warning_summary(
+        warnings.len(),
+        shown.len(),
+        warnings.iter().filter(|warning| warning.blocking).count(),
+    );
+    if !shown.is_empty() {
+        page["citation_warnings"] = json!(shown);
+        page["citation_warning_offset"] = json!(offset);
+    }
+    if next < warnings.len() {
+        page["citation_warning_next_args"] = warning_args(path, draft_sha, next);
+    }
+    Ok(())
+}
+
+pub(crate) fn warning_summary(total: usize, shown: usize, blocking: usize) -> Value {
+    json!({"total":total,"shown":shown,"omitted":total - shown,"blocking":blocking})
+}
+
+pub(crate) fn warning_args(path: &str, draft_sha: &str, offset: usize) -> Value {
+    json!({"path":path,"warning_offset":offset,"expected_sha256":draft_sha})
 }
 
 fn check_failures(card: &Value) -> usize {
@@ -352,6 +558,7 @@ fn read_check_cards(
         checks.keys().copied().collect(),
         None,
         &checks,
+        false,
         cancelled,
     )?;
     let mut items = Vec::with_capacity(checks.len());
@@ -552,6 +759,10 @@ fn plan_checks(
             check.evidence_id
         );
         ensure!(
+            check.field.is_some() != check.clock.is_some(),
+            "Select one field or clock for each check"
+        );
+        ensure!(
             !check.equals.is_object()
                 && !check.equals.is_array()
                 && !query::has_unsafe_json_integer(&check.equals)
@@ -564,12 +775,18 @@ fn plan_checks(
         .into_iter()
         .map(|(id, checks)| {
             let mut names = Vec::new();
-            for name in checks.iter().map(|check| &check.field).chain(fields) {
+            for name in checks
+                .iter()
+                .filter_map(|check| check.field.as_ref())
+                .chain(fields)
+            {
                 if !names.contains(name) {
                     names.push(name.clone());
                 }
             }
-            let selection = scoped_selection(names, decode_json)?;
+            let selection = (!names.is_empty())
+                .then(|| scoped_selection(names, decode_json))
+                .transpose()?;
             Ok((id, RecordChecks { selection, checks }))
         })
         .collect()
@@ -580,6 +797,7 @@ fn record_cards(
     ids: Vec<i64>,
     selection: Option<&Selection>,
     checks: &BTreeMap<i64, RecordChecks>,
+    show_preview: bool,
     cancelled: &AtomicBool,
 ) -> Result<BTreeMap<i64, Value>> {
     let mut times = query::citation_times(conn, &ids)?;
@@ -598,7 +816,22 @@ fn record_cards(
             .remove(&id)
             .context("Missing reviewed record timestamps")?;
         card["record_id"] = json!(id);
-        card["original_timestamp"] = clipped(&card["original_timestamp"], 128);
+        card["normalized_timestamp"] = card["timestamp"].clone();
+        let basis = match (
+            card["original_timestamp"].as_str(),
+            card["normalized_timestamp"].as_str(),
+        ) {
+            (Some(original), Some(indexed)) if original.len() <= MAX_EXPECTED_BYTES => projector
+                .parser_for(conn, record.source_id)?
+                .indexed_timestamp_basis(original, indexed),
+            _ => "unknown",
+        };
+        card["timestamp_basis"] = json!(basis);
+        let original = clipped(&card["original_timestamp"], 128);
+        if original != card["original_timestamp"] {
+            card["original_timestamp_truncated"] = json!(true);
+            card["original_timestamp"] = original;
+        }
         card["source_id"] = json!(record.source_id);
         card["path"] = clipped(&json!(record.path), 256);
         card["offset_space"] = json!(record.offset_space);
@@ -620,7 +853,7 @@ fn record_cards(
             _ => "unavailable",
         };
         card["content_origin"] = json!(content_origin);
-        if selection.is_none() {
+        if show_preview {
             card["raw_preview"] = Value::Null;
             if record.payload_available {
                 let (preview, next) = evidence_excerpt(&record.raw_message, 0, RAW_PREVIEW_CHARS)?;
@@ -633,12 +866,24 @@ fn record_cards(
             }
         }
         let plan = checks.get(&id);
-        if let Some(selection) = plan.map(|plan| &plan.selection).or(selection) {
-            let selected = if record.byte_length > ingest::MAX_CITATION_REVIEW_RECORD_BYTES {
-                projection::unavailable("record_too_large_for_review_use_lia_read")
+        let selection = plan.and_then(|plan| plan.selection.as_ref()).or(selection);
+        let mut selected = Value::Null;
+        if show_preview || selection.is_some() {
+            let parsed = if record.byte_length > ingest::MAX_CITATION_REVIEW_RECORD_BYTES {
+                Err("record_too_large_for_review_use_lia_read")
             } else {
-                projector.apply(conn, &record, selection)?
+                projector.fields(conn, &record)?
             };
+            selected = match (&parsed, selection) {
+                (Ok(fields), Some(selection)) => selection.project_fields(fields)?,
+                (Err(status), _) => projection::unavailable(status),
+                (Ok(_), None) => Value::Null,
+            };
+            if show_preview {
+                attach_available_fields(&mut card, id, &parsed, &selected)?;
+            }
+        }
+        if show_preview && selection.is_some() {
             let values = &selected["parsed_fields"];
             if query::has_unsafe_json_integer(values) {
                 card["parsed_fields_json"] = json!(values.to_string());
@@ -655,23 +900,156 @@ fn record_cards(
                     card[name] = value.clone();
                 }
             }
-            if let Some(plan) = plan {
-                attach_checks(&mut card, &plan.checks, &selected);
-            }
+        }
+        if let Some(plan) = plan {
+            attach_checks(&mut card, &plan.checks, &selected);
         }
         records.insert(id, card);
     }
     Ok(records)
 }
 
+fn attach_available_fields(
+    card: &mut Value,
+    id: i64,
+    parsed: &std::result::Result<Value, &str>,
+    selected: &Value,
+) -> Result<()> {
+    let clocks = ReviewClock::ALL
+        .into_iter()
+        .filter(|clock| {
+            !card[clock.key()].is_null()
+                && (*clock != ReviewClock::OriginalTimestamp
+                    || card["original_timestamp_truncated"] != true)
+        })
+        .map(|clock| json!({"clock":clock,"check":{"evidence_id":id,"clock":clock}}))
+        .collect::<Vec<_>>();
+    card["clock_checks"] = json!(clocks);
+    let Ok(parsed) = parsed else {
+        if let Err(status) = parsed {
+            card["available_fields_status"] = json!(status);
+        }
+        return Ok(());
+    };
+    let mut fields = selected["parsed_fields"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| (name.clone(), value))
+        .take(OBSERVED_FIELDS + 1)
+        .collect::<Vec<_>>();
+    let mut remaining = OBSERVED_NODES;
+    observe_fields(parsed, "", 0, &mut remaining, &mut fields);
+    if fields.len() > OBSERVED_FIELDS || remaining == 0 {
+        card["available_fields_sampled"] = json!(true);
+        card["source_schema"] =
+            json!({"tool":"lia_sources","arguments":{"source":card["source_id"],"schema":true}});
+    }
+    fields.truncate(OBSERVED_FIELDS);
+    let rows = fields
+        .into_iter()
+        .map(|(field, value)| {
+            let mut row = json!({"field":field,"type":json_type(value),"scope":"reviewed_record"});
+            if !value.is_object() && !value.is_array() {
+                row["check"] = json!({"evidence_id":id,"field":field});
+            }
+            let encoded = serde_json::to_string(value)?;
+            if encoded.len() > OBSERVED_VALUE_BYTES {
+                row["value_omitted"] = json!(true);
+            } else if query::has_unsafe_json_integer(value) {
+                row["value_json"] = json!(encoded);
+            } else {
+                row["value"] = value.clone();
+            }
+            Ok(row)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    card["available_fields"] = json!(rows);
+    Ok(())
+}
+
+fn observe_fields<'a>(
+    value: &'a Value,
+    parent: &str,
+    depth: usize,
+    remaining: &mut usize,
+    fields: &mut Vec<(String, &'a Value)>,
+) {
+    if *remaining == 0 || fields.len() > OBSERVED_FIELDS || depth > 12 {
+        return;
+    }
+    *remaining -= 1;
+    let mut observe = |key: &str, child: &'a Value| {
+        if *remaining == 0 || fields.len() > OBSERVED_FIELDS {
+            return;
+        }
+        *remaining -= 1;
+        let escaped = key.replace('~', "~0").replace('/', "~1");
+        let pointer = format!("{parent}/{escaped}");
+        if pointer.len() > 256 {
+            return;
+        }
+        if child.is_object() || child.is_array() {
+            observe_fields(child, &pointer, depth + 1, remaining, fields);
+        } else {
+            let name = if parent.is_empty()
+                && value.is_object()
+                && !key.is_empty()
+                && !key.starts_with('/')
+            {
+                key.to_owned()
+            } else {
+                pointer
+            };
+            if !fields.iter().any(|(previous, _)| *previous == name) {
+                fields.push((name, child));
+            }
+        }
+    };
+    let mut visited = 0;
+    for (key, child) in value.as_object().into_iter().flatten() {
+        // A record with a wide container should not consume the model-facing sample.
+        if visited >= OBSERVED_NODES {
+            break;
+        }
+        observe(key, child);
+        visited += 1;
+    }
+    for (index, child) in value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(OBSERVED_NODES)
+        .enumerate()
+    {
+        observe(&index.to_string(), child);
+    }
+}
+
 fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
     let mut results = Vec::with_capacity(checks.len());
     for check in checks {
-        let mut row = json!({"field":check.field,"expected":check.equals});
+        let mut row = json!({"expected":check.equals});
         if let Some(id) = check.check_id {
             row["check_id"] = json!(id);
         }
-        let actual = selected["parsed_fields"].get(&check.field);
+        let (actual, field) = if let Some(clock) = check.clock {
+            row["clock"] = json!(clock);
+            row["actual_origin"] = json!("indexed_clock");
+            let actual = card.get(clock.key()).filter(|value| {
+                !value.is_null()
+                    && (clock != ReviewClock::OriginalTimestamp
+                        || card["original_timestamp_truncated"] != true)
+            });
+            (actual, None)
+        } else {
+            let field = check
+                .field
+                .as_deref()
+                .expect("validated field check has one target");
+            row["field"] = json!(field);
+            (selected["parsed_fields"].get(field), Some(field))
+        };
         if let Some(actual) = actual {
             if query::has_unsafe_json_integer(actual) {
                 row["actual_json"] = json!(actual.to_string());
@@ -684,11 +1062,11 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
             .and_then(|statuses| {
                 statuses
                     .iter()
-                    .find(|(path, _)| decoder_applies(&check.field, path))
+                    .find(|(path, _)| field.is_some_and(|field| decoder_applies(field, path)))
                     .and_then(|(_, status)| status.as_str())
             });
         let status = match actual {
-            Some(actual) if actual == &check.equals => "match",
+            Some(actual) if check_matches(check, actual) => "match",
             Some(actual) => {
                 let actual_type = json_type(actual);
                 let expected_type = json_type(&check.equals);
@@ -702,16 +1080,26 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
             None if selected["missing_fields"].as_array().is_some_and(|fields| {
                 fields
                     .iter()
-                    .any(|name| name.as_str() == Some(check.field.as_str()))
+                    .any(|name| field.is_some_and(|field| name.as_str() == Some(field)))
             }) =>
             {
                 "missing_field"
             }
             None => {
-                let reason = selected["projection_status"]
-                    .as_str()
-                    .or(decode_status.filter(|status| *status != "decoded"))
-                    .unwrap_or("field_omitted");
+                let reason = if check.clock.is_some() && card["status"] != "not_found" {
+                    if check.clock == Some(ReviewClock::OriginalTimestamp)
+                        && card["original_timestamp_truncated"] == true
+                    {
+                        "original_timestamp_truncated"
+                    } else {
+                        "clock_unavailable"
+                    }
+                } else {
+                    selected["projection_status"]
+                        .as_str()
+                        .or(decode_status.filter(|status| *status != "decoded"))
+                        .unwrap_or("field_omitted")
+                };
                 row["reason"] = json!(reason);
                 match reason {
                     "unavailable" => {
@@ -735,6 +1123,32 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
         results.push(row);
     }
     card["checks"] = json!(results);
+}
+
+fn check_matches(check: &FieldCheck, actual: &Value) -> bool {
+    if actual == &check.equals {
+        return true;
+    }
+    let (Some(actual), Some(expected)) = (actual.as_str(), check.equals.as_str()) else {
+        return false;
+    };
+    match check.clock {
+        Some(ReviewClock::NormalizedTimestamp) => chrono::DateTime::parse_from_rfc3339(actual)
+            .ok()
+            .zip(chrono::DateTime::parse_from_rfc3339(expected).ok())
+            .is_some_and(|(actual, expected)| actual == expected),
+        Some(ReviewClock::LocalTimestamp) => {
+            let parse = |value: &str| {
+                value.parse::<chrono::NaiveDateTime>().ok().or_else(|| {
+                    chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f").ok()
+                })
+            };
+            parse(actual)
+                .zip(parse(expected))
+                .is_some_and(|(actual, expected)| actual == expected)
+        }
+        _ => false,
+    }
 }
 
 fn json_type(value: &Value) -> &'static str {
@@ -761,7 +1175,12 @@ fn check_next_action(
     if matches!(status, "missing_field" | "parse_failed")
         || matches!(
             reason,
-            Some("invalid_json" | "byte_limit" | "record_too_large_for_review_use_lia_read")
+            Some(
+                "invalid_json"
+                    | "byte_limit"
+                    | "record_too_large_for_review_use_lia_read"
+                    | "original_timestamp_truncated"
+            )
         )
     {
         let id = card["record_id"].as_i64()?;
@@ -864,6 +1283,178 @@ fn measurement_preview(rows: &[Value]) -> Result<&[Value]> {
 mod tests {
     use super::*;
     use crate::ingest::ImportOptions;
+
+    fn read(
+        conn: &Connection,
+        state: &State,
+        request: Request,
+        draft: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<Value> {
+        let rendered = crate::report_measurement::render_with_map(state, draft)?;
+        super::read(conn, state, request, draft, &rendered, cancelled)
+    }
+
+    #[test]
+    fn warnings_page_and_map_only_editable_offsets_to_original_draft() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let conn = Connection::open_in_memory()?;
+        let state = State::open(&fixture.path().join("case.sqlite"))?;
+        let query = state.save_query(
+            "count",
+            chrono::Utc::now(),
+            2,
+            true,
+            &json!({"measurement":{"records":2,"patterns":[{"pattern":"fixture","records":2}]}}),
+        )?;
+        let draft = format!(
+            "# 依頼\r\n\r\n{{{{lia:table Q{query} rows=1}}}}\r\n\r\n{}\r\n[E20–E22] [F7, Q9] `E80`\r\n",
+            "Error E123. ".repeat(17)
+        );
+        let cancelled = AtomicBool::new(false);
+        let page = read(
+            &conn,
+            &state,
+            serde_json::from_value(json!({"path":"draft.md"}))?,
+            &draft,
+            &cancelled,
+        )?;
+        assert_eq!(
+            page["citation_warning_summary"],
+            json!({"total":19,"shown":16,"omitted":3,"blocking":2})
+        );
+        let first = &page["citation_warnings"][0];
+        assert_eq!(first["draft_line"], 5);
+        assert!(first["rendered_line"].as_u64().unwrap() > 5);
+        assert_eq!(first["byte_offset"], draft.find("E123").unwrap());
+        let generated = &page["items"][0]["draft_lines"][0];
+        assert_eq!(generated["position"]["kind"], "generated");
+        assert_eq!(generated["position"]["directive_line"], 3);
+        assert!(generated.get("byte_offset").is_none());
+        let next = page["citation_warning_next_args"].clone();
+        let tail = read(
+            &conn,
+            &state,
+            serde_json::from_value(next.clone())?,
+            &draft,
+            &cancelled,
+        )?;
+        assert_eq!(
+            tail["citation_warning_summary"],
+            json!({"total":19,"shown":3,"omitted":16,"blocking":2})
+        );
+        assert_eq!(tail["citation_warnings"][1]["kind"], "range");
+        assert!(tail["citation_warnings"][1].get("suggested").is_none());
+        assert_eq!(tail["citation_warnings"][2]["kind"], "group");
+        assert!(tail.get("citation_warning_next_args").is_none());
+        assert!(
+            read(
+                &conn,
+                &state,
+                serde_json::from_value(next)?,
+                &format!("{draft} "),
+                &cancelled
+            )
+            .is_err()
+        );
+        let audit = &page[WARNING_AUDIT_KEY];
+        let body = crate::report_measurement::render(&state, &draft)?;
+        let mut start = 0;
+        let spans = audit["rendered_byte_spans_delta"].as_array().unwrap();
+        assert_eq!(spans.len(), 19);
+        for span in spans {
+            start += span[0].as_u64().unwrap() as usize;
+            let length = span[1].as_u64().unwrap() as usize;
+            let kind = span[2].as_u64().unwrap() as usize;
+            let literal = &body[start..start + length];
+            assert_eq!(
+                literal,
+                match kind {
+                    0 => "E123",
+                    2 => "[E20–E22]",
+                    3 => "[F7, Q9]",
+                    _ => panic!("unexpected warning kind"),
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn clock_targets_distinguish_literal_wall_and_normalized_values() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let jsonl = fixture.path().join("records.jsonl");
+        std::fs::write(
+            &jsonl,
+            concat!(
+                "{\"timestamp\":\"2026-12-10T12:11:00.000000123+09:00\",\"result\":{\"state\":\"ready\"}}\n",
+                "{\"timestamp\":\"2026-12-10 12:11:00.001\",\"result\":{\"state\":\"ready\"}}\n",
+            ),
+        )?;
+        let csv = fixture.path().join("configured.csv");
+        std::fs::write(&csv, "timestamp,name\n2026-12-10 12:11:00.001,Δ\n")?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        ingest::import(&mut conn, &[jsonl], &ImportOptions::default())?;
+        let options = serde_json::from_value(
+            json!({"parser":{"type":"native","timestamp_offset":"+02:00"}}),
+        )?;
+        ingest::import(&mut conn, &[csv], &options)?;
+        let state = State::open(&fixture.path().join("case.sqlite"))?;
+        let request = serde_json::from_value(json!({"path":"draft.md","checks":[
+            {"evidence_id":1,"clock":"original_timestamp","equals":"2026-12-10T12:11:00.000000123+09:00"},
+            {"evidence_id":1,"clock":"local_timestamp","equals":"2026-12-10 12:11:00.000000123"},
+            {"evidence_id":1,"clock":"normalized_timestamp","equals":"2026-12-10T03:11:00.000000123+00:00"},
+            {"evidence_id":2,"clock":"normalized_timestamp","equals":"2026-12-10T03:11:00Z"},
+            {"evidence_id":3,"clock":"timestamp_basis","equals":"configured_offset"},
+        ]}))?;
+        let page = read(
+            &conn,
+            &state,
+            request,
+            "Fixture quotes [E1], [E2], and [E3].",
+            &AtomicBool::new(false),
+        )?;
+        let cards = page["items"].as_array().unwrap();
+        assert_eq!(
+            cards[0]["normalized_timestamp"],
+            "2026-12-10T03:11:00.000000123Z"
+        );
+        assert_eq!(cards[0]["timestamp_basis"], "source");
+        assert_eq!(
+            cards[0]["clock_checks"][2]["check"],
+            json!({"evidence_id":1,"clock":"normalized_timestamp"})
+        );
+        assert!(cards[0]["raw_preview"].as_str().unwrap().contains("ready"));
+        let state = cards[0]["available_fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["field"] == "/result/state")
+            .unwrap();
+        assert_eq!(
+            state["check"],
+            json!({"evidence_id":1,"field":"/result/state"})
+        );
+        assert_eq!(state["value"], "ready");
+        assert!(
+            cards[0]["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|check| check["status"] == "match")
+        );
+        assert!(cards[1]["normalized_timestamp"].is_null());
+        assert_eq!(cards[1]["timestamp_basis"], "unknown");
+        assert_eq!(cards[1]["checks"][0]["reason"], "clock_unavailable");
+        assert_eq!(
+            cards[2]["normalized_timestamp"],
+            "2026-12-10T10:11:00.001000Z"
+        );
+        assert_eq!(cards[2]["checks"][0]["status"], "match");
+        assert_eq!(page["unpassed_checks"], 1);
+        Ok(())
+    }
 
     #[test]
     fn review_compares_selected_fields_across_jsonl_csv_and_plain_text() -> Result<()> {
@@ -1072,10 +1663,11 @@ mod tests {
         let reviewed = read(&conn, &state, request.clone(), markdown, &cancelled)?;
         let cards = reviewed["items"].as_array().unwrap();
         assert_eq!(reviewed["references"], 4);
-        assert_eq!(
-            reviewed["citation_warnings"],
-            json!([{ "line":1,"candidate":"E123","suggested":"[E123]" }])
-        );
+        let warning = &reviewed["citation_warnings"][0];
+        assert_eq!(warning["line"], 1);
+        assert_eq!(warning["draft_line"], 1);
+        assert_eq!(warning["candidate"], "E123");
+        assert_eq!(warning["suggested"], "[E123]");
         assert_eq!(cards[0]["decode_json_status"], json!({"/a~1b":"decoded"}));
         assert_eq!(
             cards[0]["checks"],

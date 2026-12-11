@@ -359,6 +359,10 @@ pub struct OperationReceipt {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_args: Option<Value>,
     pub replayed: bool,
 }
 
@@ -805,7 +809,7 @@ impl State {
                     outcome.status,
                     finished_at,
                     outcome.result,
-                    outcome.error
+                    outcome.diagnostic.as_ref().or(outcome.error.as_ref())
                 ],
             )?;
             let (receipt, _) =
@@ -2197,8 +2201,13 @@ struct SavedOutcome {
     status: &'static str,
     result: Option<String>,
     error: Option<String>,
+    diagnostic: Option<String>,
     truncated: bool,
 }
+
+// Failed receipts keep a NULL result. Store retry details with the error and
+// continue to display the plain message in Activity.
+const WORK_EDIT_DIAGNOSTIC_PREFIX: &str = "work_edit_error_v1:";
 
 fn receipt_outcome(result: Result<Value>) -> Result<SavedOutcome> {
     Ok(match result {
@@ -2212,6 +2221,7 @@ fn receipt_outcome(result: Result<Value>) -> Result<SavedOutcome> {
                 status: "completed",
                 result: Some(encoded),
                 error: None,
+                diagnostic: None,
                 truncated,
             }
         }
@@ -2221,6 +2231,9 @@ fn receipt_outcome(result: Result<Value>) -> Result<SavedOutcome> {
             } else {
                 "failed"
             };
+            let diagnostic = error
+                .downcast_ref::<crate::case_files::WorkEditError>()
+                .map(|error| format!("{WORK_EDIT_DIAGNOSTIC_PREFIX}{}", error.response()));
             let text = format!("{error:#}");
             let error = truncate(&text, 8192).to_owned();
             SavedOutcome {
@@ -2228,6 +2241,7 @@ fn receipt_outcome(result: Result<Value>) -> Result<SavedOutcome> {
                 result: None,
                 truncated: error.len() < text.len(),
                 error: Some(error),
+                diagnostic,
             }
         }
     })
@@ -2246,7 +2260,7 @@ fn operation_row(db: &Connection, id: &str) -> Result<Option<(OperationReceipt, 
                     row.get(2)?,
                     row.get(3)?,
                     row.get::<_, Option<String>>(4)?,
-                    row.get(5)?,
+                    row.get::<_, Option<String>>(5)?,
                     row.get(6)?,
                 ))
             },
@@ -2262,6 +2276,15 @@ fn operation_row(db: &Connection, id: &str) -> Result<Option<(OperationReceipt, 
                 _ => bail!("Invalid saved operation status"),
             };
             let result = result.as_deref().map(serde_json::from_str).transpose()?;
+            let diagnostic = if tool == "work_write" && status == OperationStatus::Failed {
+                error.as_deref().and_then(|value| {
+                    serde_json::from_str::<Value>(value.strip_prefix(WORK_EDIT_DIAGNOSTIC_PREFIX)?)
+                        .ok()
+                })
+            } else {
+                None
+            };
+            let diagnostic_text = |key| diagnostic.as_ref()?.get(key)?.as_str().map(str::to_owned);
             Ok((
                 OperationReceipt {
                     operation_id: id.to_owned(),
@@ -2270,7 +2293,10 @@ fn operation_row(db: &Connection, id: &str) -> Result<Option<(OperationReceipt, 
                     started_at,
                     finished_at,
                     result,
-                    error,
+                    error: diagnostic_text("error").or(error),
+                    code: diagnostic_text("code"),
+                    restart_args: diagnostic
+                        .and_then(|mut value| value.as_object_mut()?.remove("restart_args")),
                     replayed: false,
                 },
                 digest,
@@ -4111,6 +4137,44 @@ mod tests {
             .map(|row| row["actor"].as_str().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(actors, ["legacy", "model", "legacy", "model"]);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_work_edit_keeps_copyable_recovery_in_its_receipt() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db = directory.path().join("investigation.sqlite");
+        let state = State::open(&db)?;
+        let args = json!({"path":"fixture.md"});
+        let receipt = state.run_operation(
+            "work.edit",
+            "work_write",
+            &args,
+            OperationKind::External,
+            || Err(crate::case_files::WorkEditError::changed_revision("fixture.md").into()),
+        )?;
+        assert_eq!(receipt.status, OperationStatus::Failed);
+        assert!(receipt.result.is_none());
+        assert_eq!(receipt.code.as_deref(), Some("work_revision_changed"));
+        assert_eq!(receipt.restart_args.as_ref().unwrap()["start_line"], 1);
+        assert_eq!(
+            state.activity_page(1, None)?["items"][0]["error"],
+            json!(receipt.error)
+        );
+        drop(state);
+
+        let state = State::open(&db)?;
+        let replay = state.run_operation(
+            "work.edit",
+            "work_write",
+            &args,
+            OperationKind::External,
+            || panic!("a saved failed operation should replay its receipt"),
+        )?;
+        assert!(replay.replayed);
+        assert_eq!(replay.status, OperationStatus::Failed);
+        assert_eq!(replay.code, receipt.code);
+        assert_eq!(replay.restart_args, receipt.restart_args);
         Ok(())
     }
 
