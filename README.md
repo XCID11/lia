@@ -125,13 +125,19 @@ lia -w ./case investigate ./logs --prompt "Investigate unusual authentication ev
 
 Ask Pi to list inputs, sample specific files and try parser settings before indexing. The evidence IDs in search and group results lead to verified original text and nearby records. Pi can pass a returned `bucket_scope` with the group's `key_sha256` to `within`, then apply a further `where` filter or group again using `fields` or `interval`. The count tool reports the number of indexed matches with coverage information. Ask Pi to save supported findings and next steps, and to group and classify the relevant records with a reason. Updating a finding preserves its original citations and past decisions. The case tools distinguish unindexed inputs, excluded and unparsed records, omitted timestamps and unavailable originals.
 
+Use the native parser when it already reads the timestamp correctly. `lia_preview_import` compares a proposed format against supported native clocks and reports what the sample could verify. Indexing rejects conflicting interpretations. A parsed local time without an offset is reported separately from a timestamp that failed to parse.
+
 Pass `fields` to `lia_query` or `lia_read` to get selected values from a record. Use literal top-level field names or JSON Pointers for nested fields. A null value, a missing field, and an unavailable record are reported separately. Copy the `E` reference from a result into `lia_read`. For UTC order use `sort: "timestamp"` with `from` or `to` bounds. Within one source use `sort: "local_timestamp"` and `local_from` or `local_to`, or `local_interval` in `lia_group`. Use `lia_sources {source: ID, schema: true}` for sampled field names, types, examples, and parser settings. Pass nested group paths in `paths`.
+
+Field diagnostics describe individual filter terms and grouping fields. CSV headers and declared fields can establish absence where the schema is known. Diagnostic samples from variable schemas describe only their observations. Use the suggested `lia_sources` call to verify names and types. Read-time `decode_json` exposes values for inspection and report checks.
 
 Count and Group save bounded measurements by default. Pass `save: false` for a live-only aggregate, or `save: true` to save a Query page. Captures preserve the selector, capture time, window, and coverage. Reopen one with `lia_case_state {query_id: ID}`, or use `queries: true` to find it by a short selector preview and count basis. Attach its ID in a Finding's `query_ids` or cite it in a report as `[Q3]`. Compare the saved selector with the claim, and check whether the collection could have recorded the event before interpreting a zero.
 
 Use `lia_count` with `patterns` to count up to 12 literal keywords in one pass through the selected records. It returns a separate count and a representative evidence reference for each keyword. A record can contribute to more than one keyword.
 
 With `capture: true`, `lia_group` ranks up to 40 buckets once and pages through those results for five minutes. Continue with the returned `snapshot` and `next_offset`. Counts and coverage reflect `captured_at`. Representative labels are read when displayed, and a new search or classification resolves the selected bucket against current evidence.
+
+Group keeps matching records, grouped records, records excluded from grouping, and total groups in the measured scope separate. `capture_range` gives the saved half-open range with groups before and after it when known. Older measurements can show unknown totals. Reopening a saved Q shows available measurement inserts and `capture_row` numbers for reporting.
 
 For repeated searches of a short interval, ask Pi to use `lia_materialize` on an indexed source and a UTC day or RFC3339 range. `lia_unmaterialize` frees the cached text for that window once the original passes verification. Both report record counts and byte totals.
 

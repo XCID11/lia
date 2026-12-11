@@ -241,6 +241,11 @@ impl Api {
                     Ok(with_failure_code(value))
                 }
                 Err(error) => {
+                    if let Some(classification) = error.downcast_ref::<crate::core_tools::ClassificationDiagnosticFailure>() {
+                        let mut reply = failure("failed", &id, &bounded_error(&error));
+                        reply["field_diagnostics"] = classification.fields.clone();
+                        return Ok(reply);
+                    }
                     if let Some(citation) = error.downcast_ref::<crate::report::InvalidCitation>() {
                         let mut reply = failure("failed", &id, &bounded_error(&error));
                         reply["code"] = json!("invalid_report_citation");
@@ -616,6 +621,8 @@ fn with_failure_code(mut reply: Value) -> Value {
                 "invalid_arguments"
             } else if error.starts_with("Invalid report citation ") {
                 "invalid_report_citation"
+            } else if error.starts_with("Timestamp format conflict: ") {
+                "timestamp_format_conflict"
             } else {
                 "tool_failed"
             }

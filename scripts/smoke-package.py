@@ -29,10 +29,12 @@ REPORT_MARKDOWN = (
     "The keyword counts are recorded in [Q1]. Finding [F1] cites the zero-match search. "
     "Q4 maintenance is a literal label."
 )
-REPORT_DRAFT = REPORT_MARKDOWN + "\n\n{{lia:count Q2}}\n"
+REPORT_DRAFT = REPORT_MARKDOWN + "\n\n{{lia:count Q2}}\n\n{{lia:table Q3 rows=1}}\n"
 EXPIRED_CALL = "fixture-expired-evidence"
 PATTERN_CALL = "fixture-keywords"
 COUNT_CALL = "fixture-save-count"
+GROUP_CALL = "fixture-save-group"
+SAVED_GROUP_CALL = "fixture-read-group"
 FINDING_CALL = "fixture-save-finding"
 INVALID_DRAFT_CALL = "fixture-invalid-draft"
 INVALID_QUERY_CALL = "fixture-invalid-query"
@@ -46,6 +48,8 @@ REPORT_STEPS = (
     (EXPIRED_CALL, "lia_read", {"id": 1, "offset": 8, "snapshot": "expired"}),
     (PATTERN_CALL, "lia_count", {"source": 1, "patterns": ["ORIGINAL", "absent fixture"]}),
     (COUNT_CALL, "lia_count", {"text": COUNT_TEXT}),
+    (GROUP_CALL, "lia_group", {"source": 1}),
+    (SAVED_GROUP_CALL, "lia_case_state", {"query_id": 3}),
     (FINDING_CALL, "lia_finding", {"kind": "fact", "title": "Fixture count",
                                   "body": "The scoped text search returned zero rows.", "query_ids": [2]}),
     (INVALID_DRAFT_CALL, "lia_work_write", {"content": INVALID_DRAFT_TEXT, "evidence": [1]}),
@@ -230,6 +234,14 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert patterns[0]["ref"] == "E1", patterns
     counted = read_tool_reply(last, COUNT_CALL)
     assert counted["status"] == "completed" and counted["result"]["query_id"] == 2, counted
+    grouped = read_tool_reply(last, GROUP_CALL)["result"]
+    assert grouped["query_id"] == 3 and grouped["total_groups"] == grouped["matching_records"] == 1, grouped
+    assert grouped["capture_range"] == {
+        "start_offset": 0, "end_offset": 1, "captured_buckets": 1, "groups_before": 0, "groups_after": 0,
+    }, grouped
+    saved_group = read_tool_reply(last, SAVED_GROUP_CALL)["result"]["saved_query"]
+    assert saved_group["measurement"]["items"][0]["capture_row"] == 1, saved_group
+    assert saved_group["measurement_insert"]["table"] == "{{lia:table Q3 rows=1}}", saved_group
     finding = read_tool_reply(last, FINDING_CALL)
     assert finding["status"] == "completed" and finding["result"]["id"] == 1, finding
     invalid = read_tool_reply(last, INVALID_DRAFT_CALL)
@@ -252,19 +264,20 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert read_tool_reply(last, EDIT_CALL)["status"] == "completed"
     review = read_tool_reply(last, REVIEW_CALL)
     cards = {item["citation"]: item for item in review["result"]["items"]}
-    assert set(cards) == {"E1", "F1", "Q1", "Q2"}, cards
+    assert set(cards) == {"E1", "F1", "Q1", "Q2", "Q3"}, cards
     assert cards["E1"]["original_status"] == "verified", cards
+    assert cards["Q3"]["total_groups"] == 1, cards
     assert [warning["candidate"] for warning in review["result"]["citation_warnings"]] == ["Q4"], review
     saved = read_tool_reply(last, REPORT_CALL)
     assert saved["status"] == "completed" and saved["result"]["verified_evidence"] == 1, saved
-    assert saved["result"]["query_count"] == 2, saved
+    assert saved["result"]["query_count"] == 3, saved
 
     report = (case / "reports" / REPORT_PATH).read_text(encoding="utf-8")
     assert (case / "work" / REPORT_PATH).read_text(encoding="utf-8") == REPORT_DRAFT
     assert invoke([*args, "export-report", "1"], env).stdout == report
     body, footer = report.split("\n\n## LIA case and evidence references\n\n```json\n", 1)
     assert body.startswith(REPORT_MARKDOWN) and "Matching records: 0 [Q2]." in body, body
-    assert "{{lia:count" not in body, body
+    assert "{{lia:" not in body and "Saved groups, capture rows 1 [Q3]." in body, body
     references = json.loads(footer.removesuffix("\n```\n"))
     assert set(references) == {"version", "citations", "evidence_file"}, references
     assert references["evidence_file"] == "package-evidence.evidence.json", references
@@ -278,11 +291,12 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert not metadata["evidence"][0]["original_state_changed_since_review"], metadata
     assert metadata["evidence"][0]["reviewed_original"]["verified_sha256"] == original_sha, metadata
     assert metadata["published_body_sha256"] == review["result"]["reviewed_markdown_sha256"] == sha256(body.encode()).hexdigest(), metadata
-    assert metadata["direct_queries"] == [1, 2] and metadata["findings"][0]["query_ids"] == [2], metadata
+    assert metadata["direct_queries"] == [1, 2, 3] and metadata["findings"][0]["query_ids"] == [2], metadata
     assert metadata["findings"][0]["kind"] == "fact", metadata
     assert metadata["findings"][0]["body"] == "The scoped text search returned zero rows.", metadata
     measurements = {query["query_id"]: query for query in metadata["queries"]}
     assert measurements[1]["measurement"]["patterns"] == patterns, measurements
+    assert measurements[3]["measurement"]["capture_range"] == grouped["capture_range"], measurements
     measurement = measurements[2]
     assert measurement["kind"] == "count", measurement
     assert measurement["result_count"] == 0 and measurement["selector"]["text"] == COUNT_TEXT, measurement

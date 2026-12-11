@@ -1,6 +1,6 @@
 use std::{
     cell::OnceCell,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs::{File, Metadata},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::Path,
@@ -30,7 +30,7 @@ use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    ingest::{ReferenceParser, decode_message},
+    ingest::{ImportOptions, LogFormat, ParserRule, ReferenceParser, decode_message},
     projection::{self, SelectedValue, Selection},
     query::Predicate,
 };
@@ -48,6 +48,9 @@ const FIELD_DIGEST_DOMAIN: &[u8] = b"lia:field-json:v2:";
 const TUPLE_DIGEST_DOMAIN: &[u8] = b"lia:field-tuple-json:v1:";
 const FIELD_PATHS_DIGEST_DOMAIN: &[u8] = b"lia:field-paths-json:v1:";
 const FIELD_PREVIEW_CHARS: usize = 512;
+pub(crate) const FIELD_SAMPLE_BYTES: i64 = 16 * 1024;
+const FIELD_SAMPLE_REVERIFY_BYTES: u64 = 256 * 1024;
+const FIELD_SAMPLE_GZIP_OFFSET: i64 = 1024 * 1024;
 
 type ScalarResult = Result<Arc<dyn Array>, Box<dyn std::error::Error>>;
 type GzipDecoder = MultiGzDecoder<BufReader<File>>;
@@ -687,6 +690,107 @@ struct RecordRange {
     offset: u64,
     captured: usize,
     truncated: bool,
+}
+
+pub(crate) struct FieldSampleSource<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) size: u64,
+    pub(crate) mtime: Option<i64>,
+    pub(crate) compressed: bool,
+    pub(crate) sha256: &'a str,
+    pub(crate) identity: &'a str,
+}
+
+pub(crate) enum FieldSample {
+    Cached(String),
+    Parsed(Value),
+    ParseFailed,
+    OriginalUnavailable,
+    Limited,
+}
+
+pub(crate) fn field_sample(parser: &ReferenceParser, raw: &str) -> FieldSample {
+    parser
+        .projectable_fields(raw)
+        .map_or(FieldSample::ParseFailed, FieldSample::Parsed)
+}
+
+pub(crate) fn sample_original_fields(
+    source: FieldSampleSource<'_>,
+    parser: &ReferenceParser,
+    ranges: &[(i64, i64)],
+) -> io::Result<Vec<FieldSample>> {
+    let eligible = |offset: i64, length: i64| {
+        (0..=FIELD_SAMPLE_BYTES).contains(&length)
+            && offset >= 0
+            && (!source.compressed || offset.saturating_add(length) <= FIELD_SAMPLE_GZIP_OFFSET)
+    };
+    let skipped = |eligible_result: fn() -> FieldSample| {
+        ranges
+            .iter()
+            .map(|&(offset, length)| {
+                if eligible(offset, length) {
+                    eligible_result()
+                } else {
+                    FieldSample::Limited
+                }
+            })
+            .collect()
+    };
+    if ranges
+        .iter()
+        .all(|&(offset, length)| !eligible(offset, length))
+    {
+        return Ok(skipped(|| FieldSample::Limited));
+    }
+
+    let path = Path::new(source.path);
+    let Ok(snapshot) = FileSnapshot::at_path(path) else {
+        return Ok(skipped(|| FieldSample::OriginalUnavailable));
+    };
+    if snapshot.size != source.size {
+        return Ok(skipped(|| FieldSample::OriginalUnavailable));
+    }
+    let trusted =
+        snapshot.identity.as_deref() == Some(source.identity) && snapshot.mtime == source.mtime;
+    if !trusted && source.size > FIELD_SAMPLE_REVERIFY_BYTES {
+        // An optional diagnostic must not verify an entire large original afresh.
+        return Ok(skipped(|| FieldSample::Limited));
+    }
+    let generation = read_generation();
+    let revision = Revision {
+        path: source.path,
+        size: source.size,
+        mtime: source.mtime,
+        compressed: source.compressed,
+        sha256: source.sha256,
+        identity: source.identity,
+    };
+    let mut reader = match revision.open(&snapshot, false, generation) {
+        Ok(Some(reader)) => reader,
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+        _ => return Ok(skipped(|| FieldSample::OriginalUnavailable)),
+    };
+    let mut samples = Vec::with_capacity(ranges.len());
+    for &(offset, length) in ranges {
+        check_interrupted(generation)?;
+        let sample = if !eligible(offset, length) {
+            FieldSample::Limited
+        } else {
+            match reader.with_bytes(offset as u64, length as usize, generation, |bytes| {
+                field_sample(parser, &decode_message(bytes, false))
+            }) {
+                Ok(sample) => sample,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+                Err(_) => FieldSample::OriginalUnavailable,
+            }
+        };
+        samples.push(sample);
+    }
+    if FileSnapshot::at_path(path).ok().as_ref() != Some(&snapshot) {
+        return Ok(skipped(|| FieldSample::OriginalUnavailable));
+    }
+    Ok(samples)
 }
 
 impl RecordRange {
@@ -1797,6 +1901,138 @@ pub(crate) fn array_index(segment: &str) -> Option<usize> {
         segment.parse().ok()
     } else {
         None
+    }
+}
+
+pub(crate) fn declared_sample_fields(
+    format: &str,
+    options: &str,
+    headers: &str,
+) -> Result<Option<Vec<String>>> {
+    let options: ImportOptions = serde_json::from_str(options)?;
+    match options.parser.map(|parser| parser.rule) {
+        Some(ParserRule::Regex { pattern }) => Ok(Some(
+            regex::Regex::new(&pattern)?
+                .capture_names()
+                .flatten()
+                .map(str::to_owned)
+                .collect(),
+        )),
+        Some(ParserRule::Delimited { fields, .. }) => Ok(Some(fields)),
+        Some(ParserRule::KeyValue) => Ok(None),
+        Some(ParserRule::Native) | None => match format.parse::<LogFormat>()? {
+            LogFormat::Csv | LogFormat::Tsv if !headers.is_empty() => {
+                let headers: Vec<String> = serde_json::from_str(headers)?;
+                let mut unique = HashSet::new();
+                let complete = !headers.is_empty()
+                    && headers
+                        .iter()
+                        .all(|name| !name.is_empty() && unique.insert(name.as_str()));
+                Ok(complete.then_some(headers))
+            }
+            LogFormat::Text => Ok(Some(Vec::new())),
+            _ => Ok(None),
+        },
+    }
+}
+
+pub(crate) struct DiagnosticField {
+    pub(crate) name: String,
+    pub(crate) path: Option<Vec<String>>,
+    pub(crate) expected: Option<String>,
+}
+
+impl DiagnosticField {
+    pub(crate) fn declared_type(&self, fields: &[String]) -> Option<&'static str> {
+        let name = match self.path.as_deref() {
+            None => &self.name,
+            Some([name]) => name,
+            _ => return None,
+        };
+        fields.contains(name).then_some("string")
+    }
+
+    pub(crate) fn expected_type(&self) -> Option<&'static str> {
+        self.expected.as_deref().map(diagnostic_json_type)
+    }
+}
+
+pub(crate) struct FieldObservation {
+    pub(crate) kind: &'static str,
+    pub(crate) equal: bool,
+}
+
+fn diagnostic_json_type(json: &str) -> &'static str {
+    match json.trim_start().as_bytes().first() {
+        Some(b'"') => "string",
+        Some(b'n') => "null",
+        Some(b't' | b'f') => "boolean",
+        Some(b'{') => "object",
+        Some(b'[') => "array",
+        _ if json.contains(['.', 'e', 'E']) => "number",
+        _ => "integer",
+    }
+}
+
+fn diagnostic_value_type(value: &Value) -> &'static str {
+    match value {
+        Value::String(_) => "string",
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Object(_) => "object",
+        Value::Array(_) => "array",
+        Value::Number(n) if n.is_f64() => "number",
+        Value::Number(_) => "integer",
+    }
+}
+
+impl FieldSample {
+    pub(crate) fn observe(
+        &self,
+        fields: &[&DiagnosticField],
+    ) -> serde_json::Result<Vec<Option<FieldObservation>>> {
+        match self {
+            Self::Cached(raw) => {
+                let cached = CachedFields::parse(raw, true)?;
+                fields
+                    .iter()
+                    .map(|field| {
+                        let value = match (&cached, &field.path) {
+                            (Some(CachedFields::Object(members)), None) => {
+                                members.get(&field.name).map(|value| value.get())
+                            }
+                            (Some(cached), Some(path)) => cached.at_path(path)?,
+                            _ => None,
+                        };
+                        Ok(value.map(|value| FieldObservation {
+                            kind: diagnostic_json_type(value),
+                            equal: field.expected.as_deref() == Some(value),
+                        }))
+                    })
+                    .collect()
+            }
+            Self::Parsed(fields_value) => Ok(fields
+                .iter()
+                .map(|field| {
+                    let value = match &field.path {
+                        Some(path) => projection::value_at(fields_value, path),
+                        None => fields_value.get(&field.name),
+                    };
+                    value.map(|value| {
+                        let equal = field.expected.as_deref().is_some_and(|expected| {
+                            let mut comparator = JsonComparator(expected.as_bytes());
+                            serde_json::to_writer(&mut comparator, value).is_ok()
+                                && comparator.0.is_empty()
+                        });
+                        FieldObservation {
+                            kind: diagnostic_value_type(value),
+                            equal,
+                        }
+                    })
+                })
+                .collect()),
+            _ => unreachable!("Only parsed sample records can be observed"),
+        }
     }
 }
 

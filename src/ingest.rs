@@ -389,6 +389,7 @@ pub struct ImportSummary {
     pub filtered: i64,
     pub parse_failures: i64,
     pub unknown_timestamps: i64,
+    timestamp_status_counts: TimestampStatusCounts,
     pub oversized_records: i64,
 }
 
@@ -872,6 +873,13 @@ fn parser_sample(
     cancelled: &AtomicBool,
 ) -> Result<Value> {
     let parser = Parser::new(options)?;
+    let native_parser = if preview && options.parser.is_some() {
+        let mut native = options.clone();
+        native.parser = None;
+        Some(Parser::new(&native)?)
+    } else {
+        None
+    };
     let sample = source_sample(path, 0, PREVIEW_INPUT_BYTES, cancelled)?;
     let format = infer_format(
         path,
@@ -914,6 +922,8 @@ fn parser_sample(
     let mut schema = FieldSchema::new(preview);
     let mut clock_fields = BTreeSet::new();
     let mut clock_bases = [0; 3];
+    let mut timestamp_status_counts = TimestampStatusCounts::default();
+    let mut timestamp_validation = TimestampValidation::default();
     let configured_clock = options
         .parser
         .as_ref()
@@ -963,6 +973,24 @@ fn parser_sample(
             );
             let failed = parsed.failed || matches!(message, Cow::Owned(_));
             let matches = parser.matches(&message, parsed.normalized_timestamp);
+            let timestamp_status = parsed.timestamp_status();
+            timestamp_status_counts.observe(timestamp_status);
+            if preview {
+                timestamp_validation.observe(&parser, &parsed, frame.start_line);
+            }
+            if let Some(native_parser) = &native_parser {
+                let native = native_parser.parse(
+                    &message,
+                    format,
+                    headers.as_deref(),
+                    frame.truncated || frame.malformed,
+                );
+                timestamp_validation.observe_native(
+                    &native,
+                    &parsed,
+                    matches!(message, Cow::Owned(_)),
+                );
+            }
             records += 1;
             matching += usize::from(matches);
             failures += usize::from(failed);
@@ -1000,7 +1028,8 @@ fn parser_sample(
                     "timestamp":parsed.normalized_timestamp, "local_timestamp":parsed.local_timestamp,
                     "original_timestamp":original_time.map(|(text, _)| text),
                     "original_timestamp_truncated":original_time.is_some_and(|(_, truncated)| truncated),
-                    "timestamp_basis":parsed.timestamp_basis, "matches":matches, "parse_failed":failed,
+                    "timestamp_basis":parsed.timestamp_basis, "timestamp_status":timestamp_status,
+                    "matches":matches, "parse_failed":failed,
                 }));
             }
         }
@@ -1026,6 +1055,7 @@ fn parser_sample(
         "sampled_timestamp_fields":clock_fields,
         "timestamp_fields_truncated":clock_paths_truncated,
         "timestamp_basis_counts":{"source":clock_bases[0],"configured_offset":clock_bases[1],"unknown":clock_bases[2]},
+        "timestamp_status_counts":timestamp_status_counts,
         "offset_space":offset_space, "sampled_bytes":extent, "sampled_records":records,
         "sampled_matching_records":matching, "sampled_filtered_records":records-matching,
         "sampled_parse_failures":failures, "sampled_unknown_timestamps":unknown, "sampled_oversized_records":oversized,
@@ -1036,6 +1066,13 @@ fn parser_sample(
     });
     let fields = schema.finish(records - failures);
     if preview {
+        timestamp_validation.native_recommended = native_parser.is_some()
+            && records > 0
+            && timestamp_validation.native_sufficient_records == records
+            && options.parser.as_ref().is_some_and(|parser| {
+                parser.record_start.is_none() && parser.timestamp_offset.is_none()
+            });
+        result["timestamp_validation"] = json!(timestamp_validation);
         result["field_schema"] = Value::Object(fields);
         result["samples"] = json!(samples);
     } else {
@@ -1770,7 +1807,7 @@ fn import_selected(
                 ],
             )?;
             let counts = source
-                .visit(&parser, cancelled, |frame, message, parsed| {
+                .visit(&parser, path_str, cancelled, |frame, message, parsed| {
                     while prior_span.is_some_and(|(offset, _)| offset < frame.byte_offset) {
                         prior_span = next_indexed_span(prior_rows.as_mut())?;
                     }
@@ -1818,7 +1855,13 @@ fn import_selected(
                     next_record_id += 1;
                     Ok(())
                 })
-                .with_context(|| format!("Reading records in {path_str}"))?;
+                .map_err(|error| {
+                    if error.is::<TimestampValidationError>() {
+                        error
+                    } else {
+                        error.context(format!("Reading records in {path_str}"))
+                    }
+                })?;
             appender.flush()?;
             counts
         };
@@ -1968,6 +2011,9 @@ fn import_selected(
         summary.filtered += counts.filtered;
         summary.parse_failures += counts.parse_failures;
         summary.unknown_timestamps += counts.unknown_timestamps;
+        summary
+            .timestamp_status_counts
+            .add(&counts.timestamp_status_counts);
         summary.oversized_records += counts.oversized_records;
     }
     summary.reference_records = summary.records;
@@ -2533,6 +2579,7 @@ impl ParsedSource {
     fn visit(
         &mut self,
         parser: &Parser,
+        path: &str,
         cancelled: &AtomicBool,
         mut visit: impl FnMut(&Frame, &str, Parsed) -> Result<()>,
     ) -> Result<ImportSummary> {
@@ -2546,9 +2593,19 @@ impl ParsedSource {
                 self.headers.as_deref(),
                 frame.truncated || frame.malformed,
             );
+            if let Some(mut conflict) = parser
+                .compare_timestamp(&parsed)
+                .and_then(|comparison| comparison.conflict(&parsed, frame.start_line))
+            {
+                conflict.path = Some(path.chars().take(256).collect());
+                return Err(conflict.into());
+            }
             parsed.failed |= matches!(message, Cow::Owned(_));
             counts.parse_failures += i64::from(parsed.failed);
             counts.unknown_timestamps += i64::from(parsed.normalized_timestamp.is_none());
+            counts
+                .timestamp_status_counts
+                .observe(parsed.timestamp_status());
             counts.oversized_records += i64::from(frame.truncated);
             if parser.matches(&message, parsed.normalized_timestamp) {
                 visit(&frame, &message, parsed)?;
@@ -4053,6 +4110,55 @@ struct Parsed {
     failed: bool,
 }
 
+impl Parsed {
+    fn timestamp_status(&self) -> TimestampStatus {
+        if self.normalized_timestamp.is_some() {
+            TimestampStatus::Normalized
+        } else if self.local_timestamp.is_some() {
+            TimestampStatus::TimezoneUnknown
+        } else if self.original_timestamp.is_some() {
+            TimestampStatus::ParseFailed
+        } else {
+            TimestampStatus::Missing
+        }
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TimestampStatus {
+    Normalized,
+    TimezoneUnknown,
+    ParseFailed,
+    Missing,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct TimestampStatusCounts {
+    normalized: i64,
+    timezone_unknown: i64,
+    parse_failed: i64,
+    missing: i64,
+}
+
+impl TimestampStatusCounts {
+    fn observe(&mut self, status: TimestampStatus) {
+        match status {
+            TimestampStatus::Normalized => self.normalized += 1,
+            TimestampStatus::TimezoneUnknown => self.timezone_unknown += 1,
+            TimestampStatus::ParseFailed => self.parse_failed += 1,
+            TimestampStatus::Missing => self.missing += 1,
+        }
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.normalized += other.normalized;
+        self.timezone_unknown += other.timezone_unknown;
+        self.parse_failed += other.parse_failed;
+        self.missing += other.missing;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum TimestampBasis {
@@ -4062,11 +4168,144 @@ enum TimestampBasis {
     Unknown,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, Serialize)]
 struct ClockResolution {
+    #[serde(rename = "local_timestamp")]
     local: Option<NaiveDateTime>,
+    #[serde(rename = "timestamp")]
     normalized: Option<DateTime<Utc>>,
+    #[serde(rename = "timestamp_basis")]
     basis: TimestampBasis,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TimestampDifference {
+    FractionalSeconds,
+    AbsoluteTime,
+    WallClock,
+}
+
+struct TimestampComparison {
+    standard: ClockResolution,
+    difference: Option<TimestampDifference>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct TimestampValidationError {
+    start_line: i64,
+    original_timestamp: String,
+    reason: TimestampDifference,
+    standard: ClockResolution,
+    proposed: ClockResolution,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+}
+
+impl TimestampComparison {
+    fn conflict(self, parsed: &Parsed, start_line: i64) -> Option<TimestampValidationError> {
+        let reason = self.difference?;
+        Some(TimestampValidationError {
+            start_line,
+            original_timestamp: parsed
+                .original_timestamp
+                .as_deref()?
+                .chars()
+                .take(128)
+                .collect(),
+            reason,
+            standard: self.standard,
+            proposed: ClockResolution {
+                local: parsed.local_timestamp,
+                normalized: parsed.normalized_timestamp,
+                basis: parsed.timestamp_basis,
+            },
+            path: None,
+        })
+    }
+}
+
+impl std::fmt::Display for TimestampValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = |clock: &ClockResolution| {
+            match self.reason {
+                TimestampDifference::AbsoluteTime => {
+                    clock.normalized.map(|value| value.to_rfc3339())
+                }
+                TimestampDifference::FractionalSeconds | TimestampDifference::WallClock => {
+                    clock.local.map(|value| value.to_string())
+                }
+            }
+            .unwrap_or_else(|| "unknown".to_owned())
+        };
+        write!(
+            f,
+            "Timestamp format conflict: line {} timestamp {:?} is {} in the standard parser and {} with the proposed format. Use native parsing or correct timestamp_format.",
+            self.start_line,
+            self.original_timestamp,
+            label(&self.standard),
+            label(&self.proposed)
+        )?;
+        if matches!(self.reason, TimestampDifference::FractionalSeconds) {
+            write!(
+                f,
+                " Use %.f for decimal seconds (including the dot). %f reads a nanosecond count."
+            )?;
+        }
+        if let Some(path) = &self.path {
+            write!(f, " Source {path}.")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for TimestampValidationError {}
+
+#[derive(Default, Serialize)]
+struct TimestampValidation {
+    checked_records: usize,
+    comparable_records: usize,
+    conflicting_records: usize,
+    blocking: bool,
+    native_recommended: bool,
+    native_timestamp_status_counts: TimestampStatusCounts,
+    native_sampled_parse_failures: usize,
+    native_sufficient_records: usize,
+    examples: Vec<TimestampValidationError>,
+}
+
+impl TimestampValidation {
+    fn observe(&mut self, parser: &Parser, proposed: &Parsed, line: i64) {
+        self.checked_records += usize::from(
+            parser.timestamp_format().is_some() && proposed.original_timestamp.is_some(),
+        );
+        if let Some(comparison) = parser.compare_timestamp(proposed) {
+            self.comparable_records += 1;
+            if let Some(conflict) = comparison.conflict(proposed, line) {
+                self.conflicting_records += 1;
+                self.blocking = true;
+                if self.examples.len() < SAMPLE_RECORDS {
+                    self.examples.push(conflict);
+                }
+            }
+        }
+    }
+
+    fn observe_native(&mut self, native: &Parsed, proposed: &Parsed, invalid_utf8: bool) {
+        self.native_timestamp_status_counts
+            .observe(native.timestamp_status());
+        self.native_sampled_parse_failures += usize::from(native.failed || invalid_utf8);
+        let native_has_clock = (native.normalized_timestamp.is_some()
+            || proposed.normalized_timestamp.is_none())
+            && (native.local_timestamp.is_some() || proposed.local_timestamp.is_none());
+        self.native_sufficient_records += usize::from(
+            !invalid_utf8
+                && !native.failed
+                && native.fields == proposed.fields
+                && native.original_timestamp == proposed.original_timestamp
+                && native_has_clock,
+        );
+    }
 }
 
 impl Parser {
@@ -4209,16 +4448,12 @@ impl Parser {
                     .captures(message)
                     .map(|value| value[1].to_owned())
             });
-        let timestamp_format = self
-            .options
-            .parser
-            .as_ref()
-            .and_then(|parser| parser.timestamp_format.as_deref());
-        let clock = original_timestamp
-            .as_deref()
-            .map_or_else(ClockResolution::default, |timestamp| {
-                resolve_timestamp(timestamp, timestamp_format, self.timestamp_offset)
-            });
+        let clock =
+            original_timestamp
+                .as_deref()
+                .map_or_else(ClockResolution::default, |timestamp| {
+                    resolve_timestamp(timestamp, self.timestamp_format(), self.timestamp_offset)
+                });
         Parsed {
             failed: fields.is_none(),
             fields: fields.unwrap_or_else(|| Value::Object(Map::new())),
@@ -4227,6 +4462,43 @@ impl Parser {
             local_timestamp: clock.local,
             timestamp_basis: clock.basis,
         }
+    }
+
+    fn timestamp_format(&self) -> Option<&str> {
+        self.options
+            .parser
+            .as_ref()
+            .and_then(|parser| parser.timestamp_format.as_deref())
+    }
+
+    fn compare_timestamp(&self, proposed: &Parsed) -> Option<TimestampComparison> {
+        self.timestamp_format()?;
+        let standard = standard_comparison_clock(proposed.original_timestamp.as_deref()?)?;
+        let fraction_differs =
+            standard
+                .local
+                .zip(proposed.local_timestamp)
+                .is_some_and(|(standard, proposed)| {
+                    let standard = standard.and_utc();
+                    let proposed = proposed.and_utc();
+                    standard.timestamp() == proposed.timestamp()
+                        && standard.timestamp_subsec_nanos() != proposed.timestamp_subsec_nanos()
+                });
+        let difference = if fraction_differs {
+            Some(TimestampDifference::FractionalSeconds)
+        } else if standard.normalized.is_some()
+            && standard.normalized != proposed.normalized_timestamp
+        {
+            Some(TimestampDifference::AbsoluteTime)
+        } else if standard.local.is_some() && standard.local != proposed.local_timestamp {
+            Some(TimestampDifference::WallClock)
+        } else {
+            None
+        };
+        Some(TimestampComparison {
+            standard,
+            difference,
+        })
     }
 
     fn timestamp_field(&self, fields: &Value) -> Option<&str> {
@@ -4369,6 +4641,28 @@ fn native_local_clock(timestamp: &str) -> Option<NaiveDateTime> {
         .parse::<NaiveDateTime>()
         .or_else(|_| NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S%.f"))
         .ok()
+}
+
+fn standard_comparison_clock(timestamp: &str) -> Option<ClockResolution> {
+    let timestamp = timestamp.trim();
+    let standard = resolve_timestamp(timestamp, None, None);
+    if standard.local.is_some() || standard.normalized.is_some() {
+        return Some(standard);
+    }
+    let bytes = timestamp.as_bytes();
+    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return None;
+    }
+    // Recognize conventional ISO-like numeric offsets that RFC3339 parsing
+    // does not cover, without guessing an offset for a bare timestamp.
+    let explicit = ["%Y-%m-%dT%H:%M:%S%.f %z", "%Y-%m-%d %H:%M:%S%.f %z"]
+        .into_iter()
+        .find_map(|format| DateTime::parse_from_str(timestamp, format).ok())?;
+    Some(ClockResolution {
+        local: Some(explicit.naive_local()),
+        normalized: Some(explicit.to_utc()),
+        basis: TimestampBasis::Source,
+    })
 }
 
 fn submicro_ns(timestamp: DateTime<Utc>) -> i16 {
@@ -4988,6 +5282,174 @@ mod tests {
                 ]
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn preview_and_import_reject_distorted_decimal_seconds_in_csv() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("clock.csv");
+        fs::write(
+            &path,
+            "timestamp,action\n2026-03-04 10:02:01.5,one\n2026-03-04 10:02:01.123,three\n2026-03-04 10:02:01.509504,six\n2026-03-04 10:02:01.123456789,nine\nunknown,invalid\n",
+        )?;
+        let incorrect = serde_json::from_value(json!({"parser":{
+            "type":"native", "timestamp_field":"timestamp", "timestamp_format":"%Y-%m-%d %H:%M:%S.%f"
+        }}))?;
+        let cancelled = AtomicBool::new(false);
+        let preview = preview_import(&path, &incorrect, &cancelled)?;
+        let check = &preview["timestamp_validation"];
+        assert_eq!(check["checked_records"], 5);
+        assert_eq!(check["comparable_records"], 4);
+        assert_eq!(check["conflicting_records"], 3);
+        assert_eq!(check["blocking"], true);
+        assert_eq!(check["native_recommended"], true);
+        assert_eq!(check["examples"][0]["reason"], "fractional_seconds");
+        assert_eq!(
+            check["examples"][0]["standard"]["local_timestamp"],
+            "2026-03-04T10:02:01.500"
+        );
+        assert_eq!(check["examples"][0]["standard"]["timestamp"], Value::Null);
+        assert_eq!(
+            check["examples"][0]["proposed"]["local_timestamp"],
+            "2026-03-04T10:02:01.000000005"
+        );
+        assert_eq!(
+            preview["timestamp_status_counts"],
+            json!({
+                "normalized":0,"timezone_unknown":4,"parse_failed":1,"missing":0
+            })
+        );
+        assert_eq!(
+            preview["samples"][0]["timestamp_status"],
+            "timezone_unknown"
+        );
+        assert_eq!(preview["samples"][4]["timestamp_status"], "parse_failed");
+
+        let mut conn = database()?;
+        let error = import(&mut conn, std::slice::from_ref(&path), &incorrect).unwrap_err();
+        assert!(error.is::<TimestampValidationError>());
+        assert!(
+            error
+                .to_string()
+                .starts_with("Timestamp format conflict: line 2")
+        );
+        assert!(error.to_string().contains("Use %.f for decimal seconds"));
+        let records: i64 = conn.query_row("SELECT count(*) FROM records", [], |row| row.get(0))?;
+        assert_eq!(records, 0);
+
+        let corrected = serde_json::from_value(json!({"parser":{
+            "type":"native", "timestamp_field":"timestamp", "timestamp_format":"%Y-%m-%d %H:%M:%S%.f"
+        }}))?;
+        assert_eq!(
+            preview_import(&path, &corrected, &cancelled)?["timestamp_validation"]["blocking"],
+            false
+        );
+        let result = serde_json::to_value(import(&mut conn, &[path], &corrected)?)?;
+        assert_eq!(result["records"], 5);
+        assert_eq!(
+            result["timestamp_status_counts"],
+            preview["timestamp_status_counts"]
+        );
+        let nanos: i16 = conn.query_row(
+            "SELECT local_submicro_ns FROM records WHERE id=4",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(nanos, 789);
+        Ok(())
+    }
+
+    #[test]
+    fn timezone_offsets_are_compared_without_overriding_the_source_clock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rotations.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                "{\"clock\":\"2026-03-04T10:02:01.03-04:00\"}\n",
+                "{\"clock\":\"2026-03-04T10:02:01.02+0930\"}\n",
+                "{\"event\":\"without clock\"}\n",
+            ),
+        )?;
+        let options = |layout| {
+            serde_json::from_value::<ImportOptions>(json!({"parser":{
+                "type":"native", "timestamp_field":"clock", "timestamp_format":layout,
+                "timestamp_offset":"+01:00"
+            }}))
+        };
+        let cancelled = AtomicBool::new(false);
+        let bad = options("%Y-%m-%dT%H:%M:%S.%f%z")?;
+        let preview = preview_import(&path, &bad, &cancelled)?;
+        let check = &preview["timestamp_validation"];
+        assert_eq!(check["comparable_records"], 2);
+        assert_eq!(check["conflicting_records"], 2);
+        assert_eq!(
+            check["examples"][0]["standard"]["timestamp"],
+            "2026-03-04T14:02:01.030Z"
+        );
+        assert_eq!(
+            check["examples"][1]["standard"]["timestamp"],
+            "2026-03-04T00:32:01.020Z"
+        );
+        assert_eq!(preview["timestamp_status_counts"]["missing"], 1);
+
+        let good = options("%Y-%m-%dT%H:%M:%S%.f%z")?;
+        let mut conn = database()?;
+        let result = import(&mut conn, &[path], &good)?;
+        assert_eq!(result.records, 3);
+        assert_eq!(result.timestamp_status_counts.normalized, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn late_conflicts_do_not_commit_even_when_filtered_and_custom_nanosecond_counts_work()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.log");
+        let content = "tick:2026-03-04 10:02:01.000000001|probe\n".repeat(PREVIEW_CHECKED_RECORDS)
+            + "tick:2026-03-04 10:02:01.02|skip\n";
+        fs::write(&path, content)?;
+        let options = |layout| {
+            serde_json::from_value::<ImportOptions>(json!({"parser":{
+                "type":"regex", "pattern":"^tick:(?P<clock>[^|]+)\\|(?P<message>.+)$",
+                "timestamp_field":"clock", "timestamp_format":layout
+            }}))
+        };
+        let mut conn = database()?;
+        let good = options("%Y-%m-%d %H:%M:%S%.f")?;
+        let original = import(&mut conn, std::slice::from_ref(&path), &good)?;
+        let mut wrong = options("%Y-%m-%d %H:%M:%S.%f")?;
+        wrong.contains = Some("probe".to_owned());
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(
+            preview_import(&path, &wrong, &cancelled)?["timestamp_validation"]["blocking"],
+            false
+        );
+        let error = import(&mut conn, std::slice::from_ref(&path), &wrong).unwrap_err();
+        assert!(error.is::<TimestampValidationError>());
+        let stable = conn.query_row(
+            "SELECT (SELECT count(*) FROM sources WHERE active), (SELECT count(*) FROM import_batches),
+                    (SELECT count(*) FROM records), (SELECT max(id) FROM records)", [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?)),
+        )?;
+        assert_eq!(stable, (1, 1, original.records, original.records));
+
+        let independent = dir.path().join("independent.txt");
+        fs::write(&independent, "tick:04/03/2026 10:02:01 ns=75|precision\n")?;
+        let nanos = options("%d/%m/%Y %H:%M:%S ns=%f")?;
+        let projected = preview_import(&independent, &nanos, &cancelled)?;
+        assert_eq!(projected["timestamp_validation"]["blocking"], false);
+        assert_eq!(
+            projected["samples"][0]["local_timestamp"],
+            "2026-03-04T10:02:01.000000075"
+        );
+        assert_eq!(projected["samples"][0]["timestamp"], Value::Null);
+        assert_eq!(
+            projected["samples"][0]["timestamp_status"],
+            "timezone_unknown"
+        );
+        assert_eq!(import(&mut conn, &[independent], &nanos)?.records, 1);
         Ok(())
     }
 

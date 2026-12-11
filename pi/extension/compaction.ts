@@ -15,7 +15,6 @@ const MEASUREMENT_LABELS = new Map([
   ["matching_records", "records matching the base selector"],
   ["scope_records", "records searched for patterns"],
   ["page_rows", "rows in the saved query page"],
-  ["observed_groups", "groups in the saved window"],
 ]);
 
 interface Options {
@@ -40,6 +39,10 @@ function id(value: unknown): string | undefined {
 
 function ids(value: unknown): string[] {
   return Array.isArray(value) ? value.map(id).filter((item) => item !== undefined) : [];
+}
+
+function quantity(value: unknown): string | undefined {
+  return value === 0 || value === "0" ? "0" : id(value);
 }
 
 function cap(text: string, bytes: number): string {
@@ -171,8 +174,33 @@ function withoutOldUnsignedReasoning(messages: Message[]): Message[] {
   return filtered ?? messages;
 }
 
+function groupMeasurement(query: JsonObject): string {
+  const range = object(query.capture_range) ? query.capture_range : {};
+  const saved = quantity(range.captured_buckets) ?? quantity(query.result_count);
+  const total = quantity(query.total_groups);
+  const start = quantity(range.start_offset);
+  const end = quantity(range.end_offset);
+  const before = quantity(range.groups_before);
+  const after = quantity(range.groups_after) ?? (query.more_uncaptured_buckets === true
+    ? "some (count unknown)" : query.more_uncaptured_buckets === false ? "none reported" : undefined);
+  const records = quantity(query.matching_records);
+  const grouped = quantity(query.grouped_records);
+  const excluded = quantity(query.excluded_records);
+  return [
+    saved === undefined ? "saved group count unknown" : `${saved} saved groups`,
+    total === undefined ? "total groups unknown" : `${total} total groups in evaluated scope`,
+    start !== undefined && end !== undefined ? `offsets [${start}, ${end})` : "",
+    before !== undefined || after !== undefined ? `outside capture before ${before ?? "unknown"}, after ${after ?? "unknown"}` : "",
+    records !== undefined ? `${records} matching records` : "",
+    grouped !== undefined ? `${grouped} grouped records` : "",
+    excluded !== undefined ? `${excluded} records excluded from grouping` : "",
+    query.complete === false ? "incomplete coverage" : "",
+  ].filter(Boolean).join(", ");
+}
+
 function measurement(query: JsonObject): string {
-  const count = query.result_count === 0 || query.result_count === "0" ? "0" : id(query.result_count);
+  if (query.kind === "group") return groupMeasurement(query);
+  const count = quantity(query.result_count);
   if (count === undefined) return "";
   const unit = typeof query.measurement_basis === "string" ? MEASUREMENT_LABELS.get(query.measurement_basis) : undefined;
   return unit ? `${count} ${unit}${query.complete === false ? " (partial)" : ""}` : "";

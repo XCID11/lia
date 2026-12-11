@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
 };
 
@@ -21,6 +21,9 @@ const MAX_GROUP_SCOPES: usize = 8;
 const MAX_PREDICATE_SPEC_BYTES: usize = 8192;
 const EARLY_TEXT_CANDIDATES: usize = 4096;
 const FIELD_PREVIEW_BYTES: usize = 8192;
+const DIAGNOSTIC_SOURCES: usize = 4;
+const DIAGNOSTIC_RECORDS: usize = 8;
+const DIAGNOSTIC_FIELDS: usize = 24;
 const KNOWN_UNPARSED: &str = "(records.malformed OR records.parse_failed IS TRUE)";
 pub(crate) const AT_OR_AFTER_TIMESTAMP: &str = "normalized_timestamp IS NOT NULL
     AND row(normalized_timestamp, coalesce(normalized_submicro_ns, 0)) >= row(?, ?)";
@@ -1300,6 +1303,391 @@ fn local_bound(timestamp: NaiveDateTime) -> [Param; 2] {
     timestamp_bound(timestamp.and_utc())
 }
 
+struct DiagnosticTarget {
+    field: reference::DiagnosticField,
+    role: &'static str,
+    term: String,
+}
+
+fn diagnostic_predicates(
+    predicate: &Predicate<String>,
+    term: String,
+    targets: &mut Vec<DiagnosticTarget>,
+) {
+    match predicate {
+        Predicate::Field { field, value, .. } => targets.push(DiagnosticTarget {
+            field: reference::DiagnosticField {
+                name: field.clone(),
+                path: None,
+                expected: value.clone(),
+            },
+            role: "predicate",
+            term,
+        }),
+        Predicate::And { terms } | Predicate::Or { terms } => {
+            for (index, part) in terms.iter().enumerate() {
+                diagnostic_predicates(part, format!("{term}/terms/{index}"), targets);
+            }
+        }
+        Predicate::Not { term: part } => {
+            diagnostic_predicates(part, format!("{term}/term"), targets)
+        }
+        _ => {}
+    }
+}
+
+fn diagnostic_group(
+    mode: &GroupMode,
+    role: &'static str,
+    term: &str,
+    targets: &mut Vec<DiagnosticTarget>,
+) -> Result<()> {
+    let (names, paths) = match mode {
+        GroupMode::Field { field } => (std::slice::from_ref(field), false),
+        GroupMode::Fields { fields } => (fields.as_slice(), false),
+        GroupMode::FieldPaths { paths } => (paths.as_slice(), true),
+        _ => return Ok(()),
+    };
+    for name in names {
+        targets.push(DiagnosticTarget {
+            field: reference::DiagnosticField {
+                name: name.clone(),
+                path: paths.then(|| reference::parse_pointer(name)).transpose()?,
+                expected: None,
+            },
+            role,
+            term: term.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+struct DiagnosticSource {
+    id: i64,
+    path: String,
+    size: u64,
+    mtime: Option<i64>,
+    compressed: bool,
+    sha256: String,
+    identity: String,
+    format: String,
+    options: String,
+    headers: String,
+}
+
+#[derive(Default)]
+struct DiagnosticObservations {
+    present: usize,
+    equal: usize,
+    types: BTreeSet<&'static str>,
+}
+
+struct DiagnosticSample {
+    id: i64,
+    declared: Option<Vec<String>>,
+    fields: Vec<DiagnosticObservations>,
+    examined: usize,
+    evaluated: usize,
+    parse_failed: usize,
+    unavailable: usize,
+    skipped: usize,
+    more: bool,
+}
+
+impl DiagnosticSample {
+    fn exhaustive(&self) -> bool {
+        !self.more && self.examined == self.evaluated
+    }
+
+    fn description(&self) -> Value {
+        json!({"source_id":self.id,"sampled_records":self.examined,"evaluated_records":self.evaluated,
+               "parse_failed_records":self.parse_failed,"original_unavailable_records":self.unavailable,
+               "skipped_records":self.skipped,"more_records":self.more,"declared_schema":self.declared.is_some(),
+               "inspect_schema":{"tool":"lia_sources","arguments":{"source":self.id,"schema":true}}})
+    }
+}
+
+fn diagnostic_sources(conn: &Connection, search: &Search) -> Result<Vec<DiagnosticSource>> {
+    let (scope, params) = if let Some(source) = search.source {
+        ("sources.id=?", vec![Param::BigInt(source)])
+    } else if let Some(id) = search.id {
+        (
+            "sources.id=(SELECT source_id FROM records WHERE id=?)",
+            vec![Param::BigInt(id)],
+        )
+    } else {
+        (CURRENT_SOURCE, Vec::new())
+    };
+    let mut statement = conn.prepare(&format!(
+        "SELECT id,path,byte_size,modified_unix_ns,compressed,sha256,coalesce(file_identity,''),format,
+                CASE WHEN strlen(options)<=131072 THEN options ELSE '' END,
+                CASE WHEN strlen(headers)<=131072 THEN headers ELSE '' END
+         FROM sources WHERE ({scope}) AND records>0 ORDER BY id DESC LIMIT {}",
+        DIAGNOSTIC_SOURCES + 1,
+    ))?;
+    let sources = statement
+        .query_map(params_from_iter(params), |row| {
+            Ok(DiagnosticSource {
+                id: row.get(0)?,
+                path: row.get(1)?,
+                size: row.get(2)?,
+                mtime: row.get(3)?,
+                compressed: row.get(4)?,
+                sha256: row.get(5)?,
+                identity: row.get(6)?,
+                format: row.get(7)?,
+                options: row.get(8)?,
+                headers: row.get(9)?,
+            })
+        })?
+        .collect::<duckdb::Result<Vec<_>>>()?;
+    Ok(sources)
+}
+
+fn diagnostic_sample(
+    conn: &Connection,
+    scope: &str,
+    mut params: Vec<Param>,
+    source: &DiagnosticSource,
+    fields: &[&reference::DiagnosticField],
+) -> Result<DiagnosticSample> {
+    use reference::{FIELD_SAMPLE_BYTES, FieldSample};
+    params.push(Param::BigInt(source.id));
+    let mut statement = conn.prepare(&format!(
+        "WITH sampled_ids AS MATERIALIZED (
+            SELECT records.id FROM {RECORDS_FROM} WHERE ({scope}) AND records.source_id=?
+            ORDER BY records.id LIMIT {}
+         )
+         SELECT records.byte_offset,records.byte_length,records.truncated,
+                ({KNOWN_UNPARSED} OR (records.parse_failed IS NULL AND sources.parse_failures>0)),
+                (records.parsed_fields IS NOT NULL OR records.raw_message IS NOT NULL),
+                CASE WHEN strlen(records.parsed_fields)<={FIELD_SAMPLE_BYTES} THEN records.parsed_fields END,
+                CASE WHEN records.parsed_fields IS NULL AND strlen(records.raw_message)<={FIELD_SAMPLE_BYTES}
+                     THEN records.raw_message END
+         FROM sampled_ids JOIN records ON records.id=sampled_ids.id
+         JOIN sources ON sources.id=records.source_id ORDER BY records.id",
+        DIAGNOSTIC_RECORDS + 1,
+    ))?;
+    let parser =
+        crate::ingest::ReferenceParser::new(&source.options, &source.format, &source.headers).ok();
+    let declared =
+        reference::declared_sample_fields(&source.format, &source.options, &source.headers)
+            .ok()
+            .flatten();
+    let mut sample = DiagnosticSample {
+        id: source.id,
+        declared,
+        fields: (0..fields.len())
+            .map(|_| DiagnosticObservations::default())
+            .collect(),
+        examined: 0,
+        evaluated: 0,
+        parse_failed: 0,
+        unavailable: 0,
+        skipped: 0,
+        more: false,
+    };
+    let mut cached = Vec::new();
+    let mut originals = Vec::new();
+    let mut rows = statement.query(params_from_iter(params))?;
+    while let Some(row) = rows.next()? {
+        if sample.examined == DIAGNOSTIC_RECORDS {
+            sample.more = true;
+            break;
+        }
+        sample.examined += 1;
+        let truncated = row.get::<_, bool>(2)?;
+        let failed = row.get::<_, bool>(3)?;
+        let has_cache = row.get::<_, bool>(4)?;
+        let parsed: Option<String> = row.get(5)?;
+        let raw: Option<String> = row.get(6)?;
+        let observation = if truncated {
+            FieldSample::Limited
+        } else if failed {
+            FieldSample::ParseFailed
+        } else if let Some(parsed) = parsed {
+            FieldSample::Cached(parsed)
+        } else if let Some(raw) = raw {
+            parser.as_ref().map_or(FieldSample::ParseFailed, |parser| {
+                reference::field_sample(parser, &raw)
+            })
+        } else if has_cache {
+            FieldSample::Limited
+        } else {
+            originals.push((row.get(0)?, row.get(1)?));
+            continue;
+        };
+        cached.push(observation);
+    }
+    if let Some(parser) = &parser {
+        cached.extend(reference::sample_original_fields(
+            reference::FieldSampleSource {
+                path: &source.path,
+                size: source.size,
+                mtime: source.mtime,
+                compressed: source.compressed,
+                sha256: &source.sha256,
+                identity: &source.identity,
+            },
+            parser,
+            &originals,
+        )?);
+    } else {
+        sample.parse_failed += originals.len();
+    }
+    for record in cached {
+        match record {
+            FieldSample::ParseFailed => sample.parse_failed += 1,
+            FieldSample::OriginalUnavailable => sample.unavailable += 1,
+            FieldSample::Limited => sample.skipped += 1,
+            FieldSample::Cached(_) | FieldSample::Parsed(_) => {
+                let Ok(observations) = record.observe(fields) else {
+                    sample.parse_failed += 1;
+                    continue;
+                };
+                sample.evaluated += 1;
+                for (data, observed) in sample.fields.iter_mut().zip(observations) {
+                    if let Some(observed) = observed {
+                        data.present += 1;
+                        data.equal += usize::from(observed.equal);
+                        data.types.insert(observed.kind);
+                    }
+                }
+            }
+        }
+    }
+    Ok(sample)
+}
+
+fn diagnostic_item(
+    target: &DiagnosticTarget,
+    index: usize,
+    sources: &[DiagnosticSample],
+    more_sources: bool,
+    exact_no_matches: bool,
+) -> Value {
+    let field = &target.field;
+    let expected = field.expected_type();
+    let mut observed = BTreeSet::new();
+    let mut declared = BTreeSet::new();
+    let mut present = 0;
+    let mut equal = 0;
+    let mut sources_with_records = 0;
+    let mut unavailable = false;
+    let mut exhaustive = !more_sources;
+    let mut fixed_or_exhaustive = !more_sources;
+    for source in sources.iter().filter(|source| source.examined != 0) {
+        sources_with_records += 1;
+        let data = &source.fields[index];
+        present += data.present;
+        equal += data.equal;
+        observed.extend(data.types.iter().copied());
+        if let Some(kind) = source
+            .declared
+            .as_deref()
+            .and_then(|fields| field.declared_type(fields))
+        {
+            declared.insert(kind);
+        }
+        unavailable |= source.unavailable > 0 || source.parse_failed > 0;
+        exhaustive &= source.exhaustive();
+        fixed_or_exhaustive &= source.declared.is_some() || source.exhaustive();
+    }
+    let has_field = present > 0 || !declared.is_empty();
+    let has_type = expected.is_some_and(|kind| observed.contains(kind) || declared.contains(kind));
+    let status = if sources_with_records == 0 && !more_sources {
+        "no_scope_records"
+    } else if !has_field && fixed_or_exhaustive {
+        "field_missing"
+    } else if expected.is_some() && has_field && !has_type && fixed_or_exhaustive {
+        "type_mismatch"
+    } else if equal > 0 {
+        "value_observed"
+    } else if has_type && (exhaustive || exact_no_matches) {
+        "no_matching_value"
+    } else if expected.is_none() && has_field {
+        "field_present"
+    } else if unavailable {
+        "evaluation_unavailable"
+    } else if has_type {
+        "type_observed"
+    } else {
+        "schema_unknown"
+    };
+    json!({"field":field.name,"field_path":field.path.is_some(),"role":target.role,"term":target.term,
+           "status":status,"expected_type":expected,"observed_types":observed,"declared_types":declared,
+           "sampled_present_records":present,"sampled_matching_records":equal})
+}
+
+pub(crate) fn field_diagnostics(
+    conn: &Connection,
+    search: &Search,
+    grouping: Option<&GroupMode>,
+    order: RecordOrder,
+    exact_no_matches: bool,
+) -> Result<Option<Value>> {
+    let mut targets = Vec::new();
+    if let Some(predicate) = search
+        .predicate
+        .as_ref()
+        .filter(|predicate| predicate.uses_fields())
+    {
+        let canonical = predicate.map_fields(FieldOperand::canonical, canonical_json_operand)?;
+        diagnostic_predicates(&canonical, "/where".to_owned(), &mut targets);
+    }
+    if let Some(mode) = grouping {
+        diagnostic_group(mode, "grouping", "/grouping", &mut targets)?;
+    }
+    for (index, scope) in search.group_scopes().enumerate() {
+        diagnostic_group(
+            &scope.mode,
+            "within",
+            &format!("/within/{index}"),
+            &mut targets,
+        )?;
+    }
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let more_fields = targets.len() > DIAGNOSTIC_FIELDS;
+    targets.truncate(DIAGNOSTIC_FIELDS);
+    let fields = targets
+        .iter()
+        .map(|target| &target.field)
+        .collect::<Vec<_>>();
+    let candidates = diagnostic_sources(conn, search)?;
+    let more_sources = candidates.len() > DIAGNOSTIC_SOURCES;
+    let mut params = Vec::new();
+    let metadata = search.metadata_for_order(&mut params, order)?;
+    let samples = candidates
+        .iter()
+        .take(DIAGNOSTIC_SOURCES)
+        .map(|source| diagnostic_sample(conn, &metadata, params.clone(), source, &fields))
+        .collect::<Result<Vec<_>>>()?;
+    // An overall zero proves anything about a leaf only when that leaf is the
+    // entire content selector. Compound and grouped terms are observed alone.
+    let exact_no_matches = exact_no_matches
+        && !grouping.is_some_and(GroupMode::uses_fields)
+        && matches!(&search.predicate, Some(Predicate::Field { .. }))
+        && search.group_scope_count() == 0
+        && search.text.is_none();
+    let items = targets
+        .iter()
+        .enumerate()
+        .map(|(index, target)| {
+            diagnostic_item(target, index, &samples, more_sources, exact_no_matches)
+        })
+        .collect::<Vec<_>>();
+    let sources = samples
+        .iter()
+        .map(DiagnosticSample::description)
+        .collect::<Vec<_>>();
+    Ok(Some(
+        json!({"items":items,"sources":sources,"more_sources":more_sources,"more_fields":more_fields,
+                   "sample_scope":"indexed_source_time_and_classification_before_content_filter"}),
+    ))
+}
+
 fn append_local_bounds(parts: &mut Vec<String>, params: &mut Vec<Param>, (from, to): LocalBounds) {
     for (value, exclusive) in [(from, false), (to, true)] {
         if let Some(value) = value {
@@ -1971,12 +2359,45 @@ pub(crate) fn groups_with_status_counts(
     offset: usize,
     review_counts: GroupReviewCounts,
 ) -> Result<Value> {
-    let rows = ranked_groups_with_status_counts(conn, search, mode, limit, offset, review_counts)?;
-    let mut coverage = group_coverage(conn, search, mode)?;
-    if offset == 0 && rows.is_empty() {
-        explain_empty_field_group(conn, search, mode, &mut coverage)?;
+    let ranked =
+        ranked_groups_with_status_counts(conn, search, mode, limit, offset, review_counts)?;
+    let coverage = ranked.coverage(conn, search, mode)?;
+    group_page(conn, mode, ranked.rows, limit, offset, coverage)
+}
+
+pub(crate) struct RankedGroups {
+    pub(crate) rows: Vec<Value>,
+    counts: GroupCounts,
+}
+
+struct GroupCounts {
+    matching_records: i64,
+    grouped_records: i64,
+    total_groups: i64,
+}
+
+impl RankedGroups {
+    pub(crate) fn coverage(
+        &self,
+        conn: &Connection,
+        search: &Search,
+        mode: &GroupMode,
+    ) -> Result<Value> {
+        let mut result = group_coverage(conn, search, mode)?;
+        let counts = &self.counts;
+        result["matching_records"] = json!(counts.matching_records);
+        result["grouped_records"] = json!(counts.grouped_records);
+        result["excluded_records"] = json!(counts.matching_records - counts.grouped_records);
+        result["total_groups"] = json!(counts.total_groups);
+        if mode.uses_fields() && counts.total_groups == 0 {
+            result["empty_reason"] = json!(if counts.matching_records > 0 {
+                "group_fields_unavailable"
+            } else {
+                "no_matching_records"
+            });
+        }
+        Ok(result)
     }
-    group_page(conn, mode, rows, limit, offset, coverage)
 }
 
 pub(crate) fn ranked_groups(
@@ -1985,7 +2406,7 @@ pub(crate) fn ranked_groups(
     mode: &GroupMode,
     limit: usize,
     offset: usize,
-) -> Result<Vec<Value>> {
+) -> Result<RankedGroups> {
     ranked_groups_with_status_counts(
         conn,
         search,
@@ -2003,7 +2424,7 @@ fn ranked_groups_with_status_counts(
     limit: usize,
     offset: usize,
     review_counts: GroupReviewCounts,
-) -> Result<Vec<Value>> {
+) -> Result<RankedGroups> {
     check_page(limit, offset)?;
     let mut params = Vec::new();
     let time_bucket = mode.time_bucket();
@@ -2027,8 +2448,9 @@ fn ranked_groups_with_status_counts(
         RecordOrder::Utc
     };
     let (clock, fraction) = sort.clock_columns().expect("group clock columns");
-    let metadata =
-        search.metadata_for_order(&mut params, if local { sort } else { RecordOrder::Id })?;
+    // Undated records without a time filter still match the selector. The
+    // null-key aggregate counts them as excluded from the time buckets.
+    let metadata = search.metadata_for_order(&mut params, RecordOrder::Id)?;
     let filter = search.with_content_predicate(&mut params, metadata, false)?;
     let first_label = clock_label("first_seen[1]", "first_seen[2]", local);
     let last_label = clock_label("last_seen[1]", "last_seen[2]", local);
@@ -2044,7 +2466,7 @@ fn ranked_groups_with_status_counts(
         "WITH members AS MATERIALIZED (
            SELECT {key} AS group_key, records.id, {clock} AS event_time, {fraction} AS event_fraction, source_id
            FROM {RECORDS_FROM} WHERE {filter}
-         ), grouped AS (
+         ), grouped AS MATERIALIZED (
            SELECT group_key, count(*) AS tally, min(id) AS sample,
                   min(row(event_time, coalesce(event_fraction, 0)))
                       FILTER (WHERE event_time IS NOT NULL) AS first_seen,
@@ -2055,17 +2477,30 @@ fn ranked_groups_with_status_counts(
                   count(*) FILTER (WHERE event_time IS NOT NULL
                                    AND event_fraction IS NULL) AS microsecond_only,
                   {unreviewed} AS unreviewed
-           FROM members {join} WHERE group_key IS NOT NULL GROUP BY group_key
+           FROM members {join} GROUP BY group_key
+         ), summary AS (
+           SELECT count(group_key) AS total_groups,
+                  coalesce(sum(tally), 0)::BIGINT AS matching_records,
+                  coalesce(sum(tally) FILTER (WHERE group_key IS NOT NULL), 0)::BIGINT AS grouped_records
+           FROM grouped
+         ), page AS (
+           SELECT * FROM grouped WHERE group_key IS NOT NULL ORDER BY {order} LIMIT {} OFFSET {offset}
          )
          SELECT {output_key}, tally, sample, {first_label}, {last_label}, source_count,
-                undated, microsecond_only, unreviewed
-         FROM grouped ORDER BY {order} LIMIT {} OFFSET {offset}",
+                undated, microsecond_only, unreviewed, matching_records, grouped_records, total_groups
+         FROM summary LEFT JOIN page ON true ORDER BY {order}",
         limit + 1
     ))?;
-    let rows = statement
-        .query_map(params_from_iter(params), |row| {
+    // One null page row retains exact accounting when the requested page is empty.
+    let mut results = statement.query_map(params_from_iter(params), |row| {
+        let counts = GroupCounts {
+            matching_records: row.get(9)?,
+            grouped_records: row.get(10)?,
+            total_groups: row.get(11)?,
+        };
+        let group = if let Some(key) = row.get::<_, Option<String>>(0)? {
             let mut group = json!({
-                "key_sha256": row.get::<_, String>(0)?,
+                "key_sha256": key,
                 "count": row.get::<_, i64>(1)?,
                 "representative_id": row.get::<_, i64>(2)?,
                 "first_seen": row.get::<_, Option<String>>(3)?,
@@ -2077,10 +2512,21 @@ fn ranked_groups_with_status_counts(
             if let Some(unreviewed) = row.get::<_, Option<i64>>(8)? {
                 group["unreviewed"] = json!(unreviewed);
             }
-            Ok(group)
-        })?
-        .collect::<duckdb::Result<Vec<_>>>()?;
-    Ok(rows)
+            Some(group)
+        } else {
+            None
+        };
+        Ok((counts, group))
+    })?;
+    let (counts, first) = results
+        .next()
+        .context("Group accounting did not return totals")??;
+    let mut rows = Vec::with_capacity(limit + 1);
+    rows.extend(first);
+    for result in results {
+        rows.extend(result?.1);
+    }
+    Ok(RankedGroups { rows, counts })
 }
 
 pub(crate) fn group_page(
@@ -2146,29 +2592,6 @@ pub(crate) fn group_page(
     Ok(coverage)
 }
 
-pub(crate) fn explain_empty_field_group(
-    conn: &Connection,
-    search: &Search,
-    mode: &GroupMode,
-    coverage: &mut Value,
-) -> Result<()> {
-    if mode.uses_fields() {
-        let mut params = Vec::new();
-        let filter = search.predicate(&mut params, false, false)?;
-        let has_matches = conn.query_row(
-            &format!("SELECT EXISTS (SELECT 1 FROM {RECORDS_FROM} WHERE {filter})"),
-            params_from_iter(params),
-            |row| row.get::<_, bool>(0),
-        )?;
-        coverage["empty_reason"] = json!(if has_matches {
-            "group_fields_unavailable"
-        } else {
-            "no_matching_records"
-        });
-    }
-    Ok(())
-}
-
 pub(crate) fn group_coverage(
     conn: &Connection,
     search: &Search,
@@ -2222,6 +2645,13 @@ pub(crate) fn group_coverage(
     result["bucket_scope"] = bucket;
     result["membership_replayable"] = json!(search.can_add_bucket());
     Ok(result)
+}
+
+pub(crate) fn group_capture_range(start: u64, captured: u64, total: Option<u64>) -> Value {
+    let end = start.saturating_add(captured);
+    json!({"start_offset":start,"end_offset":end,"captured_buckets":captured,
+        "groups_before":total.map(|total| start.min(total)),
+        "groups_after":total.map(|total| total.saturating_sub(end))})
 }
 
 #[derive(Default)]
@@ -2551,6 +2981,21 @@ pub struct ClassificationSelection {
     pub coverage: Value,
 }
 
+#[derive(Debug)]
+pub(crate) struct EmptyClassificationScope(pub(crate) Value);
+
+impl std::fmt::Display for EmptyClassificationScope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0["complete"] == true {
+            formatter.write_str("classification scope matches no records")
+        } else {
+            formatter.write_str("No indexed records could be classified in this incomplete scope; use the same filters with query to see the omissions")
+        }
+    }
+}
+
+impl std::error::Error for EmptyClassificationScope {}
+
 pub fn classification_scope(
     conn: &Connection,
     search: &Search,
@@ -2609,11 +3054,9 @@ pub fn classification_scope(
             json!(coverage["complete"] == true && inventory_scope["complete"] == true);
         coverage["inventory_scope"] = inventory_scope;
     }
-    ensure!(
-        records > 0 || coverage["complete"] == true,
-        "No indexed records could be classified in this incomplete scope; use the same filters with query to see the omissions"
-    );
-    ensure!(records > 0, "classification scope matches no records");
+    if records == 0 {
+        return Err(EmptyClassificationScope(coverage).into());
+    }
     Ok(ClassificationSelection {
         max_batch_id,
         records,
@@ -2709,6 +3152,107 @@ mod tests {
             &AtomicBool::new(false),
         )?;
         Ok(conn)
+    }
+
+    #[test]
+    fn variable_field_diagnostics_leave_late_fields_and_types_unknown() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("variable.jsonl");
+        let raw =
+            "{\"outcome\":\"7\"}\n".repeat(DIAGNOSTIC_RECORDS) + "{\"outcome\":7,\"late\":true}\n";
+        fs::write(&source, raw)?;
+        let conn = import(&source, ingest::ImportOptions::default())?;
+        let search: Search = serde_json::from_value(json!({
+            "where":{"op":"or","terms":[
+                {"op":"field","field":"outcome","value":7},
+                {"op":"field","field":"late","value":true}
+            ]}
+        }))?;
+        assert_eq!(count_records(&conn, &search)?["records"], 1);
+        let diagnostics = field_diagnostics(&conn, &search, None, RecordOrder::Id, false)?.unwrap();
+        assert_eq!(
+            diagnostics["sources"][0]["sampled_records"],
+            DIAGNOSTIC_RECORDS
+        );
+        assert_eq!(diagnostics["sources"][0]["more_records"], true);
+        assert_eq!(diagnostics["items"][0]["observed_types"], json!(["string"]));
+        assert_eq!(diagnostics["items"][0]["status"], "schema_unknown");
+        assert_eq!(diagnostics["items"][1]["status"], "schema_unknown");
+        assert_eq!(diagnostics["items"][1]["term"], "/where/terms/1");
+        assert_eq!(
+            diagnostics["sources"][0]["inspect_schema"]["arguments"],
+            json!({"source":1,"schema":true})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostics_distinguish_parse_failure_from_unavailable_original_and_respect_source()
+    -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let broken = fixture.path().join("broken.jsonl");
+        let missing = fixture.path().join("missing.jsonl");
+        fs::write(&broken, b"{\"actual\":1}\nnot a json record\n")?;
+        fs::write(&missing, b"{\"actual\":1}\n")?;
+        let mut conn = import(&broken, ingest::ImportOptions::default())?;
+        ingest::import_with_cancel(
+            &mut conn,
+            std::slice::from_ref(&missing),
+            &ingest::ImportOptions::default(),
+            &AtomicBool::new(false),
+        )?;
+        fs::remove_file(missing)?;
+        for (id, expected_parse, expected_unavailable) in [(1, 1, 0), (2, 0, 1)] {
+            let search: Search = serde_json::from_value(json!({
+                "source":id,"where":{"op":"field","field":"unknown","value":"sample"}
+            }))?;
+            let diagnostics =
+                field_diagnostics(&conn, &search, None, RecordOrder::Id, false)?.unwrap();
+            assert_eq!(
+                diagnostics["items"][0]["status"], "evaluation_unavailable",
+                "{diagnostics}"
+            );
+            assert_eq!(diagnostics["sources"][0]["source_id"], id);
+            assert_eq!(
+                diagnostics["sources"][0]["parse_failed_records"],
+                expected_parse
+            );
+            assert_eq!(
+                diagnostics["sources"][0]["original_unavailable_records"],
+                expected_unavailable
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn declared_parser_fields_are_exact_literal_names_and_string_types() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("declared.log");
+        fs::write(&source, "7|fixture\n".repeat(DIAGNOSTIC_RECORDS + 2))?;
+        let options = serde_json::from_value(json!({"parser":{
+            "type":"delimited","delimiter":"|","fields":["code","literal.path"]
+        }}))?;
+        let conn = import(&source, options)?;
+        let search: Search = serde_json::from_value(json!({
+            "where":{"op":"and","terms":[
+                {"op":"field","field":"code","value":7},
+                {"op":"field","field":"Code","value":"7"}
+            ]}
+        }))?;
+        let grouping = GroupMode::FieldPaths {
+            paths: vec!["/literal.path".into(), "/literal/path".into()],
+        };
+        let diagnostics =
+            field_diagnostics(&conn, &search, Some(&grouping), RecordOrder::Id, false)?.unwrap();
+        let items = diagnostics["items"].as_array().unwrap();
+        assert_eq!(items[0]["status"], "type_mismatch");
+        assert_eq!(items[1]["status"], "field_missing");
+        assert_eq!(items[2]["status"], "field_present");
+        assert_eq!(items[3]["status"], "field_missing");
+        assert!(items[3]["field_path"].as_bool().unwrap());
+        assert_eq!(diagnostics["sources"][0]["more_records"], true);
+        Ok(())
     }
 
     #[test]
@@ -3669,6 +4213,73 @@ mod tests {
     }
 
     #[test]
+    fn group_counts_cover_all_ranks_and_ungrouped_matches_even_on_an_empty_page() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("mixed.jsonl");
+        fs::write(
+            &source,
+            concat!(
+                "{\"bucket\":\"red\",\"message\":\"scope\"}\n",
+                "{\"bucket\":\"red\",\"message\":\"scope\"}\n",
+                "{\"bucket\":\"blue\",\"message\":\"scope\"}\n",
+                "{\"message\":\"scope\"}\n",
+                "{\"bucket\":\"black\",\"message\":\"filtered\"}\n",
+            ),
+        )?;
+        let conn = import(&source, Default::default())?;
+        let search = Search {
+            text: Some("scope".into()),
+            ..Search::default()
+        };
+        let mode = GroupMode::Field {
+            field: "bucket".into(),
+        };
+        let first = groups(&conn, &search, &mode, 1, 0)?;
+        let second = groups(&conn, &search, &mode, 1, 1)?;
+        let past_end = groups(&conn, &search, &mode, 1, 4)?;
+        for page in [&first, &second, &past_end] {
+            assert_eq!(page["matching_records"], 4);
+            assert_eq!(page["grouped_records"], 3);
+            assert_eq!(page["excluded_records"], 1);
+            assert_eq!(page["total_groups"], 2);
+            assert!(page.get("empty_reason").is_none());
+        }
+        assert_eq!(first["items"][0]["key"], "red");
+        assert_eq!(second["items"][0]["key"], "blue");
+        assert_eq!(past_end["items"], json!([]));
+        assert!(past_end["next_offset"].is_null());
+
+        let missing = groups(
+            &conn,
+            &search,
+            &GroupMode::Field {
+                field: "missing".into(),
+            },
+            1,
+            0,
+        )?;
+        assert_eq!(missing["total_groups"], 0);
+        assert_eq!(missing["matching_records"], 4);
+        assert_eq!(missing["excluded_records"], 4);
+        assert_eq!(missing["empty_reason"], "group_fields_unavailable");
+        let empty = groups(
+            &conn,
+            &Search {
+                text: Some("absent".into()),
+                ..Search::default()
+            },
+            &mode,
+            1,
+            0,
+        )?;
+        assert_eq!(empty["total_groups"], 0);
+        assert_eq!(empty["matching_records"], 0);
+        assert_eq!(empty["excluded_records"], 0);
+        assert_eq!(empty["empty_reason"], "no_matching_records");
+        Ok(())
+    }
+
+    #[test]
     fn utc_buckets_stay_chronological_and_replay_without_original_text() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let source = fixture.path().join("clock.log");
@@ -3698,6 +4309,9 @@ mod tests {
             "2026-10-01T02:00:00.000000Z"
         );
         assert_eq!(grouped["items"][1]["bucket_end"], "2026-10-01T03:00:00Z");
+        assert_eq!(grouped["matching_records"], 4);
+        assert_eq!(grouped["excluded_records"], 1);
+        assert_eq!(grouped["total_groups"], 2);
         assert_eq!(grouped["items"][1]["count"], 2);
         assert_eq!(grouped["omitted"]["unknown_timestamps"], 1);
         assert_eq!(grouped["omitted"]["unavailable_records"], 0);

@@ -735,16 +735,17 @@ fn query_card(state: &State, id: i64) -> Result<Value> {
         }
         Some("group") => {
             card["measurement_basis"] = json!("captured_buckets");
-            card["start_offset"] = measurement["start_offset"].clone();
-            card["more_uncaptured_buckets"] = measurement["more_uncaptured_buckets"].clone();
+            card.as_object_mut()
+                .context("Missing Group review card")?
+                .extend(crate::report_measurement::group_capture_fields(measurement));
             card["grouping"] = measurement["grouping"].clone();
             if let Some(groups) = measurement["items"].as_array() {
-                let shown = measurement_preview(groups)?;
+                let mut shown = measurement_preview(groups)?.to_vec();
                 if shown.len() < groups.len() {
                     extra.push("buckets");
                 }
+                crate::report_measurement::annotate_capture_rows(&mut shown);
                 card["buckets"] = json!(shown);
-                card["captured_buckets"] = json!(groups.len());
             }
         }
         Some("query") => {
@@ -1139,7 +1140,14 @@ mod tests {
                         b'Q' if citation == format!("Q{saved_group}") => {
                             assert_eq!(item["measurement_basis"], "captured_buckets");
                             assert_eq!(item["captured_buckets"], 29);
+                            assert_eq!(item["total_groups"], Value::Null);
+                            assert_eq!(
+                                item["capture_range"],
+                                json!({"start_offset":10,"end_offset":39,
+                                "captured_buckets":29,"groups_before":null,"groups_after":null})
+                            );
                             assert_eq!(item["buckets"][0]["count"], 1);
+                            assert_eq!(item["buckets"][0]["capture_row"], 1);
                             assert_eq!(item["more_uncaptured_buckets"], true);
                             assert_eq!(item["omitted"]["unavailable_records"], 2);
                             assert_eq!(item["inventory_scope"]["stale"], 1);

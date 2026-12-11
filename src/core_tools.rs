@@ -284,20 +284,39 @@ impl Context<'_> {
         let details = group.details.unwrap_or_default();
         let (mut search, mode) = group.selector()?;
         let _filter = coverage::prepare_filter(self.conn, self.state, &mut search)?;
+        let order = if matches!(mode, GroupMode::LocalTime { .. })
+            || search.local_from.is_some()
+            || search.local_to.is_some()
+        {
+            RecordOrder::Local
+        } else {
+            RecordOrder::Id
+        };
+        let explain = |grouping: &GroupMode, result: &mut Value| {
+            let exact_no_matches = result["complete"] == true && result["matching_records"] == 0;
+            explain_fields(
+                self.conn,
+                &search,
+                Some(grouping),
+                order,
+                exact_no_matches,
+                self.cancelled,
+                result,
+            );
+        };
         if !capture && !save {
             let result = query::groups(self.conn, &search, &mode, GROUP_PAGE_SIZE, offset)?;
-            return Ok(model_group_page(
+            let mut result = model_group_page(
                 with_inventory_coverage(self.conn, &search, result)?,
                 replay,
                 details,
-            ));
+            );
+            explain(&mode, &mut result);
+            return Ok(result);
         }
 
-        let rows = query::ranked_groups(self.conn, &search, &mode, GROUP_CAPTURE_ROWS, offset)?;
-        let mut coverage = query::group_coverage(self.conn, &search, &mode)?;
-        if offset == 0 && rows.is_empty() {
-            query::explain_empty_field_group(self.conn, &search, &mode, &mut coverage)?;
-        }
+        let ranked = query::ranked_groups(self.conn, &search, &mode, GROUP_CAPTURE_ROWS, offset)?;
+        let coverage = ranked.coverage(self.conn, &search, &mode)?;
         let coverage = with_inventory_coverage(self.conn, &search, coverage)?;
         let mut capture = GroupCapture {
             token: crate::core::secret()?,
@@ -306,11 +325,12 @@ impl Context<'_> {
             expires_at: Instant::now() + GROUP_CAPTURE_TTL,
             start: offset,
             mode,
-            rows,
+            rows: ranked.rows,
             coverage,
             replay,
             details,
             persistence: None,
+            field_diagnostics: None,
         };
         let mut first = capture.page(self.conn, offset)?;
         if save {
@@ -346,7 +366,9 @@ impl Context<'_> {
             persistence.describe(&mut first);
             capture.persistence = Some(persistence);
         }
+        explain(&capture.mode, &mut first);
         if first["snapshot"].is_string() {
+            capture.field_diagnostics = first.get("field_diagnostics").cloned();
             self.groups
                 .retire("A newer group snapshot replaced this snapshot.");
             self.groups.capture = Some(capture);
@@ -711,9 +733,18 @@ struct GroupCapture {
     replay: Value,
     details: bool,
     persistence: Option<AggregatePersistence>,
+    field_diagnostics: Option<Value>,
 }
 
 impl GroupCapture {
+    fn capture_range(&self) -> Value {
+        query::group_capture_range(
+            self.start as u64,
+            self.rows.len().min(GROUP_CAPTURE_ROWS) as u64,
+            self.coverage["total_groups"].as_u64(),
+        )
+    }
+
     fn measurement(&self, conn: &Connection) -> Result<Value> {
         let captured = self.rows.len().min(GROUP_CAPTURE_ROWS);
         let include_labels = matches!(
@@ -759,6 +790,7 @@ impl GroupCapture {
             fields.remove(key);
         }
         value["start_offset"] = json!(self.start);
+        value["capture_range"] = self.capture_range();
         value["more_uncaptured_buckets"] = json!(self.rows.len() > captured);
         Ok(value)
     }
@@ -785,11 +817,15 @@ impl GroupCapture {
         data["captured_at"] = json!(self.captured_at);
         data["captured_buckets"] = json!(captured);
         data["capture_start_offset"] = json!(self.start);
+        data["capture_range"] = self.capture_range();
         if self.rows.len() > captured {
             data["more_uncaptured_buckets"] = json!(true);
         }
         if let Some(persistence) = &self.persistence {
             persistence.describe(&mut data);
+        }
+        if let Some(diagnostics) = &self.field_diagnostics {
+            data["field_diagnostics"] = diagnostics.clone();
         }
         if data["next_offset"]
             .as_u64()
@@ -834,6 +870,13 @@ fn saved_query(conn: &Connection, state: &State, id: i64, offset: Option<usize>)
     let measurement = payload
         .get_mut("measurement")
         .context("Missing aggregate measurement")?;
+    if let Some(hint) = crate::report_measurement::annotate_saved_measurement(
+        id,
+        saved["kind"].as_str().unwrap_or_default(),
+        measurement,
+    ) {
+        saved["measurement_insert"] = hint;
+    }
     if saved["kind"] == "group" {
         let start = usize::try_from(
             measurement["start_offset"]
@@ -1141,6 +1184,29 @@ fn compact_model_coverage(data: &mut Value) {
     });
 }
 
+fn explain_fields(
+    conn: &Connection,
+    search: &Search,
+    grouping: Option<&GroupMode>,
+    order: RecordOrder,
+    exact_no_matches: bool,
+    cancelled: &AtomicBool,
+    result: &mut Value,
+) {
+    if cancelled.load(Ordering::Relaxed) {
+        return;
+    }
+    match query::field_diagnostics(conn, search, grouping, order, exact_no_matches) {
+        Ok(Some(diagnostic)) => result["field_diagnostics"] = diagnostic,
+        Ok(None) => {}
+        Err(_) => {
+            // Diagnostic sampling is advisory; an unavailable sample leaves the measured result usable.
+            result["field_diagnostics"] = json!({"status":"diagnostic_unavailable",
+                "next_action":"Use lia_sources with source and schema:true to inspect the indexed source."});
+        }
+    }
+}
+
 pub(crate) fn tools() -> Vec<Tool> {
     let evidence_ids = json!({"type":"array","maxItems":20,"items":{"type":"integer","minimum":1}});
     let query_ids = json!({"type":"array","maxItems":MAX_QUERY_EVIDENCE,"items":{"type":"integer","minimum":1},
@@ -1287,10 +1353,10 @@ pub(crate) fn tools() -> Vec<Tool> {
             "id":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0},
             "max_bytes":{"type":"integer","minimum":1,"maximum":4096}
         }), json!(["id"])),
-        ("preview_import", "Try parser and filter settings on a bounded prefix before indexing; sample counters describe only the sampled records.", json!({
+        ("preview_import", "Compare native and proposed timestamp parsing on a bounded prefix. Prefer native when it already parses the structure and clock correctly. Check timestamp_validation before indexing.", json!({
             "id":{"type":"integer","minimum":1}, "options":options
         }), json!(["id"])),
-        ("index_source", "Index or refresh one selected inventory file. Compatible scopes on a verified original are additive. Review preview_import first when supplying options.", json!({
+        ("index_source", "Index or refresh a registered file. Review preview_import when supplying parser options. A timestamp format conflict requires a corrected parser before retrying.", json!({
             "id":{"type":"integer","minimum":1},
             "options":{"type":"object","description":"Use the same options as lia_preview_import, or omit for registered defaults."},
             "replace_scope":{"type":"boolean","description":"Replace the current index scope and retain the previous one for exact historical citations."}
@@ -1338,7 +1404,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!([])),
         ("query", "Search indexed records. Results include an evidence ref, excerpts or selected fields, omissions and next_after_id for continuation.", query_properties, json!([])),
         ("count", "Count indexed records with lia_query filters and save the measurement as Q by default. Check complete and omissions.", count_properties, json!([])),
-        ("group", "Group indexed records with lia_query filters and save a window of up to 40 ranked buckets by default. Choose one grouping option or omit it for normalized messages. For replay add the row's key_sha256 to bucket_scope in within.", group_properties, json!([])),
+        ("group", "Group indexed records with lia_query filters. The total_groups and record counts describe the measured scope; capture_range describes up to 40 saved ranks. Choose one grouping option or omit it for normalized messages. For replay add the row's key_sha256 to bucket_scope in within.", group_properties, json!([])),
         ("read", "Read verified evidence by ID or copied E ref. Set fields for typed values without raw text. Omit fields to page original text with next_offset and snapshot.", json!({
             "id":read_id,
             "ids":{"type":"array","minItems":1,"maxItems":8,"items":read_id,
@@ -2557,7 +2623,21 @@ fn execute(
                     &json!({"selector":replay,"revision":revision,"measurement":measurement}),
                 ).map(|id| (id, captured_at)))?.describe(&mut result);
             }
-            Ok(model_query_page(result, details, selection.is_some()))
+            let first_page_empty = offset == 0
+                && after_id.is_none()
+                && result["complete"] == true
+                && result["items"].as_array().is_some_and(Vec::is_empty);
+            let mut result = model_query_page(result, details, selection.is_some());
+            explain_fields(
+                conn,
+                &search,
+                None,
+                sort,
+                first_page_empty,
+                cancelled,
+                &mut result,
+            );
+            Ok(result)
         }
         "count" => {
             let (replay, save) = save_selection(args, true)?;
@@ -2588,6 +2668,16 @@ fn execute(
             if !details {
                 compact_model_coverage(&mut result);
             }
+            let exact_no_matches = result["records"] == 0 && result["complete"] == true;
+            explain_fields(
+                conn,
+                &search,
+                None,
+                RecordOrder::Id,
+                exact_no_matches,
+                cancelled,
+                &mut result,
+            );
             Ok(result)
         }
         "read" => {
@@ -2878,6 +2968,20 @@ fn evidence_neighbors(conn: &Connection, id: i64, radius: i64) -> Result<Vec<i64
     query::neighbor_ids(conn, id, radius)
 }
 
+#[derive(Debug)]
+pub(crate) struct ClassificationDiagnosticFailure {
+    cause: anyhow::Error,
+    pub(crate) fields: Value,
+}
+
+impl std::fmt::Display for ClassificationDiagnosticFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:#}", self.cause)
+    }
+}
+
+impl std::error::Error for ClassificationDiagnosticFailure {}
+
 fn classify(
     conn: &Connection,
     state: &State,
@@ -2918,7 +3022,42 @@ fn classify(
         "Classify set needs a selector with the reviewed filters. Use the same selector for preview and set. Use all only for an intentional whole-case decision."
     );
     let _filter = coverage::prepare_filter(conn, state, &mut search)?;
-    let selection = query::classification_scope(conn, &search, all)?;
+    let selection = match query::classification_scope(conn, &search, all) {
+        Ok(selection) => selection,
+        Err(error) => {
+            if decision.is_some() {
+                return Err(error);
+            }
+            let empty = error.downcast_ref::<query::EmptyClassificationScope>();
+            let exact_zero = empty.is_some_and(|empty| empty.0["complete"] == true);
+            let mut preview = json!({});
+            explain_fields(
+                conn,
+                &search,
+                None,
+                RecordOrder::Id,
+                exact_zero,
+                cancelled,
+                &mut preview,
+            );
+            if let Some(fields) = preview.get_mut("field_diagnostics") {
+                if let Some(empty) = empty {
+                    preview["review"] = Value::Null;
+                    preview["records"] = json!(0);
+                    preview["complete"] = empty.0["complete"].clone();
+                    preview["omitted"] = empty.0["omitted"].clone();
+                    preview["representatives"] = json!([]);
+                    return Ok(preview);
+                }
+                return Err(ClassificationDiagnosticFailure {
+                    cause: error,
+                    fields: fields.take(),
+                }
+                .into());
+            }
+            return Err(error);
+        }
+    };
     let mut scope = search.audit_scope()?;
     let representative_ids = classification_representatives(&selection);
     let review_token = || -> Result<String> {
@@ -2956,10 +3095,20 @@ fn classify(
             &actor,
             &selection.members,
         )?;
-        return Ok(json!({
+        let mut result = json!({
             "id":id, "max_batch_id":selection.max_batch_id, "records":selection.records,
             "selection_coverage":selection.coverage,
-        }));
+        });
+        explain_fields(
+            conn,
+            &search,
+            None,
+            RecordOrder::Id,
+            false,
+            cancelled,
+            &mut result,
+        );
+        return Ok(result);
     }
 
     let representatives = ingest::read_evidence_many(conn, &representative_ids, cancelled)?
@@ -2973,11 +3122,21 @@ fn classify(
             }))
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(json!({
+    let mut preview = json!({
         "review":review_token()?, "records":selection.records,
         "complete":selection.coverage["complete"], "omitted":selection.coverage["omitted"],
         "representatives":representatives,
-    }))
+    });
+    explain_fields(
+        conn,
+        &search,
+        None,
+        RecordOrder::Id,
+        false,
+        cancelled,
+        &mut preview,
+    );
+    Ok(preview)
 }
 
 fn classification_representatives(selection: &query::ClassificationSelection) -> Vec<i64> {
@@ -3142,6 +3301,194 @@ mod tests {
         fs,
         io::{Seek, SeekFrom, Write},
     };
+
+    #[test]
+    fn field_diagnostics_follow_count_query_group_and_classification_condition_semantics()
+    -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let input = root.join("typed.csv");
+        fs::write(
+            &input,
+            "status,message\n200,fixture match\n404,other sample\n",
+        )?;
+        let conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        crate::reference::register(&conn)?;
+        let cancelled = AtomicBool::new(false);
+        inventory::refresh(
+            &conn,
+            std::slice::from_ref(&input),
+            &ImportOptions::default(),
+            &cancelled,
+        )?;
+        let state = State::open(&root.join("case.sqlite"))?;
+        let files = CaseFiles::new(root, None)?;
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &scope,
+            cancelled: &cancelled,
+            evidence: &mut EvidencePager::default(),
+            groups: &mut GroupPager::default(),
+            reviews: &mut Reviews::default(),
+            files: &files,
+            case_id: "fixture",
+        };
+        assert_eq!(
+            context.execute("index_source", &json!({"id":1}))?["records"],
+            2
+        );
+        let source = 1;
+        let wrong_type = json!({"op":"field","field":"status","value":200});
+        let missing = json!({"op":"field","field":"Status","value":"200"});
+        let same_type = json!({"op":"field","field":"status","value":"201"});
+        for (condition, expected) in [
+            (&wrong_type, "type_mismatch"),
+            (&missing, "field_missing"),
+            (&same_type, "no_matching_value"),
+        ] {
+            let count = context.execute(
+                "count",
+                &json!({"source":source,"where":condition,"save":false}),
+            )?;
+            assert_eq!(count["records"], 0, "{count}");
+            assert_eq!(
+                count["field_diagnostics"]["items"][0]["status"], expected,
+                "{count}"
+            );
+            let rows = context.execute("query", &json!({"source":source,"where":condition}))?;
+            assert_eq!(rows["items"], json!([]));
+            assert_eq!(
+                rows["field_diagnostics"]["items"][0]["status"], expected,
+                "{rows}"
+            );
+        }
+        let selector = json!({"source":source,"where":wrong_type});
+        let classify =
+            context.execute("classify", &json!({"action":"preview","selector":selector}))?;
+        assert_eq!(classify["records"], 0, "{classify}");
+        assert!(classify["review"].is_null());
+        assert_eq!(
+            classify["field_diagnostics"]["items"][0]["status"], "type_mismatch",
+            "{classify}"
+        );
+        assert!(context.execute("classify", &json!({"action":"set","selector":selector,"status":"suspicious","reason":"Fixture","evidence":[]})).is_err());
+        let group = context.execute(
+            "group",
+            &json!({"source":source,"field":"Status","save":false}),
+        )?;
+        assert_eq!(group["matching_records"], 2);
+        assert_eq!(group["total_groups"], 0);
+        assert_eq!(
+            group["field_diagnostics"]["items"][0]["status"], "field_missing",
+            "{group}"
+        );
+        let text = json!({"op":"text","text":"fixture match"});
+        let count = context.execute(
+            "count",
+            &json!({"source":source,"where":{"op":"or","terms":[wrong_type,text]},"save":false}),
+        )?;
+        assert_eq!(count["records"], 1);
+        assert_eq!(
+            count["field_diagnostics"]["items"][0]["status"],
+            "type_mismatch"
+        );
+        let count = context.execute(
+            "count",
+            &json!({"source":source,"where":{"op":"not","term":wrong_type},"save":false}),
+        )?;
+        assert_eq!(count["records"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn preview_and_index_agree_on_fractional_timestamp_conflicts() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let input = root.join("clock.csv");
+        fs::write(
+            &input,
+            concat!(
+                "clock,message\n",
+                "2026-06-02T10:22:13.51+09:00,first sample\n",
+                "2026-06-02T10:22:14.509504+09:00,second sample\n"
+            ),
+        )?;
+        let conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        crate::reference::register(&conn)?;
+        let cancelled = AtomicBool::new(false);
+        inventory::refresh(
+            &conn,
+            std::slice::from_ref(&input),
+            &ImportOptions::default(),
+            &cancelled,
+        )?;
+        let state = State::open(&root.join("case.sqlite"))?;
+        let files = CaseFiles::new(root, None)?;
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &scope,
+            cancelled: &cancelled,
+            evidence: &mut EvidencePager::default(),
+            groups: &mut GroupPager::default(),
+            reviews: &mut Reviews::default(),
+            files: &files,
+            case_id: "fixture",
+        };
+        let request = |format| {
+            json!({"id":1,"options":{"parser":{
+                "type":"native","timestamp_field":"clock","timestamp_format":format,
+            }}})
+        };
+        let unsafe_options = request("%Y-%m-%dT%H:%M:%S.%f%:z");
+        let preview = context.execute("preview_import", &unsafe_options)?;
+        assert_eq!(
+            preview["timestamp_validation"]["blocking"], true,
+            "{preview}"
+        );
+        let error = context
+            .execute("index_source", &unsafe_options)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Timestamp format conflict"));
+        assert_eq!(query::overview(&conn)?["records"], 0);
+        let fixed = request("%Y-%m-%dT%H:%M:%S%.f%:z");
+        let preview = context.execute("preview_import", &fixed)?;
+        assert_eq!(
+            preview["timestamp_validation"]["blocking"], false,
+            "{preview}"
+        );
+        assert_eq!(context.execute("index_source", &fixed)?["records"], 2);
+        let before = context.execute("query", &json!({"id":1}))?;
+        let time = before["items"][0]["timestamp"]
+            .as_str()
+            .context("Expected indexed timestamp")?;
+        assert_eq!(
+            DateTime::parse_from_rfc3339(time)?.timestamp_subsec_nanos(),
+            510_000_000
+        );
+        // Replacing an existing index with a conflicting formatter cannot retire its evidence.
+        let mut replacement = unsafe_options;
+        replacement["replace_scope"] = json!(true);
+        assert!(context.execute("index_source", &replacement).is_err());
+        assert_eq!(
+            context.execute("query", &json!({"id":1}))?["items"][0]["timestamp"],
+            time
+        );
+        Ok(())
+    }
 
     #[test]
     fn source_schema_pages_bounded_current_samples_with_exact_integer_examples() -> Result<()> {
@@ -3656,6 +4003,15 @@ mod tests {
         let token = first["snapshot"].as_str().context("first capture token")?;
         assert_eq!(first["captured_buckets"], 40);
         assert_eq!(first["more_uncaptured_buckets"], true);
+        assert_eq!(first["total_groups"], 45);
+        assert_eq!(first["matching_records"], 45);
+        assert_eq!(first["grouped_records"], 45);
+        assert_eq!(first["excluded_records"], 0);
+        assert_eq!(
+            first["capture_range"],
+            json!({"start_offset":0,"end_offset":40,
+            "captured_buckets":40,"groups_before":0,"groups_after":5})
+        );
         assert_eq!(first["next_offset"], 10);
         assert_eq!(first["query_id"], full_group["query_id"]);
         assert!(first.get("group_scope").is_none());
@@ -3705,6 +4061,7 @@ mod tests {
         )?;
         assert_eq!(next["captured_at"], first["captured_at"]);
         assert_eq!(next["query_id"], first["query_id"]);
+        assert_eq!(next["capture_range"], first["capture_range"]);
         assert_eq!(next["inventory_scope"], first["inventory_scope"]);
         assert_eq!(next["bucket_scope"], first["bucket_scope"]);
         assert_eq!(next["items"][0]["representative_id"], 11);
@@ -3743,6 +4100,40 @@ mod tests {
         assert_eq!(tail["items"].as_array().unwrap().len(), 5);
         assert!(tail["next_offset"].is_null());
         assert_ne!(tail["query_id"], first["query_id"]);
+        let tail_id = tail["query_id"].as_i64().context("Missing tail Q")?;
+        let saved = context.execute("case_state", &json!({"query_id":tail_id}))?;
+        let saved = &saved["saved_query"]["measurement"];
+        assert_eq!(saved["total_groups"], 45);
+        assert_eq!(saved["more_uncaptured_buckets"], false);
+        assert_eq!(
+            saved["capture_range"],
+            json!({"start_offset":40,"end_offset":45,
+            "captured_buckets":5,"groups_before":40,"groups_after":0})
+        );
+        assert_eq!(saved["capture_range"], tail["capture_range"]);
+
+        let mut legacy = state.saved_query(tail_id)?["payload"].clone();
+        let measurement = legacy["measurement"]
+            .as_object_mut()
+            .context("Missing test measurement")?;
+        for name in [
+            "capture_range",
+            "matching_records",
+            "grouped_records",
+            "excluded_records",
+            "total_groups",
+        ] {
+            measurement.remove(name);
+        }
+        let legacy_id = state.save_query("group", Utc::now(), 5, true, &legacy)?;
+        let legacy = context.execute("case_state", &json!({"query_id":legacy_id}))?;
+        let legacy = &legacy["saved_query"]["measurement"];
+        assert_eq!(legacy["total_groups"], Value::Null);
+        assert_eq!(
+            legacy["capture_range"],
+            json!({"start_offset":40,"end_offset":45,
+            "captured_buckets":5,"groups_before":null,"groups_after":null})
+        );
         let first = context.execute("group", &json!({"field":"action","capture":true}))?;
         context
             .groups
