@@ -8,4 +8,4 @@ Separate observation, inference, possible intent, and verified outcome. Corrobor
 
 Preserve original times and keep unsupported offsets unknown. Normalize only using explicit offsets or an operator-configured parser. Use timestamp extrema for ranges and first or last record positions for file order. When classifying, preview broader selectors and check scope variants and exceptions.
 
-Consult `reporting` before drafting when available. Save with `lia_work_write` and complete `report_review` through `lia_case_state`. Restart review after edits. Finalize with `lia_finalize_report` and the returned `review_token`. After success, give the location, outcome, scope, and remaining steps.
+Consult `reporting` before drafting. Use measurement inserts for saved totals and tables. Save with `lia_work_write`, then follow `lia_report_review` from the current phase. Correct pending checks or explain the uncertainty in the draft. Finalize when publishable, then give the location, outcome, scope and remaining questions. If further checks add no evidence, save the draft and unresolved questions so work can resume.

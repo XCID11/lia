@@ -1,35 +1,288 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::report_review::{EvidenceState, MAX_ADD_CHECKS, Request};
+use crate::{
+    report_review::{EvidenceState, MAX_ADD_CHECKS, Request, ResolveCheck},
+    state::State,
+};
 
 const MAX_REVIEWS: usize = 8;
 const MAX_TOTAL_CHECKS: usize = 16;
+const MAX_FAILED_VALUE_BYTES: usize = 256;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReviewRevision<'a> {
+    pub(crate) draft_sha256: &'a str,
+    pub(crate) scope_sha256: &'a str,
+    pub(crate) rendered_sha256: &'a str,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ReviewedDraft {
+    draft_sha256: String,
+    scope_sha256: String,
+    rendered_sha256: String,
+}
+
+impl ReviewedDraft {
+    fn new(revision: ReviewRevision<'_>) -> Self {
+        Self {
+            draft_sha256: revision.draft_sha256.to_owned(),
+            scope_sha256: revision.scope_sha256.to_owned(),
+            rendered_sha256: revision.rendered_sha256.to_owned(),
+        }
+    }
+
+    fn change(&self, revision: ReviewRevision<'_>) -> Option<&'static str> {
+        if self.draft_sha256 != revision.draft_sha256 {
+            Some("draft_changed")
+        } else if self.scope_sha256 != revision.scope_sha256 {
+            Some("review_scope_changed")
+        } else if self.rendered_sha256 != revision.rendered_sha256 {
+            Some("rendered_markdown_changed")
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct CheckLedger {
+    latest_review: Option<ReviewedDraft>,
+    checks: Vec<CheckHistory>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct CheckHistory {
+    check_id: u64,
+    record_id: i64,
+    attempts: Vec<CheckAttempt>,
+    resolutions: Vec<CheckResolution>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct CheckAttempt {
+    draft_sha256: String,
+    checked_at: DateTime<Utc>,
+    decode_json: Vec<String>,
+    result: Value,
+}
+
+#[derive(Deserialize, Serialize)]
+struct CheckResolution {
+    draft_sha256: String,
+    resolved_at: DateTime<Utc>,
+    reason: String,
+    after_attempt: usize,
+}
+
+impl CheckHistory {
+    fn current(&self) -> &CheckAttempt {
+        self.attempts.last().expect("saved check has an attempt")
+    }
+
+    fn resolution(&self, draft: &str) -> Option<&CheckResolution> {
+        self.resolutions.last().filter(|resolution| {
+            resolution.draft_sha256 == draft && resolution.after_attempt == self.attempts.len()
+        })
+    }
+
+    fn pending(&self, draft: &str) -> bool {
+        self.current().result["status"] != "match" && self.resolution(draft).is_none()
+    }
+
+    fn check(&self, draft: &str, audit: bool) -> Value {
+        let attempt = self.current();
+        let mut item = attempt.result.clone();
+        item["check_id"] = json!(self.check_id);
+        item["checked_draft_sha256"] = json!(attempt.draft_sha256);
+        item["checked_current_draft"] = json!(attempt.draft_sha256 == draft);
+        if let Some(resolution) = self.resolution(draft) {
+            item["observed_status"] = item["status"].clone();
+            item["status"] = json!("resolved_unverified");
+            item["resolution"] = json!(resolution);
+        }
+        if audit {
+            item["attempts"] = json!(self.attempts);
+            item["resolutions"] = json!(self.resolutions);
+        }
+        item
+    }
+}
+
+impl CheckLedger {
+    fn load(state: &State, path: &str) -> Result<Self> {
+        let ledger: Self = state
+            .report_review_checks(path)?
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        ensure!(
+            ledger.checks.iter().all(|check| !check.attempts.is_empty()),
+            "Invalid report check journal"
+        );
+        Ok(ledger)
+    }
+
+    fn save(&self, state: &State, path: &str) -> Result<()> {
+        state.save_report_review_checks(path, &serde_json::to_value(self)?)
+    }
+
+    fn check_mut(&mut self, id: u64) -> Result<&mut CheckHistory> {
+        self.checks
+            .iter_mut()
+            .find(|check| check.check_id == id)
+            .with_context(|| format!("Unknown report check {id}"))
+    }
+
+    fn failed(&self, draft: &str) -> Vec<Value> {
+        self.checks.iter().filter(|check| check.pending(draft)).map(|check| {
+            let result = &check.current().result;
+            let mut failed = json!({"check_id":check.check_id,"record_id":check.record_id,
+                "field":result["field"],"status":result["status"],"reason":result["reason"],
+                "expected":result["expected"],"recovery":"replace_check_or_amend_draft_and_resolve_unverified"});
+            for name in ["actual", "actual_json", "expected_type", "actual_type", "next_action"] {
+                if let Some(actual) = result.get(name) {
+                    if actual.to_string().len() <= MAX_FAILED_VALUE_BYTES {
+                        failed[name] = actual.clone();
+                    } else if matches!(name, "actual" | "actual_json") {
+                        failed["actual_omitted_due_to_limit"] = json!(true);
+                    }
+                }
+            }
+            if failed.get("next_action").is_none() {
+                failed["next_action"] = failed["recovery"].clone();
+            }
+            failed
+        }).collect()
+    }
+
+    fn consider(
+        &mut self,
+        record_id: i64,
+        check_id: Option<u64>,
+        result: Value,
+        draft: &str,
+        decoders: &[String],
+    ) -> Result<(u64, bool)> {
+        if let Some(id) = check_id {
+            let history = self.check_mut(id)?;
+            ensure!(
+                history.pending(draft),
+                "Check {id} has no unresolved result to replace"
+            );
+            ensure!(
+                history.record_id == record_id,
+                "Replacement check {id} must still use [E{}]",
+                history.record_id
+            );
+            if history.current().result == result
+                && history.current().decode_json == decoders
+                && history.current().draft_sha256 == draft
+            {
+                return Ok((id, false));
+            }
+            history.attempts.push(CheckAttempt {
+                draft_sha256: draft.to_owned(),
+                checked_at: Utc::now(),
+                decode_json: decoders.to_owned(),
+                result,
+            });
+            return Ok((id, true));
+        }
+        if let Some(existing) = self.checks.iter_mut().find(|check| {
+            check.record_id == record_id
+                && check.current().result == result
+                && check.current().decode_json == decoders
+        }) {
+            if result["status"] == "match" && existing.current().draft_sha256 != draft {
+                existing.attempts.push(CheckAttempt {
+                    draft_sha256: draft.to_owned(),
+                    checked_at: Utc::now(),
+                    decode_json: decoders.to_owned(),
+                    result,
+                });
+                return Ok((existing.check_id, true));
+            }
+            return Ok((existing.check_id, false));
+        }
+        ensure!(
+            self.checks.len() < MAX_TOTAL_CHECKS,
+            "A draft can retain at most {MAX_TOTAL_CHECKS} report checks"
+        );
+        let check_id = self.checks.len() as u64 + 1;
+        self.checks.push(CheckHistory {
+            check_id,
+            record_id,
+            resolutions: Vec::new(),
+            attempts: vec![CheckAttempt {
+                draft_sha256: draft.to_owned(),
+                checked_at: Utc::now(),
+                decode_json: decoders.to_owned(),
+                result,
+            }],
+        });
+        Ok((check_id, true))
+    }
+
+    fn resolve(&mut self, inputs: &[ResolveCheck], draft: &str) -> Result<Vec<Value>> {
+        let mut ids = BTreeSet::new();
+        let mut resolved = Vec::with_capacity(inputs.len());
+        ensure!(
+            inputs.len() <= MAX_ADD_CHECKS,
+            "Resolve at most {MAX_ADD_CHECKS} checks per request"
+        );
+        for item in inputs {
+            let id = item.check_id;
+            ensure!(ids.insert(id), "Resolve each check only once per request");
+            let reason = item.reason.trim();
+            ensure!(
+                (1..=512).contains(&reason.len()),
+                "An unverified resolution requires a reason of 1–512 bytes"
+            );
+            let history = self.check_mut(id)?;
+            ensure!(
+                history.pending(draft),
+                "Check {id} has no unresolved result"
+            );
+            ensure!(
+                history.current().draft_sha256 != draft,
+                "Amend the draft to disclose the unsupported claim before resolving check {id} as unverified"
+            );
+            history.resolutions.push(CheckResolution {
+                draft_sha256: draft.to_owned(),
+                resolved_at: Utc::now(),
+                reason: reason.to_owned(),
+                after_attempt: history.attempts.len(),
+            });
+            resolved.push(history.check(draft, false));
+        }
+        Ok(resolved)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Reviews {
     captures: VecDeque<Capture>,
 }
 
+#[derive(Clone)]
 struct Capture {
     session: String,
     token: String,
     request: Request,
-    draft_sha256: String,
-    scope_sha256: String,
-    reviewed_markdown_sha256: String,
+    revision: ReviewedDraft,
     next_offset: Option<usize>,
     last_offset: usize,
     page: Value,
     unresolved_citations: u64,
-    unpassed_checks: u64,
     evidence: BTreeMap<i64, EvidenceState>,
-    checks: Vec<Value>,
-    completed_at: Option<DateTime<Utc>>,
+    paged_at: Option<DateTime<Utc>>,
+    invalidated: bool,
 }
 
 #[derive(Serialize)]
@@ -39,9 +292,10 @@ pub(crate) struct Receipt<'a> {
     reviewed_markdown_sha256: &'a str,
     completed_at: DateTime<Utc>,
     check_count: usize,
-    checks: &'a [Value],
-    decode_json: &'a [String],
+    checks: Vec<Value>,
+    decode_json: Vec<String>,
     unverified_at_review: usize,
+    resolved_unverified_checks: usize,
     narrative_assessed_by_core: bool,
     #[serde(skip)]
     evidence: &'a BTreeMap<i64, EvidenceState>,
@@ -58,128 +312,294 @@ impl Receipt<'_> {
 impl Reviews {
     pub(crate) fn page(
         &mut self,
+        state: &State,
         session: &str,
         mut request: Request,
-        draft_sha256: &str,
-        rendered_sha256: &str,
+        revision: ReviewRevision<'_>,
         read: impl FnOnce(Request) -> Result<Value>,
     ) -> Result<Value> {
         let offset = request.offset.unwrap_or_default();
+        let path = request.path.clone();
+        let mut ledger = CheckLedger::load(state, &path)?;
         if let Some(token) = request.snapshot.take() {
+            ensure!(
+                !request.restart,
+                "Restart without a previous snapshot or offset"
+            );
             let capture = self.captures.iter_mut().find(|item| {
-                item.token == token && item.session == session && item.request.path == request.path
-            }).context("Report review snapshot is unavailable. Restart from offset zero without snapshot.")?;
-            ensure!(
-                capture.draft_sha256 == draft_sha256,
-                "The report draft changed since review. Restart report_review from offset zero."
-            );
-            ensure!(
-                capture.reviewed_markdown_sha256 == rendered_sha256,
-                "The rendered Markdown changed since review. Restart report_review from offset zero."
-            );
+                item.token == token && item.session == session && item.request.path == path
+            });
+            let Some(capture) = capture else {
+                return Ok(restart_page(
+                    &path,
+                    revision,
+                    &ledger,
+                    "snapshot_unavailable",
+                ));
+            };
+            if let Some(reason) = capture.revision.change(revision) {
+                return Ok(restart_page(&path, revision, &ledger, reason));
+            }
+            if capture.invalidated {
+                return Ok(restart_page(&path, revision, &ledger, "evidence_changed"));
+            }
+            if !request.resolve_checks.is_empty() {
+                ensure!(
+                    !request.add_checks
+                        && request.checks.is_empty()
+                        && request.fields.is_none()
+                        && request.decode_json.is_empty()
+                        && request.offset.is_none(),
+                    "Resolve checks using path, snapshot and resolve_checks"
+                );
+                ensure!(
+                    capture.paged_at.is_some(),
+                    "Complete the review pages before resolving checks"
+                );
+                let resolved = ledger.resolve(&request.resolve_checks, revision.draft_sha256)?;
+                ledger.save(state, &path)?;
+                let mut page = capture.response(&ledger);
+                page["resolved_checks"] = json!(resolved);
+                return Ok(page);
+            }
             if request.add_checks {
                 ensure!(
-                    capture.completed_at.is_some(),
-                    "Add checks after completing report_review with its snapshot."
+                    capture.paged_at.is_some(),
+                    "Complete the review pages before adding or replacing checks"
                 );
                 ensure!(
                     (1..=MAX_ADD_CHECKS).contains(&request.checks.len()),
-                    "Add 1–{MAX_ADD_CHECKS} checks per request."
+                    "Add or replace 1–{MAX_ADD_CHECKS} checks per request"
                 );
+                let mut replacements = BTreeSet::new();
+                for check in &request.checks {
+                    if let Some(id) = check.check_id {
+                        ensure!(
+                            replacements.insert(id),
+                            "Replace each failed check only once per request"
+                        );
+                        let prior = ledger.check_mut(id)?;
+                        ensure!(
+                            prior.pending(revision.draft_sha256),
+                            "Check {id} has no unresolved result to replace"
+                        );
+                        ensure!(
+                            prior.record_id == check.evidence_id,
+                            "Replacement check {id} must still use [E{}]",
+                            prior.record_id
+                        );
+                    }
+                }
+                let decoders = request.decode_json.clone();
+                let mut page = read(request)?;
+                capture.validate_page(&page)?;
+                let originals = reviewed_records(&page)?;
+                if page["unresolved_citations"] != 0
+                    || originals
+                        .iter()
+                        .any(|(id, original)| capture.evidence.get(id) != Some(original))
+                {
+                    capture.invalidated = true;
+                    let (written, evaluated) = read_checks(
+                        &mut ledger,
+                        &mut page,
+                        revision.draft_sha256,
+                        &decoders,
+                        false,
+                    )?;
+                    ensure!(
+                        evaluated == replacements,
+                        "Check results did not include the requested replacements"
+                    );
+                    if written > 0 {
+                        ledger.save(state, &path)?;
+                    }
+                    return Ok(restart_page(&path, revision, &ledger, "evidence_changed"));
+                }
+                let prior_count = ledger.checks.len();
+                let (written, evaluated) = read_checks(
+                    &mut ledger,
+                    &mut page,
+                    revision.draft_sha256,
+                    &decoders,
+                    true,
+                )?;
                 ensure!(
-                    capture.checks.len() + request.checks.len() <= MAX_TOTAL_CHECKS,
-                    "A completed review can contain at most {MAX_TOTAL_CHECKS} checks."
+                    evaluated == replacements,
+                    "Check results did not include the requested replacements"
                 );
-                let decode_json = request.decode_json.clone();
-                return capture.add_checks(read(request)?, decode_json);
+                if written > 0 {
+                    ledger.save(state, &path)?;
+                }
+                page["added_checks"] = json!(ledger.checks.len() - prior_count);
+                page["updated_checks"] = json!(written - (ledger.checks.len() - prior_count));
+                capture.decorate(&mut page, &ledger);
+                return Ok(page);
             }
-            if offset == capture.last_offset {
-                return Ok(capture.page.clone());
+            if offset != capture.last_offset {
+                ensure!(
+                    capture.next_offset == Some(offset),
+                    "Continue report_review using its returned next_args"
+                );
+                let mut page_request = capture.request.clone();
+                page_request.offset = Some(offset);
+                let mut staged = capture.clone();
+                let written = staged.accept(offset, read(page_request)?, &mut ledger)?;
+                if written > 0 {
+                    ledger.save(state, &path)?;
+                }
+                *capture = staged;
             }
-            ensure!(
-                capture.next_offset == Some(offset),
-                "Continue report_review at its returned next_offset or restart from offset zero."
-            );
-            let mut page_request = capture.request.clone();
-            page_request.offset = Some(offset);
-            capture.accept(offset, read(page_request)?)?;
-            return Ok(capture.page.clone());
+            return Ok(capture.response(&ledger));
         }
         ensure!(
-            !request.add_checks,
-            "Provide the completed review snapshot when adding checks."
+            !request.add_checks && request.resolve_checks.is_empty(),
+            "Supply the review snapshot when adding, replacing or resolving checks"
+        );
+        ensure!(
+            request.checks.iter().all(|check| check.check_id.is_none()),
+            "Replace checks with the existing snapshot and add_checks"
         );
         ensure!(
             offset == 0,
-            "Start report_review at offset zero, then continue with its snapshot and next_offset."
+            "Start report_review with path only, then use its returned next_args"
         );
+        if !request.restart
+            && let Some(old) = self.captures.iter().find(|item| {
+                item.session == session
+                    && item.request.path == path
+                    && !item.invalidated
+                    && item.revision.change(revision).is_none()
+            })
+        {
+            ensure!(
+                (request.checks.is_empty() || request.checks == old.request.checks)
+                    && (request.fields.is_none() || request.fields == old.request.fields)
+                    && (request.decode_json.is_empty()
+                        || request.decode_json == old.request.decode_json),
+                "Resume report_review with path only, or use restart to replace its paging inputs"
+            );
+            let mut page = old.response(&ledger);
+            page["resumed"] = json!(true);
+            return Ok(page);
+        }
+        let recovery = if request.restart {
+            Some("requested_restart")
+        } else {
+            ledger
+                .latest_review
+                .as_ref()
+                .map(|prior| prior.change(revision).unwrap_or("snapshot_unavailable"))
+        };
+        request.restart = false;
         let page = read(request.clone())?;
-        let scope_sha256 = page["review_scope_sha256"]
-            .as_str()
-            .context("Missing report review scope")?
-            .to_owned();
         let mut capture = Capture {
             session: session.to_owned(),
             token: crate::core::secret()?,
             request,
-            draft_sha256: draft_sha256.to_owned(),
-            scope_sha256,
-            reviewed_markdown_sha256: rendered_sha256.to_owned(),
+            revision: ReviewedDraft::new(revision),
             next_offset: None,
             last_offset: 0,
             page: Value::Null,
             unresolved_citations: 0,
-            unpassed_checks: 0,
             evidence: BTreeMap::new(),
-            checks: Vec::new(),
-            completed_at: None,
+            paged_at: None,
+            invalidated: false,
         };
-        capture.accept(offset, page)?;
+        capture.accept(offset, page, &mut ledger)?;
+        ledger.latest_review = Some(capture.revision.clone());
+        ledger.save(state, &path)?;
         self.captures
-            .retain(|old| !(old.session == session && old.request.path == capture.request.path));
+            .retain(|old| old.session != session || old.request.path != path);
         if self.captures.len() == MAX_REVIEWS {
             self.captures.pop_front();
         }
-        let page = capture.page.clone();
+        let mut page = capture.response(&ledger);
+        page["resumed"] = json!(false);
+        if let Some(reason) = recovery {
+            page["recovery_reason"] = json!(reason);
+        }
         self.captures.push_back(capture);
         Ok(page)
     }
 
     pub(crate) fn changed(&mut self, path: &str, draft_sha256: &str) {
         self.captures
-            .retain(|item| item.request.path != path || item.draft_sha256 == draft_sha256);
+            .retain(|item| item.request.path != path || item.revision.draft_sha256 == draft_sha256);
     }
 
     pub(crate) fn completed(
         &self,
+        state: &State,
         session: &str,
         path: &str,
         token: &str,
-        draft_sha256: &str,
-        scope_sha256: &str,
-        rendered_sha256: &str,
+        revision: ReviewRevision<'_>,
     ) -> Result<Receipt<'_>> {
         let capture = self.captures.iter().find(|item| {
             item.session == session && item.request.path == path && item.token == token
         }).context("Complete report_review for the current draft and pass its review_token before publishing.")?;
         ensure!(
-            capture.draft_sha256 == draft_sha256 && capture.scope_sha256 == scope_sha256,
+            capture.revision.draft_sha256 == revision.draft_sha256
+                && capture.revision.scope_sha256 == revision.scope_sha256,
             "The report draft or its cited Findings changed since review. Review it again before publishing."
         );
         ensure!(
-            capture.reviewed_markdown_sha256 == rendered_sha256,
+            capture.revision.rendered_sha256 == revision.rendered_sha256,
             "The rendered Markdown changed since review. Review it again before publishing."
         );
-        let completed_at = capture.completed_at.context("Report review is incomplete or has unresolved citations or checks. Resolve them and use a completed review_token.")?;
+        let ledger = CheckLedger::load(state, path)?;
+        ensure!(
+            capture.can_publish(&ledger),
+            "Report review cannot publish until pages are complete and unresolved citations and checks are addressed."
+        );
+        let checks: Vec<_> = ledger
+            .checks
+            .iter()
+            .map(|check| check.check(revision.draft_sha256, true))
+            .collect();
+        let decoders: BTreeSet<_> = capture
+            .request
+            .decode_json
+            .iter()
+            .cloned()
+            .chain(ledger.checks.iter().flat_map(|item| {
+                item.attempts
+                    .iter()
+                    .flat_map(|attempt| attempt.decode_json.iter().cloned())
+            }))
+            .collect();
+        let paged_at = capture
+            .paged_at
+            .context("Missing review pagination completion")?;
+        let completed_at = ledger
+            .checks
+            .iter()
+            .flat_map(|item| {
+                item.attempts
+                    .iter()
+                    .map(|attempt| attempt.checked_at)
+                    .chain(
+                        item.resolutions
+                            .iter()
+                            .map(|resolution| resolution.resolved_at),
+                    )
+            })
+            .fold(paged_at, |latest, value| latest.max(value));
         Ok(Receipt {
-            draft_sha256: &capture.draft_sha256,
-            scope_sha256: &capture.scope_sha256,
-            reviewed_markdown_sha256: &capture.reviewed_markdown_sha256,
+            draft_sha256: &capture.revision.draft_sha256,
+            scope_sha256: &capture.revision.scope_sha256,
+            reviewed_markdown_sha256: &capture.revision.rendered_sha256,
             completed_at,
-            check_count: capture.checks.len(),
-            checks: &capture.checks,
-            decode_json: &capture.request.decode_json,
+            check_count: checks.len(),
+            checks,
+            decode_json: decoders.into_iter().collect(),
             unverified_at_review: capture.unverified_at_review(),
+            resolved_unverified_checks: ledger
+                .checks
+                .iter()
+                .filter(|check| check.resolution(revision.draft_sha256).is_some())
+                .count(),
             narrative_assessed_by_core: false,
             evidence: &capture.evidence,
         })
@@ -189,18 +609,23 @@ impl Reviews {
 impl Capture {
     fn validate_page(&self, page: &Value) -> Result<()> {
         ensure!(
-            page["draft_sha256"] == self.draft_sha256
-                && page["review_scope_sha256"] == self.scope_sha256,
+            page["draft_sha256"] == self.revision.draft_sha256
+                && page["review_scope_sha256"] == self.revision.scope_sha256,
             "Cited Findings changed during review. Restart report_review from offset zero."
         );
         ensure!(
-            page["reviewed_markdown_sha256"] == self.reviewed_markdown_sha256,
+            page["reviewed_markdown_sha256"] == self.revision.rendered_sha256,
             "The rendered Markdown changed during review. Restart report_review from offset zero."
         );
         Ok(())
     }
 
-    fn accept(&mut self, offset: usize, mut page: Value) -> Result<()> {
+    fn accept(
+        &mut self,
+        offset: usize,
+        mut page: Value,
+        ledger: &mut CheckLedger,
+    ) -> Result<usize> {
         self.validate_page(&page)?;
         let next_offset = page["next_offset"]
             .as_u64()
@@ -210,98 +635,89 @@ impl Capture {
             next_offset.is_none_or(|next| next > offset),
             "Invalid report review continuation"
         );
-        let unresolved = page["unresolved_citations"]
+        let (written, replacements) = read_checks(
+            ledger,
+            &mut page,
+            &self.revision.draft_sha256,
+            &self.request.decode_json,
+            true,
+        )?;
+        ensure!(
+            replacements.is_empty(),
+            "Use add_checks to replace an unresolved check"
+        );
+        for (id, original) in reviewed_records(&page)? {
+            self.evidence.insert(id, original);
+        }
+        self.unresolved_citations += page["unresolved_citations"]
             .as_u64()
             .context("Missing citation review counts")?;
-        let unpassed = page["unpassed_checks"]
-            .as_u64()
-            .context("Missing field check counts")?;
-        for (id, original, item) in reviewed_records(&page)? {
-            self.evidence.insert(id, original);
-            self.checks.extend(record_checks(id, item));
-        }
         self.next_offset = next_offset;
-        self.unresolved_citations += unresolved;
-        self.unpassed_checks += unpassed;
         self.last_offset = offset;
-        if next_offset.is_none() && self.unresolved_citations == 0 && self.unpassed_checks == 0 {
-            self.completed_at = Some(Utc::now());
+        if self.next_offset.is_none() {
+            self.paged_at = Some(Utc::now());
         }
-        self.decorate(&mut page);
         self.page = page;
-        Ok(())
+        Ok(written)
     }
 
-    fn add_checks(&mut self, mut page: Value, decode_json: Vec<String>) -> Result<Value> {
-        self.validate_page(&page)?;
-        let originals = reviewed_records(&page)?;
-        let changed = originals
-            .iter()
-            .find(|(id, record, _)| self.evidence.get(id) != Some(record));
-        if let Some((id, _, _)) = changed {
-            let id = *id;
-            self.completed_at = None;
-            self.refresh_cached_progress();
-            bail!(
-                "Evidence [E{id}] changed since review. Restart report_review to check the current state."
-            );
-        }
-        if page["unresolved_citations"] != 0 {
-            self.completed_at = None;
-            self.refresh_cached_progress();
-            bail!("A cited record is no longer available in the index. Restart report_review.");
-        }
-        let prior = self.checks.len();
-        for (id, _, item) in originals {
-            for check in record_checks(id, item) {
-                if !self.checks.contains(&check) {
-                    self.checks.push(check);
-                }
-            }
-        }
-        for path in decode_json {
-            if !self.request.decode_json.contains(&path) {
-                self.request.decode_json.push(path);
-            }
-        }
-        self.unpassed_checks = self
-            .checks
-            .iter()
-            .filter(|check| check["status"] != "match")
-            .count() as u64;
-        if self.unpassed_checks != 0 {
-            self.completed_at = None;
-        } else if self.checks.len() != prior {
-            self.completed_at = Some(Utc::now());
-        }
-        self.refresh_cached_progress();
-        page["added_checks"] = json!(self.checks.len() - prior);
-        page["path"] = json!(self.request.path);
-        self.decorate(&mut page);
-        Ok(page)
+    fn can_publish(&self, ledger: &CheckLedger) -> bool {
+        self.paged_at.is_some()
+            && !self.invalidated
+            && self.unresolved_citations == 0
+            && !ledger
+                .checks
+                .iter()
+                .any(|check| check.pending(&self.revision.draft_sha256))
     }
 
-    fn progress(&self) -> Value {
-        json!({"unresolved_citations":self.unresolved_citations,"unpassed_checks":self.unpassed_checks,
-            "check_count":self.checks.len(), "unverified_at_review":self.unverified_at_review(),
-            "all_pages_read":self.next_offset.is_none()})
+    fn response(&self, ledger: &CheckLedger) -> Value {
+        let mut page = self.page.clone();
+        self.decorate(&mut page, ledger);
+        page
     }
 
-    fn decorate(&self, page: &mut Value) {
+    fn decorate(&self, page: &mut Value, ledger: &CheckLedger) {
+        let path = &self.request.path;
+        let failed = ledger.failed(&self.revision.draft_sha256);
+        let ready = self.can_publish(ledger);
+        let (review_state, next_tool, next_args) = if ready {
+            (
+                "publishable",
+                "lia_finalize_report",
+                json!({"path":path,"review_token":self.token,"expected_sha256":self.revision.draft_sha256}),
+            )
+        } else if let Some(offset) = self.next_offset {
+            (
+                "reviewing",
+                "lia_report_review",
+                json!({"path":path,"snapshot":self.token,"offset":offset}),
+            )
+        } else if !failed.is_empty() {
+            ("checks_pending", "lia_report_review", json!({"path":path}))
+        } else {
+            (
+                "citations_pending",
+                "lia_report_review",
+                json!({"path":path}),
+            )
+        };
+        page["path"] = json!(path);
         page["snapshot"] = json!(self.token);
-        page["review_progress"] = self.progress();
-        if self.completed_at.is_some() {
-            page["review_token"] = json!(self.token);
+        page["next_offset"] = json!(self.next_offset);
+        page["review_state"] = json!(review_state);
+        page["next_tool"] = json!(next_tool);
+        page["next_args"] = next_args;
+        page["publishable"] = json!(ready);
+        page["review_progress"] = json!({"unresolved_citations":self.unresolved_citations,
+            "unpassed_checks":failed.len(),"check_count":ledger.checks.len(),
+            "resolved_unverified_checks":ledger.checks.iter().filter(|check| check.resolution(&self.revision.draft_sha256).is_some()).count(),
+            "unverified_at_review":self.unverified_at_review(),"all_pages_read":self.paged_at.is_some()});
+        if !failed.is_empty() {
+            page["failed_checks"] = json!(failed);
         }
-    }
-
-    fn refresh_cached_progress(&mut self) {
-        self.page["review_progress"] = self.progress();
-        if self.completed_at.is_none() {
-            self.page
-                .as_object_mut()
-                .expect("review page is an object")
-                .remove("review_token");
+        if ready {
+            page["review_token"] = json!(self.token);
         }
     }
 
@@ -313,266 +729,541 @@ impl Capture {
     }
 }
 
-fn reviewed_records(page: &Value) -> Result<Vec<(i64, EvidenceState, &Value)>> {
+fn restart_page(
+    path: &str,
+    revision: ReviewRevision<'_>,
+    ledger: &CheckLedger,
+    reason: &str,
+) -> Value {
+    json!({"path":path,"draft_sha256":revision.draft_sha256,"review_scope_sha256":revision.scope_sha256,
+        "reviewed_markdown_sha256":revision.rendered_sha256,"review_state":"restart_required",
+        "publishable":false,"next_offset":null,"recovery_reason":reason,"next_tool":"lia_report_review","next_args":{"path":path},
+        "failed_checks":ledger.failed(revision.draft_sha256)})
+}
+
+fn reviewed_records(page: &Value) -> Result<Vec<(i64, EvidenceState)>> {
     page["items"]
         .as_array()
         .context("Missing report review items")?
         .iter()
+        .filter(|item| item["status"] != "not_found")
         .filter_map(|item| item["record_id"].as_i64().map(|id| (id, item)))
-        .map(|(id, item)| Ok((id, serde_json::from_value(item.clone())?, item)))
+        .map(|(id, item)| Ok((id, serde_json::from_value(item.clone())?)))
         .collect()
 }
 
-fn record_checks(id: i64, item: &Value) -> impl Iterator<Item = Value> + '_ {
-    item["checks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .cloned()
-        .map(move |mut check| {
-            check["record_id"] = json!(id);
-            check["content_origin"] = item["content_origin"].clone();
-            check
-        })
+fn read_checks(
+    ledger: &mut CheckLedger,
+    page: &mut Value,
+    draft: &str,
+    decoders: &[String],
+    accept_matches: bool,
+) -> Result<(usize, BTreeSet<u64>)> {
+    let reported = page["unpassed_checks"]
+        .as_u64()
+        .context("Missing field check counts")?;
+    let mut observed = 0;
+    let mut written = 0;
+    let mut replacements = BTreeSet::new();
+    for item in page["items"]
+        .as_array_mut()
+        .context("Missing report review items")?
+    {
+        let record = item["record_id"]
+            .as_i64()
+            .or_else(|| item["citation"].as_str()?.strip_prefix('E')?.parse().ok());
+        let content_origin = item["content_origin"].clone();
+        let Some(checks) = item["checks"].as_array_mut() else {
+            continue;
+        };
+        let record_id = record.context("Review check does not identify a record")?;
+        for check in checks {
+            observed += u64::from(check["status"] != "match");
+            let mut result = check.clone();
+            let check_id = result
+                .as_object_mut()
+                .context("Invalid review check")?
+                .remove("check_id")
+                .map(serde_json::from_value::<u64>)
+                .transpose()?;
+            if let Some(id) = check_id {
+                ensure!(
+                    replacements.insert(id),
+                    "Duplicate replacement check result {id}"
+                );
+            }
+            if !accept_matches && result["status"] == "match" {
+                continue;
+            }
+            result["record_id"] = json!(record_id);
+            result["content_origin"] = content_origin.clone();
+            let (id, changed) = ledger.consider(record_id, check_id, result, draft, decoders)?;
+            written += usize::from(changed);
+            check["check_id"] = json!(id);
+        }
+    }
+    ensure!(
+        reported == observed,
+        "Some review checks did not produce auditable results"
+    );
+    Ok((written, replacements))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn receipt_requires_ordered_pages_for_same_session_scope_and_draft() -> Result<()> {
-        let mut reviews = Reviews::default();
-        let request = |snapshot: Option<&Value>, offset| -> Result<Request> {
-            let mut data = json!({"path":"capture.md","offset":offset});
-            if let Some(snapshot) = snapshot {
-                data["snapshot"] = snapshot.clone();
-            }
-            Ok(serde_json::from_value(data)?)
-        };
-        let page = |next, unpassed, items| {
-            json!({"draft_sha256":"abc", "review_scope_sha256":"scope", "next_offset":next,
-                "reviewed_markdown_sha256":"rendered",
-                "unresolved_citations":0, "unpassed_checks":unpassed, "items":items})
-        };
-        let record = |id, status, verified_sha256, origin| {
-            json!({"record_id":id, "original_status":status,"indexed_sha256":"digest",
-                "verified_sha256":verified_sha256,"materialized":origin == "cached_excerpt",
-                "content_origin":origin,"checks":[{"field":"status","expected":200,"actual":200,"status":"match"}]})
-        };
-        let first = reviews.page("session-a", request(None, 0)?, "abc", "rendered", |_| {
-            Ok(page(
-                Some(2),
-                0,
-                json!([record(1, "verified", Some("digest"), "verified_original"),
-                {"citation":"E1","review_item":"occurrence"}]),
-            ))
-        })?;
-        let snapshot = &first["snapshot"];
-        let token = snapshot.as_str().context("First page has no snapshot")?;
-        assert!(first["review_token"].is_null());
-        assert!(
-            reviews
-                .completed("session-a", "capture.md", token, "abc", "scope", "rendered")
-                .is_err()
-        );
-        for (session, offset, digest) in [
-            ("session-b", 2, "abc"),
-            ("session-a", 3, "abc"),
-            ("session-a", 2, "changed"),
-        ] {
-            assert!(
-                reviews
-                    .page(
-                        session,
-                        request(Some(snapshot), offset)?,
-                        digest,
-                        "rendered",
-                        |_| { panic!("Rejected continuation must not read the next page") }
-                    )
-                    .is_err()
-            );
+    const PATH: &str = "capture.md";
+    const SESSION: &str = "reviewer";
+
+    fn revision(draft_sha256: &str) -> ReviewRevision<'_> {
+        ReviewRevision {
+            draft_sha256,
+            scope_sha256: "scope",
+            rendered_sha256: "rendered",
         }
-        assert_eq!(
-            reviews.page(
-                "session-a",
-                request(Some(snapshot), 0)?,
-                "abc",
-                "rendered",
-                |_| { panic!("A retry must replay the previous page") }
-            )?,
-            first
-        );
-        let last = reviews.page(
-            "session-a",
-            request(Some(snapshot), 2)?,
-            "abc",
-            "rendered",
-            |_| {
-                Ok(page(
-                    None,
-                    0,
-                    json!([record(2, "missing", None, "cached_excerpt")]),
-                ))
-            },
-        )?;
-        assert_eq!(last["review_token"], *snapshot);
-        let complete =
-            reviews.completed("session-a", "capture.md", token, "abc", "scope", "rendered")?;
-        assert!(!complete.reviewed_original(2)?.is_verified());
-        let audit = serde_json::to_value(complete)?;
-        assert_eq!(audit["check_count"], 2);
-        assert_eq!(audit["unverified_at_review"], 1);
-        assert_eq!(audit["checks"][0]["record_id"], 1);
-        assert_eq!(audit["checks"][1]["record_id"], 2);
-        assert_eq!(audit["checks"][1]["content_origin"], "cached_excerpt");
+    }
+
+    fn state() -> Result<(tempfile::TempDir, State)> {
+        let temp = tempfile::tempdir()?;
+        let state = State::open(&temp.path().join("case.sqlite"))?;
+        Ok((temp, state))
+    }
+
+    fn request(args: Value) -> Request {
+        serde_json::from_value(args).unwrap()
+    }
+
+    fn start() -> Request {
+        request(json!({"path":PATH}))
+    }
+
+    fn card(id: i64, check: Option<Value>) -> Value {
+        let mut card = json!({"record_id":id,"citation":format!("E{id}"),
+            "original_status":"verified","indexed_sha256":"source","verified_sha256":"source",
+            "content_origin":"verified_original","materialized":false});
+        if let Some(check) = check {
+            card["checks"] = json!([check]);
+        }
+        card
+    }
+
+    fn check(expected: i64, actual: i64, id: Option<u64>) -> Value {
+        let mut result = json!({"field":"/event/count","expected":expected,"actual":actual,
+            "status":if expected == actual {"match"} else {"mismatch"}});
+        if let Some(id) = id {
+            result["check_id"] = json!(id);
+        }
+        result
+    }
+
+    fn page(draft: &str, next: Option<usize>, items: Vec<Value>) -> Result<Value> {
+        let unpassed = items
+            .iter()
+            .flat_map(|row| row["checks"].as_array().into_iter().flatten())
+            .filter(|check| check["status"] != "match")
+            .count();
+        let unresolved = items
+            .iter()
+            .filter(|row| row["status"] == "not_found")
+            .count();
+        Ok(json!({"draft_sha256":draft,"review_scope_sha256":"scope",
+            "reviewed_markdown_sha256":"rendered","next_offset":next,
+            "unresolved_citations":unresolved,"unpassed_checks":unpassed,"items":items}))
+    }
+
+    fn update(token: &Value, evidence: i64, expected: i64, id: Option<u64>) -> Request {
+        request(
+            json!({"path":PATH,"snapshot":token,"add_checks":true,"decode_json":["/event"],
+            "checks":[{"check_id":id,"evidence_id":evidence,"field":"/event/count","equals":expected}]}),
+        )
+    }
+
+    fn resolve(token: &Value, id: u64) -> Request {
+        request(json!({"path":PATH,"snapshot":token,
+            "resolve_checks":[{"check_id":id,"reason":"The revised draft describes this claim as unverified."}]}))
+    }
+
+    #[test]
+    fn pages_resume_in_order_for_the_same_session_scope_and_draft() -> Result<()> {
+        let (_temp, state) = state()?;
+        let mut reviews = Reviews::default();
+        let current = revision("draft");
+        let first = reviews.page(&state, SESSION, start(), current, |_| {
+            page(
+                "draft",
+                Some(2),
+                vec![
+                    card(1, None),
+                    json!({"citation":"E1","review_item":"occurrence"}),
+                ],
+            )
+        })?;
+        assert_eq!(first["review_state"], "reviewing");
+        assert_eq!(first["review_progress"]["all_pages_read"], false);
+        let token = first["snapshot"].as_str().unwrap();
         assert!(
             reviews
-                .completed(
-                    "session-a",
-                    "capture.md",
-                    token,
-                    "abc",
-                    "revised",
-                    "rendered"
-                )
-                .is_err()
-        );
-        reviews.changed("capture.md", "changed");
-        assert!(
-            reviews
-                .completed("session-a", "capture.md", token, "abc", "scope", "rendered")
+                .completed(&state, SESSION, PATH, token, current)
                 .is_err()
         );
 
-        let blocked = reviews.page("session-a", request(None, 0)?, "abc", "rendered", |_| {
-            Ok(page(None, 1, json!([])))
+        let next = first["next_args"].clone();
+        let wrong_session = reviews.page(
+            &state,
+            "other",
+            request(next.clone()),
+            current,
+            |_| panic!(),
+        )?;
+        assert_eq!(wrong_session["review_state"], "restart_required");
+        assert_eq!(wrong_session["next_args"], json!({"path":PATH}));
+        let wrong_scope = ReviewRevision {
+            scope_sha256: "different",
+            ..current
+        };
+        let stale = reviews.page(
+            &state,
+            SESSION,
+            request(next.clone()),
+            wrong_scope,
+            |_| panic!(),
+        )?;
+        assert_eq!(stale["recovery_reason"], "review_scope_changed");
+        let wrong_offset = request(json!({"path":PATH,"snapshot":token,"offset":3}));
+        assert!(
+            reviews
+                .page(&state, SESSION, wrong_offset, current, |_| panic!())
+                .is_err()
+        );
+        let resumed = reviews.page(&state, SESSION, start(), current, |_| {
+            panic!("Cached start must resume")
         })?;
-        assert_eq!(blocked["review_progress"]["all_pages_read"], true);
-        assert_eq!(blocked["review_progress"]["unpassed_checks"], 1);
-        assert!(blocked["review_token"].is_null());
+        assert_eq!(resumed["resumed"], true);
+        assert_eq!(resumed["next_args"], next);
+
+        let last = reviews.page(
+            &state,
+            SESSION,
+            request(next.clone()),
+            current,
+            |invocation| {
+                assert_eq!(invocation.offset, Some(2));
+                let mut cached = card(2, Some(check(9, 9, None)));
+                cached["original_status"] = json!("missing");
+                cached["verified_sha256"] = Value::Null;
+                cached["content_origin"] = json!("cached_excerpt");
+                cached["materialized"] = json!(true);
+                page("draft", None, vec![cached])
+            },
+        )?;
+        assert_eq!(last["review_token"], token);
+        assert_eq!(last["next_tool"], "lia_finalize_report");
+        assert_eq!(last["next_args"]["expected_sha256"], "draft");
+        assert_eq!(
+            reviews.page(&state, SESSION, request(next), current, |_| panic!())?,
+            last
+        );
+        let receipt = reviews.completed(&state, SESSION, PATH, token, current)?;
+        assert!(!receipt.reviewed_original(2)?.is_verified());
+        let audit = serde_json::to_value(receipt)?;
+        assert_eq!(audit["unverified_at_review"], 1);
+        assert_eq!(audit["checks"][0]["content_origin"], "cached_excerpt");
+        let error = reviews
+            .completed(&state, SESSION, PATH, token, wrong_scope)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("The report draft or its cited Findings changed since review")
+        );
+        reviews.changed(PATH, "revised");
+        assert!(
+            reviews
+                .completed(&state, SESSION, PATH, token, current)
+                .is_err()
+        );
         Ok(())
     }
 
     #[test]
-    fn supplemental_checks_keep_prior_audit_and_invalidate_on_failure_or_evidence_change()
-    -> Result<()> {
-        let start = || serde_json::from_value::<Request>(json!({"path":"review.md"}));
-        let added = |token: &str| {
-            serde_json::from_value::<Request>(json!({
-                "path":"review.md","snapshot":token,"add_checks":true,"decode_json":["/entry"],
-                "checks":[{"evidence_id":2,"field":"/entry/count","equals":9}]
-            }))
-        };
-        let card = |id| {
-            json!({"record_id":id,"original_status":"verified","indexed_sha256":"source",
-            "verified_sha256":"source","materialized":false,"content_origin":"verified_original"})
-        };
-        let page = |items: Vec<Value>| {
-            json!({"draft_sha256":"draft","review_scope_sha256":"scope",
-            "reviewed_markdown_sha256":"rendered","next_offset":null,"items":items,
-            "unresolved_citations":0,"unpassed_checks":0})
-        };
+    fn only_the_selected_failure_is_replaced_and_its_history_is_kept() -> Result<()> {
+        let (_temp, state) = state()?;
         let mut reviews = Reviews::default();
-        let mut first_card = card(1);
-        first_card["checks"] =
-            json!([{"field":"route","expected":"root","actual":"root","status":"match"}]);
-        let first = reviews.page("session", start()?, "draft", "rendered", |_| {
-            Ok(page(vec![first_card.clone(), card(2)]))
+        let current = revision("draft");
+        let first = reviews.page(&state, SESSION, start(), current, |_| {
+            page("draft", None, vec![card(1, None), card(2, None)])
         })?;
-        let token = first["review_token"].as_str().unwrap();
+        let snapshot = &first["snapshot"];
+        let token = snapshot.as_str().unwrap();
+        for evidence in [1, 2] {
+            let failed = reviews.page(
+                &state,
+                SESSION,
+                update(snapshot, evidence, 9, None),
+                current,
+                |_| page("draft", None, vec![card(evidence, Some(check(9, 8, None)))]),
+            )?;
+            assert_eq!(failed["review_state"], "checks_pending");
+            assert_eq!(failed["review_progress"]["all_pages_read"], true);
+            assert_eq!(
+                failed["failed_checks"].as_array().unwrap().len(),
+                evidence as usize
+            );
+            assert_eq!(failed["failed_checks"][0]["actual"], 8);
+            assert!(failed["failed_checks"][0]["next_action"].is_string());
+            assert!(failed["review_token"].is_null());
+        }
+
         assert!(
             reviews
-                .page("session", added(token)?, "draft", "different", |_| panic!(
-                    "Refuse stale rendered hash before rereading"
-                ))
-                .is_err()
-        );
-        assert!(
-            reviews
-                .completed("session", "review.md", token, "draft", "scope", "different")
+                .completed(&state, SESSION, PATH, token, current)
                 .is_err()
         );
         assert!(
             reviews
                 .page(
-                    "session",
-                    added(token)?,
-                    "draft",
-                    "rendered",
-                    |_| anyhow::bail!("Invalid check field")
+                    &state,
+                    SESSION,
+                    update(snapshot, 2, 8, Some(1)),
+                    current,
+                    |_| panic!("Wrong E must not be evaluated")
                 )
                 .is_err()
         );
-        assert!(
-            reviews
-                .completed("session", "review.md", token, "draft", "scope", "rendered")
-                .is_ok()
-        );
 
-        let mut next_card = card(2);
-        next_card["checks"] =
-            json!([{"field":"/entry/count","expected":9,"actual":9,"status":"match"}]);
-        let success = reviews.page("session", added(token)?, "draft", "rendered", |_| {
-            Ok(page(vec![next_card.clone()]))
-        })?;
-        assert_eq!(success["review_token"], token);
-        assert_eq!(success["added_checks"], 1);
-        let repeat = reviews.page("session", added(token)?, "draft", "rendered", |_| {
-            Ok(page(vec![next_card.clone()]))
-        })?;
-        assert_eq!(repeat["added_checks"], 0);
-        let audit = serde_json::to_value(reviews.completed(
-            "session",
-            "review.md",
-            token,
-            "draft",
-            "scope",
-            "rendered",
-        )?)?;
+        for expected in 10..26 {
+            let retry = reviews.page(
+                &state,
+                SESSION,
+                update(snapshot, 1, expected, Some(1)),
+                current,
+                |_| {
+                    page(
+                        "draft",
+                        None,
+                        vec![card(1, Some(check(expected, 8, Some(1))))],
+                    )
+                },
+            )?;
+            assert_eq!(retry["failed_checks"][0]["expected"], expected);
+            assert_eq!(retry["review_progress"]["all_pages_read"], true);
+        }
+
+        let fixed = reviews.page(
+            &state,
+            SESSION,
+            update(snapshot, 1, 8, Some(1)),
+            current,
+            |_| page("draft", None, vec![card(1, Some(check(8, 8, Some(1))))]),
+        )?;
+        assert_eq!(fixed["updated_checks"], 1);
+        assert_eq!(fixed["failed_checks"][0]["check_id"], 2);
+        assert!(fixed["review_token"].is_null());
+        let fixed = reviews.page(
+            &state,
+            SESSION,
+            update(snapshot, 2, 8, Some(2)),
+            current,
+            |_| page("draft", None, vec![card(2, Some(check(8, 8, Some(2))))]),
+        )?;
+        assert_eq!(fixed["review_token"], token);
+        let audit =
+            serde_json::to_value(reviews.completed(&state, SESSION, PATH, token, current)?)?;
         assert_eq!(audit["check_count"], 2);
-        assert_eq!(audit["decode_json"], json!(["/entry"]));
-        assert_eq!(audit["reviewed_markdown_sha256"], "rendered");
+        assert_eq!(audit["decode_json"], json!(["/event"]));
+        for entry in audit["checks"].as_array().unwrap() {
+            assert_eq!(entry["status"], "match");
+            assert_eq!(entry["checked_current_draft"], true);
+            assert_eq!(entry["attempts"][0]["result"]["status"], "mismatch");
+            let attempts = entry["attempts"].as_array().unwrap();
+            assert_eq!(attempts.last().unwrap()["result"]["status"], "match");
+        }
+        assert_eq!(audit["checks"][0]["attempts"].as_array().unwrap().len(), 18);
+        assert_eq!(audit["checks"][1]["attempts"].as_array().unwrap().len(), 2);
+        Ok(())
+    }
 
-        next_card["checks"][0]["status"] = json!("mismatch");
-        next_card["checks"][0]["actual"] = json!(8);
-        let failed = reviews.page("session", added(token)?, "draft", "rendered", |_| {
-            Ok(page(vec![next_card]))
+    #[test]
+    fn failures_persist_across_sessions_restarts_and_draft_edits() -> Result<()> {
+        let (temp, state) = state()?;
+        let current = revision("draft");
+        let mut reviews = Reviews::default();
+        let first = reviews.page(&state, SESSION, start(), current, |_| {
+            page("draft", None, vec![card(1, None)])
         })?;
-        assert!(failed["review_token"].is_null());
-        assert_eq!(failed["review_progress"]["unpassed_checks"], 1);
+        let other = reviews.page(&state, "other", start(), current, |_| {
+            page("draft", None, vec![card(1, Some(check(9, 8, None)))])
+        })?;
+        let old_token = first["snapshot"].as_str().unwrap();
         assert!(
             reviews
-                .completed("session", "review.md", token, "draft", "scope", "rendered")
+                .completed(&state, SESSION, PATH, old_token, current)
+                .is_err()
+        );
+        let resumed = reviews.page(&state, SESSION, start(), current, |_| panic!())?;
+        assert_eq!(resumed["failed_checks"][0]["check_id"], 1);
+        assert_eq!(resumed["review_state"], "checks_pending");
+        let restarted = reviews.page(
+            &state,
+            SESSION,
+            request(json!({"path":PATH,"restart":true})),
+            current,
+            |_| page("draft", None, vec![card(1, None)]),
+        )?;
+        assert_eq!(restarted["recovery_reason"], "requested_restart");
+        assert_eq!(restarted["failed_checks"][0]["check_id"], 1);
+        assert_ne!(restarted["snapshot"], first["snapshot"]);
+
+        drop(reviews);
+        drop(state);
+        let state = State::open(&temp.path().join("case.sqlite"))?;
+        let mut reviews = Reviews::default();
+        let unavailable = reviews.page(
+            &state,
+            "other",
+            request(json!({"path":PATH,"snapshot":other["snapshot"]})),
+            current,
+            |_| panic!(),
+        )?;
+        assert_eq!(unavailable["recovery_reason"], "snapshot_unavailable");
+        assert_eq!(unavailable["failed_checks"][0]["actual"], 8);
+        let recovered = reviews.page(
+            &state,
+            SESSION,
+            request(unavailable["next_args"].clone()),
+            current,
+            |_| page("draft", None, vec![card(1, None)]),
+        )?;
+        assert_eq!(recovered["recovery_reason"], "snapshot_unavailable");
+        assert!(
+            reviews
+                .page(
+                    &state,
+                    SESSION,
+                    resolve(&recovered["snapshot"], 1),
+                    current,
+                    |_| panic!()
+                )
                 .is_err()
         );
 
-        let first = reviews.page("session", start()?, "draft", "rendered", |_| {
-            Ok(page(vec![card(2)]))
+        let amended_revision = revision("amended");
+        let amended = reviews.page(&state, SESSION, start(), amended_revision, |_| {
+            page("amended", None, vec![card(1, None)])
         })?;
-        let token = first["review_token"].as_str().unwrap();
-        let mut changed = card(2);
-        changed["original_status"] = json!("missing");
-        changed["verified_sha256"] = Value::Null;
-        let error = reviews
-            .page("session", added(token)?, "draft", "rendered", |_| {
-                Ok(page(vec![changed]))
-            })
-            .unwrap_err();
-        assert!(error.to_string().contains("Evidence [E2] changed"));
+        assert_eq!(amended["recovery_reason"], "draft_changed");
+        assert_eq!(amended["failed_checks"][0]["check_id"], 1);
+        let resolved = reviews.page(
+            &state,
+            SESSION,
+            resolve(&amended["snapshot"], 1),
+            amended_revision,
+            |_| panic!("Resolution is unverified"),
+        )?;
+        assert_eq!(
+            resolved["resolved_checks"][0]["status"],
+            "resolved_unverified"
+        );
+        assert_eq!(
+            resolved["resolved_checks"][0]["observed_status"],
+            "mismatch"
+        );
+        let token = resolved["review_token"].as_str().unwrap();
+        let audit = serde_json::to_value(reviews.completed(
+            &state,
+            SESSION,
+            PATH,
+            token,
+            amended_revision,
+        )?)?;
+        assert_eq!(audit["resolved_unverified_checks"], 1);
+        assert_eq!(audit["checks"][0]["checked_current_draft"], false);
+        assert_eq!(
+            audit["checks"][0]["attempts"][0]["result"]["status"],
+            "mismatch"
+        );
+        assert_eq!(
+            audit["checks"][0]["resolutions"][0]["draft_sha256"],
+            "amended"
+        );
+
+        let reedited_revision = revision("reedited");
+        let reedited = reviews.page(&state, SESSION, start(), reedited_revision, |_| {
+            page("reedited", None, vec![card(1, None)])
+        })?;
+        assert_eq!(reedited["review_state"], "checks_pending");
+        let fixed = reviews.page(
+            &state,
+            SESSION,
+            update(&reedited["snapshot"], 1, 8, Some(1)),
+            reedited_revision,
+            |_| page("reedited", None, vec![card(1, Some(check(8, 8, Some(1))))]),
+        )?;
+        let token = fixed["review_token"].as_str().unwrap();
+        let audit = serde_json::to_value(reviews.completed(
+            &state,
+            SESSION,
+            PATH,
+            token,
+            reedited_revision,
+        )?)?;
+        assert_eq!(
+            audit["checks"][0]["attempts"][0]["result"]["status"],
+            "mismatch"
+        );
+        assert_eq!(
+            audit["checks"][0]["resolutions"][0]["draft_sha256"],
+            "amended"
+        );
+        assert_eq!(
+            audit["checks"][0]["attempts"][1]["result"]["status"],
+            "match"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lost_original_invalidates_paging_and_preserves_failed_attempt() -> Result<()> {
+        let (_temp, state) = state()?;
+        let current = revision("draft");
+        let mut reviews = Reviews::default();
+        let initial = reviews.page(&state, SESSION, start(), current, |_| {
+            page("draft", None, vec![card(1, None)])
+        })?;
+        let token = initial["snapshot"].as_str().unwrap();
+        let unavailable = reviews.page(
+            &state,
+            SESSION,
+            update(&initial["snapshot"], 1, 8, None),
+            current,
+            |_| {
+                page(
+                    "draft",
+                    None,
+                    vec![json!({"citation":"E1","status":"not_found",
+                "checks":[{"field":"/event/count","expected":8,"status":"record_not_found"}]})],
+                )
+            },
+        )?;
+        assert_eq!(unavailable["review_state"], "restart_required");
+        assert_eq!(unavailable["recovery_reason"], "evidence_changed");
+        assert_eq!(
+            unavailable["failed_checks"][0]["status"],
+            "record_not_found"
+        );
         assert!(
             reviews
-                .completed("session", "review.md", token, "draft", "scope", "rendered")
+                .completed(&state, SESSION, PATH, token, current)
                 .is_err()
         );
-        let old_page =
-            serde_json::from_value(json!({"path":"review.md","snapshot":token,"offset":0}))?;
-        assert!(
-            reviews.page("session", old_page, "draft", "rendered", |_| panic!(
-                "Replay last page"
-            ))?["review_token"]
-                .is_null()
-        );
+        let resumed = reviews.page(&state, SESSION, start(), current, |_| {
+            page("draft", None, vec![card(1, None)])
+        })?;
+        assert_eq!(resumed["review_state"], "checks_pending");
+        assert_eq!(resumed["failed_checks"][0]["check_id"], 1);
+        assert_ne!(resumed["snapshot"], initial["snapshot"]);
         Ok(())
     }
 }

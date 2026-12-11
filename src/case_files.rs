@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::fmt;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use crate::state::{MAX_REPORT_BYTES, MAX_STORED_REPORT_BYTES, OperationUncertain
 
 const WORK_BYTES: usize = 512 * 1024;
 const READ_BYTES: usize = 64 * 1024;
+pub(crate) const WORK_ANCHOR_BYTES: usize = 512;
 const STAGING_PREFIX: &str = ".lia-tmp-";
 
 struct Area {
@@ -25,6 +27,42 @@ pub(crate) enum WorkEdit<'a> {
     Write(&'a str),
     Append(&'a str),
     Replace { old: &'a str, new: &'a str },
+}
+
+pub(crate) enum WorkReadTarget<'a> {
+    Offset(u64),
+    Anchor(&'a str),
+}
+
+#[derive(Debug)]
+pub(crate) enum WorkReadError {
+    InvalidOffset { restart_args: Value },
+    RevisionChanged { restart_args: Value },
+}
+
+impl fmt::Display for WorkReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidOffset { .. } => {
+                "The UTF-8 byte offset is outside the file or starts inside a character. Copy the last next_args or use restart_args."
+            }
+            Self::RevisionChanged { .. } => {
+                "Work file changed. Use restart_args to read the current revision and get its SHA-256."
+            }
+        })
+    }
+}
+
+impl std::error::Error for WorkReadError {}
+
+impl WorkReadError {
+    pub(crate) fn response(&self) -> Value {
+        let (code, restart_args) = match self {
+            Self::InvalidOffset { restart_args } => ("invalid_work_offset", restart_args),
+            Self::RevisionChanged { restart_args } => ("work_revision_changed", restart_args),
+        };
+        json!({"code":code,"error":self.to_string(),"restart_args":restart_args})
+    }
 }
 
 pub struct CaseFiles {
@@ -134,10 +172,10 @@ impl CaseFiles {
             "next_after":truncated.then(|| names.last()).flatten()}))
     }
 
-    pub fn read_work(
+    pub(crate) fn read_work(
         &self,
         path: &str,
-        offset: u64,
+        target: WorkReadTarget<'_>,
         limit: usize,
         expected_sha256: Option<&str>,
         protected: &impl Fn(&Path, bool) -> Result<bool>,
@@ -146,6 +184,16 @@ impl CaseFiles {
             (4..=READ_BYTES).contains(&limit),
             "Work read limit must be 4–65536 bytes"
         );
+        if let WorkReadTarget::Anchor(anchor) = &target {
+            ensure!(
+                (1..=WORK_ANCHOR_BYTES).contains(&anchor.len()),
+                "Supply a literal anchor of 1–{WORK_ANCHOR_BYTES} UTF-8 bytes."
+            );
+            ensure!(
+                anchor.len() <= limit,
+                "Increase limit to fit the anchor in the excerpt."
+            );
+        }
         let parts = relative_parts(path, false)?;
         self.work.require_current()?;
         ensure!(
@@ -158,23 +206,49 @@ impl CaseFiles {
         if let Some(expected) = expected_sha256 {
             validate_work_sha256(expected)?;
         }
-        let captured = if expected_sha256.is_some() || offset == 0 && size <= WORK_BYTES as u64 {
+        let captured = if size <= WORK_BYTES as u64 {
             let bytes = read_complete_file(&mut file, size, WORK_BYTES)?;
             let digest = sha256(&bytes);
             if let Some(expected) = expected_sha256 {
                 ensure!(
                     expected.eq_ignore_ascii_case(&digest),
-                    "Work file changed. Restart at offset 0 to get the new SHA-256."
+                    WorkReadError::RevisionChanged {
+                        restart_args: match &target {
+                            WorkReadTarget::Offset(_) => work_page_args(path, 0, limit, None),
+                            WorkReadTarget::Anchor(anchor) =>
+                                json!({"path":path,"limit":limit,"anchor":anchor}),
+                        }
+                    }
                 );
             }
             Some((bytes, digest))
         } else {
+            ensure!(
+                expected_sha256.is_none(),
+                "This work file exceeds the 512 KiB hash limit. Restart without expected_sha256 to read the current file."
+            );
             None
         };
-        ensure!(
-            offset <= size,
-            "UTF-8 byte offset exceeds the work file size. Use next_offset from the previous page."
-        );
+        let digest = captured.as_ref().map(|(_, digest)| digest.as_str());
+        let offset = match target {
+            WorkReadTarget::Offset(offset) => offset,
+            WorkReadTarget::Anchor(anchor) => {
+                let (bytes, digest) = captured
+                    .as_ref()
+                    .context("Anchor reads are limited to work files of up to 512 KiB")?;
+                let text =
+                    std::str::from_utf8(bytes).context("Anchor reads require UTF-8 work files")?;
+                let (start, end) = work_excerpt(text, anchor, limit)?;
+                return Ok(
+                    json!({"path":path,"offset":start,"offset_unit":"utf8_bytes",
+                    "text":&text[start..end],"byte_size":size,"sha256":digest,"mode":"anchor"}),
+                );
+            }
+        };
+        let invalid_offset = || WorkReadError::InvalidOffset {
+            restart_args: work_page_args(path, 0, limit, digest),
+        };
+        ensure!(offset <= size, invalid_offset());
         let count = (size - offset).min(limit as u64);
         let mut page = Vec::new();
         let bytes = if let Some((captured, _)) = &captured {
@@ -188,6 +262,10 @@ impl CaseFiles {
             );
             &page
         };
+        ensure!(
+            offset == 0 || !bytes.first().is_some_and(|byte| byte & 0xc0 == 0x80),
+            invalid_offset()
+        );
         let (text, consumed) = match std::str::from_utf8(bytes) {
             Ok(text) => (text, bytes.len()),
             Err(error) if error.error_len().is_none() && offset + (bytes.len() as u64) < size => {
@@ -201,11 +279,16 @@ impl CaseFiles {
             }
         };
         let end = offset + consumed as u64;
-        let digest = captured.as_ref().map(|(_, digest)| digest);
-        Ok(
-            json!({"path":path,"offset":offset,"offset_unit":"utf8_bytes","text":text,"byte_size":size,
-            "next_offset":(end < size).then_some(end), "sha256":digest}),
-        )
+        let next_offset = (end < size).then_some(end);
+        let next_args = next_offset
+            .zip(digest)
+            .map(|(next, sha)| work_page_args(path, next, limit, Some(sha)));
+        let mut result = json!({"path":path,"offset":offset,"offset_unit":"utf8_bytes","text":text,
+            "byte_size":size,"next_offset":next_offset, "sha256":digest,"next_args":next_args});
+        if next_offset.is_some() && digest.is_none() {
+            result["continuation_unavailable"] = json!("work_file_exceeds_hash_limit");
+        }
+        Ok(result)
     }
 
     pub fn write_work(
@@ -241,7 +324,7 @@ impl CaseFiles {
         );
         ensure!(
             matches!(edit, WorkEdit::Write(_)) || expected_sha256.is_some(),
-            "Append and partial replacement require the current work file SHA-256"
+            "Append and partial replacement require expected_sha256. Read the current passage with lia_work_read before editing."
         );
         let parts = relative_parts(path, false)?;
         self.work.require_current()?;
@@ -257,7 +340,7 @@ impl CaseFiles {
             previous = read_complete(&directory, name, WORK_BYTES)?;
             ensure!(
                 expected.eq_ignore_ascii_case(&sha256(&previous)),
-                "Work file changed; read it again before editing"
+                "Work file changed. Read the current file or use an anchor with lia_work_read before editing."
             );
         }
         let bytes = match edit {
@@ -276,10 +359,10 @@ impl CaseFiles {
                 let text = std::str::from_utf8(&previous).context("Work files must be UTF-8")?;
                 let start = text
                     .find(old)
-                    .context("Replacement old text was not found. Copy a literal passage from the current file.")?;
+                    .context("Replacement old text was not found. Use an unchanged anchor with lia_work_read to copy the current passage.")?;
                 ensure!(
                     text.rfind(old) == Some(start),
-                    "Replacement old text must match exactly once. Include more surrounding text."
+                    "Replacement old text must match exactly once. Use a longer literal passage with surrounding text."
                 );
                 ensure!(
                     previous.len() - old.len() + new.len() <= WORK_BYTES,
@@ -289,7 +372,16 @@ impl CaseFiles {
                 previous.as_slice()
             }
         };
-        persist(&directory, name, bytes, expected_sha256.is_some())?;
+        if let Err(error) = persist(&directory, name, bytes, expected_sha256.is_some()) {
+            if expected_sha256.is_none()
+                && error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|cause| cause.kind() == io::ErrorKind::AlreadyExists)
+            {
+                return Err(error).context("Work file already exists. Use lia_work_read to get the current SHA-256 and edit the existing file.");
+            }
+            return Err(error);
+        }
         Ok(json!({"path":path,"bytes":bytes.len(),"sha256":sha256(bytes)}))
     }
 
@@ -449,6 +541,33 @@ fn open_regular(directory: &Dir, name: &str) -> Result<(File, u64)> {
     Ok((file, metadata.len()))
 }
 
+fn work_page_args(path: &str, offset: u64, limit: usize, expected_sha256: Option<&str>) -> Value {
+    let mut args = json!({"path":path,"offset":offset,"limit":limit});
+    if let Some(digest) = expected_sha256 {
+        args["expected_sha256"] = json!(digest);
+    }
+    args
+}
+
+fn work_excerpt(text: &str, anchor: &str, limit: usize) -> Result<(usize, usize)> {
+    let matched = text
+        .find(anchor)
+        .context("Anchor was not found. Use a literal passage from the current file.")?;
+    ensure!(
+        text.rfind(anchor) == Some(matched),
+        "Anchor occurs more than once. Include more surrounding text or use paged work_read."
+    );
+    let mut start = matched.saturating_sub((limit - anchor.len()) / 2);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut end = (start + limit).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok((start, end))
+}
+
 fn validate_work_sha256(digest: &str) -> Result<()> {
     ensure!(
         digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
@@ -567,35 +686,53 @@ mod tests {
         let original = "ab時刻";
         let written = files.write_work(path, original, None, false, &unrestricted)?;
         assert_eq!(written["sha256"], sha256(original.as_bytes()));
-        let first = files.read_work(path, 0, 4, None, &unrestricted)?;
+        let first = files.read_work(path, WorkReadTarget::Offset(0), 4, None, &unrestricted)?;
         assert_eq!(first["text"], "ab");
         assert_eq!(first["offset_unit"], "utf8_bytes");
         assert_eq!(first["sha256"], written["sha256"]);
-        let first_digest = first["sha256"].as_str();
+        assert_eq!(
+            first["next_args"],
+            json!({"path":path,"offset":2,"limit":4,
+            "expected_sha256":written["sha256"]})
+        );
+        let first_digest = first["next_args"]["expected_sha256"].as_str();
         let next = files.read_work(
-            path,
-            first["next_offset"].as_u64().unwrap(),
-            5,
+            first["next_args"]["path"].as_str().unwrap(),
+            WorkReadTarget::Offset(first["next_args"]["offset"].as_u64().unwrap()),
+            first["next_args"]["limit"].as_u64().unwrap() as usize,
             first_digest,
             &unrestricted,
         )?;
         assert_eq!(next["text"], "時");
         assert_eq!(next["sha256"], first["sha256"]);
         assert_eq!(next["next_offset"], 5);
-        let last = files.read_work(path, 5, 5, None, &unrestricted)?;
+        let last = files.read_work(path, WorkReadTarget::Offset(5), 5, None, &unrestricted)?;
         assert_eq!(last["text"], "刻");
         assert!(last["next_offset"].is_null());
-        assert!(last["sha256"].is_null());
-        assert!(
-            files
-                .read_work(path, 3, 5, first_digest, &unrestricted)
-                .is_err()
-        );
-        assert!(
-            files
-                .write_work(path, "replace", None, false, &unrestricted)
-                .is_err()
-        );
+        assert!(last["next_args"].is_null());
+        assert_eq!(last["sha256"], first["sha256"]);
+        for invalid in [3, 99] {
+            let error = files
+                .read_work(
+                    path,
+                    WorkReadTarget::Offset(invalid),
+                    5,
+                    first_digest,
+                    &unrestricted,
+                )
+                .unwrap_err();
+            let response = error.downcast_ref::<WorkReadError>().unwrap().response();
+            assert_eq!(response["code"], "invalid_work_offset");
+            assert_eq!(
+                response["restart_args"],
+                json!({"path":path,"offset":0,"limit":5,
+                "expected_sha256":written["sha256"]})
+            );
+        }
+        let exists = files
+            .write_work(path, "replace", None, false, &unrestricted)
+            .unwrap_err();
+        assert!(exists.to_string().contains("Work file already exists"));
         assert!(
             files
                 .write_work(
@@ -615,15 +752,23 @@ mod tests {
             &unrestricted,
         )?;
         assert_eq!(
-            files.read_work(path, 0, 64, None, &unrestricted)?["text"],
+            files.read_work(path, WorkReadTarget::Offset(0), 64, None, &unrestricted)?["text"],
             "replace"
         );
-        let stale = files.read_work(path, 5, 5, first_digest, &unrestricted);
-        assert!(
-            stale
-                .unwrap_err()
-                .to_string()
-                .contains("Restart at offset 0")
+        let stale = files
+            .read_work(
+                path,
+                WorkReadTarget::Offset(5),
+                5,
+                first_digest,
+                &unrestricted,
+            )
+            .unwrap_err();
+        let response = stale.downcast_ref::<WorkReadError>().unwrap().response();
+        assert_eq!(response["code"], "work_revision_changed");
+        assert_eq!(
+            response["restart_args"],
+            json!({"path":path,"offset":0,"limit":5})
         );
         let current = replaced["sha256"].as_str();
         let appended = files.write_work(path, " 時刻", current, true, &unrestricted)?;
@@ -639,7 +784,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            files.read_work(path, 0, 64, None, &unrestricted)?["text"],
+            files.read_work(path, WorkReadTarget::Offset(0), 64, None, &unrestricted)?["text"],
             "replace 時刻"
         );
         files.write_work("derived/second.txt", "second", None, false, &unrestricted)?;
@@ -650,6 +795,105 @@ mod tests {
             files.list_work("derived", list["next_after"].as_str(), 1, &unrestricted)?["items"][0]
                 ["name"],
             "second.txt"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn work_anchor_returns_only_a_hash_bound_unique_edit_excerpt() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let files = CaseFiles::new(directory.path(), None)?;
+        let path = "draft.md";
+        let context = "周囲の文章を保持\n".repeat(400);
+        let original = format!("{context}変更対象は旧値です。\n{context}");
+        let written = files.write_work(path, &original, None, false, &unrestricted)?;
+        let excerpt = files.read_work(
+            path,
+            WorkReadTarget::Anchor("変更対象は旧値"),
+            31,
+            written["sha256"].as_str(),
+            &unrestricted,
+        )?;
+        let old = excerpt["text"].as_str().unwrap();
+        assert!(old.contains("変更対象は旧値"));
+        assert!(old.len() <= 31);
+        assert!(excerpt["offset"].as_u64().unwrap() > 4096);
+        assert_eq!(excerpt["sha256"], written["sha256"]);
+        let new = old.replace("旧値", "新値");
+        files.edit_work(
+            path,
+            WorkEdit::Replace { old, new: &new },
+            excerpt["sha256"].as_str(),
+            &unrestricted,
+        )?;
+        assert_eq!(
+            files.read_report_draft(path, &unrestricted)?,
+            original.replace("旧値", "新値")
+        );
+
+        for anchor in ["", "存在しない", "周囲の文章"] {
+            assert!(
+                files
+                    .read_work(
+                        path,
+                        WorkReadTarget::Anchor(anchor),
+                        64,
+                        None,
+                        &unrestricted
+                    )
+                    .is_err()
+            );
+        }
+        assert!(
+            files
+                .read_work(
+                    path,
+                    WorkReadTarget::Anchor("変更対象は新値"),
+                    4,
+                    None,
+                    &unrestricted
+                )
+                .is_err()
+        );
+        let stale = files
+            .read_work(
+                path,
+                WorkReadTarget::Anchor("変更対象は新値"),
+                31,
+                written["sha256"].as_str(),
+                &unrestricted,
+            )
+            .unwrap_err();
+        let response = stale.downcast_ref::<WorkReadError>().unwrap().response();
+        assert_eq!(
+            response["restart_args"],
+            json!({"path":path,"limit":31,"anchor":"変更対象は新値"})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_work_file_discloses_unavailable_hash_bound_continuation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let files = CaseFiles::new(directory.path(), None)?;
+        let path = "external.txt";
+        fs::write(
+            directory.path().join("work").join(path),
+            "x".repeat(WORK_BYTES + 1),
+        )?;
+        let first = files.read_work(path, WorkReadTarget::Offset(0), 4, None, &unrestricted)?;
+        assert_eq!(first["text"], "xxxx");
+        assert_eq!(first["next_offset"], 4);
+        assert!(first["next_args"].is_null());
+        assert!(first["sha256"].is_null());
+        assert_eq!(
+            first["continuation_unavailable"],
+            "work_file_exceeds_hash_limit"
+        );
+        assert!(
+            files
+                .read_work(path, WorkReadTarget::Anchor("x"), 4, None, &unrestricted)
+                .is_err()
         );
         Ok(())
     }
@@ -680,7 +924,16 @@ mod tests {
             "hardlink.md",
             "../../originals/source.md",
         ] {
-            assert!(files.read_work(path, 0, 64, None, &guard).is_err());
+            assert!(
+                files
+                    .read_work(path, WorkReadTarget::Offset(0), 64, None, &guard)
+                    .is_err()
+            );
+            assert!(
+                files
+                    .read_work(path, WorkReadTarget::Anchor("fixture"), 64, None, &guard)
+                    .is_err()
+            );
             assert!(files.read_report_draft(path, &guard).is_err());
             assert!(
                 files

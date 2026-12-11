@@ -258,6 +258,12 @@ impl Api {
                         reply["operation_id"] = json!(id);
                         return Ok(reply);
                     }
+                    if let Some(read) = error.downcast_ref::<crate::case_files::WorkReadError>() {
+                        let mut reply = read.response();
+                        reply["status"] = json!("failed");
+                        reply["operation_id"] = json!(id);
+                        return Ok(reply);
+                    }
                     let status = if error.downcast_ref::<crate::state::OperationUncertain>().is_some() { "uncertain" }
                         else if error.downcast_ref::<crate::state::OperationConflict>().is_some() { "conflict" }
                         else { "failed" };
@@ -763,6 +769,62 @@ mod tests {
         let reply = api.call(attempted).await?;
         assert_eq!(reply["status"], "failed");
         assert!(reply.get("result").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn work_read_recovery_returns_copyable_arguments_in_the_failure_envelope() -> Result<()> {
+        use crate::case_files::{CaseFiles, WorkReadTarget};
+        let directory = tempfile::tempdir()?;
+        let files = CaseFiles::new(directory.path(), None)?;
+        let unprotected = |_: &std::path::Path, _: bool| Ok(false);
+        files.write_work("draft.md", "ab日本語", None, false, &unprotected)?;
+        let api = Arc::new(Api::new(
+            "fixture".to_owned(),
+            directory.path().join(crate::trace::FILE_NAME),
+            json!([{"name":"work_read"}]),
+            move |request, _| {
+                let args = request.arguments;
+                let page = files.read_work(
+                    args["path"].as_str().context("Missing work path")?,
+                    WorkReadTarget::Offset(args["offset"].as_u64().unwrap_or_default()),
+                    args["limit"].as_u64().unwrap_or(4) as usize,
+                    args["expected_sha256"].as_str(),
+                    &unprotected,
+                )?;
+                Ok(json!({"status":"completed","result":page}))
+            },
+            |_| Ok(None),
+            || {},
+        )?);
+        let request = |id: &str, arguments: Value| ToolRequest {
+            session: "fixture-session".into(),
+            operation_id: id.into(),
+            tool: "work_read".into(),
+            arguments,
+            actor: ToolActor::Model,
+        };
+        let failed = api
+            .clone()
+            .call(request(
+                "bad-offset",
+                json!({"path":"draft.md","offset":3,"limit":4}),
+            ))
+            .await?;
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["code"], "invalid_work_offset");
+        assert_eq!(failed["operation_id"], "bad-offset");
+        assert!(failed.get("result").is_none());
+        let first = api
+            .clone()
+            .call(request("first", failed["restart_args"].clone()))
+            .await?;
+        assert_eq!(first["result"]["text"], "ab");
+        let next = api
+            .call(request("next", first["result"]["next_args"].clone()))
+            .await?;
+        assert_eq!(next["result"]["text"], "日");
+        assert_eq!(next["result"]["sha256"], first["result"]["sha256"]);
         Ok(())
     }
 

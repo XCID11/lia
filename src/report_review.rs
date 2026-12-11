@@ -36,21 +36,33 @@ pub(crate) struct Request {
     pub(crate) snapshot: Option<String>,
     pub(crate) detail: Option<String>,
     expected_detail_sha256: Option<String>,
-    fields: Option<Vec<String>>,
+    pub(crate) fields: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) restart: bool,
     #[serde(default)]
     pub(crate) add_checks: bool,
     #[serde(default)]
     pub(crate) decode_json: Vec<String>,
     #[serde(default)]
     pub(crate) checks: Vec<FieldCheck>,
+    #[serde(default)]
+    pub(crate) resolve_checks: Vec<ResolveCheck>,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FieldCheck {
+    pub(crate) check_id: Option<u64>,
+    pub(crate) evidence_id: i64,
+    pub(crate) field: String,
+    pub(crate) equals: Value,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct FieldCheck {
-    evidence_id: i64,
-    field: String,
-    equals: Value,
+pub(crate) struct ResolveCheck {
+    pub(crate) check_id: u64,
+    pub(crate) reason: String,
 }
 
 struct RecordChecks {
@@ -439,11 +451,13 @@ fn read_detail(
     scope_sha: &str,
 ) -> Result<Value> {
     ensure!(
-        !request.add_checks
+        !request.restart
+            && !request.add_checks
             && request.snapshot.is_none()
             && request.fields.is_none()
             && request.decode_json.is_empty()
-            && request.checks.is_empty(),
+            && request.checks.is_empty()
+            && request.resolve_checks.is_empty(),
         "Read one detail with path, detail, offset and expected_detail_sha256 only"
     );
     let id = citation
@@ -528,6 +542,10 @@ fn plan_checks(
     );
     let mut by_record: BTreeMap<i64, Vec<FieldCheck>> = BTreeMap::new();
     for check in checks {
+        ensure!(
+            check.check_id.is_none_or(|id| id > 0),
+            "A field check ID must be positive"
+        );
         ensure!(
             evidence.contains(&check.evidence_id),
             "Field check evidence E{} is outside the draft's citations",
@@ -650,6 +668,9 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
     let mut results = Vec::with_capacity(checks.len());
     for check in checks {
         let mut row = json!({"field":check.field,"expected":check.equals});
+        if let Some(id) = check.check_id {
+            row["check_id"] = json!(id);
+        }
         let actual = selected["parsed_fields"].get(&check.field);
         if let Some(actual) = actual {
             if query::has_unsafe_json_integer(actual) {
@@ -658,9 +679,26 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
                 row["actual"] = actual.clone();
             }
         }
+        let decode_status = selected["decode_json_status"]
+            .as_object()
+            .and_then(|statuses| {
+                statuses
+                    .iter()
+                    .find(|(path, _)| decoder_applies(&check.field, path))
+                    .and_then(|(_, status)| status.as_str())
+            });
         let status = match actual {
             Some(actual) if actual == &check.equals => "match",
-            Some(_) => "mismatch",
+            Some(actual) => {
+                let actual_type = json_type(actual);
+                let expected_type = json_type(&check.equals);
+                if actual_type != expected_type {
+                    row["reason"] = json!("type_mismatch");
+                    row["actual_type"] = json!(actual_type);
+                    row["expected_type"] = json!(expected_type);
+                }
+                "mismatch"
+            }
             None if selected["missing_fields"].as_array().is_some_and(|fields| {
                 fields
                     .iter()
@@ -670,30 +708,66 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
                 "missing_field"
             }
             None => {
-                let decode_status =
-                    selected["decode_json_status"]
-                        .as_object()
-                        .and_then(|statuses| {
-                            statuses.iter().find_map(|(path, status)| {
-                                let reason = status.as_str()?;
-                                (matches!(reason, "invalid_json" | "byte_limit")
-                                    && decoder_applies(&check.field, path))
-                                .then_some(reason)
-                            })
-                        });
-                row["reason"] = json!(
-                    selected["projection_status"]
-                        .as_str()
-                        .or(decode_status)
-                        .unwrap_or("field_omitted")
-                );
-                "not_checked"
+                let reason = selected["projection_status"]
+                    .as_str()
+                    .or(decode_status.filter(|status| *status != "decoded"))
+                    .unwrap_or("field_omitted");
+                row["reason"] = json!(reason);
+                match reason {
+                    "unavailable" => {
+                        row["original_status"] = card["original_status"].clone();
+                        "original_unavailable"
+                    }
+                    "parse_failed" => "parse_failed",
+                    "record_not_found" => {
+                        row["record_id"] = json!(check.evidence_id);
+                        "record_not_found"
+                    }
+                    _ => "not_checked",
+                }
             }
         };
         row["status"] = json!(status);
+        if let Some(action) = check_next_action(card, status, row["reason"].as_str(), decode_status)
+        {
+            row["next_action"] = action;
+        }
         results.push(row);
     }
     card["checks"] = json!(results);
+}
+
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn check_next_action(
+    card: &Value,
+    status: &str,
+    reason: Option<&str>,
+    decode_status: Option<&str>,
+) -> Option<Value> {
+    if status == "missing_field" && decode_status.is_none() {
+        let source = card["source_id"].as_i64()?;
+        return Some(json!({"tool":"lia_sources","arguments":{"source":source,"schema":true}}));
+    }
+    if matches!(status, "missing_field" | "parse_failed")
+        || matches!(
+            reason,
+            Some("invalid_json" | "byte_limit" | "record_too_large_for_review_use_lia_read")
+        )
+    {
+        let id = card["record_id"].as_i64()?;
+        return Some(json!({"tool":"lia_read","arguments":{"id":format!("E{id}")}}));
+    }
+    None
 }
 
 fn query_card(state: &State, id: i64) -> Result<Value> {
@@ -872,9 +946,11 @@ mod tests {
             cards["E1"]["checks"],
             json!([
                 {"field":"/response/code","expected":200,"status":"mismatch","actual":503},
-                {"field":"/response/code","expected":"503","status":"mismatch","actual":503},
+                {"field":"/response/code","expected":"503","status":"mismatch","actual":503,
+                    "reason":"type_mismatch","actual_type":"number","expected_type":"string"},
                 {"field":"retry","expected":null,"status":"match","actual":null},
-                {"field":"missing","expected":null,"status":"missing_field"},
+                {"field":"missing","expected":null,"status":"missing_field",
+                    "next_action":{"tool":"lia_sources","arguments":{"source":1,"schema":true}}},
                 {"field":"large","expected":"x","status":"not_checked","reason":"field_omitted"}
             ])
         );
@@ -888,6 +964,8 @@ mod tests {
         assert_eq!(cards["E2"]["original_status"], "verified");
         assert_eq!(cards["E3"]["original_status"], "verified");
         assert_eq!(cards["E99"]["status"], "not_found");
+        assert_eq!(cards["E99"]["checks"][0]["record_id"], 99);
+        assert_eq!(cards["E99"]["checks"][0]["status"], "record_not_found");
         assert_eq!(cards["E99"]["checks"][0]["reason"], "record_not_found");
         assert_eq!(cards["Q1"]["records"], 1);
         assert_eq!(cards["Q1"]["measurement_basis"], "matched_scope");
@@ -984,6 +1062,7 @@ mod tests {
             {"evidence_id":1,"field":"/a~1b/status","equals":200},
             {"evidence_id":1,"field":"/a~1b/empty","equals":null},
             {"evidence_id":1,"field":"/a~1b/exact","equals":"9007199254740993"},
+            {"evidence_id":1,"field":"/a~1b/unknown","equals":true},
             {"evidence_id":2,"field":"/bad/status","equals":200},
             {"evidence_id":2,"field":"unrelated","equals":true},
             {"evidence_id":3,"field":"/large/status","equals":200},
@@ -1003,7 +1082,10 @@ mod tests {
             json!([
                 {"field":"/a~1b/status","expected":200,"status":"match","actual":200},
                 {"field":"/a~1b/empty","expected":null,"status":"match","actual":null},
-                {"field":"/a~1b/exact","expected":"9007199254740993","status":"mismatch","actual_json":"9007199254740993"},
+                {"field":"/a~1b/exact","expected":"9007199254740993","status":"mismatch","actual_json":"9007199254740993",
+                    "reason":"type_mismatch","actual_type":"number","expected_type":"string"},
+                {"field":"/a~1b/unknown","expected":true,"status":"missing_field",
+                    "next_action":{"tool":"lia_read","arguments":{"id":"E1"}}},
             ])
         );
         assert_eq!(
@@ -1019,7 +1101,7 @@ mod tests {
         assert_eq!(cards[2]["checks"][0]["reason"], "byte_limit");
         assert!(cards[3].get("decode_json_status").is_none());
         assert_eq!(cards[3]["checks"][0]["status"], "match");
-        assert_eq!(reviewed["unpassed_checks"], 4);
+        assert_eq!(reviewed["unpassed_checks"], 5);
         let live: EvidenceState = serde_json::from_value(cards[0].clone())?;
         assert!(live.is_verified());
         assert_eq!(
@@ -1063,7 +1145,58 @@ mod tests {
         assert_eq!(cached["content_origin"], "cached_excerpt");
         assert_eq!(cached["checks"][0]["status"], "match");
         assert_eq!(reviewed["items"][1]["content_origin"], "unavailable");
+        assert_eq!(
+            reviewed["items"][1]["checks"][0]["status"],
+            "original_unavailable"
+        );
+        assert_eq!(
+            reviewed["items"][1]["checks"][0]["original_status"],
+            "missing"
+        );
         assert_eq!(reviewed["items"][1]["checks"][0]["reason"], "unavailable");
+        Ok(())
+    }
+
+    #[test]
+    fn targeted_checks_keep_ids_and_disclose_parse_failures() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let original = fixture.path().join("records.jsonl");
+        std::fs::write(&original, "{\"outcome\":\"ready\"}\nnot valid JSON\n")?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        ingest::import(
+            &mut conn,
+            &[original],
+            &ImportOptions {
+                format: Some(ingest::LogFormat::Jsonl),
+                ..ImportOptions::default()
+            },
+        )?;
+        let state = State::open(&fixture.path().join("case.sqlite"))?;
+        let draft = "Review the exact states in [E1] and [E2].";
+        let request =
+            serde_json::from_value(json!({"path":"draft.md","add_checks":true,"checks":[
+                {"check_id":7,"evidence_id":1,"field":"outcome","equals":"ready"},
+                {"check_id":9,"evidence_id":2,"field":"outcome","equals":"ready"}
+            ]}))?;
+        let result = read(&conn, &state, request, draft, &AtomicBool::new(false))?;
+        assert_eq!(result["unpassed_checks"], 1);
+        assert_eq!(
+            result["items"][0]["checks"][0],
+            json!({
+                "check_id":7,"field":"outcome","expected":"ready","status":"match","actual":"ready"
+            })
+        );
+        assert_eq!(result["items"][1]["original_status"], "verified");
+        assert_eq!(
+            result["items"][1]["checks"][0],
+            json!({
+                "check_id":9,"field":"outcome","expected":"ready","status":"parse_failed","reason":"parse_failed",
+                "next_action":{"tool":"lia_read","arguments":{"id":"E2"}}
+            })
+        );
+        assert!(result["items"][0].get("draft_lines").is_none());
+        assert!(result.get("next_offset").is_none());
         Ok(())
     }
 

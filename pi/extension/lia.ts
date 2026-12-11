@@ -53,6 +53,8 @@ const MAX_CORE_REPLY_BYTES = 320 * 1024;
 const MAX_TRACE_BODY_BYTES = 128 * 1024;
 const MAX_TRACE_RUN_BODY_BYTES = 2 * 1024 * 1024;
 const TRACE_BODY_LIMIT = Symbol("trace body limit");
+const REPEAT_WINDOW = 32;
+const REPEAT_TOOLS = new Set(["read", "work_read", "query", "count", "group", "case_state", "report_review"]);
 
 interface TraceBody {
   full: ObjectValue;
@@ -355,7 +357,7 @@ class CaseTrace {
   }
 }
 
-function modelResult(value: ObjectValue, isError = false) {
+function modelResult(value: ObjectValue, isError = false, advisory?: ObjectValue) {
   if (isError) {
     const status = typeof value.status === "string" && value.status !== "completed" ? value.status : "failed";
     value = {
@@ -366,6 +368,10 @@ function modelResult(value: ObjectValue, isError = false) {
     delete value.result;
   }
   let text = JSON.stringify(value);
+  if (advisory) {
+    const annotated = JSON.stringify({ ...value, progress_advisory: advisory });
+    if (Buffer.byteLength(annotated) <= MAX_MODEL_RESULT_BYTES) text = annotated;
+  }
   if (Buffer.byteLength(text) > MAX_MODEL_RESULT_BYTES) {
     isError = true;
     text = JSON.stringify({
@@ -376,6 +382,139 @@ function modelResult(value: ObjectValue, isError = false) {
     });
   }
   return { content: [{ type: "text" as const, text }], details: undefined, isError };
+}
+
+function canonicalDigest(value: unknown): string {
+  const json = JSON.stringify(value, (_key, entry) => object(entry)
+    ? Object.fromEntries(Object.keys(entry).sort().map((name) => [name, entry[name]])) : entry);
+  return sha256(json ?? "undefined");
+}
+
+function reviewCall(tool: string, args: ObjectValue): boolean {
+  return tool === "report_review" || (tool === "case_state" && object(args.report_review));
+}
+
+function evidenceObservation(item: unknown): unknown {
+  if (!object(item)) return item;
+  const next = object(item.next_args) ? { ...item.next_args, snapshot: undefined } : item.next_args;
+  return { ...item, verified_at: undefined, snapshot: undefined,
+    next_args: next,
+    neighbors: Array.isArray(item.neighbors) ? item.neighbors.map(evidenceObservation) : item.neighbors };
+}
+
+function repeatedObservation(tool: string, args: ObjectValue, reply: ObjectValue): unknown {
+  if (reply.status === "failed") {
+    const { operation_id: _id, started_at: _start, finished_at: _finish, replayed: _replayed, ...error } = reply;
+    return error;
+  }
+  if (!object(reply.result)) return reply.result;
+  const data = reply.result;
+  // Ignore transient receipt/verification times and cursor tokens at known
+  // result positions. Preserve original hashes, status, coverage and log values.
+  if (tool === "read") {
+    return Array.isArray(data.items) ? { ...data, items: data.items.map(evidenceObservation) }
+      : evidenceObservation(data);
+  }
+  if (reviewCall(tool, args)) {
+    const next = object(data.next_args)
+      ? { ...data.next_args, snapshot: undefined, review_token: undefined } : data.next_args;
+    return { ...data, snapshot: undefined, next_args: next, review_token: typeof data.review_token === "string" };
+  }
+  if (tool === "group") return { ...data, snapshot: undefined, captured_at: undefined, saved_captured_at: undefined };
+  return data;
+}
+
+interface RepeatedCall {
+  observation: string;
+  occurrences: number;
+  operationId?: string;
+}
+
+class ProgressObserver {
+  #calls = new Map<string, RepeatedCall>();
+  #drafts = new Map<string, string>();
+
+  reset() {
+    this.#calls.clear();
+    this.#drafts.clear();
+  }
+
+  observe(tool: string, args: ObjectValue, reply: ObjectValue, mutating: boolean, operationId?: string): ObjectValue | undefined {
+    const data = object(reply.result) ? reply.result : {};
+    const review = reviewCall(tool, args);
+    if (reply.status === "completed" && !reply.replayed) {
+      const digest = review ? data.draft_sha256 : data.sha256;
+      if ((review || tool === "work_read" || tool === "work_write")
+          && typeof data.path === "string" && typeof digest === "string") {
+        const previous = this.#drafts.get(data.path);
+        if (previous !== digest && (previous !== undefined || tool === "work_write")) this.#calls.clear();
+        this.#drafts.delete(data.path);
+        this.#drafts.set(data.path, digest);
+        if (this.#drafts.size > REPEAT_WINDOW) this.#drafts.delete(this.#drafts.keys().next().value!);
+      } else if (mutating && !REPEAT_TOOLS.has(tool) && data.changed !== false
+          && !(tool === "index_source" && data.sources === 0 && data.skipped_sources === 1)) {
+        this.#calls.clear();
+      }
+    }
+    if (reply.status !== "failed" && (reply.status !== "completed" || !REPEAT_TOOLS.has(tool))) return;
+    const invalid = reply.code === "invalid_arguments";
+    const observation = canonicalDigest(repeatedObservation(tool, args, reply));
+    const key = canonicalDigest([tool, invalid ? observation : args]);
+    const previous = this.#calls.get(key);
+    const occurrences = previous?.observation === observation ? previous.occurrences + 1 : 1;
+    this.#calls.delete(key);
+    this.#calls.set(key, { observation, occurrences, operationId });
+    if (this.#calls.size > REPEAT_WINDOW) this.#calls.delete(this.#calls.keys().next().value!);
+    if (occurrences !== 3 && occurrences % 6 !== 0) return;
+
+    const progress = object(data.review_progress) ? data.review_progress : {};
+    const failedChecks = Array.isArray(data.failed_checks) ? data.failed_checks.slice(0, 4)
+      .flatMap((check) => object(check) && Number.isSafeInteger(check.check_id) ? [check.check_id] : []) : [];
+    return {
+      code: invalid ? "repeated_argument_error" : "repeated_result",
+      occurrences,
+      previous_operation_id: previous?.operationId,
+      unresolved_checks: progress.unpassed_checks,
+      unresolved_citations: progress.unresolved_citations,
+      failed_check_ids: failedChecks.length ? failedChecks : undefined,
+      next: repeatedNext(tool, args, reply, data),
+      if_unresolved: occurrences >= 6
+        ? "If useful verification is exhausted, keep the draft, save open questions with lia_todo, and report an incomplete investigation that can be resumed."
+        : undefined,
+    };
+  }
+}
+
+function repeatedNext(tool: string, args: ObjectValue, reply: ObjectValue, data: ObjectValue): string {
+  const resultTool = `lia_${tool}`;
+  if (reply.status === "failed") {
+    if (tool === "work_read" && object(reply.restart_args)) return "Restart lia_work_read with the returned restart_args to read the current revision.";
+    if (object(reply.next_args)) return `Use the returned next_args with ${resultTool}.`;
+    return typeof reply.fix === "string" ? reply.fix.slice(0, 200)
+      : "Read the reported error and current state before retrying. Change the arguments only when you can address the cause.";
+  }
+  if (reviewCall(tool, args)) {
+    if (data.review_state === "publishable") return "If ready to publish, add the title to the returned next_args and pass them to lia_finalize_report.";
+    if (data.review_state === "reviewing") return "Pass the returned next_args to lia_report_review to continue at the next page.";
+    if (data.review_state === "checks_pending") return "Correct the failed check by snapshot and check_id with add_checks, or explicitly resolve it with resolve_checks and a reason.";
+    if (data.review_state === "citations_pending") return "Check the unresolved citations and repair the draft before reviewing it again.";
+    if (data.review_state === "restart_required") return "Reopen the draft review with the returned next_args because the previous snapshot is unavailable for this revision.";
+    if (typeof data.review_token === "string") return "The current review receipt is available. If the report is ready, use it with lia_finalize_report.";
+    if (object(data.next_args)) return "Pass the returned next_args inside report_review on lia_case_state.";
+    return "Resolve the outstanding review checks or use the returned offset and snapshot to read a new review page.";
+  }
+  if (object(data.next_args)) return `Use the returned next_args with ${resultTool}.`;
+  if (tool === "work_read") return "Reuse the excerpt and its SHA-256. For another page use the returned next_offset and expected_sha256.";
+  if (tool === "read") return "Reuse the excerpt and its original status. Select a new record or page for a new question, and verify the original again when needed.";
+  if (typeof data.query_id === "number") return "Reopen the saved Q with lia_case_state and query_id, or change the selector for a new question.";
+  if (object(data.field_diagnostics)) return "Use the field diagnostics and inspect_schema guidance before resubmitting this selector.";
+  if (tool === "case_state") return "Read the selected Finding, task or saved Q by ID when you need more detail.";
+  return "Reuse this result, follow its continuation when present, or change the selector to answer an open question.";
+}
+
+function repetitionTrace(advisory?: ObjectValue): ObjectValue | undefined {
+  if (advisory) return { code: advisory.code, occurrences: advisory.occurrences,
+    previous_operation_id: advisory.previous_operation_id };
 }
 
 function schemaAtField(parameters: ObjectValue | undefined, field: string): ObjectValue | undefined {
@@ -663,6 +802,8 @@ export default async function lia(pi: ExtensionAPI) {
   let lastResponse: ResponseShape | undefined;
   let pendingCompaction: { metadata: ObjectValue; recordedBy?: CaseTrace } | undefined;
   const toolReceipts = new Map<string, ObjectValue>();
+  const validationReplies = new Map<string, ObjectValue>();
+  const progress = new ProgressObserver();
 
   function noVisibleResponse() {
     return lastResponse?.stop_reason === "stop"
@@ -671,6 +812,7 @@ export default async function lia(pi: ExtensionAPI) {
 
   registerCaseCompaction(pi, {
     caseId,
+    reportReviewTool: tools.some((tool) => tool.name === "report_review") ? "lia_report_review" : "lia_case_state",
     redact: (text) => credentials.text(text),
     unresolvedOperations: () => [...possible.values()],
     async readCase(session, signal) {
@@ -730,6 +872,7 @@ export default async function lia(pi: ExtensionAPI) {
 
   pi.on("session_start", (_event, ctx) => {
     restorePendingCompaction(ctx);
+    progress.reset();
     possible.clear();
     for (const entry of ctx.sessionManager.getEntries()) {
       if (entry.type !== "custom" || entry.customType !== OPERATION_ENTRY) continue;
@@ -741,7 +884,10 @@ export default async function lia(pi: ExtensionAPI) {
     pi.setActiveTools([...names]);
     if (ctx.hasUI) ctx.ui.setStatus("lia", `LIA case ${caseId}`);
   });
-  pi.on("session_tree", (_event, ctx) => { restorePendingCompaction(ctx); });
+  pi.on("session_tree", (_event, ctx) => {
+    restorePendingCompaction(ctx);
+    progress.reset();
+  });
   pi.on("session_before_switch", async (event, ctx) => {
     const sessions = process.env.PI_CODING_AGENT_SESSION_DIR;
     const target = event.targetSessionFile;
@@ -781,6 +927,8 @@ export default async function lia(pi: ExtensionAPI) {
     activeRequest = undefined;
     lastResponse = undefined;
     toolReceipts.clear();
+    validationReplies.clear();
+    progress.reset();
     providerRequests = 0;
     streamEvents = 0;
     trace = new CaseTrace(core, session, credentials, {
@@ -849,14 +997,22 @@ export default async function lia(pi: ExtensionAPI) {
       return part;
     });
   }
+
+  function validationReply(toolName: string, content: unknown): ObjectValue | undefined {
+    if (!names.has(toolName) || !Array.isArray(content) || content.length !== 1) return;
+    const part: unknown = content[0];
+    if (!object(part) || part.type !== "text" || typeof part.text !== "string") return;
+    const parameters = tools.find((tool) => `lia_${tool.name}` === toolName)?.parameters;
+    return compactArgumentError(toolName, part.text, credentials, parameters);
+  }
+
   pi.on("message_end", ({ message }) => {
     if (message.role === "toolResult") {
       // Validation failures happen before Pi calls a tool or its result hook.
-      if (!message.isError || !message.toolName.startsWith("lia_") || message.content.length !== 1) return;
-      const part = message.content[0];
-      if (part.type !== "text") return;
-      const parameters = tools.find((tool) => `lia_${tool.name}` === message.toolName)?.parameters;
-      const error = compactArgumentError(message.toolName, part.text, credentials, parameters);
+      if (!message.isError) return;
+      const error = validationReplies.get(message.toolCallId)
+        ?? validationReply(message.toolName, message.content);
+      validationReplies.delete(message.toolCallId);
       if (error) {
         return { message: { ...message, content: [{ type: "text", text: JSON.stringify(error) }] } };
       }
@@ -928,9 +1084,19 @@ export default async function lia(pi: ExtensionAPI) {
   pi.on("tool_execution_end", (event) => {
     const receipt = toolReceipts.get(event.toolCallId);
     toolReceipts.delete(event.toolCallId);
+    const tool = names.has(event.toolName) ? event.toolName.slice("lia_".length) : "unavailable";
+    const error = event.isError && event.durationMs === undefined && object(event.result)
+      ? validationReply(event.toolName, event.result.content) : undefined;
+    let advisory: ObjectValue | undefined;
+    if (error) {
+      advisory = progress.observe(tool, {}, error, false);
+      validationReplies.set(event.toolCallId, advisory ? { ...error, progress_advisory: advisory } : error);
+      if (validationReplies.size > REPEAT_WINDOW) validationReplies.delete(validationReplies.keys().next().value!);
+    }
     traceEvent("tool.status", {
-      tool: names.has(event.toolName) ? event.toolName.slice("lia_".length) : "unavailable",
+      tool,
       status: event.durationMs === undefined ? "not_executed" : event.isError ? "failed" : "completed",
+      ...(error ? { code: error.code, repetition: repetitionTrace(advisory) } : {}),
       ...receipt,
       request: lastResponse?.request, provider_call_sha256: sha256(event.toolCallId),
       duration_ms: event.durationMs, model_result_error: event.isError,
@@ -982,8 +1148,10 @@ export default async function lia(pi: ExtensionAPI) {
         }
         const status = typeof reply.status === "string" ? reply.status : (mutating ? "uncertain" : "failed");
         if (mutating) saveOperation({ ...operation, status });
-        toolReceipts.set(toolCallId, { operation_id: id, status, code: reply.code });
-        return modelResult({ ...reply, status, operation_id: id }, status !== "completed");
+        const value = { ...reply, status, operation_id: id };
+        const advisory = progress.observe(tool.name, args, value, mutating, id);
+        toolReceipts.set(toolCallId, { operation_id: id, status, code: reply.code, repetition: repetitionTrace(advisory) });
+        return modelResult(value, status !== "completed", advisory);
       },
     });
   }

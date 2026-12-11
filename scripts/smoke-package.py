@@ -61,11 +61,11 @@ REPORT_STEPS = (
     (DRAFT_CALL, "lia_work_write", {
         "path": REPORT_PATH, "content": REPORT_DRAFT.replace("[E1]", "(E9)"),
     }),
-    (BAD_REVIEW_CALL, "lia_case_state", {"report_review": {"path": REPORT_PATH}}),
+    (BAD_REVIEW_CALL, "lia_report_review", {"path": REPORT_PATH}),
     (EDIT_CALL, "lia_work_write", {
         "path": REPORT_PATH, "replace": {"old": "(E9)", "new": "[E1]"},
     }),
-    (REVIEW_CALL, "lia_case_state", {"report_review": {"path": REPORT_PATH}}),
+    (REVIEW_CALL, "lia_report_review", {"path": REPORT_PATH}),
     (REPORT_CALL, "lia_finalize_report", {"path": REPORT_PATH, "title": REPORT_TITLE}),
 )
 
@@ -203,8 +203,10 @@ def verify_provider_request(request, token=TOKEN):
     path, authorization, payload = request
     assert path == "/v1/chat/completions", path
     assert authorization == f"Bearer {token}", "Pi did not use the selected profile's fixture credential."
-    names = [tool["function"]["name"] for tool in payload["tools"]]
-    assert {"lia_inventory", "lia_work_write", "lia_finalize_report"} <= set(names), names
+    tools = {tool["function"]["name"]: tool["function"] for tool in payload["tools"]}
+    names = tools.keys()
+    assert {"lia_inventory", "lia_work_write", "lia_report_review", "lia_finalize_report"} <= names, names
+    assert "report_review" not in tools["lia_case_state"]["parameters"]["properties"]
     assert "lia_save_report" not in names, names
     assert all(name.startswith("lia_") for name in names), names
     return payload
@@ -263,6 +265,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert bad_review["citation"]["line"] == 3 and bad_review["citation"]["example"] == "[E9]", bad_review
     assert read_tool_reply(last, EDIT_CALL)["status"] == "completed"
     review = read_tool_reply(last, REVIEW_CALL)
+    assert review["result"]["review_state"] == "publishable", review
     cards = {item["citation"]: item for item in review["result"]["items"]}
     assert set(cards) == {"E1", "F1", "Q1", "Q2", "Q3"}, cards
     assert cards["E1"]["original_status"] == "verified", cards

@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::report::Citations;
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 pub(crate) const MAX_EVIDENCE: usize = 100;
 pub(crate) const MAX_QUERY_EVIDENCE: usize = 20;
 const MAX_SNAPSHOT_ITEMS: i64 = 100;
@@ -24,6 +24,8 @@ const MAX_SNAPSHOT_REPORTS: i64 = 10;
 const MAX_CASE_ITEMS: usize = 10;
 const FINDING_PREVIEW_BYTES: usize = 1024;
 pub(crate) const MAX_REPORT_BYTES: usize = 262_144;
+const MAX_REVIEW_JOURNAL_BYTES: usize = 128 * 1024;
+const MAX_REVIEW_JOURNALS: i64 = 128;
 // Stored reports also contain the bounded, escaped publication snapshot.
 pub(crate) const MAX_STORED_REPORT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RECEIPT_BYTES: usize = 65_536;
@@ -173,6 +175,16 @@ CREATE TABLE saved_aggregate_keys (
     query_id INTEGER NOT NULL REFERENCES saved_queries(id),
     PRIMARY KEY (kind, fingerprint)
 ) WITHOUT ROWID;
+";
+
+const ADD_REPORT_REVIEW_CHECKS: &str = "
+CREATE TABLE report_review_checks (
+    draft_path TEXT PRIMARY KEY NOT NULL,
+    windows_key TEXT NOT NULL,
+    windows_namespace INTEGER NOT NULL CHECK (windows_namespace IN (0,1)),
+    journal TEXT NOT NULL CHECK (json_valid(journal) AND json_type(journal) = 'object')
+) WITHOUT ROWID;
+CREATE INDEX report_review_checks_windows ON report_review_checks(windows_key);
 ";
 
 const ADD_FINDING_QUERY_EVIDENCE: &str = "
@@ -561,6 +573,9 @@ impl State {
             if version >= 6 {
                 index_existing_aggregates(&transaction)?;
             }
+        }
+        if version < 11 {
+            transaction.execute_batch(ADD_REPORT_REVIEW_CHECKS)?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         transaction.execute_batch(&format!(
@@ -1873,6 +1888,67 @@ impl State {
         insert_report(&self.db, title, markdown)
     }
 
+    pub(crate) fn report_review_checks(&self, path: &str) -> Result<Option<Value>> {
+        validate_review_journal_path(path)?;
+        if schema_version(&self.db)? < 11 {
+            return Ok(None);
+        }
+        let Some(key) = existing_review_journal_path(&self.db, path, cfg!(windows))? else {
+            return Ok(None);
+        };
+        let stored = self.db.query_row(
+            "SELECT CASE WHEN length(CAST(journal AS BLOB))<=?2 THEN journal END
+             FROM report_review_checks WHERE draft_path=?1",
+            params![key, MAX_REVIEW_JOURNAL_BYTES],
+            |row| row.get::<_, Option<String>>(0),
+        )?;
+        let stored = stored.context("Stored report check journal exceeds the 128 KiB limit")?;
+        let journal: Value =
+            serde_json::from_str(&stored).context("Read saved report check journal")?;
+        ensure!(
+            journal.is_object(),
+            "Stored report check journal must be an object"
+        );
+        Ok(Some(journal))
+    }
+
+    pub(crate) fn save_report_review_checks(&self, path: &str, journal: &Value) -> Result<()> {
+        validate_review_journal_path(path)?;
+        ensure!(
+            journal.is_object(),
+            "Report check journal must be an object"
+        );
+        let journal = serde_json::to_string(journal)?;
+        ensure!(
+            journal.len() <= MAX_REVIEW_JOURNAL_BYTES,
+            "Report check journal exceeds the 128 KiB limit. The saved checks are still available."
+        );
+        self.with_write_transaction(|db| {
+            let windows = cfg!(windows);
+            let existing = existing_review_journal_path(db, path, windows)?;
+            if existing.is_none() {
+                let count = db.query_row("SELECT count(*) FROM report_review_checks", [], |row| {
+                    row.get::<_, i64>(0)
+                })?;
+                ensure!(
+                    count < MAX_REVIEW_JOURNALS,
+                    "This case can retain checks for up to {MAX_REVIEW_JOURNALS} report drafts. The saved checks are still available."
+                );
+            }
+            let draft_path = existing.as_deref().unwrap_or(path);
+            db.execute(
+                "INSERT INTO report_review_checks(draft_path,windows_key,windows_namespace,journal)
+                 VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(draft_path) DO UPDATE SET journal=excluded.journal,
+                     windows_namespace=report_review_checks.windows_namespace OR excluded.windows_namespace
+                 WHERE report_review_checks.journal<>excluded.journal
+                     OR (NOT report_review_checks.windows_namespace AND excluded.windows_namespace)",
+                params![draft_path,draft_path.to_uppercase(),windows,journal],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn report_markdown(&self, id: i64) -> Result<String> {
         self.db
             .query_row("SELECT markdown FROM reports WHERE id = ?1", [id], |row| {
@@ -2994,6 +3070,38 @@ fn bounded(value: &str, field: &str, max_bytes: usize) -> Result<()> {
     Ok(())
 }
 
+fn validate_review_journal_path(path: &str) -> Result<()> {
+    bounded(path, "Report draft path", 1024)?;
+    ensure!(
+        path.ends_with(".md")
+            && !path.contains(['\\', ':'])
+            && !path.chars().any(char::is_control)
+            && path.split('/').all(|part| !matches!(part, "" | "." | "..")),
+        "Use a relative Markdown draft path in case work files"
+    );
+    Ok(())
+}
+
+fn existing_review_journal_path(
+    db: &Connection,
+    path: &str,
+    windows: bool,
+) -> Result<Option<String>> {
+    // Keep the original spelling in portable cases and recognize Windows aliases,
+    // including when a Windows-authored case moves across platforms.
+    let (draft_path, count): (Option<String>, i64) = db.query_row(
+        "SELECT min(draft_path),count(*) FROM report_review_checks
+         WHERE draft_path=?1 OR (windows_key=?2 AND (?3 OR windows_namespace))",
+        params![path, path.to_uppercase(), windows],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    ensure!(
+        count <= 1,
+        "Multiple saved report check journals refer to this draft path"
+    );
+    Ok(draft_path)
+}
+
 fn truncate(value: &str, max_bytes: usize) -> &str {
     let mut end = value.len().min(max_bytes);
     while !value.is_char_boundary(end) {
@@ -3019,11 +3127,132 @@ mod tests {
         db.execute_batch(ADD_ACTIVITY_ACTORS)?;
         db.execute_batch(ADD_FINDING_EXPLICIT_QUERY_IDS)?;
         db.execute_batch(ADD_SAVED_AGGREGATE_KEYS)?;
+        db.execute_batch(ADD_REPORT_REVIEW_CHECKS)?;
         db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(State {
             db,
             activity_actor: Cell::default(),
         })
+    }
+
+    #[test]
+    fn report_check_journal_survives_reopen_and_follows_operation_transactions() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("investigation.sqlite");
+        let state = State::open(&path)?;
+        let report = state.record_report("Existing case report", "# Published view")?;
+        state
+            .db
+            .execute_batch("DROP TABLE report_review_checks; PRAGMA user_version=10;")?;
+        drop(state);
+
+        let old = State::open_read_only(&path)?;
+        assert!(old.report_review_checks("daily/review.md")?.is_none());
+        assert_eq!(old.report_markdown(report)?, "# Published view");
+        drop(old);
+
+        let state = State::open(&path)?;
+        assert_eq!(schema_version(&state.db)?, SCHEMA_VERSION);
+        let draft = "daily/review.md";
+        let failed = json!({
+            "draft_sha256":"first","checks":[{"id":1,"status":"mismatch","expected":2,"observed":1}],
+        });
+        state.save_report_review_checks(draft, &failed)?;
+        drop(state);
+        let state = State::open(&path)?;
+        assert_eq!(state.report_review_checks(draft)?, Some(failed.clone()));
+        let corrected = json!({
+            "draft_sha256":"second","checks":[{"id":1,"status":"match","expected":1,"observed":1}],
+            "history":[failed["checks"][0]],
+        });
+        let aborted = state.run_operation(
+            "fixture.review-abort",
+            "report_review",
+            &json!({"path":draft}),
+            OperationKind::Sqlite,
+            || {
+                state.save_report_review_checks(draft, &corrected)?;
+                bail!("Fixture rolls back an attempted correction");
+            },
+        )?;
+        assert_eq!(aborted.status, OperationStatus::Failed);
+        assert_eq!(state.report_review_checks(draft)?, Some(failed));
+        state.save_report_review_checks(draft, &corrected)?;
+        drop(state);
+        let reopened = State::open_read_only(&path)?;
+        assert_eq!(reopened.report_review_checks(draft)?, Some(corrected));
+        assert!(reopened.report_review_checks("other.md")?.is_none());
+        assert_eq!(reopened.report_markdown(report)?, "# Published view");
+        Ok(())
+    }
+
+    #[test]
+    fn report_check_journal_refuses_oversize_or_excess_drafts_without_eviction() -> Result<()> {
+        let state = in_memory()?;
+        let draft = "review.md";
+        let original = json!({"checks":[{"id":1,"status":"mismatch"}]});
+        state.save_report_review_checks(draft, &original)?;
+        assert!(
+            state
+                .save_report_review_checks("../review.md", &original)
+                .is_err()
+        );
+        assert!(state.save_report_review_checks(draft, &json!([])).is_err());
+        assert!(
+            state
+                .save_report_review_checks(
+                    draft,
+                    &json!({"oversized":"x".repeat(MAX_REVIEW_JOURNAL_BYTES)}),
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("128 KiB")
+        );
+        assert_eq!(state.report_review_checks(draft)?, Some(original.clone()));
+
+        state.with_write_transaction(|_| {
+            for index in 1..MAX_REVIEW_JOURNALS {
+                state.save_report_review_checks(&format!("draft-{index}.md"), &original)?;
+            }
+            Ok(())
+        })?;
+        assert!(
+            state
+                .save_report_review_checks("overflow.md", &original)
+                .is_err()
+        );
+        let correction = json!({"checks":[{"id":1,"status":"match"}],"history":original["checks"]});
+        state.save_report_review_checks(draft, &correction)?;
+        assert_eq!(state.report_review_checks(draft)?, Some(correction));
+        assert_eq!(state.report_review_checks("draft-1.md")?, Some(original));
+        Ok(())
+    }
+
+    #[test]
+    fn report_check_journal_recognizes_windows_aliases_and_rejects_ambiguity() -> Result<()> {
+        let state = in_memory()?;
+        let path = "Daily/Review.md";
+        let pending = json!({"checks":[{"id":1,"status":"mismatch"}]});
+        state.save_report_review_checks(path, &pending)?;
+        assert_eq!(
+            existing_review_journal_path(&state.db, "daily/review.md", true)?.as_deref(),
+            Some(path)
+        );
+        state
+            .db
+            .execute("UPDATE report_review_checks SET windows_namespace=1", [])?;
+        assert_eq!(
+            state.report_review_checks("daily/review.md")?,
+            Some(pending)
+        );
+        state.db.execute(
+            "INSERT INTO report_review_checks(draft_path,windows_key,windows_namespace,journal)
+             VALUES ('daily/review.md','DAILY/REVIEW.MD',0,'{}')",
+            [],
+        )?;
+        assert!(existing_review_journal_path(&state.db, "daily/review.md", true).is_err());
+        assert!(state.report_review_checks("daily/review.md").is_err());
+        Ok(())
     }
 
     fn aggregate_fixture() -> Value {
@@ -3145,7 +3374,7 @@ mod tests {
         let unknown_scope = old.save_query("group", later, 1, false, &no_revision)?;
         let query = old.save_query("query", first_time, 1, false, &capture)?;
         old.db
-            .execute_batch("DROP TABLE saved_aggregate_keys; PRAGMA user_version=9;")?;
+            .execute_batch("DROP TABLE report_review_checks; DROP TABLE saved_aggregate_keys; PRAGMA user_version=9;")?;
         drop(old);
 
         let read = State::open_read_only(&path)?;
@@ -3354,7 +3583,8 @@ mod tests {
             "fixture",
         )?;
         state.db.execute_batch(
-            "DROP TABLE saved_aggregate_keys;
+            "DROP TABLE report_review_checks;
+             DROP TABLE saved_aggregate_keys;
              ALTER TABLE nodes DROP COLUMN explicit_query_ids;
              PRAGMA user_version=8;",
         )?;

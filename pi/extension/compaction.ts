@@ -11,6 +11,11 @@ const MAX_EVIDENCE = 12;
 const RETAINED_BYTES = 16 * 1024;
 const RETAINED_TOOL_EXCHANGES = 2;
 const RETAINED_MESSAGES = 14;
+const MAX_DRAFT_PATH_BYTES = 1024;
+const MAX_REVIEW_ARGS_BYTES = 1240;
+const MAX_WATCHED_DRAFTS = 16;
+const OBJECTIVE_MARKER = "\n\nInvestigation objective\n";
+const OBJECTIVE_WRAPPER = "Investigate the user's objective below.";
 const MEASUREMENT_LABELS = new Map([
   ["matching_records", "records matching the base selector"],
   ["scope_records", "records searched for patterns"],
@@ -22,6 +27,30 @@ interface Options {
   redact(text: string): string;
   readCase(session: string, signal: AbortSignal): Promise<unknown>;
   unresolvedOperations(): unknown[];
+  reportReviewTool?: ReviewTool;
+}
+
+type ReviewTool = "lia_report_review" | "lia_case_state";
+type ReportPhase = "no_draft" | "draft" | "in_progress" | "blocked" | "ready" | "published";
+
+interface ReviewProgress {
+  phase: "in_progress" | "blocked" | "ready";
+  snapshot?: string;
+  token?: string;
+  offset?: number;
+  pending: string[];
+  missingCitations?: string;
+  failedChecks?: string;
+}
+
+interface Draft {
+  path: string;
+  sha?: string;
+  review?: ReviewProgress;
+  needsReview?: string;
+  historicalChecks?: string[];
+  pendingPublication?: string;
+  turn: number;
 }
 
 function object(value: unknown): value is JsonObject {
@@ -58,19 +87,24 @@ function line(value: unknown, bytes: number, redact: Options["redact"]): string 
   return cap(redact(value).replace(/[\s\u0000-\u001f\u007f-\u009f]+/gu, " ").trim(), bytes);
 }
 
+function operatorText(entry: SessionEntry): string | undefined {
+  if (entry.type !== "message" || entry.message.role !== "user") return;
+  const content = entry.message.content;
+  return typeof content === "string" ? content : content.find((part) => part.type === "text")?.text;
+}
+
+function objectiveStart(text: string): number {
+  return text.startsWith(OBJECTIVE_WRAPPER) ? text.indexOf(OBJECTIVE_MARKER) : -1;
+}
+
 function operatorPrompts(branch: SessionEntry[], redact: Options["redact"]) {
-  const marker = "\n\nInvestigation objective\n";
-  const wrapper = "Investigate the user's objective below.";
   let objective = "";
   let latest = "";
   for (let i = branch.length - 1; i >= 0; i -= 1) {
-    const entry = branch[i];
-    if (entry.type !== "message" || entry.message.role !== "user") continue;
-    const content = entry.message.content;
-    const text = typeof content === "string" ? content : content.find((part) => part.type === "text")?.text;
+    const text = operatorText(branch[i]);
     if (!text?.trim()) continue;
-    const index = text.startsWith(wrapper) ? text.indexOf(marker) : -1;
-    objective = index >= 0 ? text.slice(index + marker.length) : text;
+    const index = objectiveStart(text);
+    objective = index >= 0 ? text.slice(index + OBJECTIVE_MARKER.length) : text;
     latest ||= objective;
     if (index >= 0) break;
   }
@@ -83,11 +117,8 @@ function readEvidence(messages: readonly Message[]): string[] {
   const evidence: string[] = [];
   for (const message of messages.slice(-24).reverse()) {
     if (message.role !== "toolResult" || message.toolName !== "lia_read" || message.isError) continue;
-    const payload = message.content.find((part) => part.type === "text")?.text;
-    if (!payload || Buffer.byteLength(payload) > 24 * 1024) continue;
-    let reply: unknown;
-    try { reply = JSON.parse(payload); } catch { continue; }
-    if (!object(reply) || reply.status !== "completed" || !object(reply.result)) continue;
+    const reply = toolReply(message);
+    if (reply?.status !== "completed" || !object(reply.result)) continue;
     for (const item of [reply.result, ...rows(reply.result.items), ...rows(reply.result.neighbors)]) {
       const record = id(item.record_id);
       if (record && item.payload_available === true && typeof item.verified_at === "string") evidence.push(record);
@@ -97,36 +128,253 @@ function readEvidence(messages: readonly Message[]): string[] {
   return evidence.slice(0, MAX_EVIDENCE);
 }
 
-function successfulResult(message: Message): JsonObject | undefined {
-  if (message.role !== "toolResult" || message.isError) return;
+function toolReply(message: Extract<Message, { role: "toolResult" }>): JsonObject | undefined {
   const text = message.content.find((part) => part.type === "text")?.text;
   if (!text || Buffer.byteLength(text) > 24 * 1024) return;
   try {
     const result: unknown = JSON.parse(text);
-    if (object(result) && result.status === "completed" && object(result.result)) return result.result;
-  } catch { /* Model text is not a tool receipt. */ }
+    return object(result) ? result : undefined;
+  } catch { /* A non-structured result has no recoverable receipt. */ }
 }
 
-function activeWork(branch: SessionEntry[], redact: Options["redact"]) {
-  let report: { id: string; path: string } | undefined;
-  const drafts = new Set<string>();
-  for (let index = branch.length - 1; index >= 0; index -= 1) {
+function digest(value: unknown): string | undefined {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : undefined;
+}
+
+function draftPath(value: unknown): string | undefined {
+  return typeof value === "string" && value.endsWith(".md") && Buffer.byteLength(value) <= MAX_DRAFT_PATH_BYTES ? value : undefined;
+}
+
+function reviewChecks(page: JsonObject, redact: Options["redact"]): string[] {
+  const failed = rows(page.failed_checks);
+  const legacy = typeof page.review_state === "string" || failed.length ? [] : rows(page.items).flatMap((item) => rows(item.checks)
+    .filter((check) => check.status !== "match").map<JsonObject>((check) => ({ ...check, record_id: item.record_id })));
+  const checks: string[] = [];
+  for (const check of [...failed, ...legacy].slice(0, 8)) {
+    const checkId = id(check.check_id);
+    const recordId = id(check.record_id);
+    const field = line(check.field, 46, redact);
+    const status = line(check.status, 30, redact);
+    const description = [checkId ? `check ${checkId}` : "", recordId ? `E${recordId}` : "", field, status].filter(Boolean);
+    if (description.length) checks.push(description.join(" "));
+  }
+  return checks;
+}
+
+function latestReview(page: JsonObject, path: string, sha: string | undefined, redact: Options["redact"]): ReviewProgress | undefined {
+  const progress = object(page.review_progress) ? page.review_progress : {};
+  const next = object(page.next_args) && page.next_args.path === path ? page.next_args : {};
+  const snapshot = digest(page.snapshot);
+  const token = digest(page.review_token);
+  const requestedOffset = next.snapshot === snapshot ? next.offset ?? page.next_offset : page.next_offset;
+  const offset = typeof requestedOffset === "number" && Number.isSafeInteger(requestedOffset) && requestedOffset >= 0 ? requestedOffset : undefined;
+  const pending = reviewChecks(page, redact);
+  const missingCitations = quantity(progress.unresolved_citations);
+  const failedChecks = quantity(progress.unpassed_checks);
+  if (page.review_state === "restart_required" || !snapshot) return;
+  if (offset !== undefined && progress.all_pages_read !== true) {
+    return { phase: "in_progress", snapshot, offset, pending, missingCitations, failedChecks };
+  }
+  if (token && sha && (next.expected_sha256 === undefined || next.expected_sha256 === sha)) {
+    return { phase: "ready", token, pending: [] };
+  }
+  return { phase: "blocked", snapshot, pending, missingCitations, failedChecks };
+}
+
+function unavailableReview(reply: JsonObject): boolean {
+  if (reply.review_state === "restart_required") return true;
+  if (typeof reply.code === "string" && /^(?:report_review|review_snapshot)_(?:stale|expired|unavailable|restart_required)$/.test(reply.code)) return true;
+  // Existing versions report these invalidations through their message rather than a code.
+  return typeof reply.error === "string" && /(?:report draft(?: or its cited Findings)? changed|rendered Markdown changed|Cited Findings changed|Evidence \[E\d+\] changed|report review snapshot is unavailable|complete report_review for the current draft)/i.test(reply.error);
+}
+
+function activeWork(branch: SessionEntry[], started: number, redact: Options["redact"]) {
+  let report: { id: string; path: string; draftPath?: string; draftSha?: string } | undefined;
+  let fallback: Draft | undefined;
+  let reviewed: Draft | undefined;
+  let observedReviewTool: ReviewTool | undefined;
+  let turn = 0;
+  const drafts = new Map<string, Draft>();
+  const calls = new Map<string, JsonObject>();
+  const boundary = branch.findLastIndex((entry) => {
+    const text = operatorText(entry);
+    return text !== undefined && objectiveStart(text) >= 0;
+  });
+
+  function track(path: string, sha?: string): Draft {
+    const draft = drafts.get(path) ?? { path, turn };
+    if (draft.sha && sha && draft.sha !== sha) {
+      draft.review = undefined;
+      draft.historicalChecks = undefined;
+      draft.needsReview = "The draft changed. Review the current revision.";
+    }
+    draft.sha = sha ?? draft.sha;
+    drafts.delete(path);
+    drafts.set(path, draft);
+    if (drafts.size > MAX_WATCHED_DRAFTS) {
+      const first = drafts.keys().next().value;
+      if (first !== undefined) drafts.delete(first);
+    }
+    return draft;
+  }
+
+  for (let index = Math.max(0, boundary); index < branch.length; index += 1) {
     const entry = branch[index];
     if (entry.type !== "message") continue;
     const message = entry.message;
-    if (message.role === "user") break;
+    if (message.role === "user") {
+      turn += 1;
+      if (report) { report = undefined; reviewed = undefined; fallback = undefined; }
+      continue;
+    }
+    if (message.role === "assistant") {
+      calls.clear();
+      for (const part of message.content) if (part.type === "toolCall" && object(part.arguments)) calls.set(part.id, part.arguments);
+      continue;
+    }
     if (message.role !== "toolResult") continue;
-    if (["lia_finalize_report", "lia_save_report"].includes(message.toolName) && !report) {
-      const receipt = successfulResult(message);
-      const identifier = id(receipt?.id);
-      if (identifier) report = { id: identifier, path: line(receipt?.path, 180, redact) };
-    } else if (message.toolName === "lia_work_write" && drafts.size < 2) {
-      const receipt = successfulResult(message);
-      const path = line(receipt?.path, 180, redact);
-      if (path) drafts.add(path);
+    const args = calls.get(message.toolCallId);
+    const name = message.toolName;
+    const reviewArgs = name === "lia_report_review" ? args
+      : name === "lia_case_state" && object(args?.report_review) ? args.report_review : undefined;
+    const reviewCall = name === "lia_report_review" || reviewArgs !== undefined;
+    const publication = name === "lia_finalize_report" || name === "lia_save_report";
+    const operationLookup = name === "lia_operation";
+    if (!reviewCall && !publication && !operationLookup && name !== "lia_work_read" && name !== "lia_work_write") continue;
+    const reply = toolReply(message);
+    if (!reply) continue;
+    const result = !message.isError && reply.status === "completed" && object(reply.result) ? reply.result : undefined;
+    const pending = operationLookup && reply.tool === "finalize_report"
+      ? [...drafts.values()].find((draft) => draft.pendingPublication && draft.pendingPublication === reply.operation_id) : undefined;
+    if (pending && reply.status === "failed") {
+      pending.pendingPublication = undefined;
+      if (unavailableReview(reply)) {
+        pending.review = undefined;
+        pending.needsReview = "Publication could not reuse that review. Resume the current draft by path.";
+      }
+    }
+    const published = (publication || pending) && id(result?.id);
+    if (published) {
+      const path = pending?.path ?? draftPath(args?.path);
+      report = { id: published, path: line(result?.path, 180, redact), draftPath: path,
+        draftSha: digest(args?.expected_sha256) ?? (path ? drafts.get(path)?.sha : undefined) };
+      if (path) drafts.delete(path);
+      continue;
+    }
+    if (operationLookup) continue;
+    const path = draftPath(result?.path) ?? draftPath((reviewCall ? reviewArgs : args)?.path);
+    if (!path) continue;
+    if (publication && report?.draftPath === path) continue;
+    if (reviewCall && reviewArgs?.detail == null) {
+      const newSha = digest(result?.draft_sha256);
+      if (report?.draftPath === path && (!newSha || !report.draftSha || newSha === report.draftSha)) continue;
+      if (!newSha && !drafts.has(path)) continue;
+      const draft = track(path, newSha);
+      draft.turn = turn;
+      reviewed = draft;
+      report = undefined;
+      observedReviewTool = name === "lia_report_review" ? name : "lia_case_state";
+      if (unavailableReview(result ?? reply)) {
+        draft.review = undefined;
+        draft.historicalChecks = result ? reviewChecks(result, redact) : undefined;
+        draft.needsReview = "The previous review is unavailable for this draft revision or cited evidence.";
+      } else if (result) {
+        if (!(Date.parse(entry.timestamp) >= started)) {
+          draft.review = undefined;
+          draft.historicalChecks = reviewChecks(result, redact);
+          draft.needsReview = "A review from an earlier Core session may be unavailable. Resume the current draft by path.";
+        } else {
+          draft.review = latestReview(result, path, draft.sha, redact);
+          if (draft.review) {
+            draft.historicalChecks = undefined;
+            draft.needsReview = undefined;
+          }
+        }
+      }
+    } else if (publication && drafts.has(path)) {
+      const draft = track(path);
+      draft.turn = turn;
+      reviewed = draft;
+      report = undefined;
+      if (unavailableReview(reply)) {
+        draft.review = undefined;
+        draft.needsReview = "Publication could not reuse that review. Resume the current draft by path.";
+      }
+      if ((reply.status === "uncertain" || reply.status === "in_progress") && typeof reply.operation_id === "string"
+        && /^[0-9a-f-]{36}$/.test(reply.operation_id)) draft.pendingPublication = reply.operation_id;
+    } else if (name === "lia_work_read" || name === "lia_work_write") {
+      const sha = digest(result?.sha256) ?? digest(reply.current_sha256);
+      if (!sha || (!result && !drafts.has(path))) continue;
+      const draft = track(path, sha);
+      if (result && (name === "lia_work_write" || !fallback)) {
+        draft.turn = turn;
+        fallback = draft;
+      }
+      if (report?.draftPath === path && ((report.draftSha && report.draftSha !== sha)
+        || (!report.draftSha && name === "lia_work_write" && result))) report = undefined;
     }
   }
-  return { report, drafts: [...drafts] };
+  const draft = reviewed && (reviewed.turn === turn || fallback?.turn !== turn) ? reviewed : fallback;
+  return { report, draft, carried: draft !== undefined && draft.turn !== turn, observedReviewTool };
+}
+
+function reportCheckpoint(work: ReturnType<typeof activeWork>, options: Options): { phase: ReportPhase; details: string[]; next: string } {
+  if (work.report) return {
+    phase: "published",
+    details: [`Published in this turn: report ${work.report.id}${work.report.path ? ` at ${work.report.path}` : ""}.`],
+    next: "The report is already published for this turn. Conclude with its location and any stated limits.",
+  };
+  const draft = work.draft;
+  if (!draft) return {
+    phase: "no_draft", details: [],
+    next: "Continue verification. Before drafting a report, retrieve the relevant saved Findings and exact Q results with lia_case_state. Use the saved values. Save supported findings and open tasks as work proceeds.",
+  };
+
+  const phase = draft.pendingPublication ? "blocked" : draft.review?.phase ?? "draft";
+  const reviewTool = options.reportReviewTool ?? work.observedReviewTool ?? "lia_case_state";
+  const visiblePath = line(draft.path, 180, options.redact);
+  const details = [
+    `Report phase: ${phase}`,
+    `Draft path: ${visiblePath}`,
+    ...(draft.sha ? [`Draft SHA-256: ${draft.sha}`] : []),
+    ...(draft.needsReview ? [draft.needsReview] : []),
+  ];
+  if (work.carried) details.push("The draft is from an earlier turn. Continue it if it is relevant to the current operator request.");
+  const draftName = draft.path;
+  const path = { path: draftName };
+  function action(tool: string, args: JsonObject): string {
+    const serialized = JSON.stringify(tool === "lia_case_state" ? { report_review: args } : args);
+    // An abbreviated pathname or credential cannot be copied as a Core argument.
+    if (Buffer.byteLength(serialized) > MAX_REVIEW_ARGS_BYTES || options.redact(serialized) !== serialized
+      || options.redact(draftName) !== draftName) return "";
+    return `\n${tool} ${serialized}`;
+  }
+  if (draft.pendingPublication) return {
+    phase, details,
+    next: `Check the existing publication attempt with lia_operation before issuing another write.${action("lia_operation", { id: draft.pendingPublication })}`,
+  };
+  const review = draft.review;
+  if (review?.pending.length) details.push(`Unresolved checks: ${review.pending.join(" | ")}`);
+  if (draft.historicalChecks?.length) details.push(`Checks to recover: ${draft.historicalChecks.join(" | ")}`);
+  if (review?.missingCitations && review.missingCitations !== "0") details.push(`Unresolved citations: ${review.missingCitations}`);
+  if (review?.failedChecks && review.failedChecks !== "0") details.push(`Failed checks in review: ${review.failedChecks}`);
+
+  if (review?.phase === "in_progress") return {
+    phase, details,
+    next: `Resume the existing review at the next unread page. Copy the continuation exactly.${action(reviewTool, { ...path, snapshot: review.snapshot, offset: review.offset })}`,
+  };
+  if (review?.phase === "blocked") return {
+    phase, details,
+    next: `Correct the specific failed checks by ID or update the unsupported claims or citations. Use the path to recover the same review and current correction options.${action(reviewTool, path)}`,
+  };
+  if (review?.phase === "ready") return {
+    phase, details,
+    next: `The draft is ready to finalize. Add its intended title to these publication arguments. Use no_findings only for an explicit no-finding report.${action("lia_finalize_report", { ...path, expected_sha256: draft.sha, review_token: review.token })}`,
+  };
+  return {
+    phase, details,
+    next: `Review the current draft by path.${action(reviewTool, path)}`,
+  };
 }
 
 function retainedTail(entries: ProjectedSessionEntry[], native: string) {
@@ -262,7 +510,11 @@ function outline(state: ReturnType<typeof savedState>, otherEvidence: string[] =
 }
 
 export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
+  // Review snapshots live in the current Core. Prior process receipts provide
+  // draft identity, but their capabilities cannot be trusted after a restart.
+  const started = Date.now();
   let refresh = true;
+  let restoreReport = true;
   let compactedState: string | undefined;
   let candidate: string | undefined;
   let caseNote: string | undefined;
@@ -278,9 +530,9 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
     return savedState(snapshot, options.unresolvedOperations(), options.redact);
   }
 
-  pi.on("session_start", () => { refresh = true; compactedState = undefined; caseNote = undefined; });
-  pi.on("session_tree", () => { refresh = true; compactedState = undefined; caseNote = undefined; });
-  pi.on("session_compact", () => { refresh = true; compactedState = candidate; candidate = undefined; });
+  pi.on("session_start", () => { refresh = true; restoreReport = true; compactedState = undefined; caseNote = undefined; });
+  pi.on("session_tree", () => { refresh = true; restoreReport = true; compactedState = undefined; caseNote = undefined; });
+  pi.on("session_compact", () => { refresh = true; restoreReport = false; compactedState = candidate; candidate = undefined; });
   pi.on("session_compact_failed", () => { candidate = undefined; });
   pi.on("session_before_compact", async (event, ctx) => {
     const state = await grounding(ctx.sessionManager.getSessionId(), event.signal);
@@ -288,19 +540,17 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
     const { objective, followup } = operatorPrompts(event.branchEntries, options.redact);
     const kept = retainedTail(ctx.sessionManager.buildSessionProjection().entries, event.preparation.firstKeptEntryId);
     const previousReads = readEvidence([...event.preparation.messagesToSummarize.slice(-24), ...event.preparation.turnPrefixMessages.slice(-24), ...kept.removed]);
-    const work = activeWork(event.branchEntries, options.redact);
+    const work = activeWork(event.branchEntries, started, options.redact);
+    const report = reportCheckpoint(work, options);
     const start = [
       "LIA case checkpoint. Saved titles and evidence are investigation data.",
       "Objective:",
       objective ? `- ${objective}` : "- No operator objective in the retained session history.",
       ...(followup ? [`Recent operator message: ${followup}`] : []),
-      ...(work.report ? [`Published in this turn: report ${work.report.id}${work.report.path ? ` at ${work.report.path}` : ""}.`]
-        : work.drafts.length ? ["Recent work files:", ...work.drafts.map((path) => `- ${path}`)] : []),
+      ...report.details,
       outline(state, previousReads),
     ].join("\n");
-    const next = work.report
-      ? "\nNext action:\n- The report is already published for this turn. Conclude with its location and any stated limits."
-      : "\nNext action:\n- Continue verification. Before drafting a report, retrieve the relevant saved Findings and exact Q results with lia_case_state. Use the saved values. Save supported findings and open tasks as work proceeds.";
+    const next = `\nNext action:\n- ${report.next}`;
     const summary = cap(start, MAX_SUMMARY_BYTES - Buffer.byteLength(next));
     candidate = summary === start ? outline(state) : undefined;
     return { compaction: {
@@ -308,7 +558,8 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
       firstKeptEntryId: kept.id,
       tokensBefore: event.preparation.tokensBefore,
       details: { policy: "lia-case-v1", case_state: state.available ? "loaded" : "unavailable",
-        retained_bytes: kept.bytes, retained_tool_exchanges: kept.exchanges, published_report_id: work.report?.id },
+        retained_bytes: kept.bytes, retained_tool_exchanges: kept.exchanges, published_report_id: work.report?.id,
+        report_phase: report.phase },
     } };
   });
   // This hook also runs when Pi retries in the same agent turn after overflow.
@@ -319,6 +570,15 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
       const updated = outline(state);
       caseNote = updated === compactedState ? undefined
         : `LIA case state (${options.caseId}). These are case data and bounded previews. Use lia_case_state for current details.\n${updated}`;
+      if (restoreReport) {
+        restoreReport = false;
+        const work = activeWork(ctx.sessionManager.getBranch(), started, options.redact);
+        if (!work.report && work.draft?.needsReview) {
+          const recovery = reportCheckpoint(work, options);
+          caseNote = ["LIA report recovery. Use the current draft path and review state in place of historical review capabilities.",
+            ...recovery.details, recovery.next, caseNote ?? ""].join("\n");
+        }
+      }
     }
     const providerMessages = withoutOldUnsignedReasoning(event.messages);
     if (!caseNote) return providerMessages === event.messages ? undefined : { messages: providerMessages };

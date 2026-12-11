@@ -1,174 +1,188 @@
 # LIA · Log Investigation Agent
 
-LIA is a local workspace for defensive log investigations. The bundled Pi terminal interface drives model-assisted investigations against a Rust Core. Offline commands and the dashboard work without a model or API key. The workspace keeps a compact index and reads log text from the originals on demand.
+LIA is a local workspace for **investigating logs and writing reports you can verify against the original records**. Give it the files or directories for a case and ask a question in plain English. The bundled Pi Coding Agent can inspect unfamiliar inputs, choose which files to index, follow up on search results, and save a report with citations. You can watch the investigation in the local dashboard or work through the same evidence yourself with the CLI.
 
-## Install or build
+Use LIA to reconstruct a timeline, trace activity across log sources, or check whether the available records support a suspected incident. For example, if a series of failed sign-ins is followed by a successful one, you can group the failures, inspect the surrounding events, and save what the logs establish alongside the questions that remain. LIA keeps the evidence, search scope, findings, and unfinished work in the case, so you can reopen it and review how the report was built.
 
-Extract the distribution ZIP and run `./lia`. It bundles Pi 1.9.0, Node.js, the LIA Extension, standard Skills and the dashboard. The target machine needs no separate Pi, Node.js or npm installation. The ZIP builder supports Linux and macOS on x64 and arm64. The Linux x64 package was exercised with the bundled runtime and an empty `PATH`.
+The Rust Core owns the case and handles parsing, indexing, search, and evidence verification. Pi uses those tools to investigate with a model you configure, such as Qwen4 served by PolyStrata. The dashboard and CLI can browse and verify evidence without a model.
 
-For Windows x64, download the ZIP from the **Artifacts** section of a successful **Windows x64 ZIP** run in GitHub Actions. Extract it and open the `lia-…-windows-x64` folder. Run `.\lia.exe --help` in PowerShell. The workflow builds the x64 MSVC executable and tests the extracted package with a loopback mock API before uploading the ZIP.
+[Quick start](#quick-start) · [PolyStrata setup](#connect-pi-to-polystrata) · [Manual investigation](#investigate-without-a-model) · [Report format](#incident-report-format) · [Case files and recovery](#case-files-and-recovery)
+
+## What LIA does
+
+- **Discover and index selectively.** Register files first, preview how they parse, and index the sources or ranges relevant to the case. LIA supports plain text, CSV, TSV, JSONL, JSON, and GZIP-compressed input. The index references original files and reads log text on demand.
+- **Search, group, and inspect records.** Filter by text, typed fields, classification, or time. Group related records to see distributions and open the matching records from the dashboard. Where a source has no confirmed UTC offset, you can still use its recorded local time. Searches and aggregates report their scope and omissions.
+- **Keep the investigation in the case.** Save findings and hypotheses, evidence-backed classifications, open tasks, and measurements you can cite again. When you revisit a finding, its evidence and review history are available alongside the current text.
+- **Review and export a report.** Publish Markdown with a companion evidence JSON file. A report can cite an original record, a finding, or a saved measurement. LIA verifies references and requested field comparisons. The investigator assesses whether the evidence supports the conclusions.
+
+## Quick start
+
+### 1. Install or build
+
+| Platform | How to get LIA |
+| --- | --- |
+| Windows x64 | Open a successful workflow run and download the Windows ZIP under **Artifacts**. [Windows x64 ZIP workflow](https://github.com/sumeshi/lia/actions/workflows/windows-x64.yml) |
+| Linux or macOS | From the checkout, run `bash scripts/package-lia.sh`. The x64 or arm64 ZIP is written to `target/`. [Build requirements](#build-and-test-from-source) |
+
+Extract the whole ZIP and run the executable from the extracted directory. The package includes Pi and Node.js. On Windows, use `.\lia.exe` in PowerShell where the examples use `./lia`.
+
+### 2. Start an investigation
+
+The examples use `./logs` as the input directory and `./case` as the workspace LIA creates. You can also pass individual log files. Keep the original inputs available so LIA can verify their contents when you follow a citation.
+
+[Configure a model](#connect-pi-to-polystrata), then start the bundled terminal agent.
 
 ```sh
 ./lia -w ./case chat ./logs
-./lia -w ./case view
 ```
 
-The second command prints the dashboard link for the running case. Open that link locally. The same case can use the Pi terminal and dashboard concurrently.
+Choose a model with `/model` in Pi. LIA registers the supplied inputs and prints the local dashboard link. Open that link to follow the case, then paste the following prompt into Pi.
 
-For development, install Rust 1.88 or newer and a C++ toolchain. `scripts/package-lia.sh --prepare` installs the pinned Pi runtime next to the source. `scripts/package-lia.sh` builds a release ZIP using the lockfiles and a verified Node.js archive. `cargo test --locked` also runs the offline workflow tests.
+```text
+Investigate these logs and save a Markdown report. Summarize what happened,
+cite the supporting records, and explain any gaps or unresolved questions.
+```
 
-## Run an investigation
+If you already have a question, put it up front. For example, ask “Did any account sign in successfully after repeated failures?” You can add a time range, source, or host if you know it. Ask Pi which sources and dates support its answer when the scope matters.
+
+### 3. Review the findings and report
+
+Use **Files** to see which inputs were found and indexed, and **Timeline** or **Groups** to inspect the matching records. In **Reports**, open the report and follow its citations. For example, `[E42]` identifies an original log record, `[F2]` a saved finding, and `[Q3]` a saved search or aggregate with its scope. Check that original records support the narrative and that reported counts cover the stated sources and dates.
+
+Published reports are saved under `./case/reports/` by default. The Markdown is the report you read. Its companion `.evidence.json` records verification status, saved measurements, and any targeted field checks. After leaving Pi, you can list and export reports from the CLI. Substitute the ID from the list for `1`.
 
 ```sh
-lia -w ./case scan ./logs
-lia -w ./case scan ./logs --index --contains "authentication" --web
-lia -w ./case inventory
-lia -w ./case inspect-source 1
-lia -w ./case index-source 2
-lia -w ./case sources
-lia -w ./case query --source 1 --text "authentication failed"
-lia -w ./case read 42
-lia -w ./case view
+./lia -w ./case reports
+./lia -w ./case export-report 1
+./lia -w ./case export-report 1 --evidence
 ```
 
-`scan` and `chat` register files without building a record index by default. This keeps discovery inexpensive for directories containing many small files. Use `scan --index` for offline indexing with the supplied parser and filters. It commits by file and reports what remains pending when interrupted. Repeat the scan to continue. It skips already committed files whose complete native fingerprints and import options still match. A previously registered input that has disappeared is reported in `skipped_inputs` while discovery continues for available inputs. Use `inventory --path FRAGMENT` to find an inventory ID by a case-insensitive literal path fragment. The model's `inventory` tool and the dashboard accept the same filter. `inspect-source` reads the complete text and records SHA-256 for sufficiently small files (up to 2 KiB of original and displayed text). A small source can be reviewed without adding a record index. A Pi no-finding review is scoped to the inspected SHA-256, conversation, and explicit objective. A different objective requires another inspection. `index-source` indexes one selected inventory entry. `import` explicitly indexes the files specified by path. Each indexed source version has a file SHA-256, evidence offsets, and stable record IDs.
+### 4. Resume the case or run one prompt
 
-Adding an import scope to a verified original with compatible parsing keeps previous ranges searchable. Overlapping records retain their evidence IDs. Use `--replace-scope` or the Pi tool's `replace_scope` to switch the current index to the new selection. A replaced original or incompatible parser also creates a new current source. `scope_replacements` reports these changes, and exact historical IDs remain available. `filtered_records` counts the complement of the combined index.
+Run `./lia -w ./case chat` to reopen the most recent conversation for the same workspace. Use `/resume` in Pi to select another conversation in that case. Previously saved findings, tasks, measurements, and drafts are available when you return.
 
-Use `lia -w ./case sources --source ID` or `lia_sources` with `source` to page through the saved import conditions for one indexed source. Each entry includes the indexed revision and any inclusive `from`, exclusive `to`, literal, or regex filters. An `earlier_revision` entry describes the saved earlier bytes, which can leave later appended records outside that selection.
-
-Reimporting identical content refreshes a changed file fingerprint. When reading referenced text, LIA checks the original's file identity, size, and change times. If the fingerprint differs or is unavailable, it verifies the file's SHA-256 before returning text. For plain text and JSONL with ordinary line framing, LIA can verify that the old bytes are an exact prefix and index only appended records. A verified append preserves an existing archive exclusion. Reimporting a verified move with the same parsing options preserves source and record IDs and updates the evidence location. Replacements, shorter files, and uncertain record boundaries produce a new current revision. Historical records remain available by explicit source or record ID. `source archive ID` excludes a source from ordinary queries and `source restore ID` restores an eligible archived source. `findings --source ID` shows findings citing that indexed source.
-
-Search is case-insensitive and literal. Add `--source`, `--id`, inclusive `--from`, exclusive `--to`, or `--timeline` to narrow the indexed scope. Use RFC3339 timestamps with explicit offsets. The index preserves nanosecond timestamps. During import, `--contains`, `--regex`, `--filename-contains`, `--since`, and `--until` constrain the imported subset. Check `complete`, `omitted`, `source_scope`, and `inventory_scope` before treating a negative search as conclusive. Results report truncated records, unknown field parses or timestamps, unavailable originals, and records filtered during indexing. Available matches are returned even when some originals are unavailable. The inventory distinguishes stale indexes, missing files, and intentional archival. To continue across a large result set, pass `next_after_id` to `query --after-id` with the same filters and sort order. `group --exact` excludes incomplete records. `group --field` keeps JSON values of different types in separate groups. `group --pattern` uses Rust regular expressions with ASCII shorthand classes and word boundaries. Select a fresh group key after upgrading when reusing a field or pattern selector. Previously frozen classifications retain their saved record membership. Normalized groups derive their keys on demand. Use `import --group-index` to precompute keys when the analysis needs repeated grouping.
-
-Within one indexed source, `query --source 1 --local-timeline --local-from 2026-10-01T02:00:00 --local-to 2026-10-01T04:00:00` searches the recorded wall clock. `group --source 1 --local-interval hour` aggregates that clock. Local bounds have no offset, and the end is exclusive. Results distinguish original timestamp text, local datetime, and UTC. Existing indexes backfill local time from stored text where possible.
-
-Use `--where JSON` on the CLI or `where` in a Pi selector for `and`, `or`, `not`, literal text, regex, and typed field conditions. A failed parse or incomplete original can leave the result of a predicate unknown, including when it is negated.
-
-Use `sources --source ID --timeline` or `lia_sources {source: ID, timeline: true}` for indexed time minima and maxima, first and last record timestamps in file order, ordering reversals, and unknown counts for both UTC and local time.
+For a single run, save your default model with `Ctrl+S` in Pi's `/model` picker, then run:
 
 ```sh
-lia -w ./case query --where '{"op":"and","terms":[{"op":"field","field":"action","value":"login_failed"},{"op":"field","field":"username","value":"alice"}]}'
-lia -w ./case group --fields username,src_ip --where '{"op":"field","field":"action","value":"login_failed"}'
-lia -w ./case group --interval hour
+./lia -w ./case investigate ./logs --prompt "Investigate these logs and save a Markdown report with evidence citations and any gaps in coverage."
 ```
 
-Group by two to four fields together or by UTC minute, hour, or day. A group result's `bucket_scope` describes the original search and grouping. Add a row's `key_sha256` to that object and pass it as `--within JSON` to `query`, `group`, or `classify set`. You can add `--where` for exceptions or use `group` with another grouping mode to see a distribution within the same bucket.
+`investigate` runs one prompt and checks whether a new report was saved. Add `--web` to use the dashboard while the investigation runs. If the run stops early, its committed findings, tasks, and drafts stay in the case.
 
-Use `--classification unreviewed,undetermined` to search, group, or classify records with either of those states. Pi accepts the same list as `classification` on `lia_query`, `lia_group`, or the selector for `lia_count`, `lia_classify`, and `lia_export_records`. The newest active decision determines each record's state. `unreviewed` is the set with no applicable decision. Filters combined with `within` narrow the inherited states. If an applicable legacy decision's members cannot be recovered, the state filter returns an error instead of guessing.
+## Connect Pi to PolyStrata
 
-Pass `value_json` to send a large integer or another typed JSON value through Pi without rounding in JavaScript. For example, use `{"op":"field","field":"filetime","value_json":"133800000000000001"}` for an exact numeric match. To match a JSON string, include the JSON quotes inside `value_json`. Supply one of `value` or `value_json` for each field predicate.
-
-Pi query results use `parsed_fields_json` for parsed objects containing integers outside JavaScript's safe range. Import previews use `fields_json` for the same purpose. These values are JSON text so the digits stay exact, and the existing excerpt size limits still apply.
-
-`read` verifies the original SHA-256 in addition to displaying an evidence excerpt. Pass multiple record IDs or `--context N` to verify the selected and nearby records together. When a file has returned to a previously verified indexed version containing the cited record, `read` reports `verified_indexed`. `verified_prefix` identifies evidence from an exact indexed part of the same plain original, with its checked byte length. If newer bytes have changed, one sequential pass can still verify an earlier indexed prefix for records selected from that extent. Dashboard evidence pages use one verified in-memory capture and show its verification time. The capture expires after five minutes or when it is replaced by another verification. GZIP evidence offsets refer to the decompressed stream. Materialize a selected interval with `materialize SOURCE_ID --day YYYY-MM-DD` (UTC) or explicit `--from` and `--to` bounds. An exact historical revision or a verified prefix of a growing plain original can supply the window when it covers every record that needs caching. Use `--max-bytes` and `--max-total-bytes` to bound cached text. `unmaterialize` accepts the same time window and verifies the original before freeing cached data. DuckDB can reuse freed space.
-
-```sh
-lia -w ./case classify set suspicious --text "authentication failed" \
-  --reason "Failures require account verification" --evidence 42
-lia -w ./case finding hypothesis "Unusual login activity" --evidence 42
-lia -w ./case findings --source 1
-lia -w ./case review-finding 1 confirm --reason "Independent record supports the finding"
-lia -w ./case finding-reviews 1
-lia -w ./case coverage
-lia -w ./case state
-```
-
-Classifications retain a frozen set of matched record IDs, the selector, evidence, and actor. New classifications also record `selection_coverage` with exclusions such as filtered records or unknown timestamps. A stale or missing active original must be resolved before classifying its current source scope. An explicit record ID or a historical revision can still be used for decisions on indexed evidence. The newest applicable classification wins on overlapping records. Use `classify revise` or `classify undo` to change a decision with history intact. Earlier classifications may lack frozen membership and are identified as such.
-
-For a group classification from Pi, `lia_classify` with `action: "preview"` returns the exact affected count, representative evidence, and a review token. After checking that the evidence supports the proposed scope, use the same selector and token with `action: "set"` and cite the representative IDs. Up to three matches can be classified directly when every matched record is cited.
-
-Use `review-finding` to confirm, dismiss, or reopen a saved finding. The review records the actor, reason, and time alongside the finding's original provenance and evidence. `finding-reviews` lists the history with the newest decision first. Pass `next_before` to `findings --before` to continue in newest-first order while the investigation saves new findings.
-
-Start the dashboard with `scan --web`, `chat`, or `view`. A dashboard started by `scan --web` stays open after the offline work finishes. Use the link printed by LIA to authenticate the browser. `view` reuses an active case's dashboard. Other commands that open the same case DB report a busy case until the active Core exits.
-
-Use **Stop server** to end a standalone `lia view`. In a dashboard opened by `chat`, `investigate --web`, or `scan --web`, the terminal command controls the server lifecycle. Closing the browser leaves the terminal command running.
-
-**Timeline** shows time-bucket counts, active classifications, and a record grid. It uses UTC by default. Select one indexed source to search and chart its local clock, including records whose UTC offset is unknown. Select a time bucket to narrow the grid or Shift-click to extend the range. Use record order to include records without a usable timestamp. **Files** lists discovered inputs and indexed files together, with recorded hashes, previous revisions, and saved import scopes in the side pane. **Groups** starts with normalized message text and supports selecting fields by JSON Pointer. Open a group to inspect its matching records in Timeline.
-
-`reports` lists saved reports and `export-report ID` writes Markdown to stdout. Use `todo list --status open`, `todo show ID`, and `todo history ID` to retrieve tasks and their decisions. `activity` shows saved operations and their outcomes. Findings, reports, ToDo lists, and activity expose cursor pagination.
-
-## Configure Pi and Polystrata
-
-`lia chat` starts the bundled Pi terminal interface and shows its dedicated profile directory. Use Pi's `/login`, `/model`, and `/resume` commands to manage provider authentication, choose a model, and revisit a case conversation. The most recent case conversation opens by default. Pi writes conversations under the case's `pi-sessions/` and starts in its `work/` directory. A new branch or conversation still sees the current case DB.
-
-The packaged executable uses its adjacent `config/` directory for `auth.json`, `models.json`, `settings.json`, `skills/`, and `prompts/`. The bundled runtime lives in `pi/`. Set `LIA_PI_PROFILE` to an absolute path to keep using an existing dedicated profile or select one on another drive. Source builds use the OS profile default, `$XDG_CONFIG_HOME/lia/pi` or `~/.config/lia/pi` on Linux and `%LOCALAPPDATA%\LIA\pi` on Windows. Only explicitly named model-key variables with the `LIA_PI_KEY_` prefix are carried into Pi. The launcher isolates Pi's settings, auth files, project context, and skills from a normal Pi installation.
-
-For Qwen4 via Polystrata, use the endpoint and exact served model ID from your deployment. Save the following in the dedicated profile's `models.json` and choose the model from `/model`. `LIA_PI_KEY_POLYSTRATA` can be supplied in the parent environment when the endpoint requires a key.
+Start PolyStrata and load your model. Add this provider to `config/models.json` beside the packaged executable. For a source build or custom profile, use the profile directory printed by LIA. [PolyStrata](https://github.com/simplexai-labs/PolyStrata)
 
 ```json
 {
   "providers": {
     "polystrata": {
-      "baseUrl": "https://your-polystrata-host/v1",
+      "baseUrl": "http://127.0.0.1:8080/v1",
       "api": "openai-completions",
-      "apiKey": "$LIA_PI_KEY_POLYSTRATA",
-      "models": [{ "id": "your-served-qwen4-model-id" }]
+      "apiKey": "local",
+      "models": [{ "id": "YOUR_SERVED_MODEL_ID", "contextWindow": 65536 }]
     }
   }
 }
 ```
 
-The chosen model receives the bounded investigation context and excerpts that it requests through LIA tools. On compaction, LIA builds a checkpoint of up to 3 KiB from the objective, saved Finding and ToDo IDs, and recent evidence references. Saved details remain in the case database and can be retrieved on demand. Keep sensitive cases on an appropriate endpoint. Live Polystrata compatibility depends on the deployment's streaming and tool-call configuration.
+Set the URL, model ID, and context window to match your deployment. The example uses PolyStrata's default loopback address and a placeholder key for a local server that accepts it. For an authenticated server, set `apiKey` to `"$LIA_PI_KEY_POLYSTRATA"` and supply that environment variable before starting LIA. Model-assisted runs send the investigation context and requested log excerpts to the configured endpoint.
 
-Use `investigate` to run one prompt through Pi in print mode. This continues the case's most recent conversation and checks that Pi saved a new report. `--web` keeps the authenticated dashboard open after the run. Use `scan` for model-free discovery and indexing.
+### Reference model setup
 
-`investigate` exits with `0` after normal completion with a new report, `1` for execution failures, `2` when the model reaches its output token limit, stops with an empty or reasoning-only reply, or finishes without a new report, and `130` when the investigation is interrupted. Closing the dashboard after the investigation finishes preserves its exit code. Findings, tasks, and drafts saved before interruption remain available on resume.
+This is the maintainer's local setup.
 
-In the source checkout, generate reproducible synthetic cases with expected evidence and verdicts using `python3 scripts/eval-investigations.py /tmp/lia-eval`. The optional evaluation run records citations, classification accuracy, duration, tool calls, and provider-reported tokens. [Evaluation instructions](scripts/eval-investigations.md)
+| Component | Configuration |
+| --- | --- |
+| Inference server | PolyStrata |
+| Model | Qwen4-35B-A3B, UD-IQ4_XS |
+| Agent and context | Pi Coding Agent, 64K tokens |
+| CPU | Intel Core i7-8700 |
+| GPU | NVIDIA GeForce RTX 2070 SUPER, 8 GB VRAM |
+| RAM | 40 GB DDR4 |
+| OS | Arch Linux |
 
-```sh
-lia -w ./case investigate ./logs --prompt "Investigate unusual authentication events" --web
-```
+## Investigate without a model
 
-### Investigate from Pi
-
-Ask Pi to list inputs, sample specific files and try parser settings before indexing. The evidence IDs in search and group results lead to verified original text and nearby records. Pi can pass a returned `bucket_scope` with the group's `key_sha256` to `within`, then apply a further `where` filter or group again using `fields` or `interval`. The count tool reports the number of indexed matches with coverage information. Ask Pi to save supported findings and next steps, and to group and classify the relevant records with a reason. Updating a finding preserves its original citations and past decisions. The case tools distinguish unindexed inputs, excluded and unparsed records, omitted timestamps and unavailable originals.
-
-Use the native parser when it already reads the timestamp correctly. `lia_preview_import` compares a proposed format against supported native clocks and reports what the sample could verify. Indexing rejects conflicting interpretations. A parsed local time without an offset is reported separately from a timestamp that failed to parse.
-
-Pass `fields` to `lia_query` or `lia_read` to get selected values from a record. Use literal top-level field names or JSON Pointers for nested fields. A null value, a missing field, and an unavailable record are reported separately. Copy the `E` reference from a result into `lia_read`. For UTC order use `sort: "timestamp"` with `from` or `to` bounds. Within one source use `sort: "local_timestamp"` and `local_from` or `local_to`, or `local_interval` in `lia_group`. Use `lia_sources {source: ID, schema: true}` for sampled field names, types, examples, and parser settings. Pass nested group paths in `paths`.
-
-Field diagnostics describe individual filter terms and grouping fields. CSV headers and declared fields can establish absence where the schema is known. Diagnostic samples from variable schemas describe only their observations. Use the suggested `lia_sources` call to verify names and types. Read-time `decode_json` exposes values for inspection and report checks.
-
-Count and Group save bounded measurements by default. Pass `save: false` for a live-only aggregate, or `save: true` to save a Query page. Captures preserve the selector, capture time, window, and coverage. Reopen one with `lia_case_state {query_id: ID}`, or use `queries: true` to find it by a short selector preview and count basis. Attach its ID in a Finding's `query_ids` or cite it in a report as `[Q3]`. Compare the saved selector with the claim, and check whether the collection could have recorded the event before interpreting a zero.
-
-Use `lia_count` with `patterns` to count up to 12 literal keywords in one pass through the selected records. It returns a separate count and a representative evidence reference for each keyword. A record can contribute to more than one keyword.
-
-With `capture: true`, `lia_group` ranks up to 40 buckets once and pages through those results for five minutes. Continue with the returned `snapshot` and `next_offset`. Counts and coverage reflect `captured_at`. Representative labels are read when displayed, and a new search or classification resolves the selected bucket against current evidence.
-
-Group keeps matching records, grouped records, records excluded from grouping, and total groups in the measured scope separate. `capture_range` gives the saved half-open range with groups before and after it when known. Older measurements can show unknown totals. Reopening a saved Q shows available measurement inserts and `capture_row` numbers for reporting.
-
-For repeated searches of a short interval, ask Pi to use `lia_materialize` on an indexed source and a UTC day or RFC3339 range. `lia_unmaterialize` frees the cached text for that window once the original passes verification. Both report record counts and byte totals.
-
-Use `lia chat --report-dir DIRECTORY` to select an existing export directory. The default is `reports/` in the case. Read the `reporting` skill, then save a Markdown draft under `work/` with `lia_work_write`. Copy actual Finding, evidence, and saved measurement IDs into bracketed citations such as `[F12]`, `[E42]`, and `[Q3]`. Use code spans for literal IDs. Bare citation-like tokens may produce warnings. Explicit malformed citations block review and require correction using actual case references. The Core publishes to the same relative path in the report directory after review. When reporting no findings, pass `no_findings: true` and describe the checked scope and limits.
-
-A failed publication keeps the draft available for editing or retry. Use `lia_case_state {report_review: {path: "draft.md"}}` to compare the draft with its citations. Choose evidence `fields` or give explicit `checks` with `evidence_id`, `field`, and a typed `equals` value. For JSON encoded inside a string, specify the string's JSON Pointer in `decode_json` and the decoded field in `fields` or a check. Continue with the same path and `snapshot`, using `next_offset` as `offset` until a page returns `review_token`. Pass that token to `lia_finalize_report`. Changes to the draft or a cited Finding, or restarting LIA, require a new review. The investigator evaluates narrative claims.
-
-For a local correction, pass `replace: {old, new}` and the current SHA-256 to `lia_work_write`. The old text must occur exactly once. Use `append: true` to add a section.
-
-Put `{{lia:count Q3}}` or `{{lia:table Q8 rows=2,5}}` on its own line between blank lines to insert values from a saved measurement. Table rows are numbered from one within the capture. The reviewed and published Markdown use the same expanded text, and the evidence JSON records its body SHA-256. To add a few explicit checks after finishing the review, pass `add_checks: true`, the existing `path` and `snapshot`, and the additional checks without an offset.
-
-The published Markdown names its companion `.evidence.json` receipt. New receipts record targeted evidence IDs, fields, expected values, and results in `mechanical_review.checks`. `mechanical_review.check_count` is zero when no checks were requested. The receipt also preserves each cited Finding's kind and body at publication and captured measurements for saved queries. LIA compares original availability at review and publication, warns about changes, and records both states. Reports may be published with documented original unavailability. Open the receipt from the dashboard or use `export-report ID --evidence`. The record export tool writes bounded JSONL pages under `work/` with evidence IDs, indexed SHA-256, original positions, and excerpt availability.
-
-## Diagnostics and recovery
-
-The case keeps prompts, tool arguments and results, the loaded Skill content, and model output in the Pi session history. `investigation.sqlite` records decisions and operation receipts with their inputs, status, timings, and result or failure. Mutating tools use operation IDs. A repeated request with the same ID returns the saved result. An interruption during a cross-store operation can leave an uncertain receipt. Check the recorded state before issuing another update. Escape in Pi or Cancel operation in the dashboard requests cancellation. Committed updates remain available.
+The CLI and dashboard work without model credentials. Start by registering the inputs and inspecting the inventory.
 
 ```sh
-lia -w ./case trace list
-lia -w ./case trace export 1 > trace-1.jsonl
+./lia -w ./case scan ./logs
+./lia -w ./case inventory
 ```
 
-`traces.sqlite` records provider timings and token usage, stop reasons, compactions, skill reads, and tool results through the end of the run. The request immediately after a compaction identifies that compaction so it can be compared with ordinary requests. Redacted structured bodies have separate caps of 128 KiB per event and 2 MiB per run. Use the Pi session ID and tool operation IDs to match traces with the transcript. Historical traces from the former agent can also contain original HTTP or SSE captures. Trace export still reads version 1 and 2 events from existing cases.
+Use `inspect-source` to preview a registered input by its inventory ID or `index-source` to index it. For a small collection, you can index the directory and run a case-insensitive literal search directly.
 
-## Extend log parsing and investigation skills
+```sh
+./lia -w ./case scan ./logs --index
+./lia -w ./case query --text "authentication failed"
+```
 
-Place a user Skill at `skills/<name>/SKILL.md` under the dedicated Pi profile. A user Skill with the same name takes precedence over the bundled one. `lia init ./lia-config` exports editable copies. `lia --skill-dir ./lia-config chat` explicitly selects that Skill configuration instead of the profile's own Skills. Bundled skills cover discovery, parsing, investigation, classification, reporting, and interpretation of EvtxECmd exports. Add or change trusted Markdown Skills to adapt the workflow.
+Take a record ID from the query result and pass its numeric part to `read`. For example, the following verifies the original for `[E42]` and requests two nearby indexed records on each side.
 
-Skills can be up to 256 KiB. `lia_skill` returns bounded UTF-8 pages. Continue with `next_offset` and the returned `sha256` so all pages come from the same version. To customize the system prompt, add `prompts/SYSTEM.md` outside the case work directory. LIA checks the explicit `--skill-dir` first, then the dedicated profile, then the bundled prompt. The case tool restrictions continue to apply.
+```sh
+./lia -w ./case read 42 --context 2
+./lia -w ./case view
+```
 
-For unknown log formats, `--parser parser.json` accepts a declarative definition. For example:
+Open the localhost link printed by `view`. In **Files**, you can see inventory entries, import scopes, and earlier source revisions. **Timeline** uses UTC by default. Select one source to inspect its local clock, or use record order to include records without a usable timestamp. **Groups** lets you open a group and inspect its matching records in **Timeline**. A standalone dashboard holds the case open. Use **Stop server** before running commands that need to open the case databases.
+
+### Narrow the scope and check what was searched
+
+- Use `scan --index --contains "authentication"` to index records matching a literal filter. Use `index-source` when you only need one input, or `import` to explicitly index paths. A scan interrupted during indexing can be run again to continue from committed files.
+- Add `query --source ID` to search one indexed source. Use RFC3339 timestamps with offsets for `--from` and `--to`. For a single source without a confirmed UTC offset, use `--local-timeline` with offset-free `--local-from` and `--local-to`. Time starts are inclusive and ends are exclusive.
+- Use `group --field FIELD` to see a distribution or `sources --source ID --timeline` for time minima, maxima, ordering reversals, and unknown timestamps. Time bounds can differ from the first and last records in file order.
+- Check `complete`, `omitted`, and the scope information in search output before drawing a conclusion from zero matches. Unindexed, filtered, unparsed, and unavailable records can limit what a search establishes.
+- Use `read` to verify excerpts against originals. LIA can reuse evidence IDs for verified unchanged records and retains historical IDs when a replacement creates a new source revision. LIA reports when it can no longer verify an original.
+
+## Incident report format
+
+LIA's reporting Skill starts a report with a **5W1H summary**. The reader should be able to answer these questions before reading the full findings.
+
+| Question | What to report |
+| --- | --- |
+| What | The activity investigated and the outcome the evidence supports |
+| When | First and last observed times and their clock basis, with detection or response times when known |
+| Where | Where the activity was observed and which systems, services, or data were affected |
+| Who | Observed accounts, processes, or other actors, with attribution only when supported |
+| Why | Established causes or contributing factors, with hypotheses and unknowns marked |
+| How | The supported sequence or mechanism, including gaps between events |
+
+The body gives **Scope and coverage**, a cited **Timeline**, **Findings and assessment**, **Impact and response**, and **Open questions and next steps**. A preliminary or no-finding report can use the same outline with brief entries. For example, record which sources were searched before stating that nothing matched. If the required source is absent, state that the activity could not be observed in the collection.
+
+The outline draws on the impact, timeline, and follow-up sections in public incident templates and the event attributes used in application logging. [PagerDuty postmortem template](https://github.com/PagerDuty/incident-response-docs/blob/master/docs/after/post_mortem_template.md) · [GitLab production incident template](https://gitlab.com/gitlab-com/gl-infra/production/-/blob/master/.gitlab/issue_templates/incident.md) · [OWASP logging guidance](https://github.com/OWASP/CheatSheetSeries/blob/master/cheatsheets/Logging_Cheat_Sheet.md#event-attributes)
+
+### Review evidence and draft claims
+
+- **Inspect structured fields.** Ask Pi to show the source schema and request only the fields it needs. In Pi's query and read tools, use top-level field names or JSON Pointers for nested fields. Specify `decode_json` when a field contains encoded JSON.
+- **Preserve counts and search scope.** Pi's count and group tools save bounded measurements by default. It can save a query page explicitly, then reopen the saved result and cite it with a `[Q#]` reference. Check the selector, covered time range, excluded records, and captured page before reporting a total.
+- **Keep findings and hypotheses up to date.** Ask Pi to record what the logs show, distinguish uncertain explanations, and save concrete next steps. Use `findings`, `review-finding`, or `todo list --status open` from the CLI to inspect or review saved work. Preview the affected records before applying a broad classification.
+- **Review the current draft.** Pi saves the draft under `work/` and can compare selected fields with expected values during report review. After a change to the draft or a cited finding, review the updated version before publication. The receipt preserves which field checks ran and what the cited findings said at publication.
+
+## Case files and recovery
+
+| Path | Contents |
+| --- | --- |
+| `logs.duckdb` | Source inventory, indexed records, and original file references |
+| `investigation.sqlite` | Findings, classifications, tasks, saved measurements, and operation history |
+| `pi-sessions/` | Conversation, prompts, tool calls and results, and Skill reads |
+| `traces.sqlite` | Provider timing, token usage, stop reasons, compactions, and tool diagnostics |
+| `work/` and `reports/` | Working files and drafts, published Markdown, and evidence receipts |
+
+The case normally stores references to the original log files. Retain those files when archiving a case you want to verify later. To cache a selected UTC time window for repeated reading, use `materialize`. Use `unmaterialize` to release it after verifying the original.
+
+If you interrupt Pi with Escape or cancel a dashboard operation, committed updates remain in the case. Use `activity` to check an operation's recorded outcome before retrying it. If the model stops or the run fails, compare its conversation with the provider trace.
+
+```sh
+./lia -w ./case trace list
+./lia -w ./case trace export 1 > trace-1.jsonl
+```
+
+## Customize parsers and Skills
+
+LIA uses the dedicated Pi profile shown on startup. A packaged build defaults to its adjacent `config/` directory. Set `LIA_PI_PROFILE` to an absolute path to choose another profile. Pi's `/login` and `/model` manage provider access and model selection. The model-key variables passed through by LIA use the `LIA_PI_KEY_` prefix.
+
+For logs that need custom parsing, pass `--parser parser.json` to `inspect` to check a sample, then reuse the parser when indexing. LIA supports native, regex, delimited, and key-value configurations. A time without an explicit or configured offset retains its original text and local time when parseable.
 
 ```json
 {
@@ -179,36 +193,10 @@ For unknown log formats, `--parser parser.json` accepts a declarative definition
 }
 ```
 
-Other rule types are `delimited` (`delimiter` and `fields`), `key_value`, and `native` for adding timestamp rules to structured input. UTC normalization uses the record's explicit offset or a fixed `timestamp_offset` from an operator-supplied parser. Values without an offset remain available in their original form with an unknown UTC time. Pi can use operator-configured offsets. Import previews show the original timestamp and its normalization basis. A `record_start` regex can define multiline boundaries for plain text. Use `inspect --parser parser.json ./logs` or ask Pi to preview the settings on a bounded original sample before importing.
+Run `./lia init ./lia-config` to export editable copies of the system prompt and bundled Markdown Skills. Put trusted overrides in the dedicated profile or use `--skill-dir ./lia-config` explicitly. Bundled Skills cover log discovery, parsing, investigation, classification, reporting, and EvtxECmd exports.
 
-## Storage and trust
+## Build and test from source
 
-A case holds `logs.duckdb` and `investigation.sqlite` for the log catalog and investigation state. The Rust process holding the case lock owns both. Pi and the dashboard use its loopback API with distinct credentials. The dashboard reads committed state and supports log browsing while a separate worker verifies an original. Pi can request one case operation at a time. The dashboard remains available to show its progress and request cancellation.
+Install Rust 1.88 or newer and a C++ toolchain. Run `bash scripts/package-lia.sh --prepare` to prepare the pinned Pi runtime for the checkout, or `bash scripts/package-lia.sh` to build the full Linux or macOS ZIP. Run `cargo test --locked` for the Rust suite, including offline workflows. For an evaluation against known evidence and verdicts, use the repository's synthetic investigation cases. [Synthetic evaluation instructions](https://github.com/sumeshi/lia/blob/main/scripts/eval-investigations.md)
 
-Logs are opened for reading and are treated as investigation data. The case file tools reject traversal, symlinks, hard links and writes overlapping registered inputs. Report paths are relative to the selected export directory. Scope information follows the evidence IDs, including whether byte offsets refer to the original file or to a decompressed stream.
-
-The methodology follows the investigation process described in [Vibe-Based Log Analysis](https://sumeshi.github.io/posts/works/vibe-based-log-analysis), including separating observations from hypotheses and preserving context and counterevidence.
-
-## Storage and performance measurements
-
-After the Pi migration, a Linux x86-64 release build scanned 1 GiB of synthetic text (131,072 records) and indexed the one record matching a literal filter. With DuckDB configured for two threads and 512 MB, the scan took 2.49 seconds, peaked at 50.8 MiB of RSS, and left a 4.82 MiB case. The recorded byte position and file SHA-256 identified the original match.
-
-On the same Linux release build, a 10 GiB synthetic file of 1,310,720 fixed-width records with one repeated timestamp was indexed without a group accelerator in 30.3 seconds. Searching for the last record's literal took 6.50 seconds, ID lookup took 0.12 seconds, and SHA-256 verification of the cited original took 9.12 seconds. The case occupied 2.58 MiB and peak RSS across the run was 159 MiB. The repeated metadata compresses well and the timings describe this fixture.
-
-In a separate Linux release test with the bundled Pi, grouping 100,000 synthetic JSONL records by one field produced 45 buckets. The first capture took 772 ms of Core time. For three equivalent continuation pages, the median was 1,202 ms with a live aggregate and 4 ms with captured ranks. The bucket keys, counts, and representative record IDs matched.
-
-In a case with 120 synthetic entries each for findings, entities, relations, classifications, tasks, and activity, ordinary dashboard refresh responses dropped from approximately 5.22 MB to 3.6 kB. Relationship details and classification pages load when opened.
-
-The following earlier measurements used precomputed normalized group keys and synthetic timestamped text logs on Linux x86-64 with a 4-vCPU quota and 32 GiB of RAM. DuckDB used 2 threads, a 512 MB buffer budget, and its bundled dev build. LIA, regex, regex-automata, and SHA-256 used dev builds with optimization level 3. Workspace sizes exclude the source files.
-
-| Workload | Storage | Import | Peak process RSS | Workspace at exit |
-| --- | --- | ---: | ---: | ---: |
-| 256 MiB, 32,768 records | Previous full-text and parsed copies | 10.06 s | 1,049 MiB | 513.30 MiB |
-| Same 256 MiB source | References | 2.67 s | 74 MiB | 1.55 MiB |
-| 10 GiB, 1,310,720 records | References | 112.77 s | 178 MiB | 11.80 MiB |
-
-A literal search for a record near the end of the 256 MiB source took 1.21 s with full copies and 2.65 s with references. Verifying that record against the original took 0.36 s and 0.38 s respectively. The 10 GiB source used 8 KiB records with repeated event shapes. Finding a literal match in the last record took 63.51 s. Looking it up by ID took 0.66 s, and verifying its bytes and original SHA-256 took 19.65 s. Workspace size depends on the number of records and the compressibility of index metadata.
-
-Materializing a one-minute interval in the 256 MiB case added 15.50 MiB to the workspace for 1,920 selected records. Repeating the command added zero records. With the original moved away, the selected records retained their text and adjacent records stayed referenced.
-
-With inventory-only scanning, 20,000 synthetic one-line files were registered in 1.13 s, using 2.01 MiB in the log database with zero indexed records. On a separate 100,000-record fixture with distinct normalized keys, the default index used 1.76 MiB and the opt-in group index used 5.01 MiB. These runs used the debug CLI.
+[MIT license](LICENSE)

@@ -1,5 +1,5 @@
 use crate::{
-    case_files::{CaseFiles, WorkEdit, report_evidence_name},
+    case_files::{CaseFiles, WORK_ANCHOR_BYTES, WorkEdit, WorkReadTarget, report_evidence_name},
     core::tool_arguments,
     coverage,
     ingest::{self, ImportOptions, LogFormat, ParserDefinition, ParserRule},
@@ -110,9 +110,16 @@ impl Context<'_> {
                     (4..=4096).contains(&limit),
                     "Work read limit must be 4–4096 bytes"
                 );
+                let target = match (input.offset, input.anchor.as_deref()) {
+                    (None, Some(anchor)) => WorkReadTarget::Anchor(anchor),
+                    (offset, None) => WorkReadTarget::Offset(offset.unwrap_or_default()),
+                    (Some(_), Some(_)) => bail!(
+                        "Omit offset for an anchor excerpt. To page the file, omit anchor and copy next_args."
+                    ),
+                };
                 return self.files.read_work(
                     &input.path,
-                    input.offset.unwrap_or_default(),
+                    target,
                     limit,
                     input.expected_sha256.as_deref(),
                     &protected,
@@ -127,7 +134,12 @@ impl Context<'_> {
                         old: &replace.old,
                         new: &replace.new,
                     },
-                    _ => bail!("Supply content or replace. Append requires content."),
+                    (_, Some(_), _) => bail!(
+                        "For a partial replacement use replace with old and new. Omit content and append."
+                    ),
+                    _ => bail!(
+                        "Supply content for a full write or append, or use replace for a partial edit."
+                    ),
                 };
                 let result = self.files.edit_work(
                     &input.path,
@@ -154,74 +166,27 @@ impl Context<'_> {
                     );
                 }
                 let receipt = self.reviews.completed(
+                    self.state,
                     self.scope.session,
                     &input.path,
                     input.review_token.as_deref().context(
                         "Complete report_review and pass its review_token before publishing.",
                     )?,
-                    &draft_sha256,
-                    &scope_sha256,
-                    &rendered_sha256,
+                    crate::report_receipt::ReviewRevision {
+                        draft_sha256: &draft_sha256,
+                        scope_sha256: &scope_sha256,
+                        rendered_sha256: &rendered_sha256,
+                    },
                 )?;
                 return self.publish_report(input, &markdown, receipt, &protected);
             }
+            "report_review" => return self.review_report(args, &protected),
             "case_state" if args.get("report_review").is_some() => {
                 ensure!(
                     args.as_object().is_some_and(|fields| fields.len() == 1),
                     "Use report_review without other case filters"
                 );
-                let request: crate::report_review::Request =
-                    tool_arguments(args["report_review"].clone())?;
-                let draft = self.files.read_report_draft(&request.path, &protected)?;
-                let markdown = crate::report_measurement::render(self.state, &draft)?;
-                let draft_sha256 = crate::report_review::draft_sha256(&draft);
-                let rendered_sha256 = crate::report_review::draft_sha256(&markdown);
-                let read = |request| {
-                    let mut page = crate::report_review::read(
-                        self.conn,
-                        self.state,
-                        request,
-                        &markdown,
-                        self.cancelled,
-                    )?;
-                    page["draft_sha256"] = json!(draft_sha256);
-                    page["reviewed_markdown_sha256"] = json!(rendered_sha256);
-                    Ok(page)
-                };
-                if request.detail.is_some() {
-                    ensure!(
-                        request.snapshot.is_none(),
-                        "Use detail without a review snapshot."
-                    );
-                    return read(request);
-                }
-                if request.add_checks {
-                    ensure!(
-                        args["report_review"]
-                            .as_object()
-                            .is_some_and(|options| options.keys().all(|key| matches!(
-                                key.as_str(),
-                                "path" | "snapshot" | "add_checks" | "checks" | "decode_json"
-                            ))),
-                        "Add checks using path, snapshot, add_checks, checks and optional decode_json."
-                    );
-                } else if request.snapshot.is_some() {
-                    ensure!(
-                        args["report_review"]
-                            .as_object()
-                            .is_some_and(|options| options
-                                .keys()
-                                .all(|key| matches!(key.as_str(), "path" | "snapshot" | "offset"))),
-                        "Continue report_review with only path, snapshot and next_offset as offset."
-                    );
-                }
-                return self.reviews.page(
-                    self.scope.session,
-                    request,
-                    &draft_sha256,
-                    &rendered_sha256,
-                    read,
-                );
+                return self.review_report(&args["report_review"], &protected);
             }
             "export_records" => {
                 return self.export_records(tool_arguments(args.clone())?, &protected);
@@ -250,6 +215,85 @@ impl Context<'_> {
             result["case_id"] = json!(self.case_id);
         }
         Ok(result)
+    }
+
+    fn review_report(
+        &mut self,
+        args: &Value,
+        protected: &impl Fn(&Path, bool) -> Result<bool>,
+    ) -> Result<Value> {
+        let request: crate::report_review::Request = tool_arguments(args.clone())?;
+        let options = args
+            .as_object()
+            .context("Review arguments must be an object")?;
+        let only = |allowed: &[&str]| options.keys().all(|key| allowed.contains(&key.as_str()));
+        if request.detail.is_some() {
+            ensure!(
+                only(&["path", "detail", "offset", "expected_detail_sha256"]),
+                "Read a citation detail with path and detail, then use its next_args."
+            );
+        } else if request.add_checks || !request.resolve_checks.is_empty() {
+            ensure!(
+                only(&[
+                    "path",
+                    "snapshot",
+                    "add_checks",
+                    "checks",
+                    "decode_json",
+                    "resolve_checks"
+                ]),
+                "Update checks with path, snapshot and the specific checks or resolutions."
+            );
+        } else if request.snapshot.is_some() {
+            ensure!(
+                only(&["path", "snapshot", "offset"]),
+                "Continue report_review using the previous result's next_args."
+            );
+        }
+        let draft = self.files.read_report_draft(&request.path, protected)?;
+        let markdown = crate::report_measurement::render(self.state, &draft)?;
+        for resolution in &request.resolve_checks {
+            let reason = resolution.reason.trim();
+            ensure!(
+                !reason.is_empty() && markdown.contains(reason),
+                "Use the exact statement of uncertainty from the revised draft as the resolution reason."
+            );
+        }
+        let draft_sha256 = crate::report_review::draft_sha256(&draft);
+        let rendered_sha256 = crate::report_review::draft_sha256(&markdown);
+        let read = |request| {
+            let mut page = crate::report_review::read(
+                self.conn,
+                self.state,
+                request,
+                &markdown,
+                self.cancelled,
+            )?;
+            page["draft_sha256"] = json!(draft_sha256);
+            page["reviewed_markdown_sha256"] = json!(rendered_sha256);
+            Ok(page)
+        };
+        if let Some(detail) = request.detail.clone() {
+            let path = request.path.clone();
+            let mut page = read(request)?;
+            if let Some(offset) = page["next_offset"].as_u64() {
+                page["next_args"] = json!({"path":path,"detail":detail,
+                    "offset":offset,"expected_detail_sha256":page["detail_sha256"]});
+            }
+            return Ok(page);
+        }
+        let scope_sha256 = crate::report_review::scope_sha256(self.state, &markdown)?;
+        self.reviews.page(
+            self.state,
+            self.scope.session,
+            request,
+            crate::report_receipt::ReviewRevision {
+                draft_sha256: &draft_sha256,
+                scope_sha256: &scope_sha256,
+                rendered_sha256: &rendered_sha256,
+            },
+            read,
+        )
     }
 
     fn group(&mut self, args: &Value) -> Result<Value> {
@@ -1378,23 +1422,6 @@ pub(crate) fn tools() -> Vec<Tool> {
             "query_id":{"type":"integer","minimum":1,"description":"Read one saved search, count or group by Q ID. May be paired with query_offset only."},
             "query_offset":{"type":"integer","minimum":0,"description":"For a saved group, read its next_offset within the saved window."},
             "queries":{"type":"boolean","description":"List saved searches, counts and groups. Use next_before as before to continue that list."},
-            "report_review":{"type":"object","additionalProperties":false,"required":["path"],"description":"Read a draft's E/F/Q citations together. Compare cited evidence with draft lines before publishing.","properties":{
-                "path":{"type":"string","description":"Relative .md draft path under work/."},
-                "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact fields or JSON Pointers. Defaults to a short record excerpt."},
-                "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"JSON Pointers to JSON-encoded strings containing selected fields or check fields. Use on the first page or with add_checks."},
-                "checks":{"type":"array","maxItems":8,"description":"Compare explicit expected values with cited evidence fields using exact JSON types.","items":{
-                    "type":"object","additionalProperties":false,"required":["evidence_id","field","equals"],"properties":{
-                        "evidence_id":{"type":"integer","minimum":1},
-                        "field":{"type":"string","description":"Source field name or JSON pointer."},
-                        "equals":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"}]}
-                    }
-                }},
-                "offset":{"type":"integer","minimum":0,"description":"Use next_offset with snapshot for review, or with the detail citation and its digest for JSON detail."},
-                "snapshot":{"type":"string","description":"Use with path and offset to continue pages, or with add_checks to check more fields after completion."},
-                "add_checks":{"type":"boolean","description":"With a completed snapshot, add up to four checks against unchanged cited records. Omit offset and fields. A failed added check blocks publication."},
-                "detail":{"type":"string","description":"Read full saved Finding or Q details by citation, e.g. F3 or Q2. Does not advance the review."},
-                "expected_detail_sha256":{"type":"string","description":"Copy detail_sha256 when continuing a detail response."}
-            }},
             "text":{"type":"string","description":"Literal search for findings by title and body."},
             "offset":{"type":"integer","minimum":0,"description":"Finding list offset."},
             "before":{"type":"integer","minimum":1,"description":"Use the finding list's next_before to continue with the same filters."},
@@ -1402,6 +1429,31 @@ pub(crate) fn tools() -> Vec<Tool> {
             "body_offset":{"type":"integer","minimum":0,"description":"For one finding, pass its body_next_offset to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
+        ("report_review", "Review or resume a saved report draft. Use next_args for pages or finalization. Correct pending checks by check_id. Evidence checks are mechanical. Evaluate the claims against the evidence.", json!({
+            "path":{"type":"string","description":"Relative .md draft path under work/."},
+            "restart":{"type":"boolean","description":"Recheck citation pages from the beginning. Existing failed checks and their history are preserved."},
+            "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact source fields or JSON Pointers. Defaults to a short evidence excerpt."},
+            "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"Pointers to JSON-encoded strings for fields or checks."},
+            "checks":{"type":"array","maxItems":8,"items":{
+                "type":"object","additionalProperties":false,"required":["evidence_id","field","equals"],"properties":{
+                    "check_id":{"type":"integer","minimum":1,"description":"Copy one unresolved check ID when correcting that check."},
+                    "evidence_id":{"type":"integer","minimum":1},
+                    "field":{"type":"string","description":"Exact field name or JSON Pointer."},
+                    "equals":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"}]}
+                }
+            }},
+            "offset":{"type":"integer","minimum":0,"description":"Copy from next_args. Omit to resume by path."},
+            "snapshot":{"type":"string","description":"Copy from next_args or use for a targeted check update."},
+            "add_checks":{"type":"boolean","description":"Use after paging to add up to four checks or correct one by check_id, including after a blocked check."},
+            "resolve_checks":{"type":"array","maxItems":4,"description":"Keep unresolved evidence in the audit after revising the draft to explain the uncertainty.","items":{
+                "type":"object","additionalProperties":false,"required":["check_id","reason"],"properties":{
+                    "check_id":{"type":"integer","minimum":1},
+                    "reason":{"type":"string","description":"Copy the exact statement of uncertainty from the revised report."}
+                }
+            }},
+            "detail":{"type":"string","description":"Read saved Finding or Q details by citation. Does not advance review."},
+            "expected_detail_sha256":{"type":"string","description":"Copy from next_args when continuing citation details."}
+        }), json!(["path"])),
         ("query", "Search indexed records. Results include an evidence ref, excerpts or selected fields, omissions and next_after_id for continuation.", query_properties, json!([])),
         ("count", "Count indexed records with lia_query filters and save the measurement as Q by default. Check complete and omissions.", count_properties, json!([])),
         ("group", "Group indexed records with lia_query filters. The total_groups and record counts describe the measured scope; capture_range describes up to 40 saved ranks. Choose one grouping option or omit it for normalized messages. For replay add the row's key_sha256 to bucket_scope in within.", group_properties, json!([])),
@@ -1415,7 +1467,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "fields":selected_fields,
             "decode_json":decode_json
         }), json!([])),
-        ("finding", "Save a supported observation or hypothesis. Provide evidence IDs or saved queries. Visible [Q3] citations in the body also link saved queries.", json!({
+        ("finding", "Save a supported observation or hypothesis and cite evidence IDs or saved queries. Use a plain title; Core assigns the Finding ID. Visible Q citations also link saved queries.", json!({
             "kind":{"type":"string","enum":["fact","hypothesis","finding","evidence"]},
             "title":{"type":"string"}, "body":{"type":"string"},
             "evidence":evidence_ids, "query_ids":query_ids,
@@ -1466,17 +1518,18 @@ pub(crate) fn tools() -> Vec<Tool> {
             "path":{"type":"string"}, "after":{"type":"string","description":"Use the previous next_after to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":20}
         }), json!([])),
-        ("work_read", "Read a UTF-8 case work file. Use the first page's SHA-256 to continue the same revision or to edit it.", json!({
+        ("work_read", "Read a UTF-8 case work file. Copy next_args to continue the same revision. Set anchor to locate a passage for an edit without paging.", json!({
             "path":{"type":"string"},
-            "offset":{"type":"integer","minimum":0,"description":"Use next_offset, a UTF-8 byte offset within this file."},
+            "offset":{"type":"integer","minimum":0,"description":"Start at 0 or copy the UTF-8 byte offset returned in next_args."},
             "limit":{"type":"integer","minimum":4,"maximum":4096,"description":"Page size in bytes; a UTF-8 character is never split."},
-            "expected_sha256":{"type":"string","description":"Optional SHA-256 from the first page to reject changes between pages."}
+            "expected_sha256":{"type":"string","description":"Use the SHA-256 in next_args, or use a known SHA-256 when requesting an anchor in that revision."},
+            "anchor":{"type":"string","minLength":1,"maxLength":WORK_ANCHOR_BYTES,"description":"Exact unique literal to locate, up to 512 UTF-8 bytes. Omit offset."}
         }), json!(["path"])),
         ("work_write", "Write content, append content, or replace one exact passage. Edits require the current SHA-256.", json!({
             "path":{"type":"string"}, "content":{"type":"string"},
-            "expected_sha256":{"type":"string","description":"Current digest from work_read at offset 0 or the last successful edit."},
+            "expected_sha256":{"type":"string","description":"Current digest from work_read or the last successful edit."},
             "append":{"type":"boolean"},
-            "replace":{"type":"object","additionalProperties":false,"required":["old","new"],"description":"Copy a literal passage that occurs exactly once. Omit content and append.",
+            "replace":{"type":"object","additionalProperties":false,"required":["old","new"],"description":"Copy a literal passage that occurs exactly once. Use work_read with anchor to locate it. Omit content and append.",
                 "properties":{"old":{"type":"string","minLength":1},"new":{"type":"string"}}}
         }), json!(["path"])),
         ("export_records", "Write one bounded page of indexed excerpts as a new case work JSONL file with evidence IDs, hashes, and original coordinates. Use next_after_id with the same filters and order for the next file.", json!({
@@ -1869,6 +1922,7 @@ struct WorkReadArgs {
     offset: Option<u64>,
     limit: Option<usize>,
     expected_sha256: Option<String>,
+    anchor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -4194,6 +4248,143 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("offset 10")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_review_recovers_failed_check_across_restart_and_requires_resolution() -> Result<()>
+    {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("case");
+        fs::create_dir(&root)?;
+        let source = fixture.path().join("review.jsonl");
+        fs::write(&source, "{\"status\":200,\"phase\":\"complete\"}\n")?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        crate::reference::register(&conn)?;
+        ingest::import(
+            &mut conn,
+            std::slice::from_ref(&source),
+            &ImportOptions::default(),
+        )?;
+        let state = State::open(&root.join("investigation.sqlite"))?;
+        let files = CaseFiles::new(&root, None)?;
+        let cancelled = AtomicBool::new(false);
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &scope,
+            cancelled: &cancelled,
+            evidence: &mut EvidencePager::default(),
+            groups: &mut GroupPager::default(),
+            reviews: &mut Reviews::default(),
+            files: &files,
+            case_id: "fixture",
+        };
+        let path = "retry.md";
+        let args = json!({"path":path});
+        context.execute(
+            "work_write",
+            &json!({"path":path,"content":"Observed status 200 in [E1]."}),
+        )?;
+        let first = context.execute("report_review", &args)?;
+        assert_eq!(first["review_state"], "publishable", "{first}");
+        let result = context.execute(
+            "report_review",
+            &json!({"path":path,"snapshot":first["snapshot"],"add_checks":true,"checks":[
+                {"evidence_id":1,"field":"phase","equals":"complete"},
+                {"evidence_id":1,"field":"status","equals":500},
+            ]}),
+        )?;
+        assert_eq!(result["review_state"], "checks_pending", "{result}");
+        assert_eq!(result["review_progress"]["all_pages_read"], true);
+        let id = result["failed_checks"][0]["check_id"]
+            .as_u64()
+            .context("Missing failed check ID")?;
+        let denied = json!({"path":path,"title":"Audit","review_token":first["review_token"]});
+        assert!(context.execute("finalize_report", &denied).is_err());
+        let same = context.execute("report_review", &args)?;
+        assert_eq!(same["snapshot"], result["snapshot"]);
+        assert_eq!(same["failed_checks"][0]["check_id"], id);
+
+        *context.reviews = Reviews::default();
+        let reopened = context.execute("report_review", &args)?;
+        assert_eq!(reopened["review_state"], "checks_pending", "{reopened}");
+        assert_eq!(reopened["failed_checks"][0]["check_id"], id);
+        let repaired = context.execute(
+            "report_review",
+            &json!({"path":path,"snapshot":reopened["snapshot"],"add_checks":true,"checks":[
+                {"check_id":id,"evidence_id":1,"field":"status","equals":200},
+            ]}),
+        )?;
+        assert_eq!(repaired["review_state"], "publishable", "{repaired}");
+        assert!(
+            repaired["failed_checks"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        );
+        let receipt = context.execute(
+            "finalize_report",
+            &json!({"path":path,"title":"Audit","review_token":repaired["review_token"]}),
+        )?;
+        let report = state.report_markdown(receipt["id"].as_i64().unwrap())?;
+        let sidecar = report::report_evidence(&state, &report)?.unwrap();
+        let audit = &sidecar["mechanical_review"];
+        assert_eq!(audit["check_count"], 2);
+        assert!(audit.to_string().contains("\"mismatch\""), "{audit}");
+
+        let path = "uncertain.md";
+        let draft = context.execute(
+            "work_write",
+            &json!({"path":path,"content":"Status 500 was reported [E1]."}),
+        )?;
+        let blocked = context.execute(
+            "report_review",
+            &json!({"path":path,"checks":[
+                {"evidence_id":1,"field":"status","equals":500},
+            ]}),
+        )?;
+        let reasons = json!([{"check_id":blocked["failed_checks"][0]["check_id"],
+            "reason":"Status 500 remains unverified"}]);
+        assert!(
+            context
+                .execute(
+                    "report_review",
+                    &json!({"path":path,"snapshot":blocked["snapshot"],"resolve_checks":reasons})
+                )
+                .is_err()
+        );
+        context.execute(
+            "work_write",
+            &json!({"path":path,"expected_sha256":draft["sha256"],
+            "replace":{"old":"Status 500 was reported","new":"Status 500 remains unverified"}}),
+        )?;
+        let changed = context.execute("report_review", &json!({"path":path}))?;
+        assert_eq!(changed["review_state"], "checks_pending", "{changed}");
+        let resolved = context.execute(
+            "report_review",
+            &json!({"path":path,"snapshot":changed["snapshot"],"resolve_checks":reasons}),
+        )?;
+        assert_eq!(resolved["review_state"], "publishable", "{resolved}");
+        let receipt = context.execute(
+            "finalize_report",
+            &json!({"path":path,"title":"Limited audit","review_token":resolved["review_token"]}),
+        )?;
+        let saved = state.report_markdown(receipt["id"].as_i64().unwrap())?;
+        let sidecar = report::report_evidence(&state, &saved)?.unwrap();
+        assert_eq!(
+            sidecar["mechanical_review"]["resolved_unverified_checks"],
+            1
+        );
+        assert_eq!(
+            fs::read_to_string(source)?,
+            "{\"status\":200,\"phase\":\"complete\"}\n"
         );
         Ok(())
     }
