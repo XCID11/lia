@@ -789,6 +789,13 @@ impl Capture {
         }
         if ready {
             page["review_token"] = json!(self.token);
+            if ledger.checks.is_empty() && self.evidence.values().any(EvidenceState::is_verified) {
+                page["field_check_args"] =
+                    json!({"path":path,"snapshot":self.token,"add_checks":true});
+                page["field_check_guidance"] = json!(format!(
+                    "For key record-level claims, copy checks from evidence cards and set equals to the value asserted in the draft. Add checks to field_check_args, up to {MAX_ADD_CHECKS} per request, before publishing when applicable."
+                ));
+            }
         }
     }
 
@@ -1014,6 +1021,7 @@ mod tests {
         })?;
         assert_eq!(first["review_state"], "reviewing");
         assert_eq!(first["review_progress"]["all_pages_read"], false);
+        assert!(first.get("field_check_args").is_none());
         let token = first["snapshot"].as_str().unwrap();
         assert!(
             reviews
@@ -1152,6 +1160,23 @@ mod tests {
         })?;
         let snapshot = &first["snapshot"];
         let token = snapshot.as_str().unwrap();
+        assert_eq!(
+            first["field_check_args"],
+            json!({"path":PATH,"snapshot":snapshot,"add_checks":true})
+        );
+        assert!(
+            first["field_check_guidance"]
+                .as_str()
+                .unwrap()
+                .contains("value asserted in the draft")
+        );
+        assert_eq!(first["next_tool"], "lia_finalize_report");
+        assert_eq!(
+            reviews
+                .completed(&state, SESSION, PATH, token, current)?
+                .check_count,
+            0
+        );
         for evidence in [1, 2] {
             let failed = reviews.page(
                 &state,
@@ -1169,6 +1194,7 @@ mod tests {
             assert_eq!(failed["failed_checks"][0]["actual"], 8);
             assert!(failed["failed_checks"][0]["next_action"].is_string());
             assert!(failed["review_token"].is_null());
+            assert!(failed.get("field_check_args").is_none());
         }
 
         assert!(
@@ -1224,6 +1250,8 @@ mod tests {
             |_| page("draft", None, vec![card(2, Some(check(8, 8, Some(2))))]),
         )?;
         assert_eq!(fixed["review_token"], token);
+        assert!(fixed.get("field_check_args").is_none());
+        assert!(fixed.get("field_check_guidance").is_none());
         let audit =
             serde_json::to_value(reviews.completed(&state, SESSION, PATH, token, current)?)?;
         assert_eq!(audit["check_count"], 2);

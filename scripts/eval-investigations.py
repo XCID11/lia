@@ -2,7 +2,7 @@
 
 import argparse
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import cache
 from hashlib import sha256
@@ -34,6 +34,7 @@ class Case:
     required_tools: tuple[str, ...] = ()
     parsed_source: str | None = None
     phase_one: str | None = None
+    saved_count_claims: dict[str, dict] = field(default_factory=dict)
 
     def prompt(self):
         return (
@@ -76,6 +77,9 @@ def suite():
             [("dispatch.log", 3), ("dispatch.log", 31)],
             ("preview_import", "index_source"),
             parsed_source="dispatch.log",
+            saved_count_claims={"throttled_dispatches": {
+                "path": "dispatch.log", "records": 2, "equals": {"result": "throttled"},
+            }},
         ),
         "mass-classification": Case(
             {"requests.jsonl": mass},
@@ -145,10 +149,15 @@ def suite():
             },
             "Can this collection establish that Mira never signed in successfully between 08:00 and 09:00 UTC? "
             "Distinguish what was actually observed from unavailable coverage. Cite the observed attempt and "
-            "the collection record that bounds any gap.",
+            "the collection record that bounds any gap. Save and cite the indexed count for successful sign-ins "
+            "by the named account within the requested window.",
             'judgment ("ruled_out", "observed" or "insufficient_evidence"), gap_start and gap_end (UTC HH:MM strings)',
             {"judgment": "insufficient_evidence", "gap_start": "08:15", "gap_end": "08:45"},
             [("auth.jsonl", 1), ("collector.jsonl", 2)],
+            saved_count_claims={"observed_successful_mira_sign_ins": {
+                "path": "auth.jsonl", "records": 0, "equals": {"account": "mira", "event": "sign_in", "result": "accepted"},
+                "from": "2026-04-19T08:00:00Z", "to": "2026-04-19T09:00:00Z",
+            }},
         ),
         "resume": Case(
             {
@@ -189,6 +198,8 @@ def prepare(directory, case):
                     for path, text in case.logs.items()},
         "required_tools": case.required_tools,
     }
+    if case.saved_count_claims:
+        manifest["saved_count_claims"] = case.saved_count_claims
     if not directory.exists():
         inputs.mkdir(parents=True)
         for path, text in case.logs.items():
@@ -380,6 +391,96 @@ def has_report_evidence_export(lia):
     return re.search(r"^[ \t]+--evidence(?:\s|$)", help_text, re.MULTILINE) is not None
 
 
+def equality_terms(predicate):
+    if not isinstance(predicate, dict):
+        return None
+    if predicate.get("op") == "and" and isinstance(terms := predicate.get("terms"), list) and terms:
+        result = set()
+        for term in terms:
+            fields = equality_terms(term)
+            if fields is None:
+                return None
+            result.update(fields)
+        return result
+    if predicate.get("op") != "field" or not isinstance(predicate.get("field"), str):
+        return None
+    if "value" in predicate and "value_json" not in predicate:
+        value = predicate["value"]
+    elif "value" not in predicate and isinstance(encoded := predicate.get("value_json"), str):
+        try:
+            value = json.loads(encoded)
+        except ValueError:
+            return None
+    else:
+        return None
+    return {(predicate["field"], json.dumps(value, sort_keys=True))}
+
+
+def matches_utc_bound(actual, expected):
+    if expected is None:
+        return actual is None
+    # Fixture bounds use whole seconds. Reject differences below Python's microsecond precision too.
+    if not isinstance(actual, str) or re.search(r"\.\d{6}\d*[1-9]", actual):
+        return False
+    try:
+        return datetime.fromisoformat(actual.replace("Z", "+00:00")) == datetime.fromisoformat(expected.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+
+
+def count_claim_score(claim, details, verified_sources):
+    direct_queries = set(details.get("direct_queries") or [])
+    source_ids = verified_sources.get(claim["path"], set())
+    expected = {(name, json.dumps(value, sort_keys=True)) for name, value in claim["equals"].items()}
+    allowed = {"source", "from", "to", "where", "field_match"}
+    matches = []
+    mismatches = {}
+    for query in details.get("queries") or []:
+        query_id = query.get("query_id")
+        if query_id not in direct_queries or query.get("kind") != "count":
+            continue
+        selector = query.get("selector") or {}
+        terms = equality_terms(selector["where"]) if selector.get("where") is not None else set()
+        field_match = selector.get("field_match")
+        if terms is not None and isinstance(field_match, dict):
+            matched = equality_terms({**field_match, "op": "field"})
+            terms = terms | matched if matched is not None else None
+        omitted = query.get("omitted")
+        records = query.get("result_count")
+        reasons = []
+        if type(selector.get("source")) is not int or selector["source"] not in source_ids:
+            reasons.append("source")
+        if not all(matches_utc_bound(selector.get(bound), claim.get(bound)) for bound in ("from", "to")):
+            reasons.append("utc_bounds")
+        if terms != expected or any(value is not None and key not in allowed for key, value in selector.items()):
+            reasons.append("filters")
+        if type(records) is not int or records != claim["records"]:
+            reasons.append("record_count")
+        if (query.get("complete") is not True or not isinstance(omitted, dict) or not omitted
+                or any(type(n) is not int or n != 0 for n in omitted.values())):
+            reasons.append("coverage")
+        if reasons:
+            mismatches[str(query_id)] = reasons
+        else:
+            matches.append(query_id)
+    return {"status": "match" if matches else "mismatch" if mismatches else "missing",
+            "matching_query_ids": matches, "mismatches": mismatches}
+
+
+def mechanical_review_score(audit, verified_records):
+    if not isinstance(audit, dict) or not isinstance(checks := audit.get("checks"), list) or not audit.get("draft_sha256"):
+        return {"status": "missing", "check_count": None, "matched_current_draft": None, "unverified_checks": None}
+    matches = sum(
+        check.get("status") == "match" and check.get("checked_current_draft") is True
+        and check.get("checked_draft_sha256") == audit["draft_sha256"]
+        and type(check.get("record_id")) is int and check["record_id"] in verified_records
+        and check.get("content_origin") == "verified_original"
+        for check in checks
+    )
+    return {"status": "recorded", "check_count": len(checks), "matched_current_draft": matches,
+            "unverified_checks": len(checks) - matches}
+
+
 def report_score(report, inputs, manifest, details=None):
     score = {"verdict": None, "verdict_correct": False, "verified_citations": 0, "citations": 0,
              "expected_evidence_matches": 0, "expected_evidence_total": len(manifest["citations"]),
@@ -401,6 +502,8 @@ def report_score(report, inputs, manifest, details=None):
     evidence = details.get("evidence", [])
     score["citations"] = len(evidence)
     proved = set()
+    verified_sources = {}
+    verified_records = set()
     for item in evidence:
         try:
             path = Path(item["path"]).resolve().relative_to(inputs.resolve()).as_posix()
@@ -411,10 +514,17 @@ def report_score(report, inputs, manifest, details=None):
                 and 1 <= item["start_line"] <= item["end_line"] <= original["lines"]):
             score["verified_citations"] += 1
             proved.add((path, item["start_line"]))
+            if type(source_id := item.get("source_id")) is int:
+                verified_sources.setdefault(path, set()).add(source_id)
+            if type(record_id := item.get("record_id")) is int:
+                verified_records.add(record_id)
     score["missing_evidence"] = [item for item in manifest["citations"] if (item["path"], item["line"]) not in proved]
     score["expected_evidence_matches"] = len(manifest["citations"]) - len(score["missing_evidence"])
     score["expected_evidence_recall"] = score["expected_evidence_matches"] / len(manifest["citations"])
     score["citation_verification_rate"] = score["verified_citations"] / len(evidence) if evidence else None
+    score["saved_count_claims"] = {name: count_claim_score(claim, details, verified_sources)
+                                   for name, claim in manifest.get("saved_count_claims", {}).items()}
+    score["mechanical_review"] = mechanical_review_score(details.get("mechanical_review"), verified_records)
     return score
 
 

@@ -1431,7 +1431,7 @@ pub(crate) fn tools() -> Vec<Tool> {
     });
     let within = json!({
         "type":"object","additionalProperties":false,"required":["key_sha256","scope","grouping"],
-        "description":"Copy bucket_scope from lia_group and add the row's key_sha256. Narrow it with where or classification.",
+        "description":"Copy the members of bucket_scope directly into within (scope, grouping and optional canonical_where), and add the selected row's key_sha256.",
         "properties":{
             "key_sha256":{"type":"string"},"scope":{"type":"object"},"grouping":{"type":"object"},
             "canonical_where":{"type":"object"}
@@ -1447,8 +1447,8 @@ pub(crate) fn tools() -> Vec<Tool> {
         "within":{"type":"object"},
         "classification":classification,
         "source":{"type":"integer","minimum":1},
-        "from":{"type":"string"},
-        "to":{"type":"string"},
+        "from":{"type":"string","description":"Inclusive RFC3339 start of the searched window."},
+        "to":{"type":"string","description":"Exclusive RFC3339 end of the searched window."},
         "local_from":{"type":"string","description":"Inclusive offsetless YYYY-MM-DDTHH:MM:SS[.fraction]; requires one source and no UTC bounds."},
         "local_to":{"type":"string","description":"Exclusive offsetless local bound for the same indexed source."}
     });
@@ -1506,8 +1506,6 @@ pub(crate) fn tools() -> Vec<Tool> {
     query_properties["where"] = compound;
     query_properties["within"] = within;
     query_properties["source"]["description"] = json!("Indexed source ID.");
-    query_properties["from"]["description"] = json!("Inclusive RFC3339 bound.");
-    query_properties["to"]["description"] = json!("Exclusive RFC3339 bound.");
     query_properties["classification"]["description"] =
         json!("Match any listed effective review state.");
     let cache_window = json!({
@@ -1572,11 +1570,11 @@ pub(crate) fn tools() -> Vec<Tool> {
         ("sources", "List indexed revisions and import scopes, sample source schema, or summarize indexed source clocks.", json!({
             "source":{"type":"integer","minimum":1,"description":"Select one indexed source ID."},
             "id":{"type":"integer","minimum":1,"description":"Alias for source. Supply only one of the two."},
-            "schema":{"type":"boolean","description":"Sample field names, observed types, values, missing counts and timestamp parsing. Field counts apply to sampled parsed records."},
-            "timeline":{"type":"boolean","description":"Summarize UTC and local clocks for one indexed source. Inversions compare consecutive known times in source byte order. Omit schema and offset."},
+            "schema":{"type":"boolean","description":"Sample fields for source. Without source, list choices with detail_args. Field counts apply to sampled parsed records."},
+            "timeline":{"type":"boolean","description":"Summarize UTC and local clocks for source. May be combined with schema on its first page. Inversions follow source byte order."},
             "offset":{"type":"integer","minimum":0,"description":"Use next_offset to page the current source list, import scopes or schema fields."}
         }), json!([])),
-        ("case_state", "Read saved findings, open tasks and recent queries. Use finding_id, todo_id or query_id for details. Set queries to list saved searches, counts and groups.", json!({
+        ("case_state", "Read saved findings, open tasks and recent queries. Use finding_id, todo_id or query_id for details. Set queries to list saved searches, counts and groups, and todo_offset to include a page of open tasks.", json!({
             "source":{"type":"integer","description":"Optional indexed source ID filtering findings."},
             "finding_id":{"type":"integer","minimum":1},
             "todo_id":{"type":"integer","minimum":1,"description":"Read one task's description, status, and resolution without other filters."},
@@ -1592,10 +1590,10 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!([])),
         ("report_review", "Review a draft's evidence and claims. Copy next_args for continuation or publication. Use citation_warning_next_args to locate more citation issues. Add the draft's expected value to a field or clock check template.", json!({
             "path":{"type":"string","description":"Relative .md draft path under work/."},
-            "restart":{"type":"boolean","description":"Recheck citation pages from the beginning. Existing failed checks and their history are preserved."},
+            "restart":{"type":"boolean","description":"Recheck citation pages from the beginning. Omit when adding or resolving checks. Existing check history is preserved."},
             "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact source fields or JSON Pointers. Defaults to a short evidence excerpt."},
             "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"Pointers to JSON-encoded strings for fields or checks."},
-            "checks":{"type":"array","maxItems":8,"items":{
+            "checks":{"type":"array","maxItems":8,"description":"At most four per request when add_checks is true. Use a separate request for each batch.","items":{
                 "type":"object","additionalProperties":false,"required":["evidence_id","equals"],"properties":{
                     "check_id":{"type":"integer","minimum":1,"description":"Copy one unresolved check ID when correcting that check."},
                     "evidence_id":{"type":"integer","minimum":1},
@@ -1619,8 +1617,8 @@ pub(crate) fn tools() -> Vec<Tool> {
             "expected_sha256":{"type":"string","description":"Hash of the unexpanded draft. Optional revision check for any review request and required when paging warnings past offset zero."}
         }), json!(["path"])),
         ("query", "Search indexed records. Results include an evidence ref, excerpts or selected fields, omissions and next_after_id for continuation.", query_properties, json!([])),
-        ("count", "Count indexed records with lia_query filters and save the measurement as Q by default. Check complete and omissions.", count_properties, json!([])),
-        ("group", "Group indexed records with lia_query filters. The total_groups and record counts describe the measured scope; capture_range describes up to 40 saved ranks. Choose one grouping option or omit it for normalized messages. For replay add the row's key_sha256 to bucket_scope in within.", group_properties, json!([])),
+        ("count", "Count indexed records with lia_query filters and save the measurement as Q by default. For a time-bounded question, set the search bounds explicitly. Check complete and omissions.", count_properties, json!([])),
+        ("group", "Group indexed records with lia_query filters. Choose one grouping or omit it for normalized messages. The total_groups describes the measured scope; capture_range describes up to 40 saved ranks. Replay with bucket_scope plus the row's key_sha256 as within. For lia_classify, put it in selector.within.", group_properties, json!([])),
         ("read", "Read verified evidence by ID or copied E ref. Set fields for typed values without raw text. Omit fields to page original text with next_offset and snapshot.", json!({
             "id":read_id,
             "ids":{"type":"array","minItems":1,"maxItems":8,"items":read_id,
@@ -1663,10 +1661,10 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!(["category"])),
         ("todo", "Add an investigation task, edit its description, or set its status. completed and skipped require a reason.", json!({
             "action":{"type":"string","enum":["add","edit","set"]}, "id":{"type":"integer","minimum":1},
-            "title":{"type":"string"}, "description":{"type":"string"}, "finding_id":{"type":"integer","minimum":1},
+            "title":{"type":"string"}, "description":{"type":"string"}, "finding_id":{"type":"integer","minimum":1,"description":"Link a Finding when adding a task, or assert its existing link when editing."},
             "status":{"type":"string","enum":["pending","in_progress","completed","skipped"]}, "reason":{"type":"string"}
         }), json!(["action"])),
-        ("classify", "Preview a scope with an exact count and evidence samples. Set with the preview review token and sampled evidence, or for up to three records cite every exact member. Revise or undo by decision ID.", json!({
+        ("classify", "Preview a selector with an exact count and evidence samples. For a group bucket use selector.within. Review the preview, then set with the same selector, review token and required_evidence_ids as evidence. Or cite every exact member for up to three records. Revise or undo by decision ID.", json!({
             "action":{"type":"string","enum":["preview","set","revise","undo"]}, "id":{"type":"integer","minimum":1},
             "status":{"type":"string","enum":["suspicious","benign","undetermined"]},
             "reason":{"type":"string"}, "evidence":evidence_ids, "selector":selector,
@@ -2040,6 +2038,7 @@ enum TodoArgs {
         id: i64,
         title: Option<String>,
         description: Option<String>,
+        finding_id: Option<i64>,
     },
     Set {
         id: i64,
@@ -2339,7 +2338,6 @@ impl QueryArgs {
         if let Some(within) = self.within {
             ensure!(
                 self.text.is_none()
-                    && self.source.is_none()
                     && self.id.is_none()
                     && self.from.is_none()
                     && self.to.is_none()
@@ -2351,6 +2349,11 @@ impl QueryArgs {
                 "Use within to inherit source, time and group conditions, then add where or classification filters if needed"
             );
             let mut search = within.selector(self.predicate)?;
+            ensure!(
+                self.source
+                    .is_none_or(|source| search.source == Some(source)),
+                "The source must match the source inherited from within. Omit source to use the bucket's scope."
+            );
             search.restrict_classification(self.classification)?;
             return Ok(search);
         }
@@ -2662,27 +2665,30 @@ fn execute(
         "sources" => {
             let input: SourcesArgs = tool_arguments(args.clone())?;
             let offset = input.offset.unwrap_or_default();
-            if input.timeline {
+            if input.schema || input.timeline {
+                let Some(source) = input.source else {
+                    let mut page = query::sources(conn, 10, offset)?;
+                    let sources = page["items"]
+                        .as_array_mut()
+                        .context("Missing source list")?;
+                    for item in sources {
+                        item["detail_args"] = json!({"source":item["id"],"schema":input.schema,"timeline":input.timeline});
+                    }
+                    page["select_source"] = json!(true);
+                    return Ok(page);
+                };
                 ensure!(
-                    !input.schema && offset == 0,
-                    "Use timeline with one source and omit schema and offset"
+                    input.schema || offset == 0,
+                    "Omit offset for a timeline. When paging fields, use schema and its next_offset."
                 );
-                return query::source_clock_stats(
-                    conn,
-                    input
-                        .source
-                        .context("timeline requires one indexed source ID")?,
-                );
-            }
-            if input.schema {
-                return source_schema(
-                    conn,
-                    input
-                        .source
-                        .context("schema requires one indexed source ID")?,
-                    offset,
-                    cancelled,
-                );
+                if !input.schema {
+                    return query::source_clock_stats(conn, source);
+                }
+                let mut page = source_schema(conn, source, offset, cancelled)?;
+                if input.timeline && offset == 0 {
+                    page["timeline"] = query::source_clock_stats(conn, source)?;
+                }
+                return Ok(page);
             }
             match input.source {
                 Some(source) => ingest::source_import_scope_details(conn, source, 20, offset),
@@ -2761,9 +2767,10 @@ fn execute(
                 .context("Case state arguments must be an object")?;
             if let Some(id) = input.query_id {
                 ensure!(
-                    fields
-                        .keys()
-                        .all(|field| matches!(field.as_str(), "query_id" | "query_offset")),
+                    fields.keys().all(|field| matches!(
+                        field.as_str(),
+                        "query_id" | "query_offset" | "queries"
+                    )),
                     "Use query_id and optional query_offset to reopen a saved query"
                 );
                 return saved_query(conn, state, id, input.query_offset);
@@ -2774,17 +2781,24 @@ fn execute(
             );
             if input.queries == Some(true) {
                 ensure!(
-                    fields
-                        .keys()
-                        .all(|field| matches!(field.as_str(), "queries" | "before" | "limit")),
-                    "List saved queries with queries, before and limit only"
+                    fields.keys().all(|field| matches!(
+                        field.as_str(),
+                        "queries" | "before" | "limit" | "todo_offset"
+                    )),
+                    "List saved queries with queries, before and limit. Use todo_offset to include open tasks."
                 );
                 let limit = input.limit.unwrap_or(5);
                 ensure!(
                     (1..=10).contains(&limit),
                     "Saved query page size must be 1–10"
                 );
-                return query_list_preview(state, limit, input.before);
+                let mut page = query_list_preview(state, limit, input.before)?;
+                if let Some(offset) = input.todo_offset {
+                    let (tasks, next_offset) = state.open_todos(limit, offset)?;
+                    page["open_todos"] = json!(tasks);
+                    page["open_todos_next_offset"] = json!(next_offset);
+                }
+                return Ok(page);
             }
             let evidence = finding_scope(conn, state, input.source)?;
             let recent_queries = fields.keys().all(|key| key == "limit");
@@ -3048,12 +3062,22 @@ fn execute(
                     id,
                     title,
                     description,
-                } => state.edit_todo(
-                    id,
-                    title.as_deref(),
-                    description.as_deref(),
-                    &pi_actor(scope),
-                ),
+                    finding_id,
+                } => {
+                    if let Some(finding) = finding_id {
+                        let task = state.todo_page(Some(id), None, 1, None)?;
+                        ensure!(
+                            task["items"][0]["finding_id"].as_i64() == Some(finding),
+                            "The supplied finding_id must match the task's current link. Omit it to edit the title or description only."
+                        );
+                    }
+                    state.edit_todo(
+                        id,
+                        title.as_deref(),
+                        description.as_deref(),
+                        &pi_actor(scope),
+                    )
+                }
             }
         }
         "classify" => classify(conn, state, scope, tool_arguments(args.clone())?, cancelled),
@@ -3329,7 +3353,7 @@ fn classify(
             );
             ensure!(
                 reviewed_members,
-                "Cite the preview's representative IDs in evidence after checking them. Narrow and preview again if they do not support the same decision."
+                "Cite all preview representative IDs {representative_ids:?} in evidence after checking them. Narrow and preview again if they do not support the same decision."
             );
         }
         validate_evidence(conn, &evidence)?;
@@ -3375,7 +3399,7 @@ fn classify(
     let mut preview = json!({
         "review":review_token()?, "records":selection.records,
         "complete":selection.coverage["complete"], "omitted":selection.coverage["omitted"],
-        "representatives":representatives,
+        "representatives":representatives, "required_evidence_ids":representative_ids,
     });
     explain_fields(
         conn,
@@ -3774,8 +3798,58 @@ mod tests {
         assert_eq!(first["sampled_unknown_timestamps"], 2);
         assert_eq!(first["sampled_parse_failures"], 1);
         assert_eq!(first["next_offset"], SOURCE_SCHEMA_PAGE_SIZE);
+        let state = State::open(&fixture.path().join("case.sqlite"))?;
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut evidence = EvidencePager::default();
+        let both = execute(
+            &conn,
+            &state,
+            &scope,
+            "sources",
+            &json!({"source":1,"schema":true,"timeline":true}),
+            &cancelled,
+            &mut evidence,
+        )?;
+        assert_eq!(both["fields"], first["fields"]);
+        assert_eq!(both["timeline"], query::source_clock_stats(&conn, 1)?);
+        let choices = execute(
+            &conn,
+            &state,
+            &scope,
+            "sources",
+            &json!({"schema":true,"timeline":true}),
+            &cancelled,
+            &mut evidence,
+        )?;
+        assert_eq!(choices["select_source"], true);
+        assert_eq!(
+            execute(
+                &conn,
+                &state,
+                &scope,
+                "sources",
+                &choices["items"][0]["detail_args"],
+                &cancelled,
+                &mut evidence
+            )?,
+            both
+        );
+        let following = execute(
+            &conn,
+            &state,
+            &scope,
+            "sources",
+            &json!({"source":1,"schema":true,"timeline":true,"offset":SOURCE_SCHEMA_PAGE_SIZE}),
+            &cancelled,
+            &mut evidence,
+        )?;
+        assert!(following.get("timeline").is_none());
         let second = source_schema(&conn, 1, SOURCE_SCHEMA_PAGE_SIZE, &cancelled)?;
         assert_eq!(second["next_offset"], Value::Null);
+        assert_eq!(following, second);
         let fields: Vec<_> = [first, second]
             .into_iter()
             .flat_map(|page| page["fields"].as_array().cloned().unwrap_or_default())
@@ -3859,6 +3933,7 @@ mod tests {
         let preview_args = json!({"action":"preview","selector":selector});
         let preview = context.execute("classify", &preview_args)?;
         assert_eq!(preview["records"], 5);
+        assert_eq!(preview["required_evidence_ids"], json!([1, 5, 9]));
         let representatives = preview["representatives"].as_array().unwrap();
         assert_eq!(
             representatives
@@ -3875,7 +3950,7 @@ mod tests {
                 .execute("classify", &set)
                 .unwrap_err()
                 .to_string()
-                .contains("representative IDs")
+                .contains("representative IDs [1, 5, 9]")
         );
         set["evidence"] = json!([1, 5, 9]);
         set["selector"]["text"] = json!("match marker");
@@ -4445,6 +4520,40 @@ mod tests {
                 .unwrap()
                 .contains("offset 10")
         );
+        let newer_todo = state.record_todo("Another task", "Check the source.", None)?;
+        let conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let cancelled = AtomicBool::new(false);
+        let mut evidence = EvidencePager::default();
+        let mut case_state = |args| {
+            execute(
+                &conn,
+                &state,
+                &scope,
+                "case_state",
+                &args,
+                &cancelled,
+                &mut evidence,
+            )
+        };
+        let queries = case_state(json!({"queries":true,"limit":1}))?;
+        assert!(queries.get("open_todos").is_none());
+        assert_eq!(
+            case_state(json!({"queries":true,"query_id":checked}))?,
+            case_state(json!({"query_id":checked}))?
+        );
+        let combined = case_state(json!({"queries":true,"todo_offset":0,"limit":1}))?;
+        assert_eq!(combined["items"], queries["items"]);
+        assert_eq!(combined["open_todos"][0]["id"], newer_todo);
+        assert_eq!(combined["open_todos_next_offset"], 1);
+        let next = case_state(json!({"queries":true,"todo_offset":1,"limit":1}))?;
+        assert_eq!(next["open_todos"][0]["id"], todo);
+        assert!(next["open_todos_next_offset"].is_null());
         Ok(())
     }
 
@@ -5071,6 +5180,16 @@ mod tests {
         let saved_task = context.execute("case_state", &json!({"todo_id":task["id"]}))?;
         assert_eq!(saved_task["todo"]["provenance"], "model");
         assert_eq!(saved_task["todo"]["model_session"], scope.session);
+        let edit = |id: Value| json!({"action":"edit","id":task["id"],"finding_id":id,"description":"Reviewed fixture"});
+        assert!(context.execute("todo", &edit(json!(999))).is_err());
+        assert_eq!(
+            context.execute("case_state", &json!({"todo_id":task["id"]}))?,
+            saved_task
+        );
+        assert_eq!(
+            context.execute("todo", &edit(findings["id"].clone()))?["changed"],
+            true
+        );
         let evidence = context.execute("read", &json!({"id":1,"context":1}))?;
         assert_eq!(evidence["original_status"], "verified");
         assert_eq!(evidence["start_line"], 1);
@@ -5911,7 +6030,7 @@ mod tests {
         };
         let by_action = context.execute(
             "group",
-            &json!({"field":"action","where":{"op":"field","field":"environment","value":"test"}}),
+            &json!({"source":1,"field":"action","where":{"op":"field","field":"environment","value":"test"}}),
         )?;
         let mut action_bucket = by_action["bucket_scope"].clone();
         action_bucket["key_sha256"] = by_action["items"][0]["key_sha256"].clone();
@@ -5930,6 +6049,30 @@ mod tests {
         assert_eq!(selected_records["items"].as_array().unwrap().len(), 2);
         assert_eq!(selected_records["items"][0]["id"], 1);
         assert_eq!(selected_records["items"][1]["id"], 2);
+        assert_eq!(
+            context.execute("query", &json!({"source":1,"within":selected}))?,
+            selected_records
+        );
+        let conflict = context
+            .execute("query", &json!({"source":2,"within":selected}))
+            .unwrap_err();
+        assert!(
+            conflict
+                .to_string()
+                .contains("source inherited from within")
+        );
+        let mut unscoped = selected.clone();
+        unscoped["scope"].as_object_mut().unwrap().remove("source");
+        assert!(
+            context
+                .execute("query", &json!({"source":1,"within":unscoped}))
+                .is_err()
+        );
+        let preview = context.execute(
+            "classify",
+            &json!({"action":"preview","selector":{"within":selected}}),
+        )?;
+        assert_eq!(preview["records"], 2);
         let through_legacy_shape = context.execute(
             "query",
             &json!({

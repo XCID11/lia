@@ -1684,7 +1684,8 @@ pub(crate) fn field_diagnostics(
         .collect::<Vec<_>>();
     Ok(Some(
         json!({"items":items,"sources":sources,"more_sources":more_sources,"more_fields":more_fields,
-                   "sample_scope":"indexed_source_time_and_classification_before_content_filter"}),
+                   "sample_scope":"indexed_source_time_and_classification_before_content_filter",
+                   "guidance":"Field diagnostics sample individual fields. Use the main result for the count and completeness of the full selector."}),
     ))
 }
 

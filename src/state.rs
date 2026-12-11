@@ -1515,26 +1515,7 @@ impl State {
                 item["latest_review"] = review;
             }
         }
-        let mut open_todos = collect(
-            &db,
-            "SELECT id,title,status,finding_id FROM todos WHERE status IN ('pending','in_progress')
-             ORDER BY id DESC LIMIT ?1 OFFSET ?2",
-            params![
-                i64::try_from(query.limit + 1)?,
-                i64::try_from(query.todo_offset)?
-            ],
-            |row| {
-                Ok(json!({
-                    "id": row.get::<_, i64>(0)?,
-                    "title": row.get::<_, String>(1)?,
-                    "status": row.get::<_, String>(2)?,
-                    "finding_id": row.get::<_, Option<i64>>(3)?,
-                }))
-            },
-        )?;
-        let todo_next_offset =
-            (open_todos.len() > query.limit).then(|| query.todo_offset.saturating_add(query.limit));
-        open_todos.truncate(query.limit);
+        let (open_todos, todo_next_offset) = self.open_todos(query.limit, query.todo_offset)?;
         let active_classifications: i64 = db.query_row(
             "SELECT count(*) FROM classifications WHERE revoked_at IS NULL",
             [],
@@ -1547,6 +1528,30 @@ impl State {
             "open_todos_next_offset": todo_next_offset,
             "active_classifications": active_classifications,
         }))
+    }
+
+    pub(crate) fn open_todos(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Value>, Option<usize>)> {
+        let mut tasks = collect(
+            &self.db,
+            "SELECT id,title,status,finding_id FROM todos WHERE status IN ('pending','in_progress')
+             ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+            params![i64::try_from(limit + 1)?, i64::try_from(offset)?],
+            |row| {
+                Ok(json!({
+                    "id": row.get::<_, i64>(0)?,
+                    "title": row.get::<_, String>(1)?,
+                    "status": row.get::<_, String>(2)?,
+                    "finding_id": row.get::<_, Option<i64>>(3)?,
+                }))
+            },
+        )?;
+        let next = (tasks.len() > limit).then(|| offset.saturating_add(limit));
+        tasks.truncate(limit);
+        Ok((tasks, next))
     }
 
     pub fn record_relation(

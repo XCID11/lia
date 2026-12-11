@@ -622,7 +622,9 @@ function repeatedNext(tool: string, args: ObjectValue, reply: ObjectValue, data:
       : "Read the reported error and current state before retrying. Change the arguments only when you can address the cause.";
   }
   if (reviewCall(tool, args)) {
-    if (data.review_state === "publishable") return "If ready to publish, add the title to the returned next_args and pass them to lia_finalize_report.";
+    if (data.review_state === "publishable") return object(data.field_check_args)
+      ? "Use field_check_args to batch checks for the draft's key record values before publishing when applicable."
+      : "If ready to publish, add the title to the returned next_args and pass them to lia_finalize_report.";
     if (data.review_state === "reviewing") return "Pass the returned next_args to lia_report_review to continue at the next page.";
     if (data.review_state === "checks_pending") return "Correct the failed check by snapshot and check_id with add_checks, or explicitly resolve it with resolve_checks and a reason.";
     if (data.review_state === "citations_pending") return "Check the unresolved citations and repair the draft before reviewing it again.";
@@ -694,6 +696,12 @@ function argumentRepair(toolName: string, missing: Set<string>, unknown: Set<str
   }
   if (toolName === "lia_count" && unknown.has("selector")) {
     return "Pass query filters directly on lia_count.";
+  }
+  if (toolName === "lia_classify" && unknown.has("within")) {
+    return "Move within into selector (selector.within). Keep action at the top level.";
+  }
+  if (unknown.has("within.bucket_scope") || unknown.has("selector.within.bucket_scope")) {
+    return "Inside within, copy scope, grouping, and any canonical_where from bucket_scope alongside key_sha256. Omit the bucket_scope wrapper.";
   }
   if (toolName === "lia_query" && (unknown.has("group") || unknown.has("group_scope"))) {
     return "Copy bucket_scope into within and add the selected row's key_sha256.";
