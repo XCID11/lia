@@ -373,8 +373,18 @@ impl Context<'_> {
             );
         } else if request.detail.is_some() {
             ensure!(
-                only(&["path", "detail", "offset", "expected_detail_sha256"]),
+                only(&[
+                    "path",
+                    "detail",
+                    "offset",
+                    "expected_detail_sha256",
+                    "expected_sha256"
+                ]),
                 "Read a citation detail with path and detail, then use its next_args."
+            );
+        } else if request.snapshot.is_some() && !request.checks.is_empty() && !request.add_checks {
+            bail!(
+                "To update checks on an existing review, pass add_checks: true with path, snapshot and checks."
             );
         } else if request.add_checks || !request.resolve_checks.is_empty() {
             ensure!(
@@ -384,17 +394,20 @@ impl Context<'_> {
                     "add_checks",
                     "checks",
                     "decode_json",
-                    "resolve_checks"
+                    "resolve_checks",
+                    "expected_sha256"
                 ]),
-                "Update checks with path, snapshot and the specific checks or resolutions."
+                "Update checks with path and snapshot, or add checks to the completed review using the raw expected_sha256 instead."
             );
         } else if request.snapshot.is_some() {
             ensure!(
-                only(&["path", "snapshot", "offset"]),
+                only(&["path", "snapshot", "offset", "expected_sha256"]),
                 "Continue report_review using the previous result's next_args."
             );
         }
         let draft = self.files.read_report_draft(&request.path, protected)?;
+        let draft_sha256 = crate::report_review::draft_sha256(&draft);
+        request.validate_draft_sha256(&draft_sha256)?;
         let rendered = report_measurement::render_with_map(self.state, &draft)?;
         let markdown = rendered.markdown.as_ref();
         for resolution in &request.resolve_checks {
@@ -404,7 +417,6 @@ impl Context<'_> {
                 "Use the exact statement of uncertainty from the revised draft as the resolution reason."
             );
         }
-        let draft_sha256 = crate::report_review::draft_sha256(&draft);
         let rendered_sha256 = crate::report_review::draft_sha256(markdown);
         let read = |request| {
             let mut page = crate::report_review::read(
@@ -1593,8 +1605,8 @@ pub(crate) fn tools() -> Vec<Tool> {
                 }
             }},
             "offset":{"type":"integer","minimum":0,"description":"Copy from next_args. Omit to resume by path."},
-            "snapshot":{"type":"string","description":"Copy from next_args or use for a targeted check update."},
-            "add_checks":{"type":"boolean","description":"Use after paging to add up to four checks or correct one by check_id, including after a blocked check."},
+            "snapshot":{"type":"string","description":"Copy from next_args. To add or replace checks, you may use the raw draft's expected_sha256 instead."},
+            "add_checks":{"type":"boolean","description":"After paging, add up to four checks or correct one by check_id. Supply snapshot or expected_sha256."},
             "resolve_checks":{"type":"array","maxItems":4,"description":"Keep unresolved evidence in the audit after revising the draft to explain the uncertainty.","items":{
                 "type":"object","additionalProperties":false,"required":["check_id","reason"],"properties":{
                     "check_id":{"type":"integer","minimum":1},
@@ -1604,7 +1616,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "detail":{"type":"string","description":"Read saved Finding or Q details by citation. Does not advance review."},
             "expected_detail_sha256":{"type":"string","description":"Copy from next_args when continuing citation details."},
             "warning_offset":{"type":"integer","minimum":0,"description":"List citation warnings only. Start at 0 or copy citation_warning_next_args."},
-            "expected_sha256":{"type":"string","description":"Raw draft SHA-256 for warning continuation."}
+            "expected_sha256":{"type":"string","description":"Hash of the unexpanded draft. Optional revision check for any review request and required when paging warnings past offset zero."}
         }), json!(["path"])),
         ("query", "Search indexed records. Results include an evidence ref, excerpts or selected fields, omissions and next_after_id for continuation.", query_properties, json!([])),
         ("count", "Count indexed records with lia_query filters and save the measurement as Q by default. Check complete and omissions.", count_properties, json!([])),
@@ -4587,19 +4599,45 @@ mod tests {
         };
         let path = "retry.md";
         let args = json!({"path":path});
-        context.execute(
+        let staged = context.execute(
             "work_write",
-            &json!({"path":path,"content":"Observed status 200 in [E1]."}),
+            &json!({"path":path,"content":"Observed status 200 in [E1].\n"}),
         )?;
-        let first = context.execute("report_review", &args)?;
-        assert_eq!(first["review_state"], "publishable", "{first}");
-        let result = context.execute(
+        let first = context.execute(
             "report_review",
-            &json!({"path":path,"snapshot":first["snapshot"],"add_checks":true,"checks":[
-                {"evidence_id":1,"field":"phase","equals":"complete"},
-                {"evidence_id":1,"field":"status","equals":500},
-            ]}),
+            &json!({"path":path,"expected_sha256":staged["sha256"]}),
         )?;
+        assert_eq!(first["review_state"], "publishable", "{first}");
+        assert_ne!(first["draft_sha256"], first["reviewed_markdown_sha256"]);
+        let initial_journal = state.report_review_checks(path)?;
+        let checks = json!([
+            {"evidence_id":1,"field":"phase","equals":"complete"},
+            {"evidence_id":1,"field":"status","equals":500},
+        ]);
+        let missing_mode = context
+            .execute(
+                "report_review",
+                &json!({"path":path,"snapshot":first["snapshot"],"checks":checks}),
+            )
+            .unwrap_err();
+        assert!(missing_mode.to_string().contains("add_checks: true"));
+        let no_guard = context
+            .execute(
+                "report_review",
+                &json!({"path":path,"add_checks":true,"checks":checks}),
+            )
+            .unwrap_err();
+        assert!(no_guard.to_string().contains("expected_sha256"));
+        let mut update = json!({"path":path,"add_checks":true,"checks":checks,
+            "expected_sha256":first["reviewed_markdown_sha256"]});
+        let bad_hash = context.execute("report_review", &update).unwrap_err();
+        assert!(bad_hash.to_string().contains("The draft changed"));
+        assert_eq!(state.report_review_checks(path)?, initial_journal);
+        let unchanged = context.execute("report_review", &args)?;
+        assert_eq!(unchanged["review_token"], first["review_token"]);
+        assert_eq!(unchanged["review_state"], "publishable");
+        update["expected_sha256"] = staged["sha256"].clone();
+        let result = context.execute("report_review", &update)?;
         assert_eq!(result["review_state"], "checks_pending", "{result}");
         assert_eq!(result["review_progress"]["all_pages_read"], true);
         let id = result["failed_checks"][0]["check_id"]
@@ -4663,6 +4701,14 @@ mod tests {
             &json!({"path":path,"expected_sha256":draft["sha256"],
             "replace":{"old":"Status 500 was reported","new":"Status 500 remains unverified"}}),
         )?;
+        let stale = context
+            .execute(
+                "report_review",
+                &json!({"path":path,"snapshot":blocked["snapshot"],
+            "expected_sha256":draft["sha256"],"resolve_checks":reasons}),
+            )
+            .unwrap_err();
+        assert!(stale.to_string().contains("The draft changed"));
         let changed = context.execute("report_review", &json!({"path":path}))?;
         assert_eq!(changed["review_state"], "checks_pending", "{changed}");
         let resolved = context.execute(

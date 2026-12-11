@@ -280,11 +280,13 @@ def request_phase(data):
 
 
 def phase_metrics(requests, completions):
-    durations = [elapsed for elapsed, _, _ in completions if elapsed is not None]
-    usage = [(uncached, cached) for _, uncached, cached in completions
-             if uncached is not None and cached is not None and uncached + cached > 0]
-    uncached_total = sum(uncached for uncached, _ in usage)
-    cached_total = sum(cached for _, cached in usage)
+    durations = [elapsed for elapsed, _, _, _ in completions if elapsed is not None]
+    usage = [(uncached, cached, written) for _, uncached, cached, written in completions
+             if uncached is not None and cached is not None and written is not None
+             and uncached + cached + written > 0]
+    uncached_total = sum(uncached for uncached, _, _ in usage)
+    cached_total = sum(cached for _, cached, _ in usage)
+    written_total = sum(written for _, _, written in usage)
     return {
         "requests": requests,
         "complete_pairs": len(completions),
@@ -292,10 +294,13 @@ def phase_metrics(requests, completions):
         "duration_ms_total": sum(durations) if durations else None,
         "duration_ms_median": median(durations) if durations else None,
         "cache_usage_samples": len(usage),
+        "cache_write_missing_samples": sum(uncached is not None and cached is not None and written is None
+                                           for _, uncached, cached, written in completions),
         "input_tokens": uncached_total if usage else None,
         "cache_read_tokens": cached_total if usage else None,
-        "cache_read_fraction_weighted": cached_total / (uncached_total + cached_total) if usage else None,
-        "cache_read_fraction_median": median(cached / (uncached + cached) for uncached, cached in usage)
+        "cache_write_tokens": written_total if usage else None,
+        "cache_read_fraction_weighted": cached_total / (uncached_total + cached_total + written_total) if usage else None,
+        "cache_read_fraction_median": median(cached / (uncached + cached + written) for uncached, cached, written in usage)
         if usage else None,
     }
 
@@ -345,7 +350,7 @@ def trace_metrics(lia, case_dir):
                 if ordinal:
                     completions[ordinal] = None if ordinal in completions else (
                         nonnegative_int(data.get("request_elapsed_ms")),
-                        usage["input_tokens"], usage["cache_read_tokens"],
+                        usage["input_tokens"], usage["cache_read_tokens"], usage["cache_write_tokens"],
                     )
         # Ordinals restart for every run. An incomplete or ambiguous pair
         # cannot contribute timing or usage to a phase.
@@ -447,6 +452,26 @@ def classification_score(lia, case_dir, source):
     }
 
 
+def parser_score(lia, case_dir, source, expected_records):
+    indexed = next((row for row in read_json(lia, case_dir, "sources")["items"]
+                    if Path(row["path"]).name == source), None)
+    if indexed is None:
+        return None, False
+    clocks = read_json(lia, case_dir, "sources", "--source", indexed["id"], "--timeline")
+    score = {
+        "records": indexed["records"],
+        "parse_failures": indexed["parse_failures"],
+        "unknown_local_timestamps": clocks["local"]["unknown"],
+        "unknown_timestamps": clocks["utc"]["unknown"],
+    }
+    # The custom fixture omits offsets. Model-created parsers must preserve
+    # the wall clock without applying a fixed offset reserved for CLI parsers.
+    return score, score == {
+        "records": expected_records, "parse_failures": 0,
+        "unknown_local_timestamps": 0, "unknown_timestamps": expected_records,
+    }
+
+
 def latest_ids(lia, case_dir, command):
     if not (case_dir / "investigation.sqlite").exists():
         return set()
@@ -494,13 +519,9 @@ def evaluate(args, name, directory, case, inputs, manifest):
         except (ValueError, OSError, subprocess.TimeoutExpired) as error:
             result["classification_error"] = str(error)
     if case.parsed_source:
-        indexed = next((row for row in read_json(args.lia, case_dir, "sources")["items"]
-                        if Path(row["path"]).name == case.parsed_source), None)
-        keys = ("records", "parse_failures", "unknown_timestamps")
-        result["parser"] = {key: indexed.get(key) for key in keys} if indexed else None
-        result["parser_correct"] = result["parser"] == {
-            "records": manifest["sources"][case.parsed_source]["lines"], "parse_failures": 0, "unknown_timestamps": 0,
-        }
+        result["parser"], result["parser_correct"] = parser_score(
+            args.lia, case_dir, case.parsed_source, manifest["sources"][case.parsed_source]["lines"],
+        )
     return result
 
 

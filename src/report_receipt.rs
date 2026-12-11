@@ -333,16 +333,28 @@ impl Reviews {
         revision: ReviewRevision<'_>,
         read: impl FnOnce(Request) -> Result<Value>,
     ) -> Result<Value> {
+        request.validate_draft_sha256(revision.draft_sha256)?;
         let offset = request.offset.unwrap_or_default();
         let path = request.path.clone();
         let mut ledger = CheckLedger::load(state, &path)?;
-        if let Some(token) = request.snapshot.take() {
+        let token = request.snapshot.take();
+        let add_to_current =
+            token.is_none() && request.add_checks && request.resolve_checks.is_empty();
+        if add_to_current {
+            ensure!(
+                request.expected_sha256.is_some(),
+                "Add checks using the review snapshot or the current raw draft's expected_sha256."
+            );
+        }
+        if token.is_some() || add_to_current {
             ensure!(
                 !request.restart,
                 "Restart without a previous snapshot or offset"
             );
             let capture = self.captures.iter_mut().find(|item| {
-                item.token == token && item.session == session && item.request.path == path
+                item.session == session
+                    && item.request.path == path
+                    && token.as_deref().is_none_or(|token| item.token == token)
             });
             let Some(capture) = capture else {
                 return Ok(restart_page(
@@ -1019,6 +1031,40 @@ mod tests {
         )?;
         assert_eq!(wrong_session["review_state"], "restart_required");
         assert_eq!(wrong_session["next_args"], json!({"path":PATH}));
+        let guarded_update = json!({"path":PATH,"add_checks":true,"expected_sha256":"draft",
+            "checks":[{"evidence_id":1,"field":"count","equals":9}]});
+        let prior_checks = state.report_review_checks(PATH)?;
+        let wrong_session = reviews.page(
+            &state,
+            "other",
+            request(guarded_update.clone()),
+            current,
+            |_| panic!("A draft hash cannot select a review in another session"),
+        )?;
+        assert_eq!(wrong_session["review_state"], "restart_required");
+        assert_eq!(wrong_session["recovery_reason"], "snapshot_unavailable");
+        assert!(wrong_session.get("snapshot").is_none());
+        let incomplete = reviews
+            .page(
+                &state,
+                SESSION,
+                request(guarded_update.clone()),
+                current,
+                |_| panic!("A draft hash does not bypass review paging"),
+            )
+            .unwrap_err();
+        assert!(incomplete.to_string().contains("Complete the review pages"));
+        let mut stale_update = guarded_update.clone();
+        stale_update["expected_sha256"] = json!("new-draft");
+        let stale = reviews.page(
+            &state,
+            SESSION,
+            request(stale_update),
+            revision("new-draft"),
+            |_| panic!("A matching hash cannot bind an obsolete capture"),
+        )?;
+        assert_eq!(stale["recovery_reason"], "draft_changed");
+        assert_eq!(state.report_review_checks(PATH)?, prior_checks);
         let wrong_scope = ReviewRevision {
             scope_sha256: "different",
             ..current
@@ -1031,6 +1077,14 @@ mod tests {
             |_| panic!(),
         )?;
         assert_eq!(stale["recovery_reason"], "review_scope_changed");
+        let changed = reviews.page(
+            &state,
+            SESSION,
+            request(guarded_update),
+            wrong_scope,
+            |_| panic!("Omitting the snapshot does not bypass scope checks"),
+        )?;
+        assert_eq!(changed["recovery_reason"], "review_scope_changed");
         let wrong_offset = request(json!({"path":PATH,"snapshot":token,"offset":3}));
         assert!(
             reviews

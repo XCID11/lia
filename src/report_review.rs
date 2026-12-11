@@ -95,6 +95,23 @@ pub(crate) struct Request {
     pub(crate) resolve_checks: Vec<ResolveCheck>,
 }
 
+impl Request {
+    pub(crate) fn validate_draft_sha256(&self, draft_sha: &str) -> Result<()> {
+        let message = if self.warning_offset.is_some() {
+            "The draft changed. Restart citation warnings with warning_offset zero."
+        } else {
+            "The draft changed. Read its current raw SHA-256 before continuing the review."
+        };
+        ensure!(
+            self.expected_sha256
+                .as_deref()
+                .is_none_or(|expected| expected == draft_sha),
+            message
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FieldCheck {
@@ -253,16 +270,13 @@ pub(crate) fn read(
     rendered: &RenderedReport<'_>,
     cancelled: &AtomicBool,
 ) -> Result<Value> {
+    let draft_sha = draft_sha256(draft);
+    request.validate_draft_sha256(&draft_sha)?;
     let markdown = rendered.markdown.as_ref();
     let citations = Citations::scan(markdown);
-    let draft_sha = draft_sha256(draft);
     if let Some(offset) = request.warning_offset {
         return read_warning_page(&request, &draft_sha, rendered, &citations, offset);
     }
-    ensure!(
-        request.expected_sha256.is_none(),
-        "Use expected_sha256 with warning_offset"
-    );
     let scope = ReviewScope::read(state, &citations)?;
     let scope_sha = scope.sha256()?;
     if let Some(detail) = request.detail.as_deref() {
@@ -467,13 +481,6 @@ fn read_warning_page(
     ensure!(
         offset == 0 || request.expected_sha256.is_some(),
         "Continue citation warnings with the returned citation_warning_next_args"
-    );
-    ensure!(
-        request
-            .expected_sha256
-            .as_deref()
-            .is_none_or(|expected| expected == draft_sha),
-        "The draft changed. Restart citation warnings with warning_offset zero"
     );
     let mut page = json!({"path":request.path,"draft_sha256":draft_sha,"draft_revision_sha256":draft_sha,
         "reviewed_markdown_sha256":draft_sha256(&rendered.markdown)});

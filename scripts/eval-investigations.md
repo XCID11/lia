@@ -10,7 +10,7 @@ Each case contains synthetic source files, the model prompt, and `expected.json`
 
 | Case | What the evaluator checks |
 | --- | --- |
-| `unknown-format` | Two throttles from the right node, verified citations, successful parser preview and indexing, 45 indexed records with known times |
+| `unknown-format` | Two throttles from the right node, verified citations, parser preview and indexing, and 45 parsed local timestamps with unavailable UTC offsets |
 | `mass-classification` | Three exceptions among 2,400 records, verified exception citations, a grouping and classification operation, and correct persisted classifications |
 | `cross-file-pivot` | A session joins three files, ending at the exported object, with verified evidence from each file |
 | `benign-hypothesis` | An approved drill explains the apparent incident, with evidence from the activity and change records |
@@ -34,4 +34,6 @@ Compare `result.json` → `provider_phases` using the same case, profile, model 
 
 The evaluator matches a request and completion by ordinal within the same trace run. `requests` counts observed requests, and `complete_pairs` counts those with exactly one match. `duration_ms_median` and `duration_ms_total` use the completion's request elapsed time in milliseconds. Those samples measure provider request time, with compaction time outside the measurement.
 
-For pairs with a measured cache-read count and positive input plus cache-read tokens, `cache_read_fraction_weighted` divides the summed cache-read tokens by the summed input plus cache-read tokens. `cache_read_fraction_median` is the median request fraction. Compare `duration_samples` and `cache_usage_samples` alongside both statistics. Missing measurements, including usage with zero input and zero cache-read tokens, yield `null` when there are no usable samples in that phase. A genuine zero cache hit rate on a request with measured input is counted as zero.
+Cache fractions use pairs with measured `input_tokens`, `cache_read_tokens` and `cache_write_tokens` and a positive sum. `input_tokens` remains the provider's uncached input count. `cache_read_fraction_weighted` divides the summed cache-read tokens by the sum of all three counts. `cache_read_fraction_median` takes the median of these per-request fractions. Each phase reports the three token totals and its `cache_usage_samples`. An explicit zero is measured, so a request with cache writes and no cache reads contributes a zero fraction.
+
+Older traces can omit cache-write usage. `cache_write_missing_samples` counts pairs with input and cache reads reported but cache writes missing. These pairs still contribute available timing and are excluded from the cache fractions. Token totals and fractions are `null` when the phase has no usable cache samples.
