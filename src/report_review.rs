@@ -737,8 +737,8 @@ pub(crate) fn read(
                 serde_json::to_value(WarningAudit::new(citations.warnings()))?;
         }
         // Keep the model's self-check outside the citation and warning budgets.
-        // Open tasks do not participate in the evidence hash or publication decision.
-        result["investigation_review"] = investigation_review(state, markdown);
+        // Open tasks and uncited items do not affect the evidence hash or publication decision.
+        result["investigation_review"] = investigation_review(state, markdown, &citations, &scope);
     }
     if request.verify_all {
         let mut timeline = Timeline::scan(markdown, &citations);
@@ -807,13 +807,22 @@ pub(crate) fn read(
     Ok(result)
 }
 
-fn investigation_review(state: &State, markdown: &str) -> Value {
+fn investigation_review(
+    state: &State,
+    markdown: &str,
+    citations: &Citations,
+    scope: &ReviewScope,
+) -> Value {
     let opening = review_prefix(markdown, OPENING_JSON_BYTES);
     let mut review = json!({
         "rendered_opening": opening,
         "opening_truncated": opening.len() < markdown.len(),
-        "guidance": "Compare the outcome with the executive summary and cited evidence. Check material questions these logs can answer. Separate follow-up requiring outside evidence. Tasks reflect review time. Use lia_case_state for current details."
+        "guidance": "Check the summary against the evidence. Use lia_case_state for open tasks and uncited examples relevant to your objective. Match counts to exact search scope. Separate follow-up needing outside evidence."
     });
+    match state.saved_reference_scope(&citations.ids, &scope.queries) {
+        Ok(saved) => review["saved_scope"] = saved,
+        Err(_) => review["saved_scope_unavailable"] = json!(true),
+    }
     let Ok((mut tasks, next)) = state.open_todos(OPEN_TODOS, 0) else {
         review["open_todos_unavailable"] = json!(true);
         return review;
@@ -1197,7 +1206,7 @@ fn read_detail(
     )
 }
 
-fn field_pointer(field: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn field_pointer(field: &str) -> std::borrow::Cow<'_, str> {
     if field.starts_with('/') {
         field.into()
     } else {
@@ -2036,6 +2045,8 @@ mod tests {
         assert_eq!(review["opening_truncated"], false);
         assert_eq!(review["open_todos"], json!([]));
 
+        state.record_finding("fact", "Unrelated finding", "Other objective", &[99])?;
+        state.save_query("group", chrono::Utc::now(), 1, false, &json!({}))?;
         let pending = state.record_todo("Check later activity", "Private notes", None)?;
         let active = state.record_todo("Confirm scope", "", None)?;
         state.set_todo_status(active, "in_progress", None)?;
@@ -2051,6 +2062,14 @@ mod tests {
             ])
         );
         assert_eq!(review["more_open_todos"], false);
+        assert_eq!(
+            review["saved_scope"],
+            json!({
+                "findings":{"saved":1,"uncited":1,"uncited_examples":["F1"]},
+                "aggregates":{"saved":2,"uncited":1,"uncited_examples":["Q2"],"via_findings_only":0}
+            })
+        );
+        assert!(!review.to_string().contains("Unrelated finding"));
         assert_eq!(updated, original);
         Ok(())
     }
@@ -2062,10 +2081,27 @@ mod tests {
         let title = "€\n\"\u{1}\\".repeat(48);
         for _ in 0..=OPEN_TODOS {
             state.record_todo(&title, "", None)?;
+            state.record_entity("sample", "Excluded entity", "", &[])?;
+            state.record_finding("fact", "Uncited", "", &[1])?;
+            state.save_query("count", chrono::Utc::now(), 0, true, &json!({}))?;
+            state.save_query("query", chrono::Utc::now(), 1, true, &json!({}))?;
         }
         let markdown = format!("# Café\r\n{}", title.repeat(20));
-        let review = investigation_review(&state, &markdown);
+        let citations = Citations::scan(&markdown);
+        let scope = ReviewScope::read(&state, &citations)?;
+        let review = investigation_review(&state, &markdown, &citations, &scope);
         assert!(serde_json::to_vec(&review)?.len() <= 3 * 1024);
+        let saved = &review["saved_scope"];
+        assert_eq!(saved["findings"]["uncited"], 4);
+        assert_eq!(
+            saved["findings"]["uncited_examples"],
+            json!(["F8", "F6", "F4"])
+        );
+        assert_eq!(saved["aggregates"]["uncited"], 4);
+        assert_eq!(
+            saved["aggregates"]["uncited_examples"],
+            json!(["Q7", "Q5", "Q3"])
+        );
         assert_eq!(review["opening_truncated"], true);
         let opening = review["rendered_opening"].as_str().unwrap();
         assert!(markdown.starts_with(opening) && !opening.is_empty());

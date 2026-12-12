@@ -1464,6 +1464,12 @@ fn review_and_publish_all_citations_beyond_the_first_metadata_batch() -> Result<
     let review = complete_report_review(&mut context, path)?;
     assert_eq!(review["references"], 309);
     assert_eq!(review["review_progress"]["all_pages_read"], false);
+    let saved = &review["investigation_review"]["saved_scope"];
+    for kind in ["findings", "aggregates"] {
+        assert_eq!(saved[kind]["saved"], 103);
+        assert_eq!(saved[kind]["uncited"], 0);
+    }
+    assert_eq!(saved["aggregates"]["via_findings_only"], 0);
     let coverage = &review["review_progress"]["coverage"];
     let indexed = &coverage["indexed_sources_at_review"];
     assert_eq!(indexed["items"].as_array().unwrap().len(), 2);
@@ -1630,6 +1636,19 @@ fn mechanical_review_covers_hidden_references_without_preview_pages_or_tokens() 
     assert_eq!(ready["review_progress"]["all_pages_read"], false);
     assert_eq!(ready["review_progress"]["mechanical_review_complete"], true);
     assert_eq!(ready["narrative_assessed_by_core"], false);
+    // The replacement returned a check card, not the missing previews.
+    assert_eq!(ready["preview_next_args"], checked["preview_next_args"]);
+    let limits = &ready["before_publish"];
+    assert_eq!(
+        limits["remaining_citation_cards"],
+        22 - checked["next_offset"].as_u64().unwrap()
+    );
+    assert_eq!(limits["remaining_repeat_previews"], 0);
+    assert_eq!(limits["cross_record_comparisons"], 0);
+    assert_eq!(
+        limits["fields_except_original_time"],
+        json!({"single_field_records":1,"unchecked_records":19,"only_field":"decision"})
+    );
     assert!(
         context
             .execute(
@@ -2103,6 +2122,12 @@ fn partial_review_surfaces_shared_records_query_scope_and_stale_clocks() -> Resu
         ]}),
     )?;
     let scope = &review["query_scope"];
+    // Q1 is linked by F1, Q2 is rendered from a zero-count marker,
+    // Q3 is a search page and Q4 is a directly cited aggregation.
+    assert_eq!(
+        review["investigation_review"]["saved_scope"]["aggregates"],
+        json!({"saved":3,"uncited":0,"uncited_examples":[],"via_findings_only":1})
+    );
     assert_eq!(scope["complete_zero_counts"], 1);
     assert_eq!(scope["queries"]["Q1"]["findings"], json!(["F1"]));
     assert_eq!(scope["queries"]["Q1"]["selector"]["text"], "east");
@@ -2135,6 +2160,10 @@ fn partial_review_surfaces_shared_records_query_scope_and_stale_clocks() -> Resu
     assert_eq!(fields["selector_examples"], json!(["category"]));
     assert_eq!(fields["single_selector_records"], 1);
     assert_eq!(
+        review["before_publish"]["fields_except_original_time"],
+        json!({"single_field_records":1,"unchecked_records":2,"only_field":"category"})
+    );
+    assert_eq!(
         fields["single_selector_examples"],
         json!([{"ref":"E1","field":"category"}])
     );
@@ -2159,6 +2188,7 @@ fn partial_review_surfaces_shared_records_query_scope_and_stale_clocks() -> Resu
     };
     let failed = context.execute("report_review", &update("/detail/sender"))?;
     assert_eq!(failed["review_state"], "checks_pending");
+    assert!(failed.get("before_publish").is_none());
     assert_eq!(failed["failed_checks"][0]["actual"], "east");
     assert_eq!(failed["failed_checks"][0]["compared_actual"], "west");
     let mut repair = update("/detail/destination");

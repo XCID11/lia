@@ -207,6 +207,14 @@ class Provider(BaseHTTPRequestHandler):
                 if call in ("save-rejected", "reuse-rejected", "mixed-rejected"):
                     rejected = read_tool_reply(payload, "missing-draft-path")
                     args = dict(args, retry_content=rejected.get("retry_content", "missing"))
+                elif call == "append-before-read":
+                    rejected = read_tool_reply(payload, "missing-append-hash")
+                    args = dict(args, retry_content=rejected["retry_content"],
+                                expected_sha256=read_result(payload, "save-rejected")["sha256"])
+                elif call == "read-for-append":
+                    args = read_tool_reply(payload, "missing-append-hash")["restart_args"]
+                elif call.startswith("append-retry-"):
+                    args = {**read_tool_reply(payload, "read-for-append")["retry_append_args"], **args}
                 elif call in MISSING_REPLACEMENT_CALLS or call == LINE_EDIT_CALL:
                     source_lines = read_tool_reply(payload, LINE_READ_CALL)["result"]
                     args = dict(args, expected_sha256=source_lines["sha256"])
@@ -285,6 +293,7 @@ def verify_archive(archive, root):
     assert (app / "pi" / "PI.LICENSE").is_file()
     assert (app / "pi" / "extension" / "lia.ts").is_file()
     assert (app / "pi" / "extension" / "compaction.ts").is_file()
+    assert (app / "pi" / "extension" / "leads.ts").is_file()
     assert (app / "pi" / "prompts" / "SYSTEM.md").is_file()
     assert (app / "pi" / "skills" / "log-discovery" / "SKILL.md").is_file()
     assert not (app / "pi" / "skills" / "evtxecmd").exists()
@@ -811,21 +820,40 @@ def verify_case_compaction(binary, root, source, env, server):
 def verify_draft_recovery(binary, root, source, env, server):
     case = root / "draft recovery case"
     text = "# Draft\n\n" + "Saved content with a literal [E1].\n" * 440
+    appendix = "\n## Appendix\n\n" + "Original appendix text.\n" * 80
     steps = (
         ("missing-draft-path", "lia_work_write", {"content": text}),
         ("mixed-rejected", "lia_work_write", {"path": "mixed.md", "content": "different"}),
         ("save-rejected", "lia_work_write", {"path": "draft.md"}),
         ("reuse-rejected", "lia_work_write", {"path": "duplicate.md"}),
+        ("missing-append-hash", "lia_work_write", {"path": "draft.md", "append": True, "content": appendix}),
+        ("append-before-read", "lia_work_write", {"path": "draft.md", "append": True}),
+        ("read-for-append", "lia_work_read", {}),
+        ("append-retry-other", "lia_work_write", {"path": "mixed.md"}),
+        ("append-retry-stale", "lia_work_write", {"expected_sha256": "0" * 64}),
+        ("append-retry-replace", "lia_work_write", {"append": False}),
+        ("append-retry-mixed", "lia_work_write", {"content": "different"}),
+        ("append-retry-save", "lia_work_write", {}),
+        ("append-retry-reuse", "lia_work_write", {}),
     )
     _, _, last = run_steps([str(binary), "-w", str(case), "chat", str(source)], env, server, steps,
                            EXPLICIT_TOKEN, input_text="Save the draft.\n")
     rejected = read_tool_reply(last, "missing-draft-path")
     assert rejected["status"] == "failed" and rejected["missing"] == ["path"] and rejected["retry_content"]
     assert "Saved content" not in json.dumps(rejected)
-    for call in ("mixed-rejected", "reuse-rejected"):
+    for call in ("mixed-rejected", "reuse-rejected", "append-before-read", "append-retry-other",
+                 "append-retry-stale", "append-retry-replace", "append-retry-mixed", "append-retry-reuse"):
         assert read_tool_reply(last, call)["code"] == "invalid_arguments"
     assert read_result(last, "save-rejected")["sha256"] == sha256(text.encode()).hexdigest()
-    assert (case / "work" / "draft.md").read_bytes() == text.encode()
+    missing = read_tool_reply(last, "missing-append-hash")
+    assert missing["code"] == "work_revision_required" and "Original appendix" not in json.dumps(missing)
+    assert read_tool_reply(last, "read-for-append")["retry_append_args"] == {
+        "retry_content": missing["retry_content"], "path": "draft.md", "append": True,
+        "expected_sha256": sha256(text.encode()).hexdigest(),
+    }
+    combined = (text + appendix).encode()
+    assert read_result(last, "append-retry-save")["sha256"] == sha256(combined).hexdigest()
+    assert (case / "work" / "draft.md").read_bytes() == combined
     assert not (case / "work" / "mixed.md").exists() and not (case / "work" / "duplicate.md").exists()
 
 
@@ -980,6 +1008,7 @@ def verify_investigation_leads(payload, call, field):
     reply = read_tool_reply(payload, call)
     leads = reply["investigation_leads"]
     assert leads["singletons"] == [{"field": field, "key": "pending", "key_type": "VARCHAR", "ref": "E4"}], leads
+    assert leads["retrieved_singletons"] == [{"field": field, "key": "seen", "key_type": "VARCHAR", "ref": "E3"}], leads
     assert leads["omitted_on_prior_pages"] == [{"ref": "E1", "fields": ["detail"]}], leads
     assert "x" * 128 not in json.dumps(leads)
 
@@ -1009,6 +1038,9 @@ def verify_default_investigation(binary, root, env, server):
     assert read_result(last, "fixture-seen")["original_status"] == "verified"
     assert read_result(last, "fixture-omitted")["items"][0]["omitted_fields"] == ["detail"]
     verify_investigation_leads(last, REVIEW_CALL, "action")
+    advice = read_result(last, REVIEW_CALL)["before_publish"]
+    assert advice["fields_except_original_time"]["only_field"] == "action", advice
+    assert advice["cross_record_comparisons"] == 0, advice
     verify_reporting_trace(args, env, DEFAULT_DRAFT_CALL, expected_skill, origin="bundled", published=True)
     assert DEFAULT_REPORT_PATH in result.stderr and "Saved report #1" in result.stderr, result
     assert published_result(case, REPORT_CALL)["verified_evidence"] == 1
@@ -1043,7 +1075,7 @@ def verify_default_investigation(binary, root, env, server):
         db.commit()
     finally:
         db.close()
-    # After the skill, only a still-omitted field on a cited record merits a reminder.
+    # After the skill, revisit retrieved examples outside the draft and omissions on cited records.
     # E1 was recovered in full, E2 was cited and E3 was not.
     second_draft = dict(DEFAULT_REPORT_STEPS[0][2], content="# Second\n\nThe originals are [E1] and [E2].\n")
     steps = (("fixture-path", "lia_group", {"source": 1, "paths": ["/nested/state"]}),
@@ -1072,7 +1104,21 @@ def verify_default_investigation(binary, root, env, server):
     verify_investigation_leads(last, f"second-{REPORTING_CALL}", "/nested/state")
     review = read_tool_reply(last, f"second-{REVIEW_CALL}")["investigation_leads"]
     assert not review["singletons"], review
+    assert [sample["ref"] for sample in review["retrieved_singletons"]] == ["E3"], review
     assert review["omitted_on_prior_pages"] == [{"ref": "E2", "fields": ["detail"]}], review
+
+    # A separate interactive case must retain the same distinctions across a restart.
+    manual = [str(binary), "-w", str(root / "manual leads case"), "chat"]
+    run_steps([*manual, str(source)], env, server, steps=(
+        ("manual-index", "lia_index_source", {"id": 1}),
+        ("manual-group", "lia_group", {"source": 1, "field": "action"}),
+        *LEAD_STEPS,
+    ), token=EXPLICIT_TOKEN, input_text="Examine the available actions.\n")
+    _, _, last = run_steps(manual, env, server, (LOAD_REPORTING, *DEFAULT_REPORT_STEPS), EXPLICIT_TOKEN,
+                           input_text="Resume and report the results.\n")
+    verify_investigation_leads(last, REPORTING_CALL, "action")
+    leads = read_tool_reply(last, REVIEW_CALL)["investigation_leads"]
+    assert [sample["ref"] for sample in leads["retrieved_singletons"]] == ["E3"], leads
 
 
 def verify_custom_reporting(binary, root, env, server):

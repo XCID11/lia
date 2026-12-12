@@ -602,6 +602,50 @@ impl State {
         Ok(before_page(rows, limit))
     }
 
+    // Compare IDs in one read snapshot without loading Finding text or saved
+    // result bodies. Query pages are not aggregate measurements.
+    pub(crate) fn saved_reference_scope(
+        &self,
+        direct: &crate::report::CitationIds,
+        reachable_queries: &std::collections::BTreeSet<i64>,
+    ) -> Result<Value> {
+        #[derive(Default, Serialize)]
+        struct Counts {
+            saved: usize,
+            uncited: usize,
+            uncited_examples: Vec<String>,
+        }
+        let mut findings = Counts::default();
+        let mut aggregates = Counts::default();
+        let mut indirect = 0;
+        let mut statement = self.db.prepare(
+            "SELECT id, 0 FROM nodes WHERE category='finding'
+             UNION ALL SELECT id, 1 FROM saved_queries WHERE kind IN ('count','group')
+             ORDER BY id DESC",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = row.get::<_, i64>(0)?;
+            let (counts, prefix, cited) = if row.get::<_, bool>(1)? {
+                let cited = reachable_queries.contains(&id);
+                indirect += usize::from(cited && !direct.queries.contains(&id));
+                (&mut aggregates, 'Q', cited)
+            } else {
+                (&mut findings, 'F', direct.findings.contains(&id))
+            };
+            counts.saved += 1;
+            if !cited {
+                counts.uncited += 1;
+                if counts.uncited_examples.len() < 3 {
+                    counts.uncited_examples.push(format!("{prefix}{id}"));
+                }
+            }
+        }
+        let mut scope = json!({"findings":findings,"aggregates":aggregates});
+        scope["aggregates"]["via_findings_only"] = json!(indirect);
+        Ok(scope)
+    }
+
     pub fn saved_query(&self, id: i64) -> Result<Value> {
         ensure!(id > 0, "Saved query ID must be positive");
         let (kind, date, count, complete, payload): (String, String, i64, bool, String) = self

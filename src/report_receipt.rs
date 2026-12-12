@@ -12,8 +12,8 @@ use crate::{
     projection::MAX_DECODE_JSON_PATHS,
     report_review::{
         EvidenceState, MAX_CHECKS, MECHANICAL_AUDIT_KEY, MechanicalReview, Request, ResolveCheck,
-        WARNING_AUDIT_KEY, WarningAudit, citation_repair, decoder_applies, warning_args,
-        warning_summary,
+        WARNING_AUDIT_KEY, WarningAudit, citation_repair, decoder_applies, field_pointer,
+        warning_args, warning_summary,
     },
     report_timeline::TimelineReview,
     state::State,
@@ -781,7 +781,9 @@ impl Capture {
         // originals. A comparison checks both values but is one comparison.
         let revision = self.revision.revision();
         let mut records = BTreeSet::new();
-        let mut fields = BTreeSet::new();
+        // A literal key and its JSON Pointer are one field. Preserve the
+        // first spelling for display without changing the recorded checks.
+        let mut fields = BTreeMap::new();
         let mut other_fields = BTreeSet::new();
         let mut by_record = BTreeMap::<i64, BTreeSet<&str>>::new();
         let mut timestamps = 0;
@@ -797,7 +799,7 @@ impl Capture {
                 timestamps += usize::from(clock != "timestamp_basis");
             }
             if let Some(field) = result["field"].as_str() {
-                fields.insert(field);
+                let field = *fields.entry(field_pointer(field)).or_insert(field);
                 if original_records.contains(&check.record_id)
                     && result["matches_original_time"] != true
                 {
@@ -809,7 +811,7 @@ impl Capture {
                 records.insert(other);
                 comparisons += usize::from(other != check.record_id);
                 if let Some(field) = result["expected"]["field"].as_str() {
-                    fields.insert(field);
+                    let field = *fields.entry(field_pointer(field)).or_insert(field);
                     if original_records.contains(&other)
                         && result["compared_matches_original_time"] != true
                     {
@@ -1217,19 +1219,8 @@ impl Capture {
         if let Some(reason) = self.field_exception(&matched_records) {
             page["no_field_checks_reason"] = json!(reason);
         }
-        let field_scope = &page["review_progress"]["coverage"]["fields_except_original_time"];
-        if ready
-            && !matched_records.is_empty()
-            && (field_scope["verified_records_unchecked"]
-                .as_u64()
-                .is_some_and(|n| n > 0)
-                || field_scope["single_selector_records"]
-                    .as_u64()
-                    .is_some_and(|n| n > 0))
-        {
-            page["review_progress"]["check_scope_note"] = json!(
-                "Review unchecked and single_selector_examples in fields_except_original_time. A type or location alone cannot verify roles. Match each asserted identifier to its own subject or target field. Compare full values across records for a claimed link, or qualify the claim."
-            );
+        if ready {
+            self.show_review_limits(page, !matched_records.is_empty());
         }
         if !failed.is_empty() {
             show_failed_checks(page, failed);
@@ -1243,6 +1234,48 @@ impl Capture {
             page["field_check_guidance"] = json!(format!(
                 "No fields matched verified originals on this revision. Copy the keys inside field_check_args to the top level and add checks (up to {MAX_CHECKS}). Set equals to the value asserted in the draft or another field. Check the subject, target or result on each relevant record. If no field applies, send path and no_field_checks_reason explaining why."
             ));
+        }
+    }
+
+    // Keep the limits next to the publication decision, including on check-only
+    // replies. Field counts and preview progress never assess a claim's meaning.
+    fn show_review_limits(&self, page: &mut Value, matched: bool) {
+        let coverage = &page["review_progress"]["coverage"];
+        let fields = &coverage["fields_except_original_time"];
+        let single = fields["single_selector_records"].as_u64().unwrap_or(0);
+        let missing = fields["verified_records_unchecked"].as_u64().unwrap_or(0);
+        let mut limits = json!({});
+        let mut guidance = Vec::new();
+        if matched && (single > 0 || missing > 0) {
+            limits["fields_except_original_time"] = json!({
+                "single_field_records":single, "unchecked_records":missing
+            });
+            if fields["distinct_selectors"] == 1 && fields["selector_examples"][0].is_string() {
+                limits["fields_except_original_time"]["only_field"] =
+                    fields["selector_examples"][0].clone();
+            }
+            limits["cross_record_comparisons"] =
+                coverage["matches_at_review"]["cross_record_comparisons"].clone();
+            guidance.push("A match confirms only the checked value. For material claims about roles, links or outcomes, check the corresponding fields with lia_report_review or qualify the claim.");
+            page["review_progress"]["check_scope_note"] = json!(
+                "See unchecked_examples and single_selector_examples for record IDs. Compare full values across records for a claimed link."
+            );
+        }
+        // Preview pages contain distinct citation cards before extra occurrences.
+        // Added checks return separate cards and do not move this cursor.
+        if let (Some(next), Some(cards), Some(items)) = (
+            self.next_offset,
+            self.page["references"].as_u64(),
+            self.page["review_items"].as_u64(),
+        ) {
+            let next = next as u64;
+            limits["remaining_citation_cards"] = json!(cards.saturating_sub(next));
+            limits["remaining_repeat_previews"] = json!(items.saturating_sub(next.max(cards)));
+            guidance.push("Use preview_next_args if a material claim still needs context.");
+        }
+        if !guidance.is_empty() {
+            limits["guidance"] = json!(guidance.join(" "));
+            page["before_publish"] = limits;
         }
     }
 
@@ -1472,6 +1505,60 @@ mod tests {
     fn resolve(token: &Value, id: u64) -> Request {
         request(json!({"path":PATH,"snapshot":token,
             "resolve_checks":[{"check_id":id,"reason":"The revised draft describes this claim as unverified."}]}))
+    }
+
+    #[test]
+    fn preview_advice_tracks_repeated_claims_independently_of_field_aliases() -> Result<()> {
+        let (_temp, state) = state()?;
+        let mut reviews = Reviews::default();
+        let current = revision("draft");
+        let first = reviews.page(&state, SESSION, start(), current, |_| {
+            let mut response = page("draft", Some(1), vec![card(1, None)])?;
+            response["references"] = json!(1);
+            response["review_items"] = json!(2);
+            Ok(response)
+        })?;
+        for field in ["status", "/status", "value"] {
+            let args = request(json!({"path":PATH,"add_checks":true,
+                "checks":[{"evidence_id":1,"field":field,"equals":4}]}));
+            let checked = reviews.page(&state, SESSION, args, current, |_| {
+                let mut result = check(4, 4, None);
+                result["field"] = json!(field);
+                page("draft", None, vec![card(1, Some(result))])
+            })?;
+            assert_eq!(checked["publishable"], true);
+            assert_eq!(checked["preview_next_args"], first["preview_next_args"]);
+            let advice = &checked["before_publish"];
+            assert_eq!(advice["remaining_citation_cards"], 0);
+            assert_eq!(advice["remaining_repeat_previews"], 1);
+            if field == "value" {
+                assert!(advice.get("fields_except_original_time").is_none());
+            } else {
+                assert_eq!(
+                    advice["fields_except_original_time"]["only_field"],
+                    "status"
+                );
+            }
+        }
+        let last = reviews.page(
+            &state,
+            SESSION,
+            request(first["preview_next_args"].clone()),
+            current,
+            |_| {
+                let mut response = page(
+                    "draft",
+                    None,
+                    vec![json!({"citation":"E1","review_item":"occurrence"})],
+                )?;
+                response["references"] = json!(1);
+                response["review_items"] = json!(2);
+                Ok(response)
+            },
+        )?;
+        assert!(last.get("before_publish").is_none());
+        assert_eq!(last["review_progress"]["all_pages_read"], true);
+        Ok(())
     }
 
     #[test]

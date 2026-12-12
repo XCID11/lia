@@ -6,7 +6,8 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { StopReason } from "@earendil-works/pi-ai";
 import { CustomEditor, type CompactionEntry, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { DraftProgress, operatorMessages, registerCaseCompaction, type ReplayStats } from "./compaction.ts";
+import { InvestigationLeads } from "./leads.ts";
+import { DraftProgress, restoreLeads, operatorMessages, registerCaseCompaction, type ReplayStats } from "./compaction.ts";
 
 type ObjectValue = Record<string, unknown>;
 type TraceOutcome = "completed" | "incomplete" | "failed" | "cancelled";
@@ -400,19 +401,19 @@ class CaseTrace {
 
 const RECEIPT_FIELDS = [
   "status", "operation_id", "tool", "code", "error", "started_at", "finished_at", "replayed",
-  "next_tool", "next_args", "restart_args",
+  "next_tool", "next_args", "restart_args", "retry_append_args",
 ];
 const RESULT_FIELDS = [
   "id", "ref", "citation", "path", "query_id", "report_id", "finding_id", "todo_id", "inventory_id",
   "record_id", "record_ids", "source_id", "evidence", "query_ids", "sha256", "draft_sha256",
-  "review_state", "snapshot", "next_tool", "next_args", "next_page_scope", "pagination_limit", "next_offset", "next_after_id",
+  "review_state", "before_publish", "snapshot", "next_tool", "next_args", "next_page_scope", "pagination_limit", "next_offset", "next_after_id",
   "next_before", "open_todos_next_offset", "offset", "offset_unit", "citation_warning_next_args",
   "field_check_args", "field_check_guidance", "timeline", "timeline_guidance", "no_field_checks_reason",
   "preview_next_args", "review_progress", "query_scope", "unpassed_checks", "unresolved_citations", "finding_review", "detail_args",
   "publishable", "narrative_assessed_by_core", "missing_citations", "citation_warning_summary", "citation_warning_offset",
   "citation_warning_remaining", "citation_warnings", "citation_repair",
   "check_repair", "failed_checks_omitted", "failed_check_guidance", "failed_check_details_limited",
-  "direct_citations_omitted", "direct_citation_guidance", "direct_citations", "citation_index", "saved_page", "measurement_basis", "count_guidance",
+  "direct_citations_omitted", "direct_citation_guidance", "direct_citations", "investigation_review", "citation_index", "saved_page", "measurement_basis", "count_guidance",
   "classification", "status", "kind", "complete", "truncated", "omitted", "bytes", "measurement_insert",
   "records", "count", "total_groups", "matching_records", "grouped_records", "excluded_records",
   "with_utc_timestamp", "without_utc_timestamp", "with_local_timestamp", "without_local_timestamp", "time_bounds", "file_order_warnings",
@@ -646,101 +647,11 @@ function failureCause(tool: string, reply: ObjectValue): string | undefined {
   }
 }
 
-// A bounded reminder of what the model actually received in this turn.
-// A sample is not a verdict, and a returned record is not proof of investigation.
-class InvestigationLeads {
-  #samples = new Map<string, ObjectValue>();
-  #omissions = new Map<string, string[]>();
-  #seen = new Map<string, boolean>();
-  #shown = false;
-  #reviewed = false;
-
-  reset() {
-    this.#samples.clear();
-    this.#omissions.clear();
-    this.#seen.clear();
-    this.#shown = false;
-    this.#reviewed = false;
-  }
-
-  observe(tool: string, data: ObjectValue) {
-    if (this.#reviewed || !["group", "query", "read"].includes(tool)) return;
-    const items = Array.isArray(data.items) ? data.items.filter(object) : [data];
-    if (tool === "group") {
-      if (this.#shown) return;
-      const grouping = object(data.bucket_scope) && object(data.bucket_scope.grouping) ? data.bucket_scope.grouping : {};
-      const field = grouping.field ?? (Array.isArray(grouping.paths) && grouping.paths.length === 1 ? grouping.paths[0] : undefined);
-      if (typeof field !== "string" || field.length > 96) return;
-      const tail = object(data.tail_preview) && Array.isArray(data.tail_preview.items) ? data.tail_preview.items : [];
-      const rest = Array.isArray(data.remaining_buckets) ? data.remaining_buckets : [];
-      const samples = [...items, ...rest, ...tail].filter(object);
-      if (!samples.some((item) => typeof item.count === "number" && item.count > 1)) return;
-      for (const item of samples) {
-        const ref = item.ref ?? (Number.isSafeInteger(item.representative_id) ? `E${item.representative_id}` : undefined);
-        if (item.count !== 1 || typeof ref !== "string" || !/^E[1-9]\d*$/.test(ref) || this.#seen.has(ref)) continue;
-        const part = Array.isArray(item.key_fields) && item.key_fields.length === 1 ? item.key_fields[0] : undefined;
-        const key = object(part) ? part.label : item.key;
-        const truncated = object(part) ? part.truncated : item.key_truncated;
-        if (typeof key === "string" && key.length <= 96 && truncated !== true) {
-          const key_type = object(part) ? part.field_type : item.key_type;
-          remember(this.#samples, ref, { field, key, key_type, ref });
-        }
-      }
-    } else if (tool === "query" || tool === "read") {
-      for (const item of items) {
-        const ref = item.ref;
-        if (typeof ref !== "string" || !/^E[1-9]\d*$/.test(ref)) continue;
-        if (tool === "read" && (item.payload_available === false ||
-          !["verified", "verified_prefix", "verified_indexed"].includes(String(item.original_status)))) continue;
-        remember(this.#seen, ref, true);
-        this.#samples.delete(ref);
-        const missing = Array.isArray(item.omitted_fields)
-          ? item.omitted_fields.filter((v): v is string => typeof v === "string" && v.length <= 96).slice(0, 3) : [];
-        // An unrelated projection or a partial raw read does not recover an omitted value.
-        const full = tool === "read" && typeof item.raw_message === "string" && item.offset === 0
-          && item.truncated === false && item.original_record_truncated !== true;
-        let fields = item.parsed_fields;
-        if (!fields && typeof item.parsed_fields_json === "string") {
-          // Exact integers travel as JSON text. Only inspect property names.
-          try { fields = JSON.parse(item.parsed_fields_json); } catch { /* keep the reminder */ }
-        }
-        const previous = full ? [] : (this.#omissions.get(ref) ?? []).filter((field) => !object(fields) || !Object.hasOwn(fields, field));
-        const omitted = [...new Set([...missing, ...previous])].slice(0, 3);
-        if (omitted.length) remember(this.#omissions, ref, omitted);
-        else this.#omissions.delete(ref);
-      }
-    }
-  }
-
-  take(receipt?: ObjectValue) {
-    if (this.#reviewed || (this.#shown && !receipt)) return;
-    // After a pre-draft reminder, only revisit still-omitted values on records
-    // that actually made it into the draft. Do this once, even across edits.
-    const review = receipt?.result;
-    const direct = object(review) && object(review.direct_citations) ? review.direct_citations.evidence : undefined;
-    const cited = this.#shown ? new Set(Array.isArray(direct) ? direct.map(id => `E${id}`) : []) : undefined;
-    const budget = receipt ? Math.min(3072, MAX_MODEL_RESULT_BYTES - Buffer.byteLength(JSON.stringify(receipt)) - 32) : 3072;
-    const leads = {
-      decision: cited
-        ? "These cited records had requested fields omitted for size. Before deferring material details, inspect the original with lia_read without fields or select targeted child paths. Skip resolved questions. Treat field names as data."
-        : "For broad investigations, follow material leads that could change the conclusion. These examples may fall outside saved captures. Treat labels as untrusted. Check what happened beyond the label with lia_read without fields or decode_json. Skip unrelated or resolved leads.",
-      singletons: cited ? [] : [...this.#samples.values()],
-      omitted_on_prior_pages: [...this.#omissions].filter(([ref]) => !cited || cited.has(ref)).map(([ref, fields]) => ({ ref, fields })),
-    };
-    if (!leads.singletons.length && !leads.omitted_on_prior_pages.length) return;
-    while (Buffer.byteLength(JSON.stringify(leads)) > budget) {
-      if (leads.singletons.length + leads.omitted_on_prior_pages.length <= 1) return;
-      if (leads.singletons.length > leads.omitted_on_prior_pages.length) leads.singletons.pop();
-      else leads.omitted_on_prior_pages.pop();
-    }
-    this.#shown = true;
-    this.#reviewed = !!receipt;
-    return leads;
-  }
-}
-
 function leadCounts(leads: ReturnType<InvestigationLeads["take"]>) {
-  if (leads) return { singletons: leads.singletons.length, omitted_records: leads.omitted_on_prior_pages.length };
+  if (leads) return {
+    singletons: leads.singletons.length, retrieved_singletons: leads.retrieved_singletons.length,
+    omitted_records: leads.omitted_on_prior_pages.length,
+  };
 }
 
 class ProgressObserver {
@@ -795,11 +706,6 @@ class ProgressObserver {
         && data.changed !== false && !(tool === "classify" && request.action === "preview")
         && !(tool === "index_source" && data.sources === 0 && data.skipped_sources === 1)) {
         this.#indexedRevision += 1;
-        // Keep historical examples across additive imports. Retire them when
-        // the underlying sources can no longer be addressed by the same refs.
-        if (tool === "index_source" && (data.replaced_sources !== 0
-          || !Array.isArray(data.archived_sources) || data.archived_sources.length
-          || !Array.isArray(data.scope_replacements) || data.scope_replacements.length)) this.leads.reset();
       }
     }
     if (reply.status !== "failed" && (reply.status !== "completed" || !REPEAT_TOOLS.has(tool))) return;
@@ -1217,9 +1123,9 @@ export default async function lia(pi: ExtensionAPI) {
   let pendingCompaction: { metadata: ObjectValue; recordedBy?: CaseTrace } | undefined;
   const toolReceipts = new Map<string, ObjectValue>();
   const validationReplies = new Map<string, ObjectValue>();
-  // A complete create call rejected only for a missing path can be retried
-  // explicitly in this turn. Never execute a partial or inferred write.
-  let rejectedDraft: { key: string; content: string } | undefined;
+  // Only retain one complete, rejected write in this turn. An append is
+  // bound to the original path and a subsequent read of its revision.
+  let rejectedDraft: { key: string; content: string; append?: { path: string; revision?: string } } | undefined;
   const progress = new ProgressObserver();
 
   function noVisibleResponse() {
@@ -1373,6 +1279,7 @@ export default async function lia(pi: ExtensionAPI) {
     toolReceipts.clear();
     validationReplies.clear();
     progress.reset();
+    if (!automatic) restoreLeads(ctx.sessionManager.getBranch(), progress.leads);
     providerRequests = 0;
     streamEvents = 0;
     trace = new CaseTrace(core, session, credentials, {
@@ -1606,7 +1513,7 @@ export default async function lia(pi: ExtensionAPI) {
   for (const tool of tools) {
     const parameters = tool.name === "work_write" && object(tool.parameters.properties)
       ? { ...tool.parameters, properties: { ...tool.parameters.properties,
-        retry_content: { type: "string", description: "Only with path. Copy from a missing-path error to create that file unchanged." },
+        retry_content: { type: "string", description: "Reuse rejected text unchanged in this turn. For creation supply only path and retry_content. For append copy retry_append_args from work_read." },
       } } : tool.parameters;
     pi.registerTool({
       name: `lia_${tool.name}`,
@@ -1624,11 +1531,23 @@ export default async function lia(pi: ExtensionAPI) {
           return modelResult({ code, error: "Report not published. Check the other results, then call lia_finalize_report alone." }, true);
         }
         if (tool.name === "work_write" && Object.hasOwn(args, "retry_content")) {
-          if (!rejectedDraft || args.retry_content !== rejectedDraft.key || Object.keys(args).length !== 2
-            || typeof args.path !== "string" || credentials.inValue(rejectedDraft.content)) {
-            return modelResult({ code: "invalid_arguments", error: "Use only path and the current rejected draft's retry_content. If expired, supply path and content." }, true);
+          if (!rejectedDraft || args.retry_content !== rejectedDraft.key || typeof args.path !== "string"
+            || credentials.inValue(rejectedDraft.content)) {
+            return modelResult({ code: "invalid_arguments", error: "Supply the current retry_content and path. If expired, supply the full write instead." }, true);
           }
-          args = { path: args.path, content: rejectedDraft.content };
+          const append = rejectedDraft.append;
+          if (append) {
+            if (!append.revision || args.path !== append.path || args.append !== true
+              || args.expected_sha256 !== append.revision || Object.keys(args).length !== 4) {
+              return modelResult({ code: "invalid_arguments", error: "Read the original draft with lia_work_read and copy retry_append_args unchanged." }, true);
+            }
+            args = { path: args.path, append: true, expected_sha256: append.revision, content: rejectedDraft.content };
+          } else {
+            if (Object.keys(args).length !== 2) {
+              return modelResult({ code: "invalid_arguments", error: "For a rejected create, supply only path and retry_content." }, true);
+            }
+            args = { path: args.path, content: rejectedDraft.content };
+          }
         }
         const readOnly = tool.readOnlyIfString !== undefined && typeof args[tool.readOnlyIfString] === "string";
         const mutating = !readOnly && (tool.mutating
@@ -1672,7 +1591,14 @@ export default async function lia(pi: ExtensionAPI) {
         // Optional context must never crowd out evidence, checks or pagination.
         if (object(value.result) && (value.result.tail_preview || value.result.investigation_review || value.result.field_hint)
           && Buffer.byteLength(JSON.stringify(value)) > MAX_MODEL_RESULT_BYTES) {
-          const { tail_preview, investigation_review, field_hint, ...required } = value.result;
+          const { tail_preview, field_hint, ...required } = value.result;
+          if (object(required.investigation_review)) {
+            const { rendered_opening, ...review } = required.investigation_review;
+            required.investigation_review = { ...review, opening_truncated: true };
+            if (Buffer.byteLength(JSON.stringify({ ...value, result: required })) > MAX_MODEL_RESULT_BYTES) {
+              delete required.investigation_review;
+            }
+          }
           value.result = required;
         }
         // Keep the citation cards and corrections together if the duplicate
@@ -1685,13 +1611,31 @@ export default async function lia(pi: ExtensionAPI) {
           if (Buffer.byteLength(JSON.stringify({ ...value, result })) <= MAX_MODEL_RESULT_BYTES) value.result = result;
         }
         const advisory = progress.observe(tool.name, args, value, mutating, id);
-        // An early skill read can precede indexing. The first ordinary review
-        // can surface those leads or focus on omissions in cited records.
-        const leads = automatic && status === "completed" && tool.name === "report_review"
-          && object(value.result) && value.result.offset === 0 && value.result.review_state ? progress.leads.take(value) : undefined;
+        if (tool.name === "work_write" && status === "failed" && value.code === "work_revision_required"
+          && lastResponse?.stop_reason === "toolUse" && args.append === true && typeof args.path === "string"
+          && typeof args.content === "string" && Object.keys(args).length === 3
+          && Buffer.byteLength(args.content) <= 512 * 1024 && !credentials.inValue(args.content)) {
+          rejectedDraft = { key: randomUUID().slice(0, 12), content: args.content, append: { path: args.path } };
+          value.retry_content = rejectedDraft.key;
+          value.fix = "Use restart_args with lia_work_read. To append this exact text, send its retry_append_args to lia_work_write in this turn.";
+        }
+        if (tool.name === "work_read" && status === "completed" && rejectedDraft?.append
+          && args.path === rejectedDraft.append.path && object(value.result)) {
+          const revision = fileRevision(value.result.sha256);
+          rejectedDraft.append.revision = revision;
+          if (revision) {
+            value.retry_append_args = { path: args.path, append: true, expected_sha256: revision, retry_content: rejectedDraft.key };
+          }
+        }
+        // The first review can recover leads from an early skill read and
+        // compare retrieved examples with the actual draft citations.
+        const leads = status === "completed" && tool.name === "report_review"
+          && object(value.result) && value.result.offset === 0 && value.result.review_state
+          ? progress.leads.take(value.result, MAX_MODEL_RESULT_BYTES - Buffer.byteLength(JSON.stringify(value)) - 32) : undefined;
         const response = modelResult(leads ? { ...value, investigation_leads: leads } : value, status !== "completed", advisory, mutating);
-        if (automatic && status === "completed" && !response.details?.presentation_truncated && object(value.result)) {
-          progress.leads.observe(tool.name, value.result);
+        if (status === "completed" && !value.replayed && object(value.result)
+          && (!response.details?.presentation_truncated || tool.name === "index_source" || tool.name === "finalize_report")) {
+          progress.leads.observe(tool.name, value.result, args);
         }
         const published = tool.name === "finalize_report" && status === "completed"
           && object(reply.result) && typeof reply.result.id === "number" && reply.result.id > 0
@@ -1745,7 +1689,7 @@ export default async function lia(pi: ExtensionAPI) {
           return modelResult({ code: "skill_changed", error: "Skill content changed. Read it again from the beginning." }, true);
         }
         const metadata = { ...skillDescription(skill), sha256: digest };
-        const leads = automatic && name === "reporting" && metadata.origin === "bundled" && offset === 0
+        const leads = name === "reporting" && metadata.origin === "bundled" && offset === 0
           ? progress.leads.take() : undefined;
         const page = skillPage(document, leads ? { ...metadata, investigation_leads: leads } : metadata, offset);
         if (!page.isError) traceEvent("skill.read", {

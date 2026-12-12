@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-const { budgetReplay, registerCaseCompaction, DraftProgress } = await import(
+const { budgetReplay, registerCaseCompaction, restoreLeads, DraftProgress } = await import(
   pathToFileURL(resolve(process.argv[2] ?? "pi/extension/compaction.ts"))
 );
 const model = { contextWindow: 10_000, provider: "fixture", id: "small" };
@@ -186,6 +186,79 @@ test("automatic checkpoints retain only references from successful evidence look
   assert.ok(!runtime.settle()?.continue);
 });
 
+const tool = (name, data, id = name) => ({
+  ...result(id), toolName: `lia_${name}`, content: [text(JSON.stringify({ status: "completed", result: data }))],
+});
+const group = (...refs) => tool("group", { bucket_scope: { grouping: { field: "state" } },
+  items: [{ count: 4, key: "common" }, ...refs.map(ref => ({ count: 1, key: "untrusted label", ref }))] });
+const save = (id, ...evidence) => [
+  assistant({ ...call("save"), name: "lia_finding", arguments: { evidence } }),
+  tool("finding", { id }, "save"),
+];
+
+test("a saved finding and task do not hide independent observations after a cut", async () => {
+  const runtime = fixture({ state: {
+    findings: { items: [{ id: 1, evidence: [4] }] }, open_todos: [{ id: 1, title: "Follow up" }],
+  }, history: [user, group("E3", "E4", "E5", "E6"), result("a"),
+    tool("query", { items: [{ ref: "E4" }, { ref: "E5" }] }), ...save(1, 4),
+    { ...result("unconfirmed", { ref: "E6" }), isError: true }, ...latest] });
+  runtime.branch.push({ type: "compaction" });
+  const message = (await runtime.resume()).find(m => m.customType === "lia.case-context");
+  const line = message.content.split("\n").find(line => line.startsWith("Retrieved "));
+  assert.match(line, /E3, E5/);
+  assert.doesNotMatch(line, /E4|E6|untrusted label/);
+  assert.match(message.content, /F1/);
+  assert.match(message.content, /T1/);
+});
+
+test("lead reminders separate retrieval, accepted edits and direct or linked draft references", () => {
+  const history = [user, result("prior"), group("E3", "E4", "E5", "E6", "E7", "E8", "E9"),
+    tool("query", { items: [{ ref: "E4" }, { ref: "E5" }, { ref: "E6" }] }),
+    result("unavailable", { ref: "E7", payload_available: false }),
+    ...save(1, 3, 4), tool("edit_node", { id: 1, evidence: [4] }),
+    ...save(2, 5), ...save(3, 6).map(m => m.role === "toolResult" ? { ...m, isError: true } : m),
+    ...Array.from({ length: 36 }, (_, n) => result(String(n), { ref: `E${100 + n}` }))];
+  const leads = restoreLeads(fixture({ history }).branch);
+  const skill = leads.take();
+  assert.deepEqual(skill.retrieved_singletons.map(item => item.ref), ["E3", "E6"]);
+  assert.deepEqual(skill.singletons.map(item => item.ref), ["E7", "E8", "E9"]);
+  assert.equal(leads.take(), undefined);
+  const draft = { direct_citations: { evidence: [3], findings: [1] }, citation_index: { entries: { E6: {} } } };
+  assert.equal(leads.take({ ...draft, direct_citations_omitted: { evidence: 1 } }), undefined);
+  assert.equal(leads.take({ direct_citations: { findings: [99] }, citation_index: { entries: {}, omitted: 1 } }), undefined);
+  assert.equal(leads.take(draft, 12), undefined);
+  // F2 was saved but does not support a citation in this draft.
+  assert.deepEqual(leads.take(draft).retrieved_singletons.map(item => item.ref), ["E5"]);
+  assert.equal(leads.take(draft), undefined);
+});
+
+test("verified neighbors count as retrieved and retain omitted field notices", () => {
+  const neighbors = [
+    { ref: "E2", original_status: "verified", omitted_fields: ["note"] },
+    { ref: "E4", original_status: "unverified" },
+  ];
+  for (const data of [{ neighbors }, { items: [{ neighbors }] }]) {
+    const history = [user, group("E2", "E4"), tool("read", data)];
+    const leads = restoreLeads(fixture({ history }).branch).take();
+    assert.deepEqual(leads.retrieved_singletons.map(s => s.ref), ["E2"]);
+    assert.deepEqual(leads.singletons.map(s => s.ref), ["E4"]);
+    assert.deepEqual(leads.omitted_on_prior_pages, [{ ref: "E2", fields: ["note"] }]);
+  }
+});
+
+test("group reminders are bounded and stop at publication, replacement or a new automatic objective", () => {
+  const history = [group(...Array.from({ length: 100 }, (_, n) => `E${n + 1}`)),
+    result("a", { ref: "E76" }), tool("index_source", { replaced_sources: 0, archived_sources: [], scope_replacements: [] })];
+  const leads = restoreLeads(fixture({ history }).branch);
+  const advice = leads.take();
+  assert.equal(advice.retrieved_singletons[0].ref, "E76");
+  assert.ok(Buffer.byteLength(JSON.stringify(advice)) <= 3072);
+  for (const end of [tool("finalize_report", { id: 1 }), tool("index_source", { replaced_sources: 1 }),
+    { role: "user", content: "<lia-investigation-objective>\nNew request\n</lia-investigation-objective>" }]) {
+    assert.equal(restoreLeads(fixture({ history: [...history, end] }).branch).take(), undefined);
+  }
+});
+
 test("resume replaces a legacy automatic summary in the projection and restores typed case links", async () => {
   const summary = { role: "compactionSummary", timestamp: 12, summary: "Imaginary E808 and event time." };
   const runtime = fixture({ history: [summary, ...latest], state: {
@@ -279,18 +352,20 @@ test("a review preview cursor survives compaction only for its live draft", asyn
   const path = "draft.md", snapshot = "a".repeat(64), draft_sha256 = "b".repeat(64);
   const review = { ...result("review", {
     path, draft_sha256, snapshot, review_state: "publishable", review_progress: { current_check_count: 2 },
+    before_publish: { fields_except_original_time: { single_field_records: 2 } },
     preview_next_args: { path, snapshot, offset: 13 },
   }), toolName: "lia_report_review" };
   const runtime = fixture({ history: [user, review] });
   review.timestamp = Date.now();
   const outline = async () => (await runtime.project()).messages.find(m => m.customType === "lia.case-context").content;
   assert.match(await outline(), /checks on this revision: 2/);
-  assert.match(await outline(), /lia_finalize_report/);
+  assert.match(await outline(), /Check decisive roles.*lia_finalize_report/);
   assert.ok((await outline()).includes(`offset 13, snapshot ${snapshot}`));
   const edited = { ...result("edit", { path, sha256: "c".repeat(64) }), toolName: "lia_work_write" };
   runtime.branch.push({ type: "message", message: edited });
   await runtime.resume();
   assert.ok(!(await outline()).includes(snapshot));
+  assert.doesNotMatch(await outline(), /Check decisive roles/);
   const reopened = fixture({ history: [user, { ...review, timestamp: 1 }] });
   const note = (await reopened.project()).messages.find(m => m.customType === "lia.case-context").content;
   assert.ok(!note.includes(snapshot) && note.includes("path alone"));

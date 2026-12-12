@@ -1,5 +1,6 @@
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isContextOverflow } from "@earendil-works/pi-ai";
+import { InvestigationLeads } from "./leads.ts";
 
 type Message = Extract<SessionEntry, { type: "message" }>["message"];
 type JsonObject = Record<string, unknown>;
@@ -81,7 +82,9 @@ export class DraftProgress {
           this.#reviewAction = "Reconcile failed checks with the draft and originals. Use replace_check for a corrected comparison.";
           break;
         case "publishable":
-          this.#reviewAction = "Once claims and warnings are assessed, use lia_finalize_report. Reopen only specific unresolved points.";
+          this.#reviewAction = object(data.before_publish) && object(data.before_publish.fields_except_original_time)
+            ? "Some records had one or no fields checked beyond time. Check decisive roles, links and effects or qualify them before lia_finalize_report."
+            : "Once claims and warnings are assessed, use lia_finalize_report. Reopen only specific unresolved points.";
           break;
         default:
           this.#reviewAction = undefined;
@@ -450,13 +453,40 @@ function reduceHistory(messages: Message[], latest: number, target: number, stat
   }
 }
 
+// Restore only tool receipts on the selected branch. Never parse a model
+// summary, a draft or a proposed (possibly failed) write as case state.
+export function restoreLeads(branch: readonly SessionEntry[], leads = new InvestigationLeads()) {
+  const calls = new Map<string, JsonObject>();
+  for (const entry of branch) {
+    if (entry.type !== "message") continue;
+    const message = entry.message;
+    if (message.role === "user") {
+      if (automaticObjective(operatorText(message) ?? "") !== undefined) leads.reset();
+      calls.clear();
+    } else if (message.role === "assistant") {
+      calls.clear();
+      for (const part of message.content) {
+        if (part.type === "toolCall" && part.name === "lia_finding" && object(part.arguments)) calls.set(part.id, part.arguments);
+      }
+    } else if (message.role === "toolResult" && ["lia_group", "lia_read", "lia_query", "lia_finding",
+      "lia_edit_node", "lia_index_source", "lia_finalize_report"].includes(message.toolName)) {
+      const receipt = successfulReceipt(message);
+      if (!receipt || receipt.replayed) continue;
+      const tool = message.toolName.slice(4);
+      if (object(receipt.presentation) && receipt.presentation.truncated && tool !== "index_source" && tool !== "finalize_report") continue;
+      leads.observe(tool, receipt.result, calls.get(message.toolCallId));
+    }
+  }
+  return leads;
+}
+
 function unsavedProgress(branch: SessionEntry[]): string[] {
   const refs = new Set<string>();
   for (let i = branch.length - 1; i >= 0 && refs.size < MAX_EVIDENCE; i--) {
     const entry = branch[i];
     if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
     const message = entry.message;
-    if (message.toolName === "lia_index_source" && successfulToolResult(message)) break;
+    if (["lia_index_source", "lia_finalize_report"].includes(message.toolName) && successfulToolResult(message)) break;
     if (message.toolName !== "lia_read" && message.toolName !== "lia_query") continue;
     const data = successfulToolResult(message);
     if (data) for (const ref of recordRefs(data)) refs.add(ref);
@@ -795,9 +825,12 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
       const saved = savedState(snapshot, options.unresolvedOperations(), options.redact);
       const current = operator[0]?.automatic ? branch.slice(branch.findIndex(e => e.id === operator[0].id)) : branch;
       const work = workNotes(current, options.redact, openedAt);
-      const reminder = saved.available && !saved.findings.length && !saved.openTasks.length
-        && !work.length && !saved.uncertain.length && (pressure.recovery || current.some(e => e.type === "compaction"))
-        ? unsavedProgress(current) : [];
+      const reminder: string[] = [];
+      if (saved.available && !saved.uncertain.length && (pressure.recovery || current.some(e => e.type === "compaction"))) {
+        const pending = restoreLeads(current).checkpoint(saved.evidence.map(id => `E${id}`));
+        if (pending) reminder.push(pending);
+        else if (!saved.findings.length && !saved.openTasks.length && !work.length) reminder.push(...unsavedProgress(current));
+      }
       caseNote = [`LIA case ${options.caseId}. Saved case data and work receipts.`,
         ...work, ...outline(saved), ...reminder].join("\n");
       // Pi discards measured usage when a newer prefix precedes an assistant
