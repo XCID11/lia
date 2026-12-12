@@ -906,6 +906,13 @@ impl Search {
                 .any(|group| matches!(group.mode, GroupMode::LocalTime { .. }))
     }
 
+    fn group_uses_local_clock(&self, mode: &GroupMode) -> Result<bool> {
+        // Non-time buckets inherit the selector's clock for first/last seen and coverage.
+        let local = self.uses_local_chronology(matches!(mode, GroupMode::LocalTime { .. }));
+        self.local_bounds(local, matches!(mode, GroupMode::Time { .. }))?;
+        Ok(local)
+    }
+
     pub(crate) fn local_bounds(
         &self,
         explicitly_local: bool,
@@ -2445,10 +2452,8 @@ fn ranked_groups_with_status_counts(
 ) -> Result<RankedGroups> {
     check_page(limit, offset)?;
     let mut params = Vec::new();
-    let time_bucket = mode.time_bucket();
-    let local = time_bucket.is_some_and(|(_, local)| local);
-    search.local_bounds(local, time_bucket.is_some() && !local)?;
-    let (key, output_key, order) = match time_bucket {
+    let local = search.group_uses_local_clock(mode)?;
+    let (key, output_key, order) = match mode.time_bucket() {
         Some((interval, local)) => (
             interval.label(local),
             interval.digest("group_key", local),
@@ -2615,9 +2620,7 @@ pub(crate) fn group_coverage(
     search: &Search,
     mode: &GroupMode,
 ) -> Result<Value> {
-    let time_bucket = mode.time_bucket();
-    let local = time_bucket.is_some_and(|(_, local)| local);
-    search.local_bounds(local, time_bucket.is_some() && !local)?;
+    let local = search.group_uses_local_clock(mode)?;
     let sort = if local {
         RecordOrder::Local
     } else {
@@ -2791,6 +2794,16 @@ fn with_completeness(
     omissions: Omissions,
 ) -> Result<Value> {
     let source_scope = source_scope(conn, search)?;
+    if let Some(id) = search.id
+        && source_scope["sources"] == 0
+    {
+        // A guessed ID must not become a citable zero. A real ID can still be
+        // outside the requested source, independent of the other predicates.
+        validate_evidence(conn, &[id]).with_context(|| {
+            format!("Unknown evidence E{id}. Copy the record ID from a query result.")
+        })?;
+        response["empty_reason"] = json!("record_outside_source");
+    }
     let indexed_scope_complete = omissions.truncated == 0
         && omissions.unparsed == 0
         && omissions.unavailable == 0
@@ -4457,6 +4470,54 @@ mod tests {
     }
 
     #[test]
+    fn field_groups_use_the_local_clock_of_their_range_and_replayed_bucket() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("measurements.jsonl");
+        fs::write(
+            &source,
+            concat!(
+                r#"{"timestamp":"2026-04-12T09:45:00+03:00","sensor":{"unit":"A"}}"#,
+                "\n",
+                r#"{"timestamp":"2026-04-12T09:10:00.000000001","sensor":{"unit":"A"}}"#,
+                "\n",
+            ),
+        )?;
+        let conn = import(&source, Default::default())?;
+        let all = Search {
+            source: Some(1),
+            ..Default::default()
+        };
+        let local = Search {
+            local_from: Some("2026-04-12T09:00:00".into()),
+            local_to: Some("2026-04-12T10:00:00".into()),
+            ..all.clone()
+        };
+        let hour = GroupMode::LocalTime {
+            interval: TimeInterval::Hour,
+        };
+        let buckets = groups(&conn, &all, &hour, 10, 0)?;
+        let mut bucket = buckets["bucket_scope"].clone();
+        bucket["key_sha256"] = buckets["items"][0]["key_sha256"].clone();
+        let replay = serde_json::from_value::<BucketSelection>(bucket)?.selector(None)?;
+        let mode = GroupMode::FieldPaths {
+            paths: vec!["/sensor/unit".into()],
+        };
+        for scope in [&local, &replay] {
+            let result = groups(&conn, scope, &mode, 10, 0)?;
+            let row = &result["items"][0];
+            assert_eq!(result["time_basis"], "source_local");
+            assert_eq!(row["count"], 2);
+            assert_eq!(row["undated_records"], 0);
+            assert_eq!(row["first_seen"], "2026-04-12T09:10:00.000000001");
+            assert_eq!(row["last_seen"], "2026-04-12T09:45:00.000000");
+        }
+        let utc = groups(&conn, &all, &mode, 10, 0)?;
+        assert_eq!(utc["items"][0]["undated_records"], 1);
+        assert_eq!(utc["items"][0]["first_seen"], "2026-04-12T06:45:00.000000Z");
+        Ok(())
+    }
+
+    #[test]
     fn local_clock_ranges_sort_and_group_with_one_indexed_source() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let original = fixture.path().join("source.csv");
@@ -4684,6 +4745,47 @@ mod tests {
         );
         grouped.source = None;
         assert!(classification_scope(&conn, &grouped, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_record_scope_is_not_a_complete_zero_match() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("first.log");
+        fs::write(&source, "alpha\n")?;
+        let mut conn = import(&source, Default::default())?;
+        let other = dir.path().join("second.log");
+        fs::write(&other, "beta\n")?;
+        ingest::import(&mut conn, &[other], &Default::default())?;
+
+        let search = Search {
+            source: Some(1),
+            id: Some(1),
+            text: Some("beta".into()),
+            ..Default::default()
+        };
+        let valid = count_records(&conn, &search)?;
+        assert_eq!(valid["records"], 0);
+        assert_eq!(valid["complete"], true);
+        let other_source = Search {
+            source: Some(2),
+            ..search.clone()
+        };
+        let mismatch = count_records(&conn, &other_source)?;
+        assert_eq!(mismatch["records"], 0);
+        assert_eq!(mismatch["empty_reason"], "record_outside_source");
+        for source in [None, Some(2)] {
+            let invalid = Search {
+                source,
+                id: Some(3),
+                ..search.clone()
+            };
+            let count = count_records(&conn, &invalid).unwrap_err();
+            let query = records(&conn, &invalid, 10, 0, false).unwrap_err();
+            for error in [count, query] {
+                assert!(error.to_string().contains("E3"), "{error}");
+            }
+        }
         Ok(())
     }
 

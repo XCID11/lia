@@ -5,11 +5,11 @@ description: Write, review, and publish a structured incident investigation repo
 
 # Write the report
 
-Write the saved report in plain English unless the operator explicitly requests another report language. Keep relevant identifiers and timestamps exact.
+Write the saved report in plain English unless the operator explicitly requests another report language. Copy identifiers and timestamps exactly. A number alone establishes no unit or currency. Preserve bare values and state when units are unknown.
 
 ## Default report template
 
-Use the full structure in order, including for preliminary, benign, no-finding, and incomplete investigations. Use a shorter report only if explicitly requested. Choose metadata from the evidence. Record a negative outcome only within an observable scope. Use **Undetermined** when the evidence cannot answer the objective. Report status and incident status are independent. Give a brief limitation wherever evidence is unavailable.
+Use the full structure in order, including for preliminary, benign, no-finding, and incomplete investigations. Shorten only on explicit request. The outcome describes incident evidence. For a factual question alone, answer it directly in the summary and use **Undetermined** if incident assessment is outside scope. A verified count alone cannot confirm an incident. Limit negative outcomes to observable scope. Report status and incident status are independent.
 
 ```markdown
 # <Concise investigation title>
@@ -26,11 +26,11 @@ Use the full structure in order, including for preliminary, benign, no-finding, 
 
 ## 1. Executive Summary
 
-Summarize the objective, key observation, conclusion, material impact, and main uncertainty. Use 5W1H as a checklist.
+Summarize the objective, key observation, conclusion, material impact, and main uncertainty. Use 5W1H as a checklist. Keep the same subject, scope and units as the cited findings. Omit incidental numbers and never add inferred symbols.
 
 ## 2. Investigation Scope and Methodology
 
-Describe the sources, available and examined ranges, measured counts, and methods. Give the time basis and any supported collection gaps, exclusions, or parsing limits.
+Describe the sources, available and examined ranges, measured counts, and methods. Give the time basis, exclusions and parsing limits. Cite the original records that establish collection bounds or gaps, including any source used only for that purpose.
 
 ## 3. Timeline
 
@@ -43,7 +43,7 @@ Use the table for significant observed events on one comparable clock. Name its 
 
 ## 4. Findings and Analysis
 
-Reuse saved Findings. Give each finding's cited observations, interpretation, and material uncertainty or conflicting evidence. Label hypotheses and verified outcomes.
+Reuse saved Findings. Cite the specific original record for quotes and field values. Check any claimed order against the stated clock or source positions. Give the interpretation, conflicting evidence and material uncertainty. Label hypotheses and verified outcomes.
 
 ## 5. Root Cause and Attack Analysis
 
@@ -78,7 +78,7 @@ Distinguish ordinary observed identifiers from evidence-backed indicators of com
 
 ## Draft, review, and publish
 
-1. Reopen relevant Findings and measurements in `lia_case_state`. Correct saved claims when the evidence changes. Cite actual `[E#]`, `[F#]`, and `[Q#]` references and format literal IDs as code. Support material counts and negative results with saved measurements whose scope, count basis, and omissions fit the claim. Use effective labels for classification totals.
-2. Save and revise the current Markdown draft with `lia_work_write`. Use saved measurement inserts for aggregate tables. Put detailed evidence in its relevant section and keep the summary concise.
-3. Review the current draft with `lia_report_review`. Read its summary and retrieve any details needed to assess the claims. Use field checks to compare important values asserted in the draft with cited records. Assess interpretation and causal links yourself. Correct unsupported claims or explain the uncertainty, then review the revised draft.
+1. Reopen relevant Findings and measurements in `lia_case_state`. Correct saved claims when the evidence changes. Write [E#], [F#] and [Q#] in plain Markdown with actual IDs, outside backticks. Cite a saved count or group for totals and negative results. A saved search page supports returned rows only. Check omissions and use effective labels for classification totals.
+2. Save and revise the current Markdown draft with `lia_work_write`. Use saved measurement inserts for aggregate tables. Check that the summary preserves the limits of the detailed analysis.
+3. Review the current draft with `lia_report_review`. Include field checks for important values. Verify that intended citations appear in `direct_citations`. Compare E sources and lines and Q filters with each claim. Check negatives for counterexamples and name the affected subset, including in the impact section. Assess interpretation and causality yourself. Correct unsupported claims or explain the uncertainty, then review the revised draft.
 4. Use `lia_finalize_report` when the current draft is publishable. Cite relevant Findings even for negative or undetermined outcomes. For a report without citations, explicitly acknowledge the absence of cited Findings. After publication, give the report location, outcome, and material limits. If publication remains blocked, save the draft path and unresolved questions.

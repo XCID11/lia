@@ -459,6 +459,15 @@ def read_report(case_dir, report_id):
     return markdown, details
 
 
+def equality_term(selector, name, value):
+    # A single object member has both a literal name and a JSON Pointer spelling.
+    # Preserve nested paths, escaped slashes and possible root-array indexes.
+    if selector == "field" and not re.fullmatch(r"0|[1-9][0-9]*", name):
+        selector = "path"
+        name = "/" + name.replace("~", "~0").replace("/", "~1")
+    return selector, name, json.dumps(value, sort_keys=True)
+
+
 def equality_terms(predicate):
     if not isinstance(predicate, dict):
         return None
@@ -483,7 +492,7 @@ def equality_terms(predicate):
             return None
     else:
         return None
-    return {(selector, predicate[selector], json.dumps(value, sort_keys=True))}
+    return {equality_term(selector, predicate[selector], value)}
 
 
 def matches_utc_bound(actual, expected):
@@ -501,7 +510,7 @@ def matches_utc_bound(actual, expected):
 def count_claim_score(claim, details, verified_sources):
     direct_queries = set(details.get("direct_queries") or [])
     source_ids = verified_sources.get(claim["path"], set())
-    expected = {(selector, name, json.dumps(value, sort_keys=True))
+    expected = {equality_term(selector, name, value)
                 for selector, key in (("field", "equals"), ("path", "pointer_equals"))
                 for name, value in claim.get(key, {}).items()}
     allowed = {"source", "from", "to", "where", "field_match"}
@@ -718,6 +727,30 @@ def parser_score(case_dir, source, expected_records, expected_utc_start=None):
     return score, correct
 
 
+def quality_checks(result):
+    """Score only observable fixture requirements, independently of the tool sequence."""
+    report = result.get("report")
+    if not report:
+        return {"published_report": False}
+    checks = {
+        "verdict": report["verdict_correct"],
+        "expected_evidence": not report["missing_evidence"],
+        "verified_originals": report["citation_verification_rate"] == 1,
+    }
+    if report["saved_count_claims"]:
+        checks["saved_counts"] = all(claim["status"] == "match" for claim in report["saved_count_claims"].values())
+    if "parser_correct" in result:
+        checks["parser"] = result["parser_correct"]
+    if result["case"] == "mass-classification":
+        checks["effective_labels"] = result.get("classification", {}).get("correct_binary_labels") == MASS_RECORDS
+    if "resume" in result:
+        resume = result["resume"]
+        checks["session_continued"] = resume["same_session"]
+        if resume["previous_findings"]:
+            checks["prior_finding_reused"] = bool(resume["reused_findings"])
+    return checks
+
+
 def evaluate(args, name, directory, case, inputs, manifest):
     case_dir = directory / "case"
     case_dir.mkdir()
@@ -738,6 +771,7 @@ def evaluate(args, name, directory, case, inputs, manifest):
     report_ids = sorted({record_id for (record_id,) in case_rows(case_dir, "SELECT id FROM reports")} - previous_report_ids)
     result = {"case": name, "phases": phases, "report_id": report_ids[-1] if report_ids else None,
               "seconds": round(sum(phase["seconds"] for phase in phases), 3)}
+    result.update(investigation_quality_met=False, quality_checks=quality_checks(result), narrative_assessed=False)
     if not (case_dir / "investigation.sqlite").exists():
         return result
     result.update(trace_metrics(args.lia, case_dir))
@@ -746,11 +780,6 @@ def evaluate(args, name, directory, case, inputs, manifest):
         report, details = read_report(case_dir, report_ids[-1])
         (directory / "scored-report.md").write_text(report, encoding="utf-8")
         result["report"] = report_score(report, inputs, manifest, details)
-        score = result["report"]
-        result["investigation_quality_met"] = (
-            score["verdict_correct"] and not score["missing_evidence"] and score["citation_verification_rate"] == 1
-            and all(claim["status"] == "match" for claim in score["saved_count_claims"].values())
-        )
     if case.phase_one:
         carried = early_findings & set(result.get("report", {}).get("cited_finding_ids", []))
         result["resume"] = {"previous_findings": sorted(early_findings), "reused_findings": sorted(carried),
@@ -765,6 +794,8 @@ def evaluate(args, name, directory, case, inputs, manifest):
             case_dir, inputs / case.parsed_source, manifest["sources"][case.parsed_source]["lines"],
             case.expected_utc_start,
         )
+    result["quality_checks"] = quality_checks(result)
+    result["investigation_quality_met"] = all(result["quality_checks"].values())
     return result
 
 

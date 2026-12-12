@@ -198,7 +198,12 @@ impl CheckLedger {
             .transpose()?
             .unwrap_or_default();
         ensure!(
-            ledger.checks.iter().all(|check| !check.attempts.is_empty()),
+            ledger.checks.iter().all(|check| {
+                check
+                    .attempts
+                    .last()
+                    .is_some_and(|attempt| attempt.result.is_object())
+            }),
             "Invalid report check journal"
         );
         Ok(ledger)
@@ -517,9 +522,12 @@ impl Reviews {
                 return Ok(page);
             }
             if offset != capture.last_offset {
+                let next = capture.next_offset.context(
+                    "No more review previews. Resume with the draft path to see the review status.",
+                )?;
                 ensure!(
-                    capture.next_offset == Some(offset),
-                    "Continue report_review using its returned next_args"
+                    next == offset,
+                    "Copy preview_next_args with the same snapshot and offset {next}."
                 );
                 let mut page_request = capture.request.clone();
                 page_request.offset = Some(offset);
@@ -595,7 +603,9 @@ impl Reviews {
         }
         let mut page = capture.response(&ledger);
         page["resumed"] = json!(false);
-        if let Some(reason) = recovery {
+        if let Some(reason) = recovery
+            && !capture.invalidated
+        {
             page["recovery_reason"] = json!(reason);
         }
         self.captures.push_back(capture);
@@ -730,27 +740,32 @@ impl Capture {
             .as_object_mut()
             .and_then(|page| page.remove(MECHANICAL_AUDIT_KEY));
         let mut written = 0;
-        if self.checked_at.is_none() {
-            let mut verified: MechanicalReview =
+        let checks = if self.checked_at.is_none() {
+            let verified: MechanicalReview =
                 serde_json::from_value(verification.context("Missing mechanical review")?)?;
             self.evidence = verified.evidence;
             self.missing_citations = verified.missing;
             self.checked_at = Some(Utc::now());
-            if let Some(checks) = &mut verified.checks {
-                self.invalidated |= self.changed_originals(checks)?;
-                let (count, replacements) = read_checks(
-                    ledger,
-                    checks,
-                    self.revision.revision(),
-                    &self.request.decode_json,
-                    !self.invalidated,
-                )?;
-                ensure!(
-                    replacements.is_empty(),
-                    "Use add_checks to replace an unresolved check"
-                );
-                written = count;
-            }
+            verified.checks
+        } else {
+            None
+        };
+        // Preview cards read the originals independently, including on later pages.
+        self.invalidated |= self.changed_originals(&page)?;
+        if let Some(mut checks) = checks {
+            self.invalidated |= self.changed_originals(&checks)?;
+            let (count, replacements) = read_checks(
+                ledger,
+                &mut checks,
+                self.revision.revision(),
+                &self.request.decode_json,
+                !self.invalidated,
+            )?;
+            ensure!(
+                replacements.is_empty(),
+                "Use add_checks to replace an unresolved check"
+            );
+            written = count;
         }
         if let Some(audit) = page
             .as_object_mut()
@@ -765,6 +780,15 @@ impl Capture {
     }
 
     fn changed_originals(&self, page: &Value) -> Result<bool> {
+        if page["items"].as_array().into_iter().flatten().any(|item| {
+            item["status"] == "not_found"
+                && !self
+                    .missing_citations
+                    .iter()
+                    .any(|id| item["citation"] == *id)
+        }) {
+            return Ok(true);
+        }
         Ok(reviewed_records(page)?
             .iter()
             .any(|(id, original)| self.evidence.get(id) != Some(original)))
@@ -784,7 +808,47 @@ impl Capture {
     }
 
     fn response(&self, ledger: &CheckLedger) -> Value {
+        if self.invalidated {
+            return restart_page(
+                &self.request.path,
+                self.revision.revision(),
+                ledger,
+                "evidence_changed",
+            );
+        }
         let mut page = self.page.clone();
+        // The preview request retains the initial check expressions. Replacements
+        // live in the journal, so never replay a superseded mismatch on resume.
+        for item in page["items"].as_array_mut().into_iter().flatten() {
+            let Some(id) = record_id(item) else { continue };
+            let Some(rows) = item.get_mut("checks").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            // Retain the card's original space allowance with a small margin for
+            // corrections. Added checks can otherwise grow an already full page.
+            let mut budget = Value::Array(std::mem::take(rows)).to_string().len() + 64;
+            for check in ledger.checks.iter().filter(|check| {
+                check.record_id == id
+                    && check
+                        .current()
+                        .applies(self.revision.revision(), self.evidence.get(&id))
+            }) {
+                let mut row = check.current().result.clone();
+                let fields = row.as_object_mut().expect("journal check is an object");
+                fields.remove("content_origin");
+                if fields.get("status").and_then(Value::as_str) != Some("record_not_found") {
+                    fields.remove("record_id");
+                }
+                let size = row.to_string().len();
+                if size > budget {
+                    row = json!({"status":row["status"],"details_omitted_due_to_limit":true});
+                } else {
+                    budget -= size;
+                }
+                row["check_id"] = json!(check.check_id);
+                rows.push(row);
+            }
+        }
         self.decorate(&mut page, ledger);
         page
     }
@@ -803,13 +867,7 @@ impl Capture {
             item["replace_check"] = json!({"path":path,"expected_sha256":revision.draft_sha256,"add_checks":true,"checks":[check]});
         }
         let ready = self.can_publish(ledger);
-        let (review_state, next_tool, next_args) = if self.invalidated {
-            (
-                "restart_required",
-                "lia_report_review",
-                json!({"path":path}),
-            )
-        } else if ready {
+        let (review_state, next_tool, next_args) = if ready {
             (
                 "publishable",
                 "lia_finalize_report",
@@ -838,6 +896,8 @@ impl Capture {
         page["next_tool"] = json!(next_tool);
         page["next_args"] = next_args;
         page["publishable"] = json!(ready);
+        page["unresolved_citations"] = json!(self.missing_citations.len());
+        page["unpassed_checks"] = json!(failed.len());
         page["narrative_assessed_by_core"] = json!(false);
         if let Some(offset) = self.next_offset {
             page["preview_next_args"] = json!({"path":path,"snapshot":self.token,"offset":offset});
@@ -967,6 +1027,12 @@ fn reviewed_records(page: &Value) -> Result<Vec<(i64, EvidenceState)>> {
         .collect()
 }
 
+fn record_id(item: &Value) -> Option<i64> {
+    item["record_id"]
+        .as_i64()
+        .or_else(|| item["citation"].as_str()?.strip_prefix('E')?.parse().ok())
+}
+
 fn read_checks(
     ledger: &mut CheckLedger,
     page: &mut Value,
@@ -984,9 +1050,7 @@ fn read_checks(
         .as_array_mut()
         .context("Missing report review items")?
     {
-        let record = item["record_id"]
-            .as_i64()
-            .or_else(|| item["citation"].as_str()?.strip_prefix('E')?.parse().ok());
+        let record = record_id(item);
         let content_origin = item["content_origin"].clone();
         let original = (item["record_id"].is_i64() && item["checks"].is_array())
             .then(|| serde_json::from_value(item.clone()))
@@ -1162,6 +1226,16 @@ mod tests {
         assert_eq!(ready.current_passed_checks, 1);
 
         let next = first["preview_next_args"].clone();
+        let mut skipped = next.clone();
+        skipped["offset"] = json!(next["offset"].as_u64().unwrap() + 1);
+        let error = reviews
+            .page(&state, SESSION, request(skipped), current, |_| panic!())
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("offset {}", next["offset"]))
+        );
         let wrong_session = reviews.page(
             &state,
             "other",
@@ -1264,6 +1338,83 @@ mod tests {
                 .completed(&state, SESSION, PATH, Some(token), current)
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn optional_and_resumed_previews_use_the_corrected_checks() -> Result<()> {
+        let (_temp, state) = state()?;
+        let current = revision("draft");
+        let mut reviews = Reviews::default();
+        let first = reviews.page(&state, SESSION, start(), current, |_| {
+            let mut page = page(
+                "draft",
+                Some(1),
+                vec![card(1, None), card(2, Some(check(9, 8, None)))],
+            )?;
+            page["items"].as_array_mut().unwrap().pop();
+            page["unpassed_checks"] = json!(0);
+            Ok(page)
+        })?;
+        assert_eq!(first["unpassed_checks"], 1);
+        assert!(first["items"][0].get("checks").is_none());
+        let corrected = reviews.page(
+            &state,
+            SESSION,
+            update(&first["snapshot"], 2, 8, Some(1)),
+            current,
+            |_| page("draft", None, vec![card(2, Some(check(8, 8, Some(1))))]),
+        )?;
+        let preview = reviews.page(
+            &state,
+            SESSION,
+            request(corrected["preview_next_args"].clone()),
+            current,
+            |_| page("draft", None, vec![card(2, Some(check(9, 8, None)))]),
+        )?;
+        let resumed = reviews.page(&state, SESSION, start(), current, |_| panic!())?;
+        for result in [preview, resumed] {
+            assert_eq!(result["publishable"], true);
+            assert_eq!(result["unpassed_checks"], 0);
+            assert_eq!(result["items"][0]["checks"], json!([check(8, 8, Some(1))]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preview_cannot_mix_a_changed_original_with_an_earlier_receipt() -> Result<()> {
+        for changed in [json!({"citation":"E2","status":"not_found"}), {
+            let mut card = card(2, None);
+            card["verified_sha256"] = Value::Null;
+            card["original_status"] = json!("missing");
+            card
+        }] {
+            let (_temp, state) = state()?;
+            let current = revision("draft");
+            let mut reviews = Reviews::default();
+            let first = reviews.page(&state, SESSION, start(), current, |_| {
+                let mut page = page("draft", Some(1), vec![card(1, None), card(2, None)])?;
+                page["items"].as_array_mut().unwrap().pop();
+                Ok(page)
+            })?;
+            assert_eq!(first["publishable"], true);
+            assert_eq!(first["review_progress"]["current_check_count"], 0);
+            let preview = reviews.page(
+                &state,
+                SESSION,
+                request(first["preview_next_args"].clone()),
+                current,
+                |_| page("draft", None, vec![changed]),
+            )?;
+            assert_eq!(preview["publishable"], false);
+            assert_eq!(preview["recovery_reason"], "evidence_changed");
+            assert!(preview.get("preview_next_args").is_none());
+            assert!(
+                reviews
+                    .completed(&state, SESSION, PATH, None, current)
+                    .is_err()
+            );
+        }
         Ok(())
     }
 

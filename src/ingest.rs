@@ -2604,7 +2604,7 @@ pub fn read_evidence_with_cancel(
         .context("Evidence result is missing")
 }
 
-const MAX_EVIDENCE_IDS: usize = 16;
+pub(crate) const MAX_EVIDENCE_IDS: usize = 16;
 pub(crate) const MAX_CITATION_REVIEW_RECORD_BYTES: i64 = 128 * 1024;
 // Invalid UTF-8 can expand to three bytes per captured byte when displayed.
 const MAX_EVIDENCE_BYTES: usize = 3 * MAX_RECORD_BYTES;

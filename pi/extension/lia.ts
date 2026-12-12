@@ -385,8 +385,10 @@ const RECEIPT_FIELDS = [
 const RESULT_FIELDS = [
   "id", "ref", "citation", "path", "query_id", "report_id", "finding_id", "todo_id", "inventory_id",
   "record_id", "record_ids", "source_id", "evidence", "query_ids", "sha256", "draft_sha256",
-  "review_state", "review_token", "snapshot", "next_tool", "next_args", "next_offset", "next_after_id",
+  "review_state", "review_token", "snapshot", "next_tool", "next_args", "next_page_scope", "next_offset", "next_after_id",
   "next_before", "open_todos_next_offset", "offset", "offset_unit", "citation_warning_next_args",
+  "preview_next_args", "field_check_args", "review_progress", "unpassed_checks", "unresolved_citations",
+  "direct_citations", "citation_index", "saved_page", "measurement_basis", "count_guidance",
   "classification", "status", "kind", "complete", "truncated", "omitted", "bytes",
   "records", "count", "total_groups", "matching_records", "grouped_records", "excluded_records",
   "with_timestamp", "without_timestamp", "key", "key_sha256", "representative_id", "capture_row",
@@ -525,11 +527,14 @@ function reviewCall(tool: string, args: ObjectValue): boolean {
   return tool === "report_review" || (tool === "case_state" && object(args.report_review));
 }
 
+function continuationObservation(value: unknown): unknown {
+  return object(value) ? { ...value, snapshot: undefined, review_token: undefined } : value;
+}
+
 function evidenceObservation(item: unknown): unknown {
   if (!object(item)) return item;
-  const next = object(item.next_args) ? { ...item.next_args, snapshot: undefined } : item.next_args;
   return { ...item, verified_at: undefined, snapshot: undefined,
-    next_args: next,
+    next_args: continuationObservation(item.next_args),
     neighbors: Array.isArray(item.neighbors) ? item.neighbors.map(evidenceObservation) : item.neighbors };
 }
 
@@ -547,11 +552,13 @@ function repeatedObservation(tool: string, args: ObjectValue, reply: ObjectValue
       : evidenceObservation(data);
   }
   if (reviewCall(tool, args)) {
-    const next = object(data.next_args)
-      ? { ...data.next_args, snapshot: undefined, review_token: undefined } : data.next_args;
-    return { ...data, snapshot: undefined, next_args: next, review_token: typeof data.review_token === "string" };
+    return { ...data, snapshot: undefined, review_token: typeof data.review_token === "string",
+      next_args: continuationObservation(data.next_args), preview_next_args: continuationObservation(data.preview_next_args) };
   }
-  if (tool === "group") return { ...data, snapshot: undefined, captured_at: undefined, saved_captured_at: undefined };
+  if (tool === "group") {
+    return { ...data, snapshot: undefined, captured_at: undefined, saved_captured_at: undefined,
+      next_args: continuationObservation(data.next_args) };
+  }
   return data;
 }
 
@@ -754,6 +761,12 @@ function argumentDiagnostic(field: string, reason: string, schema: ObjectValue |
 }
 
 function argumentRepair(toolName: string, missing: Set<string>, unknown: Set<string>): string {
+  if (toolName === "lia_group" && unknown.has("limit")) {
+    return "Omit limit. Groups use 10 buckets per page. Copy next_args alone for another page.";
+  }
+  if (["lia_query", "lia_count", "lia_group"].includes(toolName) && unknown.has("source_id")) {
+    return "Use source for the indexed source ID. Omit source_id.";
+  }
   if (toolName === "lia_query" && unknown.has("timeline")) {
     return "Use sort for ordering and from/to or local_from/local_to for time bounds.";
   }

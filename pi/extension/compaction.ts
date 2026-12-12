@@ -125,19 +125,20 @@ function omittedOperatorText(operator: OperatorMessage[], retained: Message[], r
     const raw = operatorText(message);
     return raw ? [automaticObjective(raw) ?? raw] : [];
   }));
-  const current = [operator.at(-1)!];
-  // Keep the current Automatic objective as well as its latest clarification.
-  // Pi summarizes intervening messages and decides how much history to retain.
-  if (operator[0].automatic && operator.length > 1) current.unshift(operator[0]);
-  const omitted = current.filter((message) => !visible.has(message.text));
-  if (!omitted.length) return;
-  // Add only a small share of the active model's context, preserving both the
-  // beginning and end when exceptionally long input cannot be copied in full.
+  // Pi retains a recent tail. Preserve earlier operator constraints in their
+  // original order, even when the latest message is just a request to continue.
+  const [first, ...updates] = operator.filter((message) => !visible.has(message.text));
+  if (!first) return;
   const budget = Math.min(16 * 1024, Math.floor(contextWindow / 4));
-  if (budget < 128 * omitted.length) return;
-  const bytesPerMessage = Math.floor(budget / omitted.length);
-  return ["Operator text retained from the active session. Later operator instructions can revise earlier ones.",
-    ...omitted.map((message) => `${message.automatic ? "Automatic investigation objective" : "Latest operator message"}:\n${operatorExcerpt(redact(message.text), bytesPerMessage)}`)].join("\n\n");
+  if (budget < 256) return;
+  const later = updates.map(({ text }) => redact(text)).join("\n\n");
+  // A short clarification should leave room for the objective, and vice versa.
+  const firstBudget = Math.max(Math.floor(budget / 2), budget - Buffer.byteLength(later));
+  const initial = operatorExcerpt(redact(first.text), firstBudget);
+  const notes = ["Earlier operator messages in order. Later instructions can revise earlier ones.",
+    first.automatic ? `Automatic investigation objective:\n${initial}` : initial];
+  if (later) notes.push(operatorExcerpt(later, budget - Buffer.byteLength(initial)));
+  return notes.join("\n\n");
 }
 
 function successfulToolResult(message: Extract<Message, { role: "toolResult" }>): JsonObject | undefined {

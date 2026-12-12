@@ -266,7 +266,22 @@ impl ReviewScope {
         conn: &Connection,
         state: &State,
         cancelled: &AtomicBool,
-    ) -> Result<MechanicalReview> {
+    ) -> Result<(MechanicalReview, Value)> {
+        // A compact cross-check for citations outside the visible preview page.
+        // Omit whole entries when full so a shortened selector cannot change its meaning.
+        let mut entries = serde_json::Map::new();
+        let mut omitted = 0;
+        let mut remaining = 3500usize;
+        let mut include = |label: String, value: Value| -> Result<()> {
+            let size = label.len() + 4 + serde_json::to_vec(&value)?.len();
+            if size <= remaining {
+                entries.insert(label, value);
+                remaining -= size;
+            } else {
+                omitted += 1;
+            }
+            Ok(())
+        };
         let mut missing = self
             .findings
             .iter()
@@ -285,27 +300,49 @@ impl ReviewScope {
                 exists
             })
             .collect::<Vec<_>>();
-        let evidence = if known.is_empty() {
-            BTreeMap::new()
-        } else {
-            ingest::read_citation_metadata(conn, &known, cancelled)?
-                .into_iter()
-                .map(|record| (record.record_id, evidence_audit(&record)))
-                .collect()
-        };
-        for &id in &self.queries {
-            if let Err(error) = report::saved_query_evidence(state, id) {
-                if !error.is::<StateItemNotFound>() {
-                    return Err(error);
-                }
-                missing.push(Citation::Query(id).label());
+        let mut evidence = BTreeMap::new();
+        if !known.is_empty() {
+            for record in ingest::read_citation_metadata(conn, &known, cancelled)? {
+                evidence.insert(record.record_id, evidence_audit(&record));
+                include(
+                    Citation::Evidence(record.record_id).label(),
+                    json!({
+                        "source_id":record.source_id,
+                        "file":std::path::Path::new(&record.path).file_name().and_then(|s|s.to_str()),
+                        "start_line":record.start_line, "end_line":record.end_line
+                    }),
+                )?;
             }
         }
-        Ok(MechanicalReview {
-            evidence,
-            missing,
-            checks: None,
-        })
+        for &id in &self.queries {
+            let label = Citation::Query(id).label();
+            match report::saved_query_evidence(state, id) {
+                Ok(query) => {
+                    let basis = crate::report_measurement::measurement_basis(
+                        query["kind"].as_str().unwrap_or_default(),
+                        &query["measurement"],
+                    );
+                    let mut summary = json!({"kind":query["kind"],"complete":query["complete"],
+                        "selector_json":serde_json::to_string(&query["selector"])?});
+                    summary[basis] = query["result_count"].clone();
+                    if basis == "page_rows" {
+                        summary["more_matching_records"] =
+                            query["measurement"]["truncated"].clone();
+                    }
+                    include(label, summary)?;
+                }
+                Err(error) if error.is::<StateItemNotFound>() => missing.push(label),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((
+            MechanicalReview {
+                evidence,
+                missing,
+                checks: None,
+            },
+            json!({"entries":entries, "omitted":omitted}),
+        ))
     }
 }
 
@@ -487,10 +524,11 @@ pub(crate) fn read(
     }
     let next = offset + items.len();
     let mut result = json!({"path":request.path,"draft_sha256":draft_sha,"draft_revision_sha256":draft_sha,"review_scope_sha256":scope_sha,
+        "direct_citations":{"evidence":citations.ids.evidence,"findings":citations.ids.findings,"queries":citations.ids.queries},
         "references":all.len(),"occurrences":occurrences,"review_items":total,
         "offset":offset,"next_offset":(next < total).then_some(next),"items":items,
         "unresolved_citations":unresolved,"unpassed_checks":unpassed,
-        "review":"Evidence previews are optional. Check important draft claims against the cited fields and assess the interpretation yourself. Use detail with an F or Q citation for its full saved content."});
+        "review":"Compare direct_citations with your intended references. Code spans do not count. Check E sources and Q filters. For totals including zero, cite a saved lia_count instead of page_rows. Use preview_next_args or detail for an F or Q."});
     if offset == 0 {
         let budget = PAGE_WITH_WARNINGS_BYTES.saturating_sub(serde_json::to_vec(&result)?.len());
         add_warning_page(
@@ -508,7 +546,8 @@ pub(crate) fn read(
         }
     }
     if request.verify_all {
-        let mut checked = scope.verify(conn, state, cancelled)?;
+        let (mut checked, index) = scope.verify(conn, state, cancelled)?;
+        result["citation_index"] = index;
         if !checks.is_empty() {
             checked.checks = Some(read_check_cards(
                 conn, checks, &draft_sha, &scope_sha, cancelled,
@@ -1079,14 +1118,8 @@ fn observe_fields<'a>(
             }
         }
     };
-    let mut visited = 0;
-    for (key, child) in value.as_object().into_iter().flatten() {
-        // A record with a wide container should not consume the model-facing sample.
-        if visited >= OBSERVED_NODES {
-            break;
-        }
+    for (key, child) in value.as_object().into_iter().flatten().take(OBSERVED_NODES) {
         observe(key, child);
-        visited += 1;
     }
     for (index, child) in value
         .as_array()
@@ -1893,6 +1926,27 @@ mod tests {
         let saved_page = state.save_query("query", chrono::Utc::now(), 1, true, &json!({
             "selector":{"source":6,"after_id":30},"measurement":{"items":[{"id":31}],"truncated":true,"next_after_id":31}
         }))?;
+        let large = state.save_query(
+            "count",
+            chrono::Utc::now(),
+            0,
+            true,
+            &json!({
+                "selector":{"text":"x".repeat(4000)},"measurement":{"records":0}
+            }),
+        )?;
+        let citations = Citations::scan(&format!("[Q{saved_page}] [Q{large}]"));
+        let (_, index) = ReviewScope::read(&state, &citations)?.verify(
+            &conn,
+            &state,
+            &AtomicBool::new(false),
+        )?;
+        let entry = &index["entries"][format!("Q{saved_page}")];
+        assert_eq!(entry["page_rows"], 1);
+        assert_eq!(entry["more_matching_records"], true);
+        assert!(entry.get("matching_records").is_none());
+        assert_eq!(index["omitted"], 1);
+        assert!(index["entries"].get(format!("Q{large}")).is_none());
         let body = "Check details and evidence €€\n".repeat(232);
         let finding = state.record_model_finding(
             "fact",
@@ -1906,7 +1960,8 @@ mod tests {
         )?;
         let visible = format!("Café: [F{finding}] and [F{finding}] [Q{saved_group}]\n\n")
             + &format!("Café: [F{finding}] [Q{saved_group}] [Q{saved_page}]. ").repeat(45);
-        let markdown = format!("{visible}\n\n`[F{finding}]`\n\n```\n[Q{saved_group}]\n```\n");
+        let markdown =
+            format!("{visible}\n\n`[F{finding}]` `[Q{large}]`\n\n```\n[Q{saved_group}]\n```\n");
         let expected_occurrences = 3 + 45 * 3;
         let cancelled = AtomicBool::new(false);
         let mut offset = 0;
@@ -1916,6 +1971,10 @@ mod tests {
             let request = serde_json::from_value(json!({"path":"draft.md","offset":offset}))?;
             let page = read(&conn, &state, request, &markdown, &cancelled)?;
             assert_eq!(page["occurrences"], expected_occurrences);
+            assert_eq!(
+                page["direct_citations"]["queries"],
+                json!([saved_group, saved_page])
+            );
             assert_eq!(page["references"], 3);
             assert_eq!(
                 page["review_scope_sha256"],

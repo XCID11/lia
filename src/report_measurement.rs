@@ -630,17 +630,21 @@ fn count_or_unknown(value: Option<u64>) -> String {
     value.map_or_else(|| "unknown".to_owned(), |count| count.to_string())
 }
 
-pub(crate) fn summarize(saved: &Value) -> Value {
-    let kind = saved["kind"].as_str().unwrap_or_default();
-    let payload = &saved["payload"];
-    let measurement = &payload["measurement"];
-    let basis = match kind {
+pub(crate) fn measurement_basis(kind: &str, measurement: &Value) -> &'static str {
+    match kind {
         "count" if measurement["patterns"].is_array() => "scope_records",
         "count" => "matching_records",
         "group" => "observed_groups",
         "query" => "page_rows",
         _ => "unknown",
-    };
+    }
+}
+
+pub(crate) fn summarize(saved: &Value) -> Value {
+    let kind = saved["kind"].as_str().unwrap_or_default();
+    let payload = &saved["payload"];
+    let measurement = &payload["measurement"];
+    let basis = measurement_basis(kind, measurement);
     let mut result = json!({
         "id":saved["id"],"kind":kind,"result_count":saved["result_count"],"complete":saved["complete"],
         "captured_at":saved["captured_at"],"measurement_basis":basis,

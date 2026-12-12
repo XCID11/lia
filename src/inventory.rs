@@ -1057,6 +1057,7 @@ fn inspect_registered(
     Ok(json!({
         "inventory_id":id, "path":observed.path, "byte_size":observed.bytes,
         "sha256":observed.sha256, "complete":complete, "text":observed.body,
+        "citation_guidance":"This inspection issues no E refs. For any content you rely on, including coverage limits, use index_source and query. Never infer an E ref from a file ID or line.",
         "reason":observed.reason, "review_scope":scope_json(scope),
     }))
 }
@@ -1089,7 +1090,7 @@ pub fn no_finding(
     )?;
     ensure!(
         inspected,
-        "Inspect this exact source revision in the current session and objective before recording this outcome"
+        "Call lia_inspect_source with this id and the same objective in this session. Check complete and reuse the returned sha256."
     );
 
     let current = read_small(conn, id)?;

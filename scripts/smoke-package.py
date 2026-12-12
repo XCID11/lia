@@ -634,6 +634,23 @@ def verify_native_compaction(binary, root, source, env, server):
     messages = "\n".join(message_texts(first, "user"))
     assert NATIVE_SUMMARY in messages and followup in messages, messages
     assert tail in messages and old_objective not in messages, messages
+    # Force a second native summary with a later turn occupying Pi's retained
+    # tail. The fixture summarizer deliberately omits the previous clarification.
+    revision = "Apply the original source clock when interpreting this record."
+    server.compaction_fixture = True
+    try:
+        invoke([*args, "chat"], context_env, input_text=revision + " Background." * 100 + "\n")
+    finally:
+        server.compaction_fixture = False
+    latest = [entry for entry in map(json.loads, session.read_text(encoding="utf-8").splitlines())
+              if entry.get("type") == "compaction"][-1]
+    assert latest["id"] != compaction["id"] and NATIVE_SUMMARY in latest["summary"], latest
+    continuation = "Continue the current investigation."
+    _, first, _ = run_steps([*args, "chat"], context_env, server, (), EXPLICIT_TOKEN, input_text=continuation + "\n")
+    messages = "\n".join(message_texts(first, "user"))
+    assert old_objective not in messages and NATIVE_SUMMARY in messages
+    assert all(messages.count(text) == 1 for text in (tail, followup, revision, continuation)), messages
+    assert messages.index(tail) < messages.index(followup) < messages.index(revision) < messages.index(continuation)
     runs = json.loads(invoke([*args, "trace", "list"], context_env).stdout)
     compaction_events = [event["data"] for run in runs for event in map(json.loads, invoke(
         [*args, "trace", "export", str(run["id"])], context_env,
