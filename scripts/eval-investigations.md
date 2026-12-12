@@ -19,12 +19,17 @@ Each case contains synthetic source files, the model prompt, and `expected.json`
 
 When ready to make model requests, use a packaged LIA executable and a dedicated Pi profile. `--run` explicitly opts into sending these generated inputs to the provider selected in that profile. Use the same profile, model settings and LIA revision for comparative runs. Keep a new output directory for each run. The runner reads no credentials from the profile and inherits the environment for LIA to resolve its configured credentials.
 
+Install the `duckdb` Python package for runs that score parser or classification state (`unknown-format` and `mass-classification` in the built-in suite). Use a version that can open the LIA index, such as DuckDB 1.5 for the current LIA build. Other cases and offline fixture preparation use the Python standard library.
+
 ```sh
+python3 -m pip install 'duckdb>=1.5,<2'
 python3 scripts/eval-investigations.py /tmp/lia-eval \
   --run --lia /path/to/lia --profile /path/to/lia-eval-profile
 ```
 
-`result.json` records the verdict match, evidence verification rate, expected evidence recall, elapsed seconds, and trace-observed core tool calls and provider usage. The scorer matches original path, record start line, and verified SHA-256 against the saved report's provenance. It reads that metadata from `lia export-report ID --evidence` when supported and from the embedded footer on older versions. It separately measures observed classification precision and recall, wrong benign assignments, undetermined records, and records with no effective classification. Token usage is `null` when no completion reports nonzero usage. The evaluator exits nonzero for an operational failure such as a missing final report. The result file records quality misses separately.
+`result.json` records the verdict match, evidence verification rate, expected evidence recall, elapsed seconds, and trace-observed core tool calls and provider usage. The scorer reads committed reports and Findings from the read-only case database and matches original path, record start line, and verified SHA-256 against the report snapshot. The report's evidence companion supplies saved query captures. Older embedded evidence footers also work. Token usage is `null` when no completion reports nonzero usage. The evaluator exits nonzero for an operational failure such as a missing final report. The result file records quality misses separately.
+
+Parser scoring counts indexed records and clock availability for the current fixture source. Classification scoring maps frozen members of active decisions to current indexed record lines. The newest active decision wins for records covered by several decisions. This yields exact precision and recall, wrong benign assignments, undetermined records, and records with no effective classification. A legacy decision with no frozen membership is reported as unscorable.
 
 `report.saved_count_claims` compares selected fixture claims with directly cited saved counts. A match requires the intended source, UTC window when applicable, typed field equalities, expected record count, and complete indexed results with zero reported omissions. Each claim lists the matching Q IDs and any mismatched selectors or counts. A complete search of the indexed data can still coexist with gaps in collection coverage.
 

@@ -36,16 +36,15 @@ const ACTIVITY_SCRIPT: &str = include_str!("../web/activity.js");
 const GROUPS_SCRIPT: &str = include_str!("../web/groups.js");
 
 pub type LogReader = Arc<dyn Fn(&str, &WebQuery) -> Result<Value> + Send + Sync>;
-pub type CancelScan = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ViewStop {
-    interrupt: CancelScan,
+    interrupt: Arc<dyn Fn() + Send + Sync>,
     notified: Arc<Notify>,
 }
 
 impl ViewStop {
-    pub fn new(interrupt: CancelScan) -> Self {
+    pub fn new(interrupt: Arc<dyn Fn() + Send + Sync>) -> Self {
         Self {
             interrupt,
             notified: Arc::new(Notify::new()),
@@ -137,7 +136,6 @@ struct WebState {
     logs: LogReader,
     log_slot: Arc<Semaphore>,
     evidence_slot: Arc<Semaphore>,
-    cancel: Option<CancelScan>,
     stop_view: Option<ViewStop>,
     core: Option<Arc<crate::core::Api>>,
     access: Access,
@@ -159,7 +157,6 @@ pub async fn serve(
     workspace: PathBuf,
     listener: TcpListener,
     logs: LogReader,
-    cancel: Option<CancelScan>,
     core: Option<Arc<crate::core::Api>>,
     access: Access,
     stop_view: Option<ViewStop>,
@@ -176,7 +173,6 @@ pub async fn serve(
             logs,
             log_slot: Arc::new(Semaphore::new(1)),
             evidence_slot: Arc::new(Semaphore::new(1)),
-            cancel,
             stop_view,
             core,
             access,
@@ -248,7 +244,6 @@ fn router(state: WebState) -> Router {
         .route("/api/findings", get(findings))
         .route("/api/case/{resource}", get(case_page))
         .route("/api/logs/{resource}", get(log_data))
-        .route("/api/scan/cancel", post(cancel_scan))
         .route("/api/dashboard/stop", post(stop_view))
         .route("/api/core/info", get(core_info))
         .route("/api/core/tool", post(core_call))
@@ -420,7 +415,6 @@ async fn investigation_state(State(state): State<WebState>) -> Response {
         );
         if let Some(status) = runtime_status(&state.workspace) {
             snapshot["runtime_status"] = json!(status);
-            snapshot["can_cancel_scan"] = json!(status == "scanning" && state.cancel.is_some());
         }
         if let Some(core) = state.core {
             snapshot["core_operation"] = core.progress();
@@ -568,47 +562,10 @@ fn runtime_status(workspace: &std::path::Path) -> Option<&'static str> {
         .read_to_string(&mut status)
         .ok()?;
     match status.trim() {
-        "scanning" => Some("scanning"),
         "investigating" => Some("investigating"),
         "ready" => Some("ready"),
-        "failed" => Some("failed"),
-        "cancelled" => Some("cancelled"),
         "partial" => Some("partial"),
         _ => None,
-    }
-}
-
-async fn cancel_scan(State(state): State<WebState>, headers: HeaderMap) -> Response {
-    // The host has already been checked by local_only. The action header also
-    // forces a cross-origin browser request to preflight, which has no CORS grant.
-    if !same_origin(&headers)
-        || headers
-            .get("x-lia-action")
-            .is_none_or(|value| value != "cancel-scan")
-    {
-        return error(
-            StatusCode::FORBIDDEN,
-            "Scan cancellation requires a same-origin request.",
-        );
-    }
-    let Some(cancel) = state.cancel else {
-        return error(StatusCode::CONFLICT, "There is no active scan.");
-    };
-    let result = spawn_blocking(move || {
-        if runtime_status(&state.workspace) != Some("scanning") {
-            return false;
-        }
-        cancel();
-        true
-    })
-    .await;
-    match result {
-        Ok(true) => StatusCode::ACCEPTED.into_response(),
-        Ok(false) => error(StatusCode::CONFLICT, "There is no active scan."),
-        Err(_) => error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Could not cancel the scan.",
-        ),
     }
 }
 
@@ -817,7 +774,6 @@ mod tests {
             listener,
             Arc::new(|_, _| Ok(json!({}))),
             None,
-            None,
             Access::new(address.port(), "a".repeat(64)),
             Some(stop),
         ));
@@ -911,7 +867,6 @@ mod tests {
                 root,
                 listener,
                 Arc::new(|_, _| Ok(json!({}))),
-                None,
                 Some(service_core),
                 access,
                 None,

@@ -1,4 +1,4 @@
-use crate::skills::{MAX_DOCUMENT_BYTES, SkillCatalog, configured_system_prompt};
+use crate::skills::{MAX_DOCUMENT_BYTES, configured_system_prompt, selected_skills};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
@@ -449,16 +449,15 @@ fn read_json(path: &Path) -> Result<Value> {
 }
 
 fn skill_paths(profile: &Path, builtins: &Path) -> Result<Vec<PathBuf>> {
-    let selected = SkillCatalog::new(Some(profile))?.list();
-    selected
+    selected_skills(Some(profile))?
         .into_iter()
-        .map(|skill| {
-            let root = if skill.source.starts_with("local:") {
+        .map(|(name, local)| {
+            let root = if local {
                 profile.join("skills")
             } else {
                 builtins.to_path_buf()
             };
-            let directory = root.join(skill.name);
+            let directory = root.join(name);
             ensure!(
                 fs::symlink_metadata(&directory)?.is_dir(),
                 "{} must be a real skill directory",

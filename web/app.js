@@ -12,7 +12,7 @@ const views = {
 
 const content = document.querySelector("#content");
 const refreshButton = document.querySelector("#refresh");
-const cancelButton = document.querySelector("#cancel-scan");
+const cancelButton = document.querySelector("#cancel-operation");
 const stopButton = document.querySelector("#stop-view");
 const cancelError = document.querySelector("#cancel-error");
 const drawer = document.querySelector("#evidence");
@@ -57,8 +57,7 @@ let coverage;
 let coverageTime;
 let coverageError;
 let coverageLoading = false;
-let cancellationRequested = false;
-let renderedOperation;
+let cancellationRequestedFor;
 let stoppingView = false;
 let todoStatus = "";
 let activityActor = "investigation";
@@ -171,29 +170,31 @@ function connect(status, message) {
   target.lastElementChild.textContent = message;
 }
 
-async function cancelScan() {
+async function cancelOperation() {
   const operation = snapshot.core_operation?.operation_id;
-  cancellationRequested = true;
+  if (operation == null || cancellationRequestedFor === operation) return;
+  cancellationRequestedFor = operation;
   cancelButton.disabled = true;
   cancelError.hidden = true;
   try {
-    const response = await fetch(operation != null
-      ? "/api/operation/" + encodeURIComponent(operation) + "/cancel" : "/api/scan/cancel", {
+    const response = await fetch("/api/operation/" + encodeURIComponent(operation) + "/cancel", {
       method: "POST",
       mode: "same-origin",
       credentials: "omit",
       referrerPolicy: "same-origin",
-      headers: { ...accessHeaders, "X-LIA-Action": operation != null ? "cancel-operation" : "cancel-scan" },
+      headers: { ...accessHeaders, "X-LIA-Action": "cancel-operation" },
     });
     if (!response.ok) {
       const detail = await response.json().catch(() => null);
       throw new Error(detail?.error ?? "Could not request cancellation.");
     }
-    connect("busy", operation != null ? "Cancelling operation" : "Cancelling scan");
+    if (cancellationRequestedFor === operation) connect("busy", "Cancelling operation");
   } catch (error) {
-    cancellationRequested = false;
-    cancelError.textContent = error.message;
-    cancelError.hidden = false;
+    if (cancellationRequestedFor === operation) {
+      cancellationRequestedFor = undefined;
+      cancelError.textContent = error.message;
+      cancelError.hidden = false;
+    }
   }
   await refreshState();
 }
@@ -283,20 +284,14 @@ async function refreshState() {
       }
       stateError = null;
       const operation = next.core_operation;
-      if (operation?.operation_id !== renderedOperation || (!operation && next.runtime_status !== "scanning")) {
-        cancellationRequested = false;
-      }
-      renderedOperation = operation?.operation_id;
-      cancelButton.hidden = !next.can_cancel_scan && !operation;
-      cancelButton.disabled = cancellationRequested || Boolean(operation?.cancellation_requested);
-      cancelButton.textContent = operation ? "Cancel operation" : "Cancel scan";
+      const operationId = operation?.operation_id;
+      if (operationId !== cancellationRequestedFor) cancellationRequestedFor = undefined;
+      cancelButton.hidden = operationId == null;
+      cancelButton.disabled = operationId == null || cancellationRequestedFor === operationId || Boolean(operation.cancellation_requested);
       stopButton.hidden = !next.can_stop_view;
       const status = operation ? ["busy", cancelButton.disabled ? "Cancelling operation" : label(operation.tool)] : {
-        scanning: ["busy", cancellationRequested ? "Cancelling scan" : "Scanning"],
         investigating: ["busy", "Investigating"],
         ready: ["ready", "Ready"],
-        failed: ["offline", "Scan failed"],
-        cancelled: ["idle", "Scan cancelled"],
         partial: ["idle", "Partial progress saved"],
       }[next.runtime_status] ?? ["ready", "Connected"];
       connect(...status);
@@ -998,7 +993,7 @@ function navigate() {
 
 window.addEventListener("hashchange", navigate);
 refreshButton.addEventListener("click", () => void render());
-cancelButton.addEventListener("click", () => void cancelScan());
+cancelButton.addEventListener("click", () => void cancelOperation());
 stopButton.addEventListener("click", () => void stopView());
 drawer.addEventListener("close", () => {
   ++evidenceGeneration;

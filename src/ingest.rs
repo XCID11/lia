@@ -21,8 +21,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const INPUT_BUFFER: usize = 128 * 1024;
 const SAMPLE_RECORDS: usize = 5;
-const INSPECTION_RECORDS: usize = 256;
-const SAMPLE_BYTES: usize = 1_024;
 const PREVIEW_INPUT_BYTES: usize = 64 * 1024;
 const PREVIEW_COMPRESSED_BUDGET: u64 = 512 * 1024;
 const PREVIEW_CHECKED_RECORDS: usize = 20;
@@ -352,21 +350,6 @@ fn import_scope_filter_preview(value: &str) -> &str {
         end -= 1;
     }
     &value[..end]
-}
-
-#[derive(Debug, Serialize)]
-pub struct SourceInspection {
-    pub path: String,
-    pub format: LogFormat,
-    pub compressed: bool,
-    pub byte_size: u64,
-    pub sample_encoding: &'static str,
-    pub sampled_records: usize,
-    pub sampled_parse_failures: usize,
-    pub sampled_unknown_timestamps: usize,
-    pub sample_first_timestamp: Option<DateTime<Utc>>,
-    pub sample_last_timestamp: Option<DateTime<Utc>>,
-    pub samples: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -715,6 +698,7 @@ fn migrate_source_lifecycle(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn archive_source(conn: &Connection, id: i64) -> Result<()> {
     let changed = conn.execute(
         "UPDATE sources SET active = FALSE, archived = TRUE WHERE id = ?",
@@ -724,6 +708,7 @@ pub fn archive_source(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn restore_source(conn: &Connection, id: i64) -> Result<()> {
     let changed = conn.execute(
         "UPDATE sources s SET active = TRUE, archived = FALSE WHERE id = ?
@@ -741,86 +726,6 @@ pub fn restore_source(conn: &Connection, id: i64) -> Result<()> {
         bail!("Source {id} has a newer revision; reimport the original to make it current");
     }
     Ok(())
-}
-
-pub fn inspect(paths: &[PathBuf], options: &ImportOptions) -> Result<Vec<SourceInspection>> {
-    let parser = Parser::new(options)?;
-    let paths = discover(paths, options, &AtomicBool::new(false))?;
-    paths
-        .into_iter()
-        .map(|path| {
-            inspect_source(&path, options, &parser)
-                .with_context(|| format!("Inspecting {}", path.display()))
-        })
-        .collect()
-}
-
-fn inspect_source(
-    path: &Path,
-    options: &ImportOptions,
-    parser: &Parser,
-) -> Result<SourceInspection> {
-    let cancelled = AtomicBool::new(false);
-    let (mut frames, compressed, byte_size) = open_frames(
-        HashReader::new(File::open(path)?)?,
-        path,
-        options,
-        parser.record_start.clone(),
-    )?;
-    let mut result = SourceInspection {
-        path: path.to_string_lossy().into_owned(),
-        format: frames.format,
-        compressed,
-        byte_size,
-        sample_encoding: "utf-8",
-        sampled_records: 0,
-        sampled_parse_failures: 0,
-        sampled_unknown_timestamps: 0,
-        sample_first_timestamp: None,
-        sample_last_timestamp: None,
-        samples: Vec::new(),
-    };
-    let mut frame = Frame::default();
-    let headers = read_headers(&mut frames, &mut frame, &cancelled)?;
-    while result.sampled_records < INSPECTION_RECORDS && frames.next(&mut frame, &cancelled)? {
-        result.sampled_records += 1;
-        let bytes = message_bytes(&frame);
-        let invalid_utf8 = std::str::from_utf8(bytes).is_err();
-        if invalid_utf8 {
-            result.sample_encoding = "non-UTF-8 bytes observed";
-        }
-        let message = String::from_utf8_lossy(bytes);
-        let parsed = parser.parse(
-            &message,
-            frames.format,
-            headers.as_deref(),
-            frame.truncated || frame.malformed,
-        );
-        result.sampled_parse_failures += usize::from(parsed.failed || invalid_utf8);
-        match parsed.normalized_timestamp {
-            Some(timestamp) => {
-                result.sample_first_timestamp = Some(
-                    result
-                        .sample_first_timestamp
-                        .map_or(timestamp, |previous| previous.min(timestamp)),
-                );
-                result.sample_last_timestamp = Some(
-                    result
-                        .sample_last_timestamp
-                        .map_or(timestamp, |previous| previous.max(timestamp)),
-                );
-            }
-            None => result.sampled_unknown_timestamps += 1,
-        }
-        if result.samples.len() < SAMPLE_RECORDS {
-            let mut end = message.len().min(SAMPLE_BYTES);
-            while !message.is_char_boundary(end) {
-                end -= 1;
-            }
-            result.samples.push(message[..end].into());
-        }
-    }
-    Ok(result)
 }
 
 /// A raw sample is an observed byte range, never a citation or a complete review.
@@ -1398,6 +1303,7 @@ pub fn import(
     import_with_cancel(conn, paths, options, &AtomicBool::new(false))
 }
 
+#[cfg(test)]
 pub fn import_with_cancel(
     conn: &mut Connection,
     paths: &[PathBuf],
@@ -1408,60 +1314,8 @@ pub fn import_with_cancel(
         .map(|(summary, _)| summary)
 }
 
-pub(crate) fn validate_import_options(options: &ImportOptions) -> Result<()> {
-    Parser::new(options).map(|_| ())
-}
-
-/// Index exactly the original path from a completed inventory scan.
-pub(crate) fn import_discovered_file(
-    conn: &mut Connection,
-    path: &Path,
-    options: &ImportOptions,
-    cancelled: &AtomicBool,
-) -> Result<(ImportSummary, bool)> {
-    check_cancelled(cancelled)?;
-    let path_str = path.to_str().context("Source path is not UTF-8")?;
-    if !options.group_index
-        && !options.replace_scope
-        && let Some(prior) = latest_source(conn, path_str)?
-        && (prior.active || prior.archived)
-        && source_options_match(&prior.options, options)?
-        && let Some(identity) = prior.file_identity.as_deref()
-        && let Some(modified) = prior.modified_ns
-    {
-        let file =
-            open_evidence_source(path).map_err(|status| anyhow::anyhow!("Original is {status}"))?;
-        let metadata = file.metadata()?;
-        if file_identity(&file)?.as_deref() == Some(identity)
-            && metadata.len() == prior.byte_size
-            && modified_unix_ns(&metadata) == Some(modified)
-        {
-            check_cancelled(cancelled)?;
-            return Ok((
-                ImportSummary {
-                    skipped_sources: 1,
-                    archived_sources: if prior.archived {
-                        vec![prior.id]
-                    } else {
-                        Vec::new()
-                    },
-                    ..Default::default()
-                },
-                true,
-            ));
-        }
-    }
-    let (summary, _) = import_selected(
-        conn,
-        ImportPaths::Registered(path),
-        options,
-        cancelled,
-        None,
-    )?;
-    Ok((summary, false))
-}
-
 enum ImportPaths<'a> {
+    #[cfg(test)]
     Discover(&'a [PathBuf]),
     Registered(&'a Path),
 }
@@ -1513,6 +1367,7 @@ fn import_selected(
 ) -> Result<(ImportSummary, Option<IndexedInventorySource>)> {
     let parser = Parser::new(options)?;
     let paths = match paths {
+        #[cfg(test)]
         ImportPaths::Discover(paths) => discover(paths, options, cancelled)?,
         ImportPaths::Registered(path) => {
             ensure!(
@@ -3362,7 +3217,8 @@ fn fill_span(
     Ok(())
 }
 
-pub(crate) fn discover(
+#[cfg(test)]
+fn discover(
     paths: &[PathBuf],
     options: &ImportOptions,
     cancelled: &AtomicBool,
@@ -6877,9 +6733,11 @@ mod tests {
         }
         drop(file);
         let options = ImportOptions::default();
-        let inspection = inspect(std::slice::from_ref(&path), &options)?;
-        assert_eq!(inspection[0].format, LogFormat::Json);
-        assert_eq!(inspection[0].sampled_records, 2);
+        let preview = preview_import(&path, &options, &AtomicBool::new(false))?;
+        assert_eq!(preview["format"], "json");
+        assert_eq!(preview["offset_space"], "decompressed");
+        assert_eq!(preview["sampled_records"], 2);
+        assert_eq!(preview["sampled_parse_failures"], 0);
         let mut conn = database()?;
         let summary = import(&mut conn, std::slice::from_ref(&path), &options)?;
         assert_eq!(summary.records, 2);

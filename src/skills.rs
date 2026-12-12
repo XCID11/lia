@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 const SYSTEM_PATH: &str = "prompts/SYSTEM.md";
 const SYSTEM: &str = include_str!("../prompts/SYSTEM.md");
@@ -29,24 +28,8 @@ const SKILLS: &[(&str, &str)] = &[
         "log-classification",
         include_str!("../skills/log-classification/SKILL.md"),
     ),
-    ("evtxecmd", include_str!("../skills/evtxecmd/SKILL.md")),
     ("reporting", include_str!("../skills/reporting/SKILL.md")),
 ];
-
-#[derive(Clone, Serialize)]
-pub struct SkillMetadata {
-    pub name: String,
-    pub description: String,
-    pub source: String,
-}
-
-#[derive(Serialize)]
-pub struct MarkdownDocument {
-    pub content: String,
-    /// SHA-256 of the complete UTF-8 document, including any skill frontmatter.
-    pub sha256: String,
-    pub source: String,
-}
 
 #[derive(Default, Serialize)]
 pub struct ExportSummary {
@@ -60,152 +43,63 @@ struct Frontmatter {
     description: String,
 }
 
-enum Document {
-    BuiltIn(&'static str),
-    Local,
-}
-
-struct Skill {
-    metadata: SkillMetadata,
-    document: Document,
-}
-
-/// An inventory of embedded skills and skills from an explicitly trusted directory.
-pub struct SkillCatalog {
-    config_dir: Option<PathBuf>,
-    skills: BTreeMap<String, Skill>,
-}
-
-impl SkillCatalog {
-    pub fn new(config_dir: Option<&Path>) -> Result<Self> {
-        let config_dir = config_dir
-            .map(|directory| {
-                let canonical = directory.canonicalize().with_context(|| {
-                    format!("open skill configuration directory {}", directory.display())
-                })?;
-                ensure!(
-                    canonical.is_dir(),
-                    "{} is not a directory",
-                    canonical.display()
-                );
-                Ok::<_, anyhow::Error>(canonical)
-            })
-            .transpose()?;
-
-        let mut skills = BTreeMap::new();
-        for &(name, content) in SKILLS {
-            let (metadata, _) = metadata(name, content.as_bytes(), "embedded")?;
-            skills.insert(
-                name.to_owned(),
-                Skill {
-                    metadata,
-                    document: Document::BuiltIn(content),
-                },
+/// Select the standard skills and any overrides from an explicitly trusted directory.
+/// Each entry indicates whether the selected skill is local.
+pub(crate) fn selected_skills(config_dir: Option<&Path>) -> Result<BTreeMap<String, bool>> {
+    let config_dir = config_dir
+        .map(|directory| {
+            let canonical = directory.canonicalize().with_context(|| {
+                format!("open skill configuration directory {}", directory.display())
+            })?;
+            ensure!(
+                canonical.is_dir(),
+                "{} is not a directory",
+                canonical.display()
             );
-        }
-        if let Some(root) = &config_dir {
-            let directory = root.join("skills");
-            if directory_exists(&directory)? {
-                for entry in fs::read_dir(&directory)
-                    .with_context(|| format!("list skills in {}", directory.display()))?
-                {
-                    let entry = entry?;
-                    let file_type = entry.file_type()?;
-                    ensure!(
-                        !file_type.is_symlink(),
-                        "skill path {} is a symlink",
-                        entry.path().display()
-                    );
-                    if !file_type.is_dir() {
-                        continue;
-                    }
-                    let file = entry.path().join("SKILL.md");
-                    let Some(file_metadata) = regular_file_metadata(&file)? else {
-                        continue;
-                    };
-                    validate_size(&file, file_metadata.len())?;
-                    let name = entry.file_name().into_string().map_err(|_| {
-                        anyhow::anyhow!("skill name in {} must be UTF-8", file.display())
-                    })?;
-                    let reader =
-                        File::open(&file).with_context(|| format!("open {}", file.display()))?;
-                    let (metadata, _) = metadata(&name, reader, "local")
-                        .with_context(|| format!("read skill metadata in {}", file.display()))?;
-                    skills.insert(
-                        name,
-                        Skill {
-                            metadata,
-                            document: Document::Local,
-                        },
-                    );
-                }
-            }
-        }
-        Ok(Self { config_dir, skills })
-    }
+            Ok::<_, anyhow::Error>(canonical)
+        })
+        .transpose()?;
 
-    pub fn list(&self) -> Vec<SkillMetadata> {
-        self.skills
-            .values()
-            .map(|skill| skill.metadata.clone())
-            .collect()
+    let mut skills = BTreeMap::new();
+    for &(name, content) in SKILLS {
+        validate_frontmatter(name, content.as_bytes())?;
+        skills.insert(name.to_owned(), false);
     }
-
-    pub fn load(&self, name: &str) -> Result<MarkdownDocument> {
-        let skill = self
-            .skills
-            .get(name)
-            .with_context(|| format!("unknown skill {name:?}"))?;
-        let (content, origin) = match skill.document {
-            Document::BuiltIn(content) => (content.to_owned(), "embedded"),
-            Document::Local => {
-                let root = self
-                    .config_dir
-                    .as_ref()
-                    .context("missing skill configuration directory")?;
-                let directory = root.join("skills");
-                ensure!(directory_exists(&directory)?, "skill directory was removed");
-                let directory = directory.join(name);
-                ensure!(
-                    directory_exists(&directory)?,
-                    "skill {name:?} directory was removed"
-                );
-                let file = directory.join("SKILL.md");
-                ensure!(file_exists(&file)?, "skill {name:?} was removed");
-                (read_document(&file)?, "local")
-            }
-        };
-        let (current, body_offset) = metadata(name, content.as_bytes(), origin)?;
+    let Some(root) = config_dir else {
+        return Ok(skills);
+    };
+    let directory = root.join("skills");
+    if !directory_exists(&directory)? {
+        return Ok(skills);
+    }
+    for entry in fs::read_dir(&directory)
+        .with_context(|| format!("list skills in {}", directory.display()))?
+    {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
         ensure!(
-            current.description == skill.metadata.description,
-            "metadata for skill {name:?} changed; reopen the catalog"
+            !file_type.is_symlink(),
+            "skill path {} is a symlink",
+            entry.path().display()
         );
-        Ok(MarkdownDocument {
-            sha256: format!("{:x}", Sha256::digest(content.as_bytes())),
-            content: content[body_offset..].to_owned(),
-            source: skill.metadata.source.clone(),
-        })
-    }
-
-    #[cfg(test)]
-    pub fn system(&self) -> Result<MarkdownDocument> {
-        let configured = self
-            .config_dir
-            .as_deref()
-            .map(configured_system_prompt)
-            .transpose()?
-            .flatten();
-        let (content, origin) = match configured {
-            Some(file) => (read_document(&file)?, "local"),
-            None => (SYSTEM.to_owned(), "embedded"),
+        if !file_type.is_dir() {
+            continue;
+        }
+        let file = entry.path().join("SKILL.md");
+        let Some(file_metadata) = regular_file_metadata(&file)? else {
+            continue;
         };
-        ensure!(!content.trim().is_empty(), "system prompt is empty");
-        Ok(MarkdownDocument {
-            sha256: format!("{:x}", Sha256::digest(content.as_bytes())),
-            content,
-            source: format!("{origin}:{SYSTEM_PATH}"),
-        })
+        validate_size(&file, file_metadata.len())?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("skill name in {} must be UTF-8", file.display()))?;
+        let reader = File::open(&file).with_context(|| format!("open {}", file.display()))?;
+        validate_frontmatter(&name, reader)
+            .with_context(|| format!("read skill metadata in {}", file.display()))?;
+        skills.insert(name, true);
     }
+    Ok(skills)
 }
 
 pub(crate) fn configured_system_prompt(root: &Path) -> Result<Option<PathBuf>> {
@@ -300,8 +194,8 @@ fn validate_size(path: &Path, bytes: u64) -> Result<()> {
     Ok(())
 }
 
-fn metadata(name: &str, reader: impl Read, origin: &str) -> Result<(SkillMetadata, usize)> {
-    let (header, offset) = read_frontmatter(reader)?;
+fn validate_frontmatter(name: &str, reader: impl Read) -> Result<()> {
+    let header = read_frontmatter(reader)?;
     ensure!(
         (1..=64).contains(&header.name.len())
             && header
@@ -324,17 +218,10 @@ fn metadata(name: &str, reader: impl Read, origin: &str) -> Result<(SkillMetadat
         (1..=1024).contains(&description.chars().count()),
         "skill description must contain 1 to 1024 characters"
     );
-    Ok((
-        SkillMetadata {
-            name: header.name,
-            description: description.to_owned(),
-            source: format!("{origin}:{}", skill_path(name)),
-        },
-        offset,
-    ))
+    Ok(())
 }
 
-fn read_frontmatter(reader: impl Read) -> Result<(Frontmatter, usize)> {
+fn read_frontmatter(reader: impl Read) -> Result<Frontmatter> {
     let mut reader = BufReader::new(reader.take((MAX_FRONTMATTER_BYTES + 1) as u64));
     let mut line = String::new();
     let mut offset = reader
@@ -356,10 +243,7 @@ fn read_frontmatter(reader: impl Read) -> Result<(Frontmatter, usize)> {
             bail!("missing YAML frontmatter delimiter within {MAX_FRONTMATTER_BYTES} bytes");
         }
         if delimiter(&line) {
-            return Ok((
-                serde_yaml::from_str(&yaml).context("parse skill frontmatter")?,
-                offset,
-            ));
+            return serde_yaml::from_str(&yaml).context("parse skill frontmatter");
         }
         yaml.push_str(&line);
     }
@@ -409,64 +293,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exports_and_loads_defaults_without_overwriting() -> Result<()> {
+    fn exports_and_selects_defaults_without_overwriting() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let embedded = SkillCatalog::new(None)?;
+        let embedded = selected_skills(None)?;
         let export = export_defaults(dir.path())?;
-        assert_eq!(export.created.len(), 7);
+        assert_eq!(export.created.len(), 6);
         assert!(export.existing.is_empty());
-        assert_eq!(embedded.list().len(), 6);
+        assert_eq!(embedded.len(), 5);
+        assert!(!embedded.contains_key("evtxecmd"));
+        assert!(!dir.path().join(skill_path("evtxecmd")).exists());
+        assert!(embedded.values().all(|local| !local));
 
-        let local = SkillCatalog::new(Some(dir.path()))?;
-        assert_eq!(local.system()?.sha256, embedded.system()?.sha256);
+        let local = selected_skills(Some(dir.path()))?;
         assert_eq!(
-            local.load("reporting")?.sha256,
-            embedded.load("reporting")?.sha256
+            local.keys().collect::<Vec<_>>(),
+            embedded.keys().collect::<Vec<_>>()
         );
-        assert_eq!(
-            local.load("evtxecmd")?.sha256,
-            embedded.load("evtxecmd")?.sha256
-        );
-
-        fs::write(dir.path().join(SYSTEM_PATH), "# My prompt")?;
-        let export = export_defaults(dir.path())?;
-        assert_eq!(export.existing.len(), 7);
-        assert!(export.created.is_empty());
-        assert_eq!(local.system()?.content, "# My prompt");
-        assert_eq!(local.system()?.source, "local:prompts/SYSTEM.md");
-
+        assert!(local.values().all(|local| *local));
+        let prompt = configured_system_prompt(dir.path())?.context("missing exported prompt")?;
+        assert_eq!(read_document(&prompt)?, SYSTEM);
+        for &(name, content) in SKILLS {
+            assert_eq!(read_document(&dir.path().join(skill_path(name)))?, content);
+        }
+        fs::write(&prompt, "# My prompt")?;
         let raw = "---\r\nname: reporting\r\ndescription: My reporting guidance\r\n---\r\n# My report\r\n";
-        fs::write(dir.path().join(skill_path("reporting")), raw)?;
-        let local = SkillCatalog::new(Some(dir.path()))?;
-        let reporting = local.load("reporting")?;
-        assert_eq!(reporting.content, "# My report\r\n");
-        assert_ne!(reporting.sha256, embedded.load("reporting")?.sha256);
-        assert!(local.load("../reporting").is_err());
+        let reporting = dir.path().join(skill_path("reporting"));
+        fs::write(&reporting, raw)?;
+        let export = export_defaults(dir.path())?;
+        assert_eq!(export.existing.len(), 6);
+        assert!(export.created.is_empty());
+        assert_eq!(read_document(&prompt)?, "# My prompt");
+        assert_eq!(read_document(&reporting)?, raw);
+        assert_eq!(
+            selected_skills(Some(dir.path()))?.get("reporting"),
+            Some(&true)
+        );
         Ok(())
     }
 
     #[test]
-    fn catalog_loads_only_metadata_until_skill_is_requested() -> Result<()> {
+    fn keeps_a_user_provided_evtxecmd_skill() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let relative = skill_path("evtxecmd");
+        let path = dir.path().join(&relative);
+        fs::create_dir_all(path.parent().unwrap())?;
+        let raw = "---\nname: evtxecmd\ndescription: Review my exported records\n---\n# My source guidance\n";
+        fs::write(&path, raw)?;
+        let export = export_defaults(dir.path())?;
+        assert!(!export.created.contains(&relative));
+        assert!(!export.existing.contains(&relative));
+        assert_eq!(fs::read_to_string(path)?, raw);
+        assert_eq!(
+            selected_skills(Some(dir.path()))?.get("evtxecmd"),
+            Some(&true)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selection_reads_only_skill_frontmatter() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join(skill_path("custom-review"));
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(
-            path,
+            &path,
             b"---\nname: custom-review\ndescription: Review a custom log source\n---\n\xFF",
         )?;
-        let catalog = SkillCatalog::new(Some(dir.path()))?;
-        assert!(
-            catalog
-                .list()
-                .iter()
-                .any(|skill| skill.name == "custom-review")
+        assert_eq!(
+            selected_skills(Some(dir.path()))?.get("custom-review"),
+            Some(&true)
         );
-        assert!(catalog.load("custom-review").is_err());
+        assert!(read_document(&path).is_err());
         Ok(())
     }
 
     #[test]
-    fn catalog_accepts_the_complete_document_limit() -> Result<()> {
+    fn selection_enforces_the_complete_document_limit() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join(skill_path("fixture"));
         fs::create_dir_all(path.parent().unwrap())?;
@@ -474,15 +376,15 @@ mod tests {
         let mut content = header.as_bytes().to_vec();
         content.resize(MAX_DOCUMENT_BYTES, b'x');
         fs::write(&path, &content)?;
-        let catalog = SkillCatalog::new(Some(dir.path()))?;
-        let skill = catalog.load("fixture")?;
-        assert_eq!(skill.content.len(), content.len() - header.len());
-        assert_eq!(skill.sha256, format!("{:x}", Sha256::digest(&content)));
+        assert_eq!(
+            selected_skills(Some(dir.path()))?.get("fixture"),
+            Some(&true)
+        );
+        assert_eq!(read_document(&path)?.as_bytes(), content);
 
         content.push(b'y');
         fs::write(&path, content)?;
-        assert!(catalog.load("fixture").is_err());
-        assert!(SkillCatalog::new(Some(dir.path())).is_err());
+        assert!(selected_skills(Some(dir.path())).is_err());
         Ok(())
     }
 
@@ -493,7 +395,7 @@ mod tests {
         let other = tempfile::tempdir()?;
         let redirected = dir.path().join("skills");
         std::os::unix::fs::symlink(other.path(), &redirected)?;
-        assert!(SkillCatalog::new(Some(dir.path())).is_err());
+        assert!(selected_skills(Some(dir.path())).is_err());
         assert!(export_defaults(dir.path()).is_err());
         assert_eq!(fs::read_dir(other.path())?.count(), 0);
         Ok(())

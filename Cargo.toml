@@ -3,7 +3,7 @@ name = "lia"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Local log investigation and evidence tracking"
+description = "AI harness for log investigation and evidence verification"
 license = "MIT"
 repository = "https://github.com/sumeshi/lia"
 

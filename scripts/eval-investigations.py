@@ -1,10 +1,11 @@
 """Prepare and optionally run synthetic LIA investigations with a dedicated Pi profile."""
 
 import argparse
+from bisect import bisect_left, bisect_right
 from collections import Counter
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from functools import cache
 from hashlib import sha256
 import json
 import math
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 from statistics import median
 import subprocess
 import time
@@ -219,11 +221,11 @@ def check_inputs(inputs, manifest):
             raise ValueError(f"Fixture differs from the generated input: {path}")
 
 
-def invoke(lia, case_dir, *args):
-    result = subprocess.run([lia, "-w", str(case_dir), *map(str, args)],
+def read_trace(lia, case_dir, *args):
+    result = subprocess.run([lia, "-w", str(case_dir), "trace", *map(str, args)],
                             capture_output=True, text=True, encoding="utf-8", timeout=60)
     if result.returncode:
-        raise ValueError(f"Could not read evaluation data with lia {args[0]} (exit {result.returncode}).")
+        raise ValueError(f"Could not read evaluation traces with lia trace {args[0]} (exit {result.returncode}).")
     return result.stdout
 
 
@@ -273,10 +275,6 @@ def stop_phase(child):
         child.wait()
 
 
-def read_json(lia, case_dir, *args):
-    return json.loads(invoke(lia, case_dir, *args))
-
-
 def nonnegative_int(value):
     return value if type(value) is int and value >= 0 else None
 
@@ -317,7 +315,7 @@ def phase_metrics(requests, completions):
 
 
 def trace_metrics(lia, case_dir):
-    traces = read_json(lia, case_dir, "trace", "list")
+    traces = json.loads(read_trace(lia, case_dir, "list"))
     tool_counts = Counter()
     tool_statuses = Counter()
     completed_tools = set()
@@ -335,7 +333,7 @@ def trace_metrics(lia, case_dir):
             models.add((provider, model))
         requests = {}
         completions = {}
-        for line in invoke(lia, case_dir, "trace", "export", trace["id"]).splitlines():
+        for line in read_trace(lia, case_dir, "export", trace["id"]).splitlines():
             event = json.loads(line)
             data = event.get("data") or {}
             if event.get("kind") == "tool.status":
@@ -385,10 +383,43 @@ def trace_metrics(lia, case_dir):
     }
 
 
-@cache
-def has_report_evidence_export(lia):
-    help_text = invoke(lia, Path("."), "export-report", "--help")
-    return re.search(r"^[ \t]+--evidence(?:\s|$)", help_text, re.MULTILINE) is not None
+def case_rows(case_dir, query, params=()):
+    database = case_dir / "investigation.sqlite"
+    if not database.is_file():
+        return []
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        return connection.execute(query, params).fetchall()
+
+
+def split_evidence_footer(markdown):
+    body, marker, footer = markdown.rpartition(FOOTER)
+    if not marker or not footer.endswith("\n```\n"):
+        return markdown, {}
+    details = json.loads(footer.removesuffix("\n```\n"))
+    return (body, details) if isinstance(details, dict) else (markdown, {})
+
+
+def read_report(case_dir, report_id):
+    [(markdown,)] = case_rows(case_dir, "SELECT markdown FROM reports WHERE id = ?", (report_id,))
+    body, details = split_evidence_footer(markdown)
+    name = details.get("evidence_file")
+    if details.get("version") != 4 or not isinstance(name, str):
+        return markdown, details
+    # The database keeps the full report snapshot. The companion carries the
+    # captured query bodies which may be represented by hashes in that snapshot.
+    references = {key: details.get(key) for key in ("version", "citations", "evidence_file")}
+    markdown = body + FOOTER + json.dumps(references, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n```\n"
+    published_sha = sha256(body.encode()).hexdigest()
+    report_root = (case_dir / "reports").resolve()
+    for sidecar in report_root.rglob("*.evidence.json"):
+        if sidecar.name != name or sidecar.is_symlink() or not sidecar.resolve().is_relative_to(report_root):
+            continue
+        snapshot = json.loads(sidecar.read_text(encoding="utf-8"))
+        if isinstance(snapshot, dict) and snapshot.get("published_body_sha256") == published_sha and all(
+            snapshot.get(key) == details.get(key) for key in (*references, "recorded_at", "case_id")
+        ):
+            return markdown, snapshot
+    return markdown, details
 
 
 def equality_terms(predicate):
@@ -486,9 +517,7 @@ def report_score(report, inputs, manifest, details=None):
              "expected_evidence_matches": 0, "expected_evidence_total": len(manifest["citations"]),
              "missing_evidence": manifest["citations"], "cited_finding_ids": []}
     if details is None:
-        _, marker, footer = report.rpartition(FOOTER)
-        if marker and footer.endswith("\n```\n"):
-            details = json.loads(footer.removesuffix("\n```\n"))
+        _, details = split_evidence_footer(report)
     details = details or {}
     matches = RESULT.findall(report)
     if len(matches) == 1:
@@ -528,27 +557,89 @@ def report_score(report, inputs, manifest, details=None):
     return score
 
 
-def classification_score(lia, case_dir, source):
+def require_duckdb():
+    try:
+        import duckdb
+    except ImportError as error:
+        raise ValueError("Parser and classification scoring require the duckdb Python package.") from error
+    return duckdb
+
+
+@contextmanager
+def read_index(case_dir):
+    duckdb = require_duckdb()
+    try:
+        with duckdb.connect(str(case_dir / "logs.duckdb"), read_only=True, config={
+            "autoload_known_extensions": "false", "enable_external_access": "false", "threads": "2",
+        }) as connection:
+            yield connection
+    except duckdb.Error as error:
+        raise ValueError(f"Could not read the case index: {error}") from error
+
+
+def indexed_source(connection, path):
+    sources = connection.execute(
+        "SELECT id, path, parse_failures FROM sources WHERE active AND NOT archived"
+    ).fetchall()
+    matches = [(source_id, failures) for source_id, indexed, failures in sources if Path(indexed).resolve() == path]
+    if len(matches) > 1:
+        raise ValueError(f"Multiple current index sources match {path.name}.")
+    return matches[0] if matches else None
+
+
+def membership_values(encoded):
+    value = shift = 0
+    for byte in encoded:
+        if shift >= 63:
+            raise ValueError("Invalid frozen classification membership integer.")
+        value |= (byte & 0x7f) << shift
+        if byte < 0x80:
+            yield value
+            value = shift = 0
+        else:
+            shift += 7
+    if shift:
+        raise ValueError("Incomplete frozen classification membership integer.")
+
+
+def membership_ranges(encoded, expected_count):
+    if encoded is None:
+        raise ValueError("A classification has no frozen membership. Effective labels cannot be scored.")
+    count = last = 0
+    values = membership_values(encoded)
+    for gap in values:
+        span = next(values, None)
+        if span is None or last + gap + span >= 2**63 - 1:
+            raise ValueError("Invalid frozen classification membership range.")
+        first = last + gap + 1
+        last = first + span
+        count += span + 1
+        yield first, last
+    if count != expected_count:
+        raise ValueError("Frozen classification membership does not match its record count.")
+
+
+def classification_score(case_dir, source):
+    with read_index(case_dir) as connection:
+        indexed = indexed_source(connection, source.resolve())
+        records = connection.execute(
+            "SELECT id, start_line FROM records WHERE source_id = ? ORDER BY id", (indexed[0],)
+        ).fetchall() if indexed else []
+    record_ids = [record_id for record_id, _ in records]
+    lines = [line for _, line in records]
+    if len(set(lines)) != len(lines) or any(not 1 <= line <= MASS_RECORDS for line in lines):
+        raise ValueError("The index contains invalid or overlapping fixture records.")
     predicted = {}
-    for status in ("benign", "suspicious", "undetermined"):
-        cursor = None
-        while True:
-            args = ["query", "--classification", status, "--limit", 200]
-            if cursor is not None:
-                args += ["--after-id", cursor]
-            page = read_json(lia, case_dir, *args)
-            for item in page["items"]:
-                if Path(item["path"]).resolve() == source:
-                    line = item["start_line"]
-                    if not 1 <= line <= MASS_RECORDS or line in predicted:
-                        raise ValueError("Classification query returned invalid or overlapping fixture records.")
-                    predicted[line] = status
-            following = page.get("next_after_id")
-            if following is None:
-                break
-            if cursor is not None and following <= cursor:
-                raise ValueError("Classification query did not advance its cursor.")
-            cursor = following
+    decisions = case_rows(case_dir, """
+        SELECT c.status, c.record_count, m.ranges
+        FROM classifications c LEFT JOIN classification_memberships m ON m.id = c.membership_id
+        WHERE c.revoked_at IS NULL ORDER BY c.id
+    """)
+    # Ascending decision order lets the newest active classification take precedence.
+    for status, count, ranges in decisions:
+        for first, last in membership_ranges(ranges, count):
+            start, stop = bisect_left(record_ids, first), bisect_right(record_ids, last)
+            predicted.update(dict.fromkeys(lines[start:stop], status))
     suspicious = {line for line, status in predicted.items() if status == "suspicious"}
     benign = {line for line, status in predicted.items() if status == "benign"}
     return {
@@ -562,17 +653,20 @@ def classification_score(lia, case_dir, source):
     }
 
 
-def parser_score(lia, case_dir, source, expected_records):
-    indexed = next((row for row in read_json(lia, case_dir, "sources")["items"]
-                    if Path(row["path"]).name == source), None)
-    if indexed is None:
-        return None, False
-    clocks = read_json(lia, case_dir, "sources", "--source", indexed["id"], "--timeline")
+def parser_score(case_dir, source, expected_records):
+    with read_index(case_dir) as connection:
+        indexed = indexed_source(connection, source.resolve())
+        if indexed is None:
+            return None, False
+        source_id, failures = indexed
+        records, local_unknown, utc_unknown = connection.execute("""
+            SELECT count(*), count(*) FILTER (WHERE local_timestamp IS NULL),
+                   count(*) FILTER (WHERE normalized_timestamp IS NULL)
+            FROM records WHERE source_id = ?
+        """, (source_id,)).fetchone()
     score = {
-        "records": indexed["records"],
-        "parse_failures": indexed["parse_failures"],
-        "unknown_local_timestamps": clocks["local"]["unknown"],
-        "unknown_timestamps": clocks["utc"]["unknown"],
+        "records": records, "parse_failures": failures,
+        "unknown_local_timestamps": local_unknown, "unknown_timestamps": utc_unknown,
     }
     # The custom fixture omits offsets. Model-created parsers must preserve
     # the wall clock without applying a fixed offset reserved for CLI parsers.
@@ -580,12 +674,6 @@ def parser_score(lia, case_dir, source, expected_records):
         "records": expected_records, "parse_failures": 0,
         "unknown_local_timestamps": 0, "unknown_timestamps": expected_records,
     }
-
-
-def latest_ids(lia, case_dir, command):
-    if not (case_dir / "investigation.sqlite").exists():
-        return set()
-    return {item["id"] for item in read_json(lia, case_dir, command, "--limit", 100)["items"]}
 
 
 def evaluate(args, name, directory, case, inputs, manifest):
@@ -598,14 +686,14 @@ def evaluate(args, name, directory, case, inputs, manifest):
     if case.phase_one:
         phases.append(run_phase(args.lia, case_dir, files, case.phase_one, args.profile, directory,
                                 "phase-one", args.timeout, args.interrupt_after))
-        early_findings = latest_ids(args.lia, case_dir, "findings")
-        previous_report_ids = latest_ids(args.lia, case_dir, "reports")
+        early_findings = {record_id for (record_id,) in case_rows(case_dir, "SELECT id FROM nodes WHERE category = 'finding'")}
+        previous_report_ids = {record_id for (record_id,) in case_rows(case_dir, "SELECT id FROM reports")}
     check_inputs(inputs, manifest)
     if not phases or phases[0]["exit_code"] == 0 or phases[0]["interrupt_sent"]:
         phases.append(run_phase(args.lia, case_dir, files, case.prompt(), args.profile, directory,
                                 "final", args.timeout))
     check_inputs(inputs, manifest)
-    report_ids = sorted(latest_ids(args.lia, case_dir, "reports") - previous_report_ids)
+    report_ids = sorted({record_id for (record_id,) in case_rows(case_dir, "SELECT id FROM reports")} - previous_report_ids)
     result = {"case": name, "phases": phases, "report_id": report_ids[-1] if report_ids else None,
               "seconds": round(sum(phase["seconds"] for phase in phases), 3)}
     if not (case_dir / "investigation.sqlite").exists():
@@ -613,11 +701,8 @@ def evaluate(args, name, directory, case, inputs, manifest):
     result.update(trace_metrics(args.lia, case_dir))
     result["required_tools_met"] = all(tool in result["completed_tools"] for tool in case.required_tools)
     if report_ids:
-        report = invoke(args.lia, case_dir, "export-report", report_ids[-1])
+        report, details = read_report(case_dir, report_ids[-1])
         (directory / "scored-report.md").write_text(report, encoding="utf-8")
-        details = None
-        if has_report_evidence_export(args.lia):
-            details = read_json(args.lia, case_dir, "export-report", report_ids[-1], "--evidence") or {}
         result["report"] = report_score(report, inputs, manifest, details)
     if case.phase_one:
         carried = early_findings & set(result.get("report", {}).get("cited_finding_ids", []))
@@ -625,12 +710,12 @@ def evaluate(args, name, directory, case, inputs, manifest):
                             "same_session": len(result["trace_statuses"]) >= 2 and len(result["trace_sessions"]) == 1}
     if name == "mass-classification":
         try:
-            result["classification"] = classification_score(args.lia, case_dir, inputs / "requests.jsonl")
-        except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+            result["classification"] = classification_score(case_dir, inputs / "requests.jsonl")
+        except (ValueError, OSError, sqlite3.Error) as error:
             result["classification_error"] = str(error)
     if case.parsed_source:
         result["parser"], result["parser_correct"] = parser_score(
-            args.lia, case_dir, case.parsed_source, manifest["sources"][case.parsed_source]["lines"],
+            case_dir, inputs / case.parsed_source, manifest["sources"][case.parsed_source]["lines"],
         )
     return result
 
@@ -661,6 +746,8 @@ def main():
 
     try:
         directory = args.output.resolve()
+        if args.run and any(name == "mass-classification" or scenarios[name].parsed_source for name in names):
+            require_duckdb()
         prepared = [(name, directory / name, *prepare(directory / name, scenarios[name])) for name in names]
         if not args.run:
             print(json.dumps({"prepared": names, "directory": str(directory), "model_runs": 0}))
@@ -672,7 +759,7 @@ def main():
         for name, path, inputs, manifest in prepared:
             try:
                 result = evaluate(args, name, path, scenarios[name], inputs, manifest)
-            except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+            except (ValueError, OSError, sqlite3.Error, subprocess.TimeoutExpired) as error:
                 result = {"case": name, "evaluation_error": str(error)}
             dump(path / "result.json", result)
             print(json.dumps(result), flush=True)

@@ -242,11 +242,12 @@ For logs that require custom parsing, create a `parser.json` file such as:
 }
 ```
 
-Use `inspect` with `--parser parser.json` to check a sample, then use the same parser when indexing.
+Give Pi the parser JSON and name the log file it applies to. Pi passes the configuration as `options.parser` to `lia_preview_import` and reuses it in `lia_index_source` after a successful preview. In Manual Mode, paste the configuration into the conversation. In Automatic Mode, include it in the investigation prompt.
 
 ```sh
-./lia -w ./case inspect ./logs --parser parser.json
-./lia -w ./case import ./logs --parser parser.json
+./lia -w ./case investigate ./logs --prompt "Preview this parser for ./logs/access.log. If the preview is valid, use the same parser when indexing that file. Investigate the logs and save a report.
+
+$(cat ./parser.json)"
 ```
 
 For timestamps without an explicit or configured UTC offset, LIA preserves the original text and, where parsing is possible, the local date and time.

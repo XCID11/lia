@@ -20,6 +20,7 @@ pub(crate) const MAX_EVIDENCE: usize = 100;
 pub(crate) const MAX_QUERY_EVIDENCE: usize = 20;
 const MAX_SNAPSHOT_ITEMS: i64 = 100;
 const MAX_DASHBOARD_ACTIVITY: i64 = 20;
+#[cfg(test)]
 const MAX_SNAPSHOT_REPORTS: i64 = 10;
 const MAX_CASE_ITEMS: usize = 10;
 const FINDING_PREVIEW_BYTES: usize = 1024;
@@ -1004,6 +1005,7 @@ impl State {
         Ok(Some(decode_members(&ranges, count)?))
     }
 
+    #[cfg(test)]
     pub fn record_finding(
         &self,
         kind: &str,
@@ -1037,6 +1039,7 @@ impl State {
         self.record_node("finding", kind, title, body, citations, session)
     }
 
+    #[cfg(test)]
     pub fn record_entity(
         &self,
         kind: &str,
@@ -1351,6 +1354,7 @@ impl State {
         Ok(before_page(items, limit))
     }
 
+    #[cfg(test)]
     pub fn review_finding(
         &self,
         id: i64,
@@ -1395,6 +1399,7 @@ impl State {
         })
     }
 
+    #[cfg(test)]
     pub fn finding_reviews(&self, id: i64, limit: usize, offset: usize) -> Result<Value> {
         ensure!(id > 0, "Finding ID must be positive");
         ensure!((1..=100).contains(&limit), "Review limit must be 1–100");
@@ -1437,10 +1442,6 @@ impl State {
             [],
             |row| row.get(0),
         )
-    }
-
-    pub fn shortlist(&self, evidence_ids: Option<&[i64]>) -> Result<Value> {
-        self.case_state(evidence_ids, CaseStateQuery::default())
     }
 
     pub fn case_state(
@@ -1554,6 +1555,7 @@ impl State {
         Ok((tasks, next))
     }
 
+    #[cfg(test)]
     pub fn record_relation(
         &self,
         from_id: i64,
@@ -1660,6 +1662,7 @@ impl State {
         })
     }
 
+    #[cfg(test)]
     pub fn record_todo(
         &self,
         title: &str,
@@ -1958,6 +1961,7 @@ impl State {
         })
     }
 
+    #[cfg(test)]
     pub fn report_markdown(&self, id: i64) -> Result<String> {
         self.db
             .query_row("SELECT markdown FROM reports WHERE id = ?1", [id], |row| {
@@ -1986,6 +1990,7 @@ impl State {
             .ok_or_else(|| StateItemNotFound::Report(id).into())
     }
 
+    #[cfg(test)]
     pub fn snapshot(&self) -> Result<Value> {
         let db = self.db.unchecked_transaction()?;
         let mut snapshot = graph_data(&db)?;
@@ -4673,8 +4678,8 @@ mod tests {
 
         state.review_finding(model, "reopen", "reviewer", "New context to evaluate")?;
         state.review_finding(manual, "reopen", "reviewer", "Recheck the record")?;
-        let shortlist = state.shortlist(Some(&[9]))?;
-        let finding = &shortlist["findings"]["items"][0];
+        let scoped = state.case_state(Some(&[9]), CaseStateQuery::default())?;
+        let finding = &scoped["findings"]["items"][0];
         assert_eq!(finding["review_status"], "unreviewed");
         assert_eq!(finding["provenance"], "model");
         assert_eq!(finding["model_session"], "s1");
@@ -4938,7 +4943,7 @@ mod tests {
         assert_eq!(second_page["items"][0]["review_status"], "reviewed");
         assert_eq!(read.findings(Some(&[]), 1, 0, None)?["items"], json!([]));
         assert_eq!(read.finding_evidence_ids()?, vec![7, 9, 11]);
-        let relevant = read.shortlist(Some(&[11]))?;
+        let relevant = read.case_state(Some(&[11]), CaseStateQuery::default())?;
         assert_eq!(relevant["findings"]["items"].as_array().unwrap().len(), 1);
         assert_eq!(relevant["findings"]["items"][0]["id"], model);
         assert_eq!(relevant["findings"]["items"][0]["body_truncated"], true);
@@ -5034,7 +5039,7 @@ mod tests {
             state.record_todo(&format!("Later open task {index}"), "", None)?;
         }
 
-        let recent = state.shortlist(None)?;
+        let recent = state.case_state(None, CaseStateQuery::default())?;
         assert_eq!(recent["findings"]["items"].as_array().unwrap().len(), 10);
         assert_eq!(recent["findings"]["next_offset"], 10);
         assert_eq!(recent["open_todos_next_offset"], 10);

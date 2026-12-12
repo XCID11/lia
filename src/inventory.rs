@@ -162,24 +162,8 @@ pub fn refresh(
     options: &ImportOptions,
     cancelled: &AtomicBool,
 ) -> Result<Value> {
-    refresh_for_scan(conn, inputs, options, cancelled).map(|result| result.summary)
-}
-
-pub(crate) struct InventoryRefresh {
-    pub(crate) summary: Value,
-    pub(crate) files: Vec<PathBuf>,
-    pub(crate) skipped_inputs: Vec<PathBuf>,
-}
-
-pub(crate) fn refresh_for_scan(
-    conn: &Connection,
-    inputs: &[PathBuf],
-    options: &ImportOptions,
-    cancelled: &AtomicBool,
-) -> Result<InventoryRefresh> {
     let mut roots = Vec::new();
     let mut skipped = Vec::new();
-    let mut skipped_inputs = Vec::new();
     for input in inputs {
         ensure!(!cancelled.load(Ordering::Relaxed), "Inventory cancelled");
         match input.canonicalize() {
@@ -191,7 +175,6 @@ pub(crate) fn refresh_for_scan(
                 {
                     if !skipped.contains(&path) {
                         skipped.push(path);
-                        skipped_inputs.push(input.clone());
                     }
                     continue;
                 }
@@ -293,11 +276,7 @@ pub(crate) fn refresh_for_scan(
             .map(|path| { json!({"path": path, "reason": "known_missing_input"}) })
             .collect::<Vec<_>>()
     );
-    Ok(InventoryRefresh {
-        summary: result,
-        files,
-        skipped_inputs,
-    })
+    Ok(result)
 }
 
 pub fn stats(conn: &Connection) -> Result<Value> {
@@ -306,108 +285,6 @@ pub fn stats(conn: &Connection) -> Result<Value> {
 
 pub fn scoped_stats(conn: &Connection, scope: &ReviewScope<'_>) -> Result<Value> {
     inventory_stats(conn, Some(scope))
-}
-
-/// Refresh report counts against current index and review evidence without
-/// indexing or walking the contents of registered, uninspected files.
-pub fn live_stats(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<Value> {
-    let current = coverage(conn, None)?;
-    let reviews = live_reviews(conn, scope)?;
-    Ok(json!({
-        "files": current["files"], "present": current["present"], "indexed": current["indexed"],
-        "unindexed": current["unindexed"].as_i64().unwrap_or_default()
-            + current["stale"].as_i64().unwrap_or_default(),
-        "missing": current["missing"], "stale": current["stale"],
-        "unavailable": current["unavailable"], "archived_excluded": current["archived_excluded"],
-        "relocated_excluded": current["relocated_excluded"],
-        "complete": current["complete"], "fully_read": reviews.fully_read,
-        "reviewed_no_finding": reviews.reviewed, "stale_reviews": reviews.stale,
-        "review_scope": scope_json(scope),
-    }))
-}
-
-#[derive(Default)]
-struct ReviewCounts {
-    fully_read: i64,
-    reviewed: i64,
-    stale: i64,
-}
-
-fn live_reviews(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<ReviewCounts> {
-    let mut counts = ReviewCounts::default();
-    if !inventory_present(conn)? || (scope.is_some() && !exists(conn, "inventory_scoped_reviews")?)
-    {
-        return Ok(counts);
-    }
-    let identity = if has_inventory_column(conn, "file_identity")? {
-        "i.file_identity"
-    } else {
-        "NULL::VARCHAR"
-    };
-    let relocated = if has_inventory_column(conn, "relocated_to")? {
-        "i.relocated_to"
-    } else {
-        "NULL::BIGINT"
-    };
-    let (receipts, source, group, keys) = if let Some(scope) = scope {
-        (
-            "to_json(list(r.sha256))::VARCHAR,
-             coalesce(to_json(list(r.sha256) FILTER (WHERE r.review_note IS NOT NULL))::VARCHAR,'[]')",
-            "FROM inventory_files i JOIN inventory_scoped_reviews r ON r.inventory_id=i.id
-             WHERE r.session=? AND r.objective_sha256=?",
-            "GROUP BY ALL",
-            vec![scope.session, scope.objective_sha256],
-        )
-    } else {
-        (
-            "json_array(i.inspected_sha256)::VARCHAR, '[]'",
-            "FROM inventory_files i WHERE i.inspected_complete AND i.inspected_sha256 IS NOT NULL",
-            "",
-            Vec::new(),
-        )
-    };
-    let mut statement = conn.prepare(&format!(
-        "SELECT i.path, i.byte_size, i.modified_ns, {identity}, i.inspected_sha256, {receipts}
-         {source} AND {relocated} IS NULL {group}",
-    ))?;
-    let mut rows = statement.query(duckdb::params_from_iter(keys))?;
-    while let Some(row) = rows.next()? {
-        let path = PathBuf::from(row.get::<_, String>(0)?);
-        let inspected: Vec<String> = serde_json::from_str(&row.get::<_, String>(5)?)?;
-        let reviewed: Vec<String> = serde_json::from_str(&row.get::<_, String>(6)?)?;
-        let digest =
-            current_inspection_digest(&path, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?);
-        let currently_reviewed = digest
-            .as_ref()
-            .is_some_and(|digest| reviewed.contains(digest));
-        counts.fully_read += i64::from(digest.is_some_and(|digest| inspected.contains(&digest)));
-        counts.reviewed += i64::from(currently_reviewed);
-        counts.stale += i64::from(!currently_reviewed && !reviewed.is_empty());
-    }
-    Ok(counts)
-}
-
-fn current_inspection_digest(
-    path: &Path,
-    bytes: i64,
-    mtime: Option<i64>,
-    stored_identity: Option<String>,
-    observed_sha256: Option<String>,
-) -> Option<String> {
-    let metadata = original_metadata(path).ok()??;
-    if metadata.len() > SMALL_SOURCE_BYTES as u64 || path.canonicalize().ok()?.as_path() != path {
-        return None;
-    }
-    let identity = metadata_identity(&metadata);
-    if let Some(sha256) = observed_sha256
-        && identity.is_some()
-        && identity == stored_identity
-        && metadata_matches(&metadata, &identity, Some(bytes), mtime, stored_identity)
-    {
-        return Some(sha256);
-    }
-    let inspection = read_inline_file(path.to_owned()).ok()?;
-    inspection.body.and(inspection.sha256)
 }
 
 fn inventory_stats(conn: &Connection, scope: Option<&ReviewScope<'_>>) -> Result<Value> {
@@ -1029,8 +906,7 @@ pub(crate) fn protected_path(
     )?)
 }
 
-/// Record exactly the revision the index transaction verified. Existing inventory
-/// import options belong to discovery and are not changed by a direct import.
+/// Record the verified revision without changing the inventory entry's requested options.
 pub(crate) fn observe_indexed_revision(
     conn: &Connection,
     path: &str,
@@ -1097,10 +973,6 @@ struct SmallInspection {
 
 fn read_small(conn: &Connection, id: i64) -> Result<SmallInspection> {
     let (path, _) = file_entry(conn, id)?;
-    read_inline_file(path)
-}
-
-fn read_inline_file(path: PathBuf) -> Result<SmallInspection> {
     let file = File::open(&path)?;
     let before = file.metadata()?;
     ensure!(before.is_file(), "Source is no longer a regular file");
@@ -1458,7 +1330,7 @@ mod tests {
             historic["items"][0]["historical_review_note"],
             "No finding in original"
         );
-        assert_eq!(live_stats(&conn, Some(&scope))?["stale_reviews"], 0);
+        assert_eq!(scoped_stats(&conn, &scope)?["reviewed_no_finding"], 0);
         assert!(
             file_entry(&conn, 1)
                 .unwrap_err()
@@ -1608,7 +1480,7 @@ mod tests {
         assert_eq!(rows["items"][0]["status"], "unindexed");
         assert_eq!(rows["items"][0]["relocated_to"], Value::Null);
         assert_eq!(stats(&read)?["relocated_excluded"], 0);
-        assert_eq!(live_stats(&read, None)?["unindexed"], 1);
+        assert_eq!(coverage(&read, None)?["unindexed"], 1);
         assert!(!has_inventory_column(&read, "relocated_to")?);
         drop(read);
 
@@ -1623,7 +1495,7 @@ mod tests {
     }
 
     #[test]
-    fn live_report_excludes_stale_no_finding_notes_without_reindexing() -> Result<()> {
+    fn no_finding_notes_require_current_original_and_reuse_exact_restored_revision() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let first = dir.path().join("a-indexed.log");
         let second = dir.path().join("b-unindexed.log");
@@ -1643,31 +1515,37 @@ mod tests {
             session: "review",
             objective_sha256: &objective_sha256("Review log events"),
         };
-        for id in 1..=2 {
-            let observed = inspect_scoped(&conn, id, &scope)?;
-            no_finding(
-                &conn,
-                id,
-                &scope,
-                observed["sha256"].as_str().unwrap(),
-                "No findings",
-            )?;
-        }
-        fs::write(&first, "new longer indexed event\n")?;
-        let counts = live_stats(&conn, Some(&scope))?;
-        assert_eq!(counts["indexed"], 0);
-        assert_eq!(counts["unindexed"], 2);
-        assert_eq!(counts["stale"], 1);
-        assert_eq!(counts["reviewed_no_finding"], 1);
-        assert_eq!(counts["stale_reviews"], 1);
-        assert_eq!(counts["fully_read"], 1);
+        let indexed = inspect_scoped(&conn, 1, &scope)?;
+        let sha256 = indexed["sha256"].as_str().unwrap();
+        no_finding(&conn, 1, &scope, sha256, "No findings")?;
+        let unindexed = inspect_scoped(&conn, 2, &scope)?;
+        no_finding(
+            &conn,
+            2,
+            &scope,
+            unindexed["sha256"].as_str().unwrap(),
+            "No findings",
+        )?;
         assert_eq!(scoped_stats(&conn, &scope)?["reviewed_no_finding"], 2);
 
+        fs::write(&first, "new longer indexed event\n")?;
+        let current = coverage(&conn, None)?;
+        assert_eq!(current["indexed"], 0);
+        assert_eq!(current["unindexed"], 1);
+        assert_eq!(current["stale"], 1);
+        let error = no_finding(&conn, 1, &scope, sha256, "Outdated conclusion").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Source changed since it was read")
+        );
+        assert_eq!(scoped_stats(&conn, &scope)?["reviewed_no_finding"], 1);
+
         fs::write(&first, "first report event\n")?;
-        let restored = live_stats(&conn, Some(&scope))?;
-        assert_eq!(restored["reviewed_no_finding"], 2);
-        assert_eq!(restored["stale_reviews"], 0);
-        assert_eq!(live_stats(&conn, None)?["reviewed_no_finding"], 0);
+        let restored = inspect_scoped(&conn, 1, &scope)?;
+        assert_eq!(restored["sha256"], sha256);
+        assert_eq!(scoped_stats(&conn, &scope)?["reviewed_no_finding"], 2);
+        assert_eq!(stats(&conn)?["reviewed_no_finding"], 0);
         Ok(())
     }
 
