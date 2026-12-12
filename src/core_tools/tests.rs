@@ -2476,6 +2476,29 @@ fn projected_query_and_evidence_use_complete_records_and_preserve_typed_values()
     }
     assert!(context.execute("count", &decoding).is_err());
 
+    let absent = json!({"fields":["/payload/unknown"],"decode_json":["/payload"]});
+    let mut request = absent.clone();
+    request["save"] = json!(true);
+    let page = context.execute("query", &request)?;
+    let mut request = absent;
+    request["ids"] = json!(["E1", "E2"]);
+    request["context"] = json!(1);
+    let batch = context.execute("read", &request)?;
+    for result in [&page, &batch] {
+        assert_eq!(result["field_hint"]["ref"], "E1");
+        assert_eq!(
+            result["field_hint"]["available_paths"],
+            json!(["/payload/status"])
+        );
+        assert_eq!(result.to_string().matches("\"field_hint\"").count(), 1);
+        assert_eq!(
+            result["items"][0]["missing_fields"],
+            json!(["/payload/unknown"])
+        );
+    }
+    let stored = state.saved_query(page["query_id"].as_i64().unwrap())?;
+    assert!(!stored.to_string().contains("\"field_hint\""));
+
     let result = context.execute(
         "read",
         &json!({"ids":[selected["ref"]],"context":1,"fields":fields}),

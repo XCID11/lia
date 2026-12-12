@@ -406,6 +406,7 @@ impl Api {
                         | "provider.completion"
                         | "skill.read"
                         | "session.compacted"
+                        | "session.compaction_failed"
                         | "tool.status"
                         | "finish"
                 ) =>
@@ -609,6 +610,13 @@ pub(crate) fn tool_arguments<T: DeserializeOwned>(value: Value) -> Result<T> {
         } else {
             "Check the field names, values and types in the tool schema.".to_owned()
         };
+        if let Some(path) = path
+            && path.split('.').any(|key| key == "where")
+        {
+            return anyhow!(
+                "Invalid arguments: `{path}`. {description} Use op=field with field or path and value for exact equality. For whole records use op=text with text or op=regex with pattern. and/or take terms. op=not takes term (one child predicate)."
+            );
+        }
         match path {
             Some(path) => anyhow!("Invalid arguments: `{path}`. {description}"),
             None => anyhow!("Invalid arguments: {description}"),
@@ -728,6 +736,30 @@ mod tests {
                 failure("failed", "fixture", &message)["code"],
                 "invalid_arguments"
             );
+        }
+    }
+
+    #[test]
+    fn malformed_nested_predicates_explain_the_shape_without_echoing_values() {
+        #[derive(Deserialize)]
+        struct Selector {
+            #[serde(rename = "where")]
+            _filter: crate::query::Predicate,
+        }
+        for term in [
+            json!({"op":"not","field":"unit","value":"private"}),
+            json!({"op":"field","field":"unit","pattern":"private"}),
+            json!({"op":"text","field":"unit","text":"private"}),
+        ] {
+            let error = tool_arguments::<Selector>(json!({"where":{"op":"and","terms":[term]}}))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains("op=not takes term") && error.contains("whole records"),
+                "{error}"
+            );
+            assert!(!error.contains("private"));
         }
     }
 

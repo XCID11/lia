@@ -30,7 +30,7 @@ Use the full structure in order, including for preliminary, benign, no-finding, 
 
 ## 1. Executive Summary
 
-Summarize the objective, key observation, conclusion, material impact, and main uncertainty. Use 5W1H as a checklist. Keep the same subject, scope and units as the cited findings. Omit incidental numbers and never add inferred symbols.
+Summarize the objective, key observation, conclusion, material impact, and main uncertainty. Use 5W1H as a checklist. Keep the same subject, scope and units as the evidence. If the log shows only a configuration change, write “configured to” and state whether execution and impact were observed. Similar labels alone cannot establish identity.
 
 ## 2. Investigation Scope and Methodology
 

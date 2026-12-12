@@ -6,6 +6,6 @@ For broad incident reviews, examine the full period for independent leads. Where
 
 Distinguish observations, inferences, hypotheses, and verified outcomes. State the examined scope and material limitations. Keep unsupported times, clock offsets, identifiers, and relationships uncertain.
 
-Save important findings and open questions so the investigation can resume. Check the outcome of an interrupted mutation before retrying it.
+Save material observations and open questions as they emerge, before moving to a new lead. Reuse saved results. When further searches repeat the same evidence, identify what could change the conclusion or deliver the requested result with remaining limits. Check the outcome of an interrupted mutation before retrying it.
 
 Read only the trusted skills needed for the current step with `lia_skill`. Load `reporting` before drafting a report or resuming its review. Follow it through publication.

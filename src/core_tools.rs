@@ -1437,8 +1437,30 @@ fn model_group_page(mut data: Value, args: &Value, details: bool, snapshot: Opti
     data
 }
 
+// One observed schema example per page, outside the saved measurement.
+// Strip per-record copies before attaching overlapping neighbor windows.
+fn take_field_hint(items: &mut [Value]) -> Option<Value> {
+    let mut first = None;
+    for item in items {
+        if let Some(mut hint) = item
+            .as_object_mut()
+            .and_then(|row| row.remove("field_hint"))
+            && first.is_none()
+            && let Some(id) = item
+                .get("record_id")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_i64)
+        {
+            hint["ref"] = json!(format!("E{id}"));
+            first = Some(hint);
+        }
+    }
+    first
+}
+
 fn model_query_page(mut data: Value, details: bool, projected: bool) -> Value {
     if let Some(items) = data["items"].as_array_mut() {
+        let hint = take_field_hint(items);
         for item in items {
             add_record_ref(item, "id");
             shorten(
@@ -1483,6 +1505,9 @@ fn model_query_page(mut data: Value, details: bool, projected: bool) -> Value {
                     _ => true,
                 });
             }
+        }
+        if let Some(hint) = hint {
+            data["field_hint"] = hint;
         }
     }
     if !details {
@@ -2771,6 +2796,7 @@ fn read_records(
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+        let hint = take_field_hint(&mut items);
         if !windows.is_empty() {
             // Clone flat previews before attaching windows. Adjacent centers can
             // be each other's neighbors and must never nest their own context.
@@ -2781,11 +2807,15 @@ fn read_records(
             }
             items = primary;
         }
-        return if list {
-            Ok(json!({"items":items}))
+        let mut result = if list {
+            json!({"items":items})
         } else {
-            Ok(items.remove(0))
+            items.remove(0)
         };
+        if let Some(hint) = hint {
+            result["field_hint"] = hint;
+        }
+        return Ok(result);
     }
     let id = ids[0];
     let page = if let Some(radius) = context {

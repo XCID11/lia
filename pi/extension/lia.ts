@@ -6,7 +6,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { StopReason } from "@earendil-works/pi-ai";
 import { CustomEditor, type CompactionEntry, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { operatorMessages, registerCaseCompaction } from "./compaction.ts";
+import { operatorMessages, registerCaseCompaction, type ReplayStats } from "./compaction.ts";
 
 type ObjectValue = Record<string, unknown>;
 type TraceOutcome = "completed" | "incomplete" | "failed" | "cancelled";
@@ -1152,8 +1152,10 @@ export default async function lia(pi: ExtensionAPI) {
       && !lastResponse.has_visible_text && lastResponse.structured_tool_calls === 0;
   }
 
+  let replay: ReplayStats | undefined;
   registerCaseCompaction(pi, {
     caseId,
+    onReplay: (stats) => { replay = stats; },
     redact: (text) => credentials.text(text),
     unresolvedOperations: () => [...possible.values()],
     async readCase(session, signal) {
@@ -1203,6 +1205,13 @@ export default async function lia(pi: ExtensionAPI) {
     };
     pendingCompaction = { metadata, recordedBy: trace };
     traceEvent("session.compacted", metadata);
+  });
+  pi.on("session_compact_failed", (event) => {
+    traceEvent("session.compaction_failed", {
+      reason: event.reason, aborted: event.aborted, will_retry: event.willRetry,
+      from_extension: event.fromExtension, previous_request: providerRequests || undefined,
+      error: event.errorMessage && credentials.text(event.errorMessage).slice(0, 384),
+    });
   });
 
   async function finishTurn(status: TraceOutcome) {
@@ -1310,6 +1319,7 @@ export default async function lia(pi: ExtensionAPI) {
     if (compaction && compaction.recordedBy !== trace) trace?.record("session.compacted", compaction.metadata);
     const delivery = traceEvent("provider.request", {
       request: ordinal, started_at: startedAt, after_compaction_id: compaction?.metadata.compaction_id ?? null,
+      replay,
       response_retry: responseRetry ?? null,
       provider: credentials.text(ctx.model?.provider ?? ""),
       model: credentials.text(ctx.model?.id ?? ""),
@@ -1549,9 +1559,9 @@ export default async function lia(pi: ExtensionAPI) {
         if (mutating) saveOperation({ ...operation, status });
         const value: ObjectValue = { ...reply, status, operation_id: id };
         // Optional context must never crowd out evidence, checks or pagination.
-        if (object(value.result) && (value.result.tail_preview || value.result.investigation_review)
+        if (object(value.result) && (value.result.tail_preview || value.result.investigation_review || value.result.field_hint)
           && Buffer.byteLength(JSON.stringify(value)) > MAX_MODEL_RESULT_BYTES) {
-          const { tail_preview, investigation_review, ...required } = value.result;
+          const { tail_preview, investigation_review, field_hint, ...required } = value.result;
           value.result = required;
         }
         const advisory = progress.observe(tool.name, args, value, mutating, id);

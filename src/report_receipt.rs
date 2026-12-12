@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    projection::MAX_DECODE_JSON_PATHS,
     report_review::{
         EvidenceState, MAX_ADD_CHECKS, MECHANICAL_AUDIT_KEY, MechanicalReview, Request,
         ResolveCheck, WARNING_AUDIT_KEY, WarningAudit, decoder_applies, warning_args,
@@ -160,10 +161,12 @@ impl CheckHistory {
 
     fn pending(&self, revision: ReviewRevision<'_>, evidence: Option<&Originals>) -> bool {
         let attempt = self.current();
-        // Contradictory values need a recheck or an explicit resolution.
+        // Contradictory values and omitted decoders need a recheck or an explicit resolution.
         // A new heading or a change to some other citation cannot settle them.
         self.replaceable(revision)
-            && (attempt.result["status"] == "mismatch" || attempt.applies(revision, evidence))
+            && (attempt.result["status"] == "mismatch"
+                || attempt.result["reason"] == "decode_json_required"
+                || attempt.applies(revision, evidence))
     }
 
     fn check(&self, revision: ReviewRevision<'_>, evidence: &Originals, audit: bool) -> Value {
@@ -853,7 +856,7 @@ impl Capture {
                     check[name] = value.clone();
                 }
             }
-            if item["expected"].is_object() {
+            if item["expected"].is_object() || item["reason"] == "decode_json_required" {
                 check["equals"] = item["expected"].clone();
             }
             let mut replacement = json!({"path":path,"expected_sha256":revision.draft_sha256,"add_checks":true,"checks":[check]});
@@ -863,16 +866,35 @@ impl Capture {
                 .find(|c| item["check_id"] == c.check_id)
             {
                 let selectors = [&item["field"], &item["expected"]["field"]];
-                let decoders: Vec<_> = history
-                    .current()
+                let attempt = history.current();
+                let mut decoders: Vec<_> = attempt
                     .decode_json
                     .iter()
+                    .map(String::as_str)
                     .filter(|path| {
                         selectors
                             .iter()
                             .any(|v| v.as_str().is_some_and(|field| decoder_applies(field, path)))
                     })
                     .collect();
+                // Preserve explicit boundaries on both sides. Suggestions only
+                // take effect if the caller submits this replacement.
+                for path in attempt.result["decode_json_hints"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if !decoders.contains(&path) {
+                        decoders.push(path);
+                    }
+                }
+                if decoders.len() > MAX_DECODE_JSON_PATHS {
+                    item["recovery"] = json!(
+                        "Too many decode boundaries for one check. Inspect each side separately and narrow the check or qualify the claim."
+                    );
+                    continue;
+                }
                 if !decoders.is_empty() {
                     replacement["decode_json"] = json!(decoders);
                 }
@@ -1192,6 +1214,55 @@ mod tests {
     fn resolve(token: &Value, id: u64) -> Request {
         request(json!({"path":PATH,"snapshot":token,
             "resolve_checks":[{"check_id":id,"reason":"The revised draft describes this claim as unverified."}]}))
+    }
+
+    #[test]
+    fn omitted_decoder_survives_edits_and_repairs_preserve_the_other_side() -> Result<()> {
+        let (_temp, state) = state()?;
+        let mut reviews = Reviews::default();
+        let rhs = json!({"evidence_id":2,"field":"/packet/value"});
+        let mut pair = json!({"field":"/event/value","expected":rhs,"actual":"ok",
+            "failed_side":"expected","reason":"decode_json_required","status":"not_checked",
+            "decode_json_hints":["/packet"]});
+        let initial = request(json!({"path":PATH,"decode_json":["/event","/other"],
+            "fields":["/other/item"]}));
+        let failed = reviews.page(&state, SESSION, initial, revision("draft"), |_| {
+            page(
+                "draft",
+                None,
+                vec![card(1, Some(pair.clone())), card(2, None)],
+            )
+        })?;
+        assert_eq!(failed["review_state"], "checks_pending");
+        // Even a successful outer field check on the same record cannot verify the nested value.
+        let mut resumed = Reviews::default();
+        let edited = revision("edited");
+        let outer = json!({"field":"label","expected":"ok","actual":"ok","status":"match"});
+        let stale = resumed.page(&state, SESSION, start(), edited, |_| {
+            page("edited", None, vec![card(1, Some(outer)), card(2, None)])
+        })?;
+        assert_eq!(stale["publishable"], false);
+        assert_eq!(stale["review_progress"]["historical_check_count"], 1);
+        assert!(resumed.completed(&state, SESSION, PATH, edited).is_err());
+        let replacement = &stale["failed_checks"][0]["replace_check"];
+        assert_eq!(replacement["expected_sha256"], "edited");
+        assert_eq!(replacement["decode_json"], json!(["/event", "/packet"]));
+        assert_eq!(replacement["checks"][0]["equals"], rhs);
+        pair = json!({"field":"/event/value","check_id":1,"expected":rhs,
+            "actual":"ok","compared_actual":"ok","status":"match"});
+        let fixed = resumed.page(
+            &state,
+            SESSION,
+            request(replacement.clone()),
+            edited,
+            |_| page("edited", None, vec![card(1, Some(pair)), card(2, None)]),
+        )?;
+        assert_eq!(fixed["publishable"], true);
+        let audit = resumed.completed(&state, SESSION, PATH, edited)?;
+        let attempts = &audit.checks[0]["attempts"];
+        assert_eq!(attempts[0]["result"]["reason"], "decode_json_required");
+        assert_eq!(attempts[1]["decode_json"], json!(["/event", "/packet"]));
+        Ok(())
     }
 
     #[test]

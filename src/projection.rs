@@ -7,11 +7,12 @@ use anyhow::{Context as _, Result, ensure};
 use duckdb::Connection;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use std::{collections::BTreeMap, io, sync::atomic::AtomicBool};
+use std::{cell::OnceCell, collections::BTreeMap, io, sync::atomic::AtomicBool};
 
 pub(crate) const MAX_FIELDS: usize = 16;
 pub(crate) const MAX_DECODE_JSON_PATHS: usize = 4;
 const MAX_FIELD_BYTES: usize = 256;
+const HINT_PATH_BYTES: usize = 440;
 const MAX_SELECTION_BYTES: usize = 2048;
 const MAX_VALUE_BYTES: usize = 512;
 const MAX_VALUES_BYTES: usize = 1536;
@@ -26,7 +27,7 @@ pub(crate) struct Selection {
 struct FieldSelection {
     name: String,
     path: Option<Vec<String>>,
-    decoder: Option<usize>,
+    decoders: Vec<usize>,
 }
 
 impl FieldSelection {
@@ -68,10 +69,8 @@ impl Selection {
             check_field_size(&name)?;
             let path = parse_pointer(&name)?;
             ensure!(
-                !decoders
-                    .iter()
-                    .any(|prior| prior.path.starts_with(&path) || path.starts_with(&prior.path)),
-                "JSON-string decode paths must be distinct and must not overlap"
+                !decoders.iter().any(|prior| prior.path == path),
+                "JSON-string decode paths must be distinct"
             );
             decoders.push(DecodeBoundary { name, path });
         }
@@ -90,18 +89,22 @@ impl Selection {
             let mut field = FieldSelection {
                 name,
                 path,
-                decoder: None,
+                decoders: Vec::new(),
             };
-            field.decoder = decoders
+            field.decoders = decoders
                 .iter()
-                .position(|boundary| field.segments().starts_with(&boundary.path));
+                .enumerate()
+                .filter(|(_, boundary)| field.segments().starts_with(&boundary.path))
+                .map(|(index, _)| index)
+                .collect();
+            field
+                .decoders
+                .sort_unstable_by_key(|&i| decoders[i].path.len());
             fields.push(field);
         }
         ensure!(
-            decoders
-                .iter()
-                .enumerate()
-                .all(|(index, _)| fields.iter().any(|field| field.decoder == Some(index))),
+            (0..decoders.len())
+                .all(|index| fields.iter().any(|field| field.decoders.contains(&index))),
             "Every JSON-string decode path must be a selected field or its ancestor"
         );
         let selection = Self { fields, decoders };
@@ -145,37 +148,44 @@ impl Selection {
     pub(crate) fn project_fields(&self, record: &Value) -> Result<Value> {
         let mut fields = Map::new();
         let mut missing = Vec::new();
+        let mut hint = None;
         let mut omitted = Vec::new();
         let mut wide = Vec::new();
         let mut decodes = Vec::new();
-        decodes.resize_with(self.decoders.len(), || None);
+        decodes.resize_with(self.decoders.len(), OnceCell::new);
         let mut decode_budget = MAX_DECODE_RECORD_BYTES;
         let mut remaining = MAX_VALUES_BYTES;
-        for field in &self.fields {
+        'fields: for field in &self.fields {
             let name = &field.name;
-            let native = || match &field.path {
-                Some(path) => value_at(record, path),
-                None => record.get(name),
-            };
-            let value = if let Some(index) = field.decoder {
-                let boundary = &self.decoders[index];
-                if decodes[index].is_none() {
-                    let encoded = value_at(record, &boundary.path);
-                    decodes[index] = Some(decode_json(encoded, &mut decode_budget));
-                }
-                match decodes[index].as_ref().expect("decode boundary resolved") {
+            // Decode only explicit boundaries, once per record. Keep the parent
+            // intact when another selection requests it alongside its child.
+            let mut root = record;
+            let mut depth = 0;
+            for &index in &field.decoders {
+                let path = &self.decoders[index].path;
+                let decoded = decodes[index].get_or_init(|| {
+                    decode_json(value_at(root, &path[depth..]), &mut decode_budget)
+                });
+                match decoded {
                     JsonDecode::Parsed(value) => {
-                        value_at(value, &field.segments()[boundary.path.len()..])
+                        root = value;
+                        depth = path.len();
                     }
-                    JsonDecode::Native => native(),
-                    JsonDecode::Missing => None,
-                    JsonDecode::Invalid | JsonDecode::Limit => continue,
+                    JsonDecode::Native => {}
+                    JsonDecode::Missing => break,
+                    JsonDecode::Invalid | JsonDecode::Limit => continue 'fields,
                 }
+            }
+            let value = if field.path.is_none() && depth == 0 {
+                record.get(name)
             } else {
-                native()
+                value_at(root, &field.segments()[depth..])
             };
             let Some(value) = value else {
                 missing.push(name);
+                if hint.is_none() && field.segments().len() > 1 {
+                    hint = field_hint(root, field.segments(), depth);
+                }
                 continue;
             };
             // A structured value can contain many small fields. Allow the whole
@@ -213,6 +223,9 @@ impl Selection {
         if !missing.is_empty() {
             result["missing_fields"] = json!(missing);
         }
+        if let Some(hint) = hint {
+            result["field_hint"] = hint;
+        }
         if !omitted.is_empty() {
             result["omitted_fields"] = json!(omitted);
         }
@@ -221,7 +234,7 @@ impl Selection {
             .iter()
             .zip(decodes)
             .filter_map(|(boundary, result)| {
-                let status = match result? {
+                let status = match result.into_inner()? {
                     JsonDecode::Parsed(_) => "decoded",
                     JsonDecode::Invalid => "invalid_json",
                     JsonDecode::Limit => "byte_limit",
@@ -235,6 +248,66 @@ impl Selection {
         }
         Ok(result)
     }
+}
+
+// An opening delimiter is a hint to inspect a string, never permission to
+// parse it or proof that it is valid JSON.
+pub(crate) fn looks_encoded(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        matches!(
+            s.bytes().take(64).find(|b| !b.is_ascii_whitespace()),
+            Some(b'{' | b'[')
+        )
+    })
+}
+
+fn field_hint(mut root: &Value, path: &[String], depth: usize) -> Option<Value> {
+    let pointer = |key: &str| format!("/{}", key.replace('~', "~0").replace('/', "~1"));
+    let mut prefix: String = path[..depth].iter().map(|key| pointer(key)).collect();
+    for key in &path[depth..] {
+        if let Some(child) = value_at(root, std::slice::from_ref(key)) {
+            prefix.push_str(&pointer(key));
+            root = child;
+            continue;
+        }
+        if looks_encoded(root)
+            && !prefix.is_empty()
+            && json!(prefix).to_string().len() <= HINT_PATH_BYTES
+        {
+            return Some(json!({"possible_json_strings":[prefix]}));
+        }
+        let object = root.as_object()?;
+        let mut candidates = object
+            .iter()
+            .take(32)
+            .filter(|(key, _)| key.len() <= MAX_FIELD_BYTES)
+            .map(|(key, value)| (looks_encoded(value), format!("{prefix}{}", pointer(key))))
+            .collect::<Vec<_>>();
+        candidates.sort_by_key(|(encoded, _)| !encoded);
+        let mut available = Vec::new();
+        let mut strings = Vec::new();
+        // Count escapes and separators, leaving space for labels and the E ref.
+        let mut remaining = HINT_PATH_BYTES;
+        for (encoded, name) in candidates {
+            let size = json!(name).to_string().len() + 1;
+            if size <= remaining && name.len() <= MAX_FIELD_BYTES {
+                remaining -= size;
+                if encoded {
+                    strings.push(name);
+                } else {
+                    available.push(name);
+                }
+            }
+        }
+        let shown = available.len() + strings.len();
+        return (shown > 0).then(|| {
+            json!({
+                "available_paths":available, "possible_json_strings":strings,
+                "omitted_keys":object.len()-shown
+            })
+        });
+    }
+    None
 }
 
 fn check_field_size(path: &str) -> Result<()> {
@@ -442,9 +515,129 @@ mod tests {
         assert_eq!(plain["parsed_fields"]["valid"], fields["valid"]);
         assert_eq!(plain["missing_fields"], json!(["/valid/a~1b/0"]));
         assert!(plain.get("decode_json_status").is_none());
-        assert!(selection(&["/a/b"], &["/a", "/a/b"]).is_err());
+        assert!(selection(&["/a/b"], &["/a", "/a"]).is_err());
         assert!(selection(&["/a"], &["/b"]).is_err());
         assert!(selection(&["/a"], &["a"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_descendants_offer_bounded_observed_paths_without_values() -> Result<()> {
+        let inner = json!({"a/b~1":"private", "array":" [\"hidden\"]", "nested":"{invalid"});
+        let record = json!({"a/b":[{"~inner":inner.to_string()}]});
+        let path = "/a~1b/0/~0inner";
+        let field = "/a~1b/0/~0inner/absent";
+        let raw = selection(&[field], &[])?.project_fields(&record)?;
+        assert_eq!(raw["field_hint"], json!({"possible_json_strings":[path]}));
+        let decoded = selection(&[field], &[path])?.project_fields(&record)?;
+        assert_eq!(decoded["missing_fields"], json!([field]));
+        assert_eq!(
+            decoded["field_hint"],
+            json!({
+                "available_paths":["/a~1b/0/~0inner/a~1b~01"],
+                "possible_json_strings":["/a~1b/0/~0inner/array", "/a~1b/0/~0inner/nested"],
+                "omitted_keys":0
+            })
+        );
+        let many: Map<_, _> = (0..100)
+            .map(|i| (format!("{i:03}{}", "\n".repeat(12)), json!("private")))
+            .collect();
+        let projected =
+            selection(&["/value/unknown"], &[])?.project_fields(&json!({"value":many}))?;
+        let hint = &projected["field_hint"];
+        assert!(hint["omitted_keys"].as_u64().unwrap() >= 68);
+        assert!(hint.to_string().len() < 550);
+        assert!(!hint.to_string().contains("private"));
+        Ok(())
+    }
+
+    #[test]
+    fn nested_decoders_follow_explicit_paths_without_rewriting_parents() -> Result<()> {
+        let child = json!({"a/b":[null,42]});
+        let parent = json!({"data":child.to_string()});
+        let record = json!({"entry":parent.to_string()});
+        let projection = selection(
+            &[
+                "/entry/data/a~1b/1",
+                "entry",
+                "/entry/data",
+                "/entry/data/a~1b/0",
+            ],
+            &["/entry/data", "/entry"],
+        )?;
+        let expected = json!({
+            "/entry/data/a~1b/1":42, "entry":parent,
+            "/entry/data":child, "/entry/data/a~1b/0":null
+        });
+        let result = projection.project_fields(&record)?;
+        assert_eq!(result["parsed_fields"], expected);
+        assert_eq!(
+            result["decode_json_status"],
+            json!({"/entry":"decoded","/entry/data":"decoded"})
+        );
+        let native = projection.project_fields(&json!({"entry":parent}))?;
+        assert_eq!(native["parsed_fields"], expected);
+        assert_eq!(
+            native["decode_json_status"],
+            json!({"/entry/data":"decoded"})
+        );
+        let native_child =
+            projection.project_fields(&json!({"entry":json!({"data":child}).to_string()}))?;
+        assert_eq!(native_child["parsed_fields"]["/entry/data/a~1b/1"], 42);
+        assert_eq!(
+            native_child["decode_json_status"],
+            json!({"/entry":"decoded"})
+        );
+        for decoder in ["/entry", "/entry/data"] {
+            let partial =
+                selection(&["/entry/data/a~1b/1"], &[decoder])?.project_fields(&record)?;
+            assert_eq!(partial["missing_fields"], json!(["/entry/data/a~1b/1"]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_decoder_failures_do_not_count_as_missing_fields() -> Result<()> {
+        let projection = selection(&["/a/b/value", "/a/c"], &["/a", "/a/b"])?;
+        let invalid_parent = projection.project_fields(&json!({"a":"{"}))?;
+        assert_eq!(
+            invalid_parent["decode_json_status"],
+            json!({"/a":"invalid_json"})
+        );
+        assert!(invalid_parent.get("missing_fields").is_none());
+        let invalid_child =
+            projection.project_fields(&json!({"a":json!({"b":"{","c":true}).to_string()}))?;
+        assert_eq!(
+            invalid_child["decode_json_status"],
+            json!({"/a":"decoded","/a/b":"invalid_json"})
+        );
+        assert_eq!(invalid_child["parsed_fields"], json!({"/a/c":true}));
+        assert!(invalid_child.get("missing_fields").is_none());
+        let missing = projection.project_fields(&json!({"a":"{}"}))?;
+        assert_eq!(missing["missing_fields"], json!(["/a/b/value", "/a/c"]));
+        Ok(())
+    }
+
+    #[test]
+    fn nested_decoding_charges_each_boundary_once_to_the_shared_budget() -> Result<()> {
+        let payload = json!({"value":true,"padding":"x".repeat(11 * 1024)}).to_string();
+        let entry = json!({"data":payload,"another":true}).to_string();
+        let record = json!({"entry":entry,"extra":payload});
+        let projection = selection(
+            &["/entry/another", "/entry/data/value", "/extra/value"],
+            &["/entry/data", "/extra", "/entry"],
+        )?;
+        let result = projection.project_fields(&record)?;
+        assert_eq!(
+            result["parsed_fields"],
+            json!({"/entry/another":true,"/entry/data/value":true})
+        );
+        assert_eq!(
+            result["decode_json_status"],
+            json!({
+                "/entry":"decoded","/entry/data":"decoded","/extra":"byte_limit"
+            })
+        );
         Ok(())
     }
 
@@ -496,7 +689,7 @@ mod tests {
     fn decoded_query_and_evidence_projection_agree_across_formats_and_cache() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let at = "2026-12-11T03:21:00Z";
-        let payload = r#"{"status":503,"tags":[null,true]}"#;
+        let payload = r#"{"status":503,"tags":[null,true],"detail":"{\"value\":42}"}"#;
         let csv = fixture.path().join("quoted.csv");
         let mut writer = csv::Writer::from_path(&csv)?;
         writer.write_record(["timestamp", "payload"])?;
@@ -515,15 +708,23 @@ mod tests {
         }}))?;
         let cancelled = AtomicBool::new(false);
         let selected = selection(
-            &["/payload/status", "/payload/tags/0", "/payload/tags/1"],
-            &["/payload"],
+            &[
+                "/payload/status",
+                "/payload/tags/0",
+                "/payload/tags/1",
+                "/payload/detail/value",
+            ],
+            &["/payload", "/payload/detail"],
         )?;
         let expect_result = |row: &Value| {
             assert_eq!(
                 row["parsed_fields"],
-                json!({"/payload/status":503, "/payload/tags/0":null, "/payload/tags/1":true})
+                json!({"/payload/status":503, "/payload/tags/0":null, "/payload/tags/1":true, "/payload/detail/value":42})
             );
-            assert_eq!(row["decode_json_status"], json!({"/payload":"decoded"}));
+            assert_eq!(
+                row["decode_json_status"],
+                json!({"/payload":"decoded","/payload/detail":"decoded"})
+            );
         };
         for (path, options) in [
             (csv, ImportOptions::default()),

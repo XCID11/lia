@@ -51,7 +51,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         "description":"Saved query IDs (Q citations) from a query, count or group capture."});
     let compound = json!({
         "type":"object","additionalProperties":false,"required":["op"],
-        "description":"Predicate node. For op:field choose field or path, and value or value_json. Use text for a literal, pattern for regex, terms for and/or, or term for not.",
+        "description":"Use one shape per node. field matches an exact field or path against value or value_json. Whole-record text takes text, regex takes pattern. and/or take terms (child nodes), not takes term (one child node).",
         "properties":{
             "op":{"type":"string","enum":["text","regex","field","and","or","not"]},
             "text":{"type":"string"},"pattern":{"type":"string"},
@@ -165,12 +165,12 @@ pub(crate) fn tools() -> Vec<Tool> {
     let selected_fields = json!({
         "type":"array","minItems":1,"maxItems":projection::MAX_FIELDS,"uniqueItems":true,
         "items":{"type":"string","minLength":1,"maxLength":256},
-        "description":"Exact keys or JSON Pointers, e.g. /event/action. omitted_fields exist but exceed display limits. Request child paths or read the raw record. Distinguish missing_fields from explicit nulls."
+        "description":"Exact keys or JSON Pointers. For missing_fields inspect field_hint from one record. omitted_fields exist but exceed display limits. Select child paths or read the original."
     });
     let decode_json = json!({
         "type":"array","minItems":1,"maxItems":projection::MAX_DECODE_JSON_PATHS,"uniqueItems":true,
         "items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^/"},
-        "description":"Decode inspected JSON strings at these pointers. Requires fields, e.g. decode_json [\"/payload\"] with fields [\"/payload/status\"]. Check decode_json_status."
+        "description":"List each JSON string boundary. For two encoded levels select fields [\"/data/body/id\"] with decode_json [\"/data\",\"/data/body\"]. Check decode_json_status."
     });
     query_properties["fields"] = selected_fields.clone();
     query_properties["decode_json"] = decode_json.clone();
@@ -228,7 +228,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "path":{"type":"string","description":"Relative .md draft path under work/."},
             "restart":{"type":"boolean","description":"Rerun verification without snapshot, offset or check IDs. Restarting or editing does not clear mismatches."},
             "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact source fields or JSON Pointers. Defaults to a short evidence excerpt."},
-            "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"Decode inspected JSON strings at these pointers before selecting fields or checking decoded paths."},
+            "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"Repeat the decode_json pointers used by query/read for each side of an inner-field check. Verify the material value, not just its outer label."},
             "checks":{"type":"array","maxItems":8,"description":"Check claimed values or compare two cited fields with equals={evidence_id,field}. Use numeric evidence IDs.","items":{
                 "type":"object","additionalProperties":false,"required":["evidence_id","equals"],"properties":{
                     "check_id":{"type":"integer","minimum":1,"description":"Copy from replace_check. Keep the same evidence_id and check the corrected claim."},
@@ -258,7 +258,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!(["path"])),
         ("query", "Search indexed records. Returns evidence refs, excerpts or selected fields, and coverage omissions.", query_properties, json!([])),
         ("count", "Count with lia_query filters. Include every requested condition, even if a file appears uniform. Set explicit time bounds when applicable. Check complete and omitted.", count_properties, json!([])),
-        ("group", "Choose one grouping with lia_query filters. Check total_groups and capture_range. tail_preview shows examples outside the saved capture. Verify relevant refs with lia_read. Copy next_args alone for full pages. Replay via within using bucket_scope and key_sha256.", group_properties, json!([])),
+        ("group", "Group with lia_query filters. Check total_groups and capture_range. tail_preview shows examples outside the saved capture. Copy next_args alone for full pages. To find exceptions within a large group, regroup by a different field using within or a field predicate.", group_properties, json!([])),
         ("read", "Read original evidence by ID or copied E ref. Check original_status. Set fields for typed values without raw text.", json!({
             "id":read_id,
             "ids":{"type":"array","minItems":1,"maxItems":ingest::MAX_EVIDENCE_IDS,"items":read_id,

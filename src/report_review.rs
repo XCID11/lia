@@ -189,6 +189,7 @@ struct RecordChecks {
 
 struct CheckInput {
     selected: Value,
+    decode_hints: BTreeMap<String, String>,
     verified_original: bool,
 }
 
@@ -1082,6 +1083,7 @@ fn record_cards(
         let plan = checks.get(&id);
         let selection = plan.and_then(|plan| plan.selection.as_ref()).or(selection);
         let mut selected = Value::Null;
+        let mut decode_hints = BTreeMap::new();
         if show_preview || selection.is_some() {
             let parsed = if record.byte_length > ingest::MAX_CITATION_REVIEW_RECORD_BYTES {
                 Err("record_too_large_for_review_use_lia_read")
@@ -1093,6 +1095,20 @@ fn record_cards(
                 (Err(status), _) => projection::unavailable(status),
                 (Ok(_), None) => Value::Null,
             };
+            if plan.is_some()
+                && let Ok(fields) = &parsed
+            {
+                for field in selected["missing_fields"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    if let Some(path) = missing_decoder(fields, &selected, field) {
+                        decode_hints.insert(field.to_owned(), path.to_owned());
+                    }
+                }
+            }
             if show_preview {
                 attach_available_fields(&mut card, id, &parsed, &selected)?;
             }
@@ -1120,6 +1136,7 @@ fn record_cards(
                 id,
                 CheckInput {
                     selected,
+                    decode_hints,
                     verified_original: content_origin == "verified_original",
                 },
             );
@@ -1251,8 +1268,29 @@ fn decode_status<'a>(selected: &'a Value, field: &str) -> Option<&'a str> {
     selected["decode_json_status"]
         .as_object()?
         .iter()
-        .find(|(path, _)| decoder_applies(field, path))
+        .filter(|(path, _)| decoder_applies(field, path))
+        .max_by_key(|(path, _)| path.len())
         .and_then(|(_, status)| status.as_str())
+}
+
+// A string can hide a path segment. Suggest the boundary without parsing
+// unrequested data, guessing a value, or reinterpreting literal field names.
+fn missing_decoder<'a>(fields: &Value, selected: &Value, field: &'a str) -> Option<&'a str> {
+    if !field.starts_with('/') {
+        return None;
+    }
+    // The projection can also see inside explicitly decoded parents. Its
+    // sampled hint may refer to a sibling, so require a strict ancestor.
+    let hints = selected["field_hint"]["possible_json_strings"].as_array();
+    field
+        .match_indices('/')
+        .skip(1)
+        .map(|(i, _)| &field[..i])
+        .find(|&path| {
+            selected["decode_json_status"].get(path).is_none()
+                && (hints.is_some_and(|paths| paths.iter().any(|hint| hint == path))
+                    || fields.pointer(path).is_some_and(projection::looks_encoded))
+        })
 }
 
 fn missing_field(selected: &Value, field: &str) -> bool {
@@ -1353,6 +1391,9 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], projections: &BTreeMap
             }
         };
         row["status"] = json!(status);
+        if status == "missing_field" || row["reason"] == "missing_field" {
+            suggest_decoders(check, projections, &mut row);
+        }
         if row.get("next_action").is_none()
             && let Some(action) =
                 check_next_action(card, status, row["reason"].as_str(), decode_status)
@@ -1362,6 +1403,42 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], projections: &BTreeMap
         results.push(row);
     }
     card["checks"] = json!(results);
+}
+
+fn suggest_decoders(check: &FieldCheck, projections: &BTreeMap<i64, CheckInput>, row: &mut Value) {
+    let failed = if row["failed_side"] == "expected" {
+        row["expected"]["evidence_id"].as_i64()
+    } else {
+        Some(check.evidence_id)
+    };
+    let mut hints = BTreeSet::new();
+    for (id, name) in check.fields() {
+        let Some(input) = projections.get(&id) else {
+            continue;
+        };
+        let Some(path) = input.decode_hints.get(name) else {
+            continue;
+        };
+        hints.insert(path);
+        if Some(id) == failed {
+            row["reason"] = json!("decode_json_required");
+            let mut paths = input.selected["decode_json_status"]
+                .as_object()
+                .into_iter()
+                .flat_map(|map| map.keys())
+                .filter(|parent| decoder_applies(name, parent))
+                .collect::<Vec<_>>();
+            if paths.len() < projection::MAX_DECODE_JSON_PATHS {
+                paths.push(path);
+                row["next_action"] = json!({"tool":"lia_read","arguments":{
+                    "id":format!("E{id}"),"fields":[name],"decode_json":paths
+                }});
+            }
+        }
+    }
+    if row["reason"] == "decode_json_required" {
+        row["decode_json_hints"] = json!(hints);
+    }
 }
 
 fn compare_fields(
@@ -1994,6 +2071,79 @@ mod tests {
             format!("ordinary {}", "€".repeat(RAW_PREVIEW_CHARS - 9))
         );
         assert_eq!(item["raw_preview_truncated"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_string_boundaries_offer_explicit_checks_on_both_sides() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let original = fixture.path().join("records.jsonl");
+        let left = json!({"label":"ok","a/b":[{"~inner":" {\"key\":\"ok\"}"}]});
+        let right = json!({"items":"[{\"key\":\"ok\"}]",
+            "outer":json!({"child":"invalid","more":"{\"key\":1}"}).to_string()});
+        std::fs::write(&original, format!("{left}\n{right}\n"))?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        ingest::import(&mut conn, &[original], &ImportOptions::default())?;
+        let state = State::open(&fixture.path().join("case.sqlite"))?;
+        let inspect = |args| {
+            read(
+                &conn,
+                &state,
+                serde_json::from_value(args)?,
+                "[E1] [E2]",
+                &AtomicBool::new(false),
+            )
+        };
+        let pointer = "/a~1b/0/~0inner/key";
+        let rhs = json!({"evidence_id":2,"field":"/items/0/key"});
+        let mut args = json!({"path":"report.md","checks":[
+            {"evidence_id":1,"field":pointer,"equals":"ok"},
+            {"evidence_id":1,"field":"label","equals":rhs},
+            {"evidence_id":1,"field":pointer,"equals":rhs},
+            {"evidence_id":1,"field":"/label/child","equals":"ok"},
+            {"evidence_id":1,"field":"/a~1b/0/absent","equals":"ok"}
+        ]});
+        let page = inspect(args.clone())?;
+        let checks = &page["items"][0]["checks"];
+        assert_eq!(checks[0]["status"], "missing_field");
+        assert_eq!(checks[0]["reason"], "decode_json_required");
+        assert!(checks[0].get("actual").is_none());
+        assert_eq!(
+            checks[0]["next_action"],
+            json!({"tool":"lia_read","arguments":{
+            "id":"E1","fields":[pointer],"decode_json":["/a~1b/0/~0inner"]}})
+        );
+        assert_eq!(checks[1]["status"], "not_checked");
+        assert_eq!(checks[1]["failed_side"], "expected");
+        assert_eq!(checks[1]["reason"], "decode_json_required");
+        assert_eq!(checks[1]["next_action"]["arguments"]["id"], "E2");
+        assert_eq!(
+            checks[2]["decode_json_hints"],
+            json!(["/a~1b/0/~0inner", "/items"])
+        );
+        for idx in [3, 4] {
+            assert_eq!(checks[idx]["next_action"]["tool"], "lia_sources");
+            assert!(checks[idx].get("decode_json_hints").is_none());
+        }
+        args["decode_json"] = checks[2]["decode_json_hints"].clone();
+        let corrected = inspect(args)?;
+        for idx in 0..3 {
+            assert_eq!(corrected["items"][0]["checks"][idx]["status"], "match");
+        }
+        let nested = inspect(
+            json!({"path":"report.md","decode_json":["/outer/child","/outer"],
+            "checks":[{"evidence_id":2,"field":"/outer/child/key","equals":1}]}),
+        )?;
+        assert_eq!(nested["items"][1]["checks"][0]["reason"], "invalid_json");
+        let partial = inspect(json!({"path":"report.md","decode_json":["/outer"],
+            "checks":[{"evidence_id":2,"field":"/outer/more/key","equals":1}]}))?;
+        let check = &partial["items"][1]["checks"][0];
+        assert_eq!(check["decode_json_hints"], json!(["/outer/more"]));
+        assert_eq!(
+            check["next_action"]["arguments"]["decode_json"],
+            json!(["/outer", "/outer/more"])
+        );
         Ok(())
     }
 

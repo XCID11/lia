@@ -21,6 +21,7 @@ interface Options {
   redact(text: string): string;
   readCase(session: string, signal: AbortSignal): Promise<unknown>;
   unresolvedOperations(): unknown[];
+  onReplay(stats: ReplayStats): void;
 }
 
 interface OperatorMessage {
@@ -143,12 +144,110 @@ function successfulToolResult(message: Extract<Message, { role: "toolResult" }>)
   } catch { /* A non-structured result has no work receipt. */ }
 }
 
-function workNotes(branch: SessionEntry[], operator: OperatorMessage[], redact: Options["redact"]): string[] {
-  const boundary = operator[0]?.automatic ? branch.findIndex((entry) => entry.id === operator[0].id) : 0;
+const RETRIEVABLE_TOOLS = new Set(["lia_query", "lia_read", "lia_group", "lia_count", "lia_case_state"]);
+
+function recordRefs(data: JsonObject): string[] {
+  const items = Array.isArray(data.items) ? rows(data.items) : [data];
+  return items.flatMap((item) => {
+    if (typeof item.ref === "string" && /^E[1-9]\d{0,18}$/.test(item.ref)) return [item.ref];
+    const sample = id(item.representative_id);
+    return sample ? [`E${sample}`] : [];
+  });
+}
+
+export interface ReplayStats {
+  window_tokens: number;
+  conversation_bytes: number;
+  reduced_results: number;
+  saved_bytes: number;
+}
+
+// Pi's estimate for the retained tail can be optimistic for dense JSON. Only
+// shorten old, retrievable results in this request. Pi still gets the complete
+// conversation for its native summary, and the session file is unchanged.
+export function budgetReplay(messages: Message[], window: number): ReplayStats {
+  const summary = messages.findLast(m => m.role === "compactionSummary");
+  const latest = messages.findLastIndex(m => m.role === "assistant" && m.stopReason !== "error");
+  let retained = 0;
+  let total = 0;
+  for (const m of messages) {
+    if (m.role === "system") continue;
+    const bytes = "summary" in m ? Buffer.byteLength(m.summary)
+      : "content" in m ? Buffer.byteLength(JSON.stringify(m.content)) : 0;
+    total += bytes;
+    if (summary && m.timestamp <= summary.timestamp) retained += bytes;
+  }
+  const stats = { window_tokens: window, conversation_bytes: total, reduced_results: 0, saved_bytes: 0 };
+  if (window <= 0) return stats;
+  // Budget bytes, not inferred provider tokens. Aim for a smaller stable
+  // prefix after compaction, then free space in chunks to avoid cache churn.
+  const retainedExcess = Math.max(0, retained - window * 0.75);
+  const step = window / 4;
+  const excess = Math.max(0, total - window * 1.25);
+  const target = Math.max(retainedExcess, Math.ceil(excess / step) * step);
+  for (let i = 0; i < latest && stats.saved_bytes < target; i++) {
+    const m = messages[i];
+    if (m.role !== "toolResult" || !RETRIEVABLE_TOOLS.has(m.toolName) || m.content.length !== 1) continue;
+    // Only reduce post-compaction results if the whole request is still large.
+    if (summary && m.timestamp > summary.timestamp && stats.saved_bytes >= excess) break;
+    const part = m.content[0];
+    if (part.type !== "text" || Buffer.byteLength(part.text) < 800) continue;
+    const data = successfulToolResult(m);
+    if (!data) continue;
+    // Preserve verification failures and any unfinished original-read window.
+    if (m.toolName === "lia_read" && (Array.isArray(data.items) ? rows(data.items) : [data])
+      .some(item => item.next_offset != null || item.payload_available === false
+        || !["verified", "verified_prefix", "verified_indexed"].includes(String(item.original_status)))) continue;
+    const saved = object(data.saved_query) ? data.saved_query : undefined;
+    const query = saved ? saved.id : data.query_id;
+    const measurement = saved && object(saved.measurement) ? saved.measurement : data;
+    const refs = recordRefs(measurement);
+    if (!id(query) && !refs.length) continue;
+    const page: JsonObject = {};
+    for (const key of ["offset", "next_offset", "next_after_id", "matching_records", "total_groups", "records"]) {
+      if (quantity(measurement[key])) page[key] = measurement[key];
+    }
+    const text = JSON.stringify({
+      status: "completed", replay_excerpt: true,
+      ...(id(query) ? { recover_with: "lia_case_state", query_id: query,
+        query_offset: saved && quantity(measurement.offset) ? measurement.offset : undefined } : {}),
+      ...(refs.length ? { example_refs: refs.slice(0, MAX_EVIDENCE), verify_with: "lia_read" } : {}),
+      ...(typeof measurement.complete === "boolean" ? { complete: measurement.complete } : {}),
+      ...page,
+      note: "Prior result shortened for context. Reopen material details before relying on them.",
+    });
+    const savedBytes = Buffer.byteLength(part.text) - Buffer.byteLength(text);
+    if (savedBytes <= 0) continue;
+    messages[i] = { ...m, content: [{ type: "text", text }] };
+    stats.reduced_results++;
+    stats.saved_bytes += savedBytes;
+  }
+  return stats;
+}
+
+function unsavedProgress(branch: SessionEntry[]): string[] {
+  const refs = new Set<string>();
+  for (let i = branch.length - 1; i >= 0 && refs.size < MAX_EVIDENCE; i--) {
+    const entry = branch[i];
+    if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+    const message = entry.message;
+    if (message.toolName === "lia_index_source" && successfulToolResult(message)) break;
+    if (message.toolName !== "lia_read" && message.toolName !== "lia_query") continue;
+    const data = successfulToolResult(message);
+    if (data) for (const ref of recordRefs(data)) refs.add(ref);
+  }
+  if (!refs.size) return [];
+  return [
+    `Recent record references (not conclusions): ${[...refs].slice(0, MAX_EVIDENCE).join(", ")}.`,
+    "At this checkpoint no finding or open task was saved. Preserve material observations with lia_finding and remaining questions with lia_todo before widening the search. If the current objective is answered, deliver the requested result.",
+  ];
+}
+
+function workNotes(branch: SessionEntry[], redact: Options["redact"]): string[] {
   const drafts = new Map<string, Draft>();
   const calls = new Map<string, JsonObject>();
   let published: string | undefined;
-  for (const entry of branch.slice(Math.max(0, boundary))) {
+  for (const entry of branch) {
     if (entry.type !== "message") continue;
     const message = entry.message;
     if (message.role === "assistant") {
@@ -308,8 +407,7 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
   pi.on("session_compact", refreshContext);
   pi.on("before_agent_start", refreshContext);
 
-  // Pi owns summary generation and the retained conversation. Only supplement
-  // its resulting request context with existing operator text and case data.
+  // Pi owns summary generation and the retained conversation.
   pi.on("context", async (event, ctx) => {
     if (refresh) {
       refresh = false;
@@ -323,8 +421,13 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
         // A missing snapshot must not look like an empty investigation.
       }
       const saved = savedState(snapshot, options.unresolvedOperations(), options.redact);
+      const current = operator[0]?.automatic ? branch.slice(branch.findIndex(e => e.id === operator[0].id)) : branch;
+      const work = workNotes(current, options.redact);
+      const reminder = saved.available && !saved.findings.length && !saved.openTasks.length
+        && !work.length && !saved.uncertain.length && current.some(e => e.type === "compaction")
+        ? unsavedProgress(current) : [];
       caseNote = [`LIA case ${options.caseId}. Saved case data and work receipts.`,
-        ...workNotes(branch, operator, options.redact), ...outline(saved)].join("\n");
+        ...work, ...outline(saved), ...reminder].join("\n");
     }
     const notes: Message[] = [];
     const contextWindow = ctx.getContextUsage?.()?.contextWindow ?? ctx.model?.contextWindow ?? 32_768;
@@ -334,6 +437,7 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
     const messages = event.messages.slice();
     const afterSummary = messages.findLastIndex((message) => message.role === "compactionSummary" || message.role === "branchSummary") + 1;
     messages.splice(afterSummary, 0, ...notes);
+    options.onReplay(budgetReplay(messages, contextWindow));
     return { messages };
   });
 }

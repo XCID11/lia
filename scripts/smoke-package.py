@@ -135,6 +135,10 @@ UNREVIEWED_STEPS = (
 )
 
 
+def summary_request(payload):
+    return any("You are a context summarization assistant." in text for text in message_texts(payload, "system"))
+
+
 class Provider(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
@@ -146,12 +150,23 @@ class Provider(BaseHTTPRequestHandler):
         if not self.server.reply_allowed.wait(75):
             self.send_error(503)
             return
+        summarizing = summary_request(payload)
+        if self.server.overflow_once and not summarizing:
+            self.server.overflow_once = False
+            body = json.dumps({"error": {
+                "type": "invalid_request_error", "code": "context_length_exceeded",
+                "message": "Fixture prompt exceeds the context window of 65536 tokens.",
+            }}).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         delta, finish = {"role": "assistant", "content": self.server.answer}, "stop"
-        summarizing = any("You are a context summarization assistant." in text
-                          for text in message_texts(payload, "system"))
         if summarizing:
             delta["content"] = NATIVE_SUMMARY
         elif self.server.reasoning_only:
@@ -638,8 +653,7 @@ def verify_native_compaction(binary, root, source, env, server):
     assert "Saved report #2" in second.stderr, second.stderr
     requests = [request[2] for request in server.fixture_requests[before:]]
     assert any(new_objective in text for text in message_texts(requests[0], "user"))
-    assert any("You are a context summarization assistant." in text
-               for request in requests[1:] for text in message_texts(request, "system")), "Pi never compacted the conversation."
+    assert any(map(summary_request, requests[1:])), "Pi never compacted the conversation."
     [session] = (case / "pi-sessions").glob("*.jsonl")
     compaction = [entry for entry in map(json.loads, session.read_text(encoding="utf-8").splitlines())
                   if entry.get("type") == "compaction"][-1]
@@ -673,6 +687,78 @@ def verify_native_compaction(binary, root, source, env, server):
     ).stdout.splitlines()) if event.get("kind") == "session.compacted"]
     assert any(not event["from_extension"] and event["summary_usage"]["input_tokens"] >= 2048
                for event in compaction_events), compaction_events
+
+
+def verify_overflow_recovery(binary, root, source, env, server):
+    profile = root / "overflow profile"
+    profile.mkdir()
+    models = json.loads((Path(env["LIA_PI_PROFILE"]) / "models.json").read_text(encoding="utf-8"))
+    models["providers"]["fixture"]["models"][0]["contextWindow"] = 65_536
+    (profile / "models.json").write_text(json.dumps(models), encoding="utf-8")
+    (profile / "settings.json").write_text(json.dumps({
+        "defaultProvider": "fixture", "defaultModel": MODEL, "enableAnalytics": False,
+        "compaction": {"enabled": True, "reserveTokens": 16_384, "keepRecentTokens": 20_000},
+    }), encoding="utf-8")
+    env = dict(env, LIA_PI_PROFILE=str(profile))
+    case = root / "overflow case"
+    args = [str(binary), "-w", str(case), "chat"]
+    goal = "Investigate the original evidence across the recorded period."
+    finding = "Synthetic observation before overflow"
+    # Give native Pi a real cut point above its retained tail but below the
+    # proactive compaction threshold. Only the loopback provider signals overflow.
+    steps = (
+        ("overflow-index", "lia_index_source", {"id": 1}),
+        ("overflow-finding", "lia_finding", {
+            "kind": "fact", "title": finding, "body": "Original present.", "evidence": [1],
+        }),
+        *((f"overflow-note-{i}", "lia_work_write", {
+            "path": f"note-{i}.md", "content": f"Fixture note {i}. " * 2600,
+        }) for i in range(3)),
+        ("overflow-query", "lia_query", {"source": 1, "save": True, "details": True}),
+    )
+    _, _, seeded = run_steps([*args, str(source)], env, server, steps, EXPLICIT_TOKEN, input_text=goal + "\n")
+    for call, _, _ in steps[:-1]:
+        read_result(seeded, call)
+    query = read_result(seeded, "overflow-query")
+    assert query["items"][0]["ref"] == "E1" and query["query_id"] == 1, query
+
+    revision = "Restrict conclusions to the confirmed observations."
+    server.tool_steps = ()
+    before = len(server.fixture_requests)
+    server.overflow_once = True
+    try:
+        recovered = invoke(args, env, input_text=revision + "\n")
+    finally:
+        server.overflow_once = False
+    requests = server.fixture_requests[before:]
+    assert len(requests) >= 3 and all(summary_request(item[2]) for item in requests[1:-1]), len(requests)
+    original, retry = (verify_provider_request(requests[i], EXPLICIT_TOKEN) for i in (0, -1))
+    assert server.answer in recovered.stdout, recovered.stderr
+    assert "Fixture note 0." in json.dumps(original) and "Fixture note 0." not in json.dumps(retry)
+    continuation = "Continue with the revised scope."
+    _, resumed, _ = run_steps(args, env, server, (), EXPLICIT_TOKEN, input_text=continuation + "\n")
+    for payload in (original, retry, resumed):
+        excerpt = read_tool_reply(payload, "overflow-query")
+        assert excerpt["replay_excerpt"] and excerpt["query_id"] == 1 and excerpt["example_refs"] == ["E1"], excerpt
+    for payload, expected in ((retry, (goal, revision)), (resumed, (goal, revision, continuation))):
+        messages = "\n".join(message_texts(payload, "user"))
+        assert NATIVE_SUMMARY in messages and finding in messages
+        assert all(messages.count(text) == 1 for text in expected)
+        positions = [messages.index(text) for text in expected]
+        assert positions == sorted(positions)
+        assert "Fixture prompt exceeds" not in json.dumps(payload)
+    [session] = (case / "pi-sessions").glob("*.jsonl")
+    entries = list(map(json.loads, session.read_text(encoding="utf-8").splitlines()))
+    [stored] = [item["message"] for item in entries if item.get("message", {}).get("toolCallId") == "overflow-query"]
+    assert json.loads(stored["content"][0]["text"])["result"] == query
+    [failed] = [item for item in entries if item.get("message", {}).get("stopReason") == "error"]
+    assert any(item["type"] == "context_edit" and item["targetId"] == failed["id"]
+               and item["replacement"] is None for item in entries)
+    [event] = [item["data"] for item in entries if item.get("customType") == "lia.session.compacted"]
+    assert event["reason"] == "overflow" and event["will_retry"], event
+    [replay] = [item["data"]["replay"] for item in entries if item.get("customType") == "lia.provider.request"
+                and item["data"]["after_compaction_id"] == event["compaction_id"]]
+    assert replay["window_tokens"] == 65_536 and replay["reduced_results"] == 1 and replay["saved_bytes"] > 0, replay
 
 
 def verify_investigation_leads(payload, call, field):
@@ -1093,6 +1179,7 @@ def main():
             server.output_limited = False
             server.reasoning_only = False
             server.compaction_fixture = False
+            server.overflow_once = False
             server.recover_result_fixture = False
             provider = {
                 "api": "openai-completions",
@@ -1131,6 +1218,7 @@ def main():
                 verify_default_investigation(binary, root, override_env, server)
                 verify_custom_reporting(binary, root, override_env, server)
                 verify_native_compaction(binary, root, source, override_env, server)
+                verify_overflow_recovery(binary, root, source, override_env, server)
                 verify_interrupt(args, case, override_env, server)
                 verify_local_clock(binary, root, override_env, server)
                 verify_operator_clock(binary, root, override_env, server)
@@ -1149,7 +1237,7 @@ def main():
 
         assert len(list((case / "pi-sessions").glob("*.jsonl"))) == 1
         verify_offline_view(args, case, report, metadata, env)
-    print("Extracted ZIP passed native compaction, resumed chat, automatic reports, operator clocks, result paging, evidence, case lock, and offline view.")
+    print("Extracted ZIP passed native compaction, overflow recovery, resumed chat, automatic reports, operator clocks, result paging, evidence, case lock, and offline view.")
 
 
 if __name__ == "__main__":
