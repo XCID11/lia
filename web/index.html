@@ -27,7 +27,7 @@
       </nav>
       <div class="tools">
         <span id="connection" class="connection idle" role="status"><span class="status-dot" aria-hidden="true"></span><span>Connecting</span></span>
-        <a href="#activity" data-icon="history" class="icon-button" aria-label="Activity" title="Activity"></a>
+        <a href="#activity" data-icon="history" class="icon-button" aria-label="Activity" title="Activity and traces"></a>
         <button id="refresh" data-icon="refresh" class="icon-button" type="button" aria-label="Refresh" title="Refresh"></button>
         <button id="stop-view" data-icon="power" class="icon-button" type="button" title="Stop dashboard server" aria-label="Stop dashboard server" hidden></button>
       </div>
@@ -42,11 +42,15 @@
         <a id="explore-events" class="primary-button" href="#timeline">Explore events</a>
       </div>
     </header>
-    <nav id="event-nav" aria-label="Event tools" hidden>
+    <nav id="event-nav" class="subnav" aria-label="Event tools" hidden>
       <a href="#timeline">Timeline</a>
       <a href="#files">Files</a>
       <a href="#groups">Groups</a>
       <a href="#classifications">Classification</a>
+    </nav>
+    <nav id="activity-nav" class="subnav" aria-label="Activity views" hidden>
+      <a href="#activity">Operations</a>
+      <a href="#traces">Traces</a>
     </nav>
     <div id="content"></div>
   </main>

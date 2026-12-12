@@ -238,6 +238,7 @@ const ACTIVITY_RESULT_ID: &str =
           THEN json_extract(o.result,'$.query_id')
      WHEN activity.tool IN ('finding','entity','relate','todo','classify','save_report','finalize_report')
           AND json_type(o.result,'$.id')='integer' THEN json_extract(o.result,'$.id') END END";
+const GRAPH_EDITS: &str = "tool IN ('finding_edited','entity_edited','relation_edited')";
 const SOURCE_METADATA_ACTIVITY: &str = "error IS NULL AND (
     tool IN ('import','index_source','inspect_source','source_no_finding','materialize','unmaterialize','source_visibility')
     OR CASE WHEN tool='inventory' AND json_valid(arguments) THEN (
@@ -585,7 +586,9 @@ impl State {
         }
         transaction.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS activity_source_metadata ON activity(id)
-             WHERE {SOURCE_METADATA_ACTIVITY}"
+             WHERE {SOURCE_METADATA_ACTIVITY};
+             CREATE INDEX IF NOT EXISTS activity_graph_edits ON activity(id)
+             WHERE {GRAPH_EDITS}"
         ))?;
         transaction.commit()?;
         Ok(Self {
@@ -2030,6 +2033,12 @@ impl State {
             ActivityFilter::Investigation,
         )?;
         let metadata_revision = latest_metadata_activity(&db)?;
+        // An edit can fall outside the recent activity window between dashboard polls.
+        let graph_edit: Option<i64> = db.query_row(
+            &format!("SELECT max(id) FROM activity WHERE {GRAPH_EDITS}"),
+            [],
+            |row| row.get(0),
+        )?;
         let open_todos = collect(
             &db,
             "SELECT id,title,status,finding_id,updated_at FROM todos
@@ -2045,7 +2054,8 @@ impl State {
         )?;
         db.commit()?;
         Ok(
-            json!({"counts":counts,"open_todos":open_todos,"activity":activity,"metadata_revision":metadata_revision}),
+            json!({"counts":counts,"open_todos":open_todos,"activity":activity,
+                   "metadata_revision":metadata_revision,"graph_edit":graph_edit}),
         )
     }
 
@@ -3581,6 +3591,10 @@ mod tests {
         assert_eq!(corrected["explicit_query_ids"], json!([explicit]));
         let history = state.activity_page(10, None)?;
         assert_eq!(history["items"][0]["tool"], "finding_edited");
+        assert_eq!(
+            state.dashboard_snapshot()?["graph_edit"],
+            history["items"][0]["id"]
+        );
         assert_eq!(
             history["items"][0]["arguments"]["before"],
             json!({

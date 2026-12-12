@@ -894,7 +894,8 @@ def verify_offline_view(args, case, report, metadata, env):
                 page = response.read().decode()
                 assert 'class="brand"' in page and '>LIA</a>' in page
                 assert 'name="color-scheme" content="light"' in page
-            for asset in ("app.js", "icons.js", "graph.js", "timeline.js", "style.css", "graph.css"):
+                assert 'href="#traces"' in page
+            for asset in ("app.js", "activity.js", "icons.js", "graph.js", "timeline.js", "style.css", "graph.css"):
                 with opener.open(f"{base}/{asset}", timeout=10) as response:
                     assert response.read(), asset
             with opener.open(Request(f"{base}/api/logs/assets", headers=headers), timeout=10) as response:
@@ -907,6 +908,15 @@ def verify_offline_view(args, case, report, metadata, env):
                 assert json.load(response) == metadata
             with opener.open(Request(f"{base}/api/case/reports", headers=headers), timeout=10) as response:
                 assert [item["id"] for item in json.load(response)["items"]] == [1]
+            with opener.open(Request(f"{base}/api/case/traces", headers=headers), timeout=10) as response:
+                runs = json.load(response)["items"]
+                assert len(runs) >= 2 and runs[0]["id"] > runs[-1]["id"]
+                assert all("metadata" not in run and "session" not in run for run in runs)
+            with opener.open(Request(f"{base}/api/case/traces?id={runs[-1]['id']}", headers=headers), timeout=10) as response:
+                trace = json.load(response)
+                assert trace["run"]["model"] == MODEL
+                assert any(ANSWER in (event.get("text") or "") for event in trace["items"])
+                assert all(event["kind"] != "provider.request" for event in trace["items"])
             stop = Request(f"{base}/api/dashboard/stop", method="POST", headers={
                 **headers, "Origin": base, "X-Lia-Action": "stop-view",
             })

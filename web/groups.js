@@ -38,8 +38,8 @@ function pointerList(text) {
     || names.some(field => typeof field !== "string" || !field)) {
     throw new Error("Enter one to four field paths.");
   }
-  const paths = names.map(field => field.startsWith("/") ? field : "/" + field.split(".")
-    .map(segment => segment.replaceAll("~", "~0").replaceAll("/", "~1")).join("/"));
+  const paths = names.map(field => field.startsWith("/") ? field
+    : "/" + field.replaceAll("~", "~0").replaceAll("/", "~1"));
   if (new Set(paths).size !== paths.length) throw new Error("Choose distinct field paths.");
   return paths;
 }
@@ -74,6 +74,7 @@ export function groupsView({ readLogs, openTimeline }) {
   const mode = select([["normalized", "Normalized text"], ["fields", "Custom fields"]]);
   const fields = Object.assign(element("input", ""), {
     type: "text", placeholder: "/service/name, /outcome", maxLength: 1200,
+    title: "Use literal field names or JSON Pointers for nested fields, separated by commas.",
   });
   const fieldControl = element("label", "", "Field paths", fields);
   fieldControl.hidden = true;

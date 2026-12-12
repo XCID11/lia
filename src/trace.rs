@@ -13,6 +13,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+pub(crate) mod dashboard;
+
 pub const FILE_NAME: &str = "traces.sqlite";
 const VERSION: i64 = 2;
 const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;

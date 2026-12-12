@@ -158,7 +158,7 @@ function inspector(node, select, { showEvidence, openTimeline }) {
     el("div", "asset-identity", el("div", "orb " + node.type, icon(node.type, 22)),
       el("div", "", el("span", "asset-type", type), el("h2", "", node.label))),
     action("Find this text in events", "quiet-button", () => openTimeline({ q: node.label }),
-      icon("search", 15), "Search events"),
+      icon("search", 15), "Search event text"),
     node.evidence.length ? el("section", "", el("h3", "", "Evidence"), references(node.evidence)) : null);
   const connections = el("section", "", el("h3", "", "Connections", el("span", "counter", node.edges.length)));
   if (!node.edges.length) connections.append(el("p", "hint", "No linked assets in this view."));
@@ -339,7 +339,7 @@ export function renderGraph(parent, network, options) {
         sample.examined + " verified", sample.skipped ? sample.skipped + " skipped" : null].filter(Boolean);
       map.append(el("p", "map-notice", scope.join(" · ") + ". Links indicate co-occurrence only. " + sample.scope));
     } else if (truncated) {
-      map.append(el("p", "map-notice", "Limited to the latest saved assets and relations. Some links may be missing."));
+      map.append(el("p", "map-notice", "Limited to the latest saved assets, relations and findings. Some links may be missing."));
     }
     if (nodes.length) {
       view.append(el("div", "map-controls",

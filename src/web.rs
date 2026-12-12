@@ -471,6 +471,7 @@ struct CasePage {
     actor: Option<crate::state::ActivityFilter>,
     limit: Option<usize>,
     before: Option<i64>,
+    after: Option<i64>,
 }
 
 async fn case_page(
@@ -485,6 +486,7 @@ async fn case_page(
             | "reports"
             | "report-evidence"
             | "activity"
+            | "traces"
             | "graph"
             | "classifications"
             | "saved-queries"
@@ -494,6 +496,9 @@ async fn case_page(
     let limit = query.limit.unwrap_or(40);
     if query.id.is_some_and(|id| id < 1)
         || query.before.is_some_and(|id| id < 1)
+        || query
+            .after
+            .is_some_and(|seq| seq < 1 || resource != "traces" || query.id.is_none())
         || (query.actor.is_some() && resource != "activity")
         || !(1..=100).contains(&limit)
         || query.status.as_deref().is_some_and(|status| {
@@ -517,6 +522,15 @@ async fn case_page(
     }
 
     let result = spawn_blocking(move || {
+        if resource == "traces" {
+            return crate::trace::dashboard::page(
+                &state.workspace.join(crate::trace::FILE_NAME),
+                query.id,
+                query.before,
+                query.after,
+                limit,
+            );
+        }
         let database = state.workspace.join("investigation.sqlite");
         let state = crate::state::State::open_read_only(&database)?;
         match (resource.as_str(), query.id) {
@@ -899,6 +913,33 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         let credential = format!("Lia {token}");
+        let traces = format!("{base}/api/case/traces");
+        assert_eq!(
+            client
+                .get(&traces)
+                .bearer_auth(core.token())
+                .send()
+                .await?
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for filters in [
+            "?after=1",
+            "?id=0",
+            "?id=1&before=1",
+            "?id=2&after=0",
+            "?limit=101",
+        ] {
+            assert_eq!(
+                client
+                    .get(format!("{traces}{filters}"))
+                    .header(header::AUTHORIZATION, &credential)
+                    .send()
+                    .await?
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
         let entry = client.get(&base).send().await?;
         assert_eq!(entry.status(), StatusCode::OK);
         assert!(!entry.headers().contains_key(header::SET_COOKIE));

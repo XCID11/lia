@@ -99,14 +99,17 @@ function fieldsFor(record) {
 }
 
 function columnValue(fields, path) {
-  if (!fields || typeof fields !== "object") return "—";
+  // Core treats bare names (including dots) as literal object keys.
+  if (Array.isArray(fields) && !path.startsWith("/")) return undefined;
   const parts = path.startsWith("/")
     ? path.slice(1).split("/").map((part) => part.replaceAll("~1", "/").replaceAll("~0", "~"))
-    : Object.hasOwn(fields, path) ? [path] : path.split(".");
-  const value = parts.reduce(
-    (item, key) => item && typeof item === "object" && Object.hasOwn(item, key) ? item[key] : undefined, fields,
-  );
-  if (value === undefined) return "—";
+    : [path];
+  let value = fields;
+  for (const key of parts) {
+    if (!value || typeof value !== "object" || !Object.hasOwn(value, key)) return undefined;
+    if (Array.isArray(value) && !/^(0|[1-9][0-9]*)$/.test(key)) return undefined;
+    value = value[key];
+  }
   if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) return "Open original";
   return typeof value === "string" ? value : JSON.stringify(value);
 }
@@ -155,7 +158,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   textBox.setAttribute("aria-label", "Search event text");
   textBox.maxLength = 512;
   const fieldBox = input("text", "Field or /path");
-  fieldBox.title = "Use a field name or a JSON Pointer such as /object/field";
+  fieldBox.title = "Use a literal field name or a JSON Pointer such as /object/field for nested fields.";
   fieldBox.setAttribute("list", "timeline-field-options");
   fieldBox.maxLength = 128;
   const fieldOptions = element("datalist", "");
@@ -238,13 +241,20 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   chartPanel.setAttribute("aria-label", "Event histogram");
 
   const columnBox = input("text", "Field or /path");
+  columnBox.title = fieldBox.title;
   columnBox.setAttribute("list", "timeline-field-options");
   columnBox.setAttribute("aria-label", "Column field");
   columnBox.maxLength = 128;
   const columnItems = element("div", "timeline-column-items");
+  columnBox.addEventListener("input", () => columnBox.setCustomValidity(""));
   const addColumn = () => {
     const name = columnBox.value.trim();
     if (!name || columns.includes(name)) return;
+    if (name.startsWith("/") && (/~(?![01])/.test(name) || name.split("/").length > 17)) {
+      columnBox.setCustomValidity("Use up to 16 path segments. Escape ~ as ~0 and / as ~1 inside each segment.");
+      columnBox.reportValidity();
+      return;
+    }
     columns.push(name);
     columnBox.value = "";
     renderColumns();
@@ -290,14 +300,19 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   }
 
   function syncControls() {
-    sourceBox.value = filters.source ?? "";
+    const inherited = filters.within?.scope;
+    sourceBox.value = inherited?.source ?? filters.source ?? "";
     textBox.value = filters.q;
     fieldBox.value = filters.field;
     valueBox.value = filters.value_json;
     clockBox.value = filters.time_basis;
     fromBox.value = inputTime(filters.from);
     toBox.value = inputTime(filters.to);
-    for (const [status, check] of checks) check.checked = filters.classification?.includes(status) ?? true;
+    for (const [status, check] of checks) {
+      const allowed = inherited?.classification?.includes(status) ?? true;
+      check.disabled = !allowed || inherited?.classification?.length === 1;
+      check.checked = allowed && (filters.classification?.includes(status) ?? true);
+    }
     intervalBox.value = interval;
     orderBox.value = order;
     clearTime.hidden = !filters.from && !filters.to;
@@ -315,13 +330,14 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   }
 
   function renderScope() {
-    const source = sources.get(String(filters.source));
+    const inherited = filters.within?.scope;
+    const source = inherited?.source ?? filters.source;
     const description = [
-      filters.source && (source || "Source #" + filters.source),
+      source && (sources.get(String(source)) || "Source #" + source),
       filters.q && "Text contains “" + filters.q + "”",
       filters.field && filters.field + " = " + filters.value_json,
       filters.time_basis === SOURCE_LOCAL && clearTime.hidden && "Source-local time",
-      filters.classification?.map(statusLabel).join(", "),
+      (filters.classification ?? inherited?.classification)?.map(statusLabel).join(", "),
     ].filter(Boolean).join(" · ");
     applied.textContent = description;
     applied.title = description;
@@ -330,7 +346,9 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   }
 
   function readFilters() {
-    const source = sourceBox.value.trim();
+    // The group already carries its restrictions. Clearing it should release them.
+    const inherited = filters.within?.scope;
+    const source = inherited?.source ? "" : sourceBox.value.trim();
     const field = fieldBox.value.trim();
     const value_json = valueBox.value.trim();
     const classification = [...checks].filter(([, check]) => check.checked).map(([name]) => name);
@@ -357,7 +375,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     if (!classification.length) throw new Error("Select at least one classification.");
     if (from && to && compareTimes(from, to, time_basis) >= 0) throw new Error("The end of the range must be after its start.");
     return { ...filters, source, q: textBox.value.trim(), field, value_json, time_basis, from, to,
-      classification: classification.length === STATUS.length ? null : classification };
+      classification: classification.length === (inherited?.classification ?? STATUS).length ? null : classification };
   }
 
   sourceBox.addEventListener("input", () => {
@@ -415,7 +433,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     for (const [key, item] of Object.entries(value)) {
       if (fields.size >= 100) break;
       const path = `${prefix}/${key.replaceAll("~", "~0").replaceAll("/", "~1")}`;
-      fields.add(!prefix && key && !key.startsWith("/") ? key : path);
+      fields.add(!prefix && !Array.isArray(value) && key && !key.startsWith("/") ? key : path);
       findFields(item, path, depth + 1);
     }
   }
@@ -544,6 +562,9 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
         const id = safeId(record.id, record.id_text);
         const status = statusLabel(record.classification);
         const fields = fieldsFor(record);
+        const unavailable = record.parsed_fields_deferred ? "Preview deferred"
+          : record.parsed_fields_truncated ? "Preview truncated"
+          : record.parse_failed ? "Parse failed" : fields == null ? "No field preview" : null;
         const timestamp = local ? record.local_timestamp : record.timestamp;
         const time = element("td", "timeline-compact timeline-time", timestamp ? timeLabel(timestamp) : "Unknown");
         if (!timestamp && record.original_timestamp) time.title = `Original timestamp ${record.original_timestamp}`;
@@ -556,8 +577,10 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
           element("td", "timeline-compact", idControl), time, source,
           element("td", "timeline-class", status ? [statusDot(record.classification), status] : "—"),
           columns.map((name) => {
+            if (unavailable) return Object.assign(element("td", "timeline-field", element("em", "", unavailable)),
+              { title: "Open the evidence record to inspect the original." });
             const value = columnValue(fields, name);
-            return Object.assign(element("td", "timeline-field", value), { title: value });
+            return Object.assign(element("td", "timeline-field", value ?? "—"), { title: value ?? "Field missing" });
           }),
           element("td", "timeline-message", record.raw_available === false || record.raw == null
             ? "Original text unavailable" : `${record.raw}${record.raw_truncated ? "…" : ""}`),

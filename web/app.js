@@ -2,13 +2,13 @@ import { icon } from "./icons.js";
 import { assetNetwork, renderGraph } from "./graph.js";
 import { filesView } from "./files.js";
 import { createTimeline } from "./timeline.js";
-import { renderActivity, renderActivityDetails } from "./activity.js";
+import { renderActivity, renderActivityDetails, renderTraces } from "./activity.js";
 import { groupsView } from "./groups.js";
 
 const views = {
   overview: "Case overview", timeline: "Events", files: "Events", groups: "Events",
   findings: "Findings", assets: "Assets", classifications: "Events", todos: "Tasks",
-  activity: "Activity", reports: "Reports",
+  activity: "Activity", traces: "Activity", reports: "Reports",
 };
 
 const content = document.querySelector("#content");
@@ -55,7 +55,7 @@ let volumeError;
 let overviewError;
 let renderedMetadataRevision;
 let renderedFindingsCount;
-let renderedFindingReviews;
+let renderedFindingRevision;
 let renderedCaseRevision;
 let coverage;
 let coverageTime;
@@ -158,9 +158,9 @@ function evidenceButtons(ids) {
   return list(ids).map((id) => button("Record " + id, () => showEvidence(id)));
 }
 
-function savedQueryButton(id, className) {
+function savedQueryButton(id, className, reportId = null) {
   const label = `[Q${id}]`;
-  const target = button(label, () => void showSavedQuery(id), className);
+  const target = button(label, () => void showSavedQuery(id, reportId), className);
   target.setAttribute("aria-label", `${label} Open saved query`);
   return target;
 }
@@ -265,7 +265,8 @@ function readLogs(resource, params, options) {
 }
 
 function metadataRevision() {
-  return (snapshot.runtime_status ?? "") + "/" + (snapshot.metadata_revision ?? "");
+  const rules = activeView === "overview" ? caseListRevision("classifications") : "";
+  return [snapshot.runtime_status, snapshot.metadata_revision, rules].join("/");
 }
 
 function caseListRevision(view) {
@@ -437,13 +438,14 @@ function todoHistory(items) {
   ], "No status changes have been recorded.");
 }
 
-function findings(items, selected = null) {
+function findings(items, selected = null, reportId = null) {
   return listPanel(items, (finding) => [
     element("div", "item-title", selected ? finding.title : link(finding.title, "findings/" + finding.id)),
     element("div", "item-meta", pill(finding.kind), finding.provenance && pill(finding.provenance),
       finding.review_status && pill(finding.review_status), finding.created_at),
     element("p", "item-body", finding.body),
-    element("div", "item-tag-row", evidenceButtons(finding.evidence), list(finding.query_ids).map((id) => savedQueryButton(id))),
+    element("div", "item-tag-row", evidenceButtons(finding.evidence),
+      list(finding.query_ids).map((id) => savedQueryButton(id, "quiet-button", reportId))),
   ], selected ? "Finding #" + selected + " is unavailable." : "No findings have been recorded.");
 }
 
@@ -507,7 +509,7 @@ function reportLine(line, start, citations, reportId, end = line.length) {
     content.push(...inlineText(line.slice(start, citation.start)));
     start = citation.start + label.length;
     if (citation.kind === "query") {
-      content.push(savedQueryButton(citation.id, "link-button"));
+      content.push(savedQueryButton(citation.id, "link-button", reportId));
       continue;
     }
     const target = citation.kind === "evidence"
@@ -615,6 +617,13 @@ function reports(items) {
 async function caseView(view, id) {
   const before = pageCursors[Math.floor(pageOffset / pageSize)];
   const params = { limit: pageSize, before };
+  if (view === "traces") {
+    const data = await fetchJson("/api/case/traces", id ? { id, after: before, limit: pageSize } : params);
+    const header = element("header", "panel-header", element("h2", "", id ? "Model trace" : "Recorded runs"),
+      id ? link("All runs", "traces") : null);
+    return element("section", "panel", header, renderTraces(data, id),
+      pageOffset || data.truncated ? pager(data.items.length, data, data.next_after ?? data.next_before) : null);
+  }
   if (view === "reports" && id != null) {
     const report = await fetchJson("/api/case/reports", { id });
     return reportView(report);
@@ -715,12 +724,13 @@ function eventChart() {
   }
   const step = Math.max(1, Math.ceil(bins.length / 8));
   const labels = [ "minute", "hour" ].includes(overviewVolume.interval);
-  const dateSpan = day(bins[0].start) !== day(bins.at(-1).start);
+  const lastDay = new Date(Date.parse(bins.at(-1).end) - 1).toISOString().slice(0, 10);
+  const crossYear = bins[0].start.slice(0, 4) !== lastDay.slice(0, 4);
   for (const [index, bin] of bins.entries()) {
     const tick = labels ? bin.start.slice(11, 16)
       : overviewVolume.interval === "year" ? bin.start.slice(0, 4)
-      : overviewVolume.interval === "month" ? bin.start.slice(0, 7) : day(bin.start).slice(5);
-    const text = format(bin.start) + " UTC · " + count(bin.count) + " events"
+      : overviewVolume.interval === "month" || crossYear ? bin.start.slice(0, 7) : day(bin.start).slice(5);
+    const text = format(bin.start) + " – " + format(bin.end) + " UTC (end exclusive) · " + count(bin.count) + " events"
       + (bin.suspicious ? " · " + count(bin.suspicious) + " suspicious" : "");
     const slot = button("", () => openTimeline({ from: bin.start, to: bin.end }), "volume-slot");
     slot.disabled = bin.count === 0;
@@ -742,7 +752,7 @@ function eventChart() {
   const prettyDate = date => new Date(date).toLocaleDateString("en-GB", {
     month: "short", day: "numeric", year: "numeric", timeZone: "UTC",
   });
-  const period = prettyDate(bins[0].start) + (dateSpan ? " – " + prettyDate(bins.at(-1).start) : "");
+  const period = prettyDate(bins[0].start) + (day(bins[0].start) !== lastDay ? " – " + prettyDate(lastDay) : "");
   const key = element("div", "chart-key", element("span", "", "Events"),
     bins.some(bin => bin.suspicious) ? element("span", "suspicious", "Suspicious") : null);
   const heading = element("div", "volume-header", element("h2", "", "Event volume"), key,
@@ -837,13 +847,16 @@ function updateOverview() {
 }
 
 function graphLimited(graph) {
-  return ["entities", "relations"].some(key => snapshot.counts?.[key] > graph[key].length);
+  return ["entities", "relations", "findings"].some(key => snapshot.counts?.[key] > graph[key].length);
+}
+
+function findingRevision() {
+  return [snapshot.counts?.finding_reviews, snapshot.graph_edit].join("/");
 }
 
 function graphRevision() {
-  const { entities, relations, findings, finding_reviews } = snapshot.counts ?? {};
-  const edit = list(snapshot.activity).find(entry => ["edit_node", "edit_relation"].includes(entry.tool));
-  return [entities, relations, findings, finding_reviews, edit?.id, edit?.status].join("/");
+  const { entities, relations, findings } = snapshot.counts ?? {};
+  return [entities, relations, findings, findingRevision()].join("/");
 }
 
 async function assets(token) {
@@ -926,7 +939,7 @@ async function render(background = false) {
       return;
     }
     if (activeView === "assets") return await assets(token);
-    if (["todos", "reports", "activity", "classifications"].includes(activeView)) {
+    if (["todos", "reports", "activity", "classifications", "traces"].includes(activeView)) {
       if (!background) content.replaceChildren(empty("Loading…"));
       const revision = caseListRevision(activeView);
       const section = await caseView(activeView, caseItemId);
@@ -946,7 +959,7 @@ async function render(background = false) {
       const section = panel(selected ? "Finding #" + selected : "Saved findings", body, null, true);
       if (!background) content.replaceChildren(section);
       const findingsCount = snapshot.counts?.findings;
-      const reviews = snapshot.counts?.finding_reviews;
+      const revision = findingRevision();
       const cursor = selected == null ? pageCursors[Math.floor(pageOffset / pageSize)] : null;
       const data = await fetchJson("/api/findings", {
         id: selected, before: cursor, offset: cursor == null ? pageOffset : null, limit: pageSize,
@@ -965,7 +978,7 @@ async function render(background = false) {
         }
       }
       renderedFindingsCount = findingsCount;
-      renderedFindingReviews = reviews;
+      renderedFindingRevision = revision;
     }
   } catch (error) {
     if (token === generation && !background) {
@@ -999,8 +1012,8 @@ async function showReportEvidence(id, finding = null) {
     const receipt = await fetchJson("/api/case/report-evidence", { id });
     if (token !== evidenceGeneration || !drawer.open) return;
     if (finding) {
-      const saved = list(receipt?.findings).find(item => String(item.finding_id) === finding);
-      const detail = saved?.body != null ? findings([{ ...saved, id: finding }], finding)
+      const saved = list(receipt?.findings).find(item => String(item.finding_id) === String(finding));
+      const detail = saved?.body != null ? findings([{ ...saved, id: finding }], finding, id)
         : empty("No finding snapshot is available for this report.");
       openDrawer(title, element("div", "report-finding", detail, link("View current finding", "findings/" + finding)));
       return;
@@ -1016,48 +1029,79 @@ async function showReportEvidence(id, finding = null) {
   }
 }
 
-async function showSavedQuery(id) {
+function savedGroupLabel(item) {
+  if (item.key == null) return item.key_sha256 ? "SHA-256 " + item.key_sha256 : "Label unavailable";
+  return [item.key === "" ? "(empty)" : item.key, item.key_type && " (" + item.key_type + ")",
+    item.key_truncated ? " (clipped)" : null];
+}
+
+function savedQueryView(data) {
+  const { selector, measurement = {} } = data.payload ?? data;
+  const items = list(measurement.items);
+  const patterns = data.kind === "count" && Array.isArray(measurement.patterns);
+  const range = measurement.capture_range ?? {};
+  const offset = range.start_offset ?? measurement.start_offset;
+  const meta = [["Captured", blank(data.captured_at)]];
+  let rows;
+  if (data.kind === "count") {
+    meta.push([patterns ? "Records in scope" : "Matching records", count(measurement.records ?? data.result_count)]);
+    for (const [name, value] of [
+      ["With UTC time", measurement.with_timestamp], ["Without UTC time", measurement.without_timestamp],
+      ["With local time", measurement.with_local_timestamp], ["Without local time", measurement.without_local_timestamp],
+      ["Truncated for pattern search", measurement.omitted?.pattern_truncated_records],
+      ["Unavailable for pattern search", measurement.omitted?.pattern_unavailable_records],
+    ]) {
+      if (value != null) meta.push([name, count(value)]);
+    }
+  } else if (data.kind === "group") {
+    const before = offset === 0 ? "0" : offset > 0 && items.length ? "Present" : "—";
+    const after = measurement.more_uncaptured_buckets == null ? "—" : measurement.more_uncaptured_buckets ? "Present" : "0";
+    meta.push(["Captured groups", count(data.result_count)], ["Total groups", count(measurement.total_groups)],
+      ["Groups before", range.groups_before == null ? before : count(range.groups_before)],
+      ["Groups after", range.groups_after == null ? after : count(range.groups_after)],
+      ["Matching records", count(measurement.matching_records)], ["Grouped records", count(measurement.grouped_records)],
+      ["Excluded records", count(measurement.excluded_records)]);
+  } else if (data.kind === "query") {
+    meta.push(["Records on saved page", count(data.result_count)], selector?.after_id != null
+      ? ["After record", count(selector.after_id)] : ["Page offset", count(measurement.offset ?? selector?.offset ?? 0)],
+      ["More matches", measurement.truncated == null ? "—" : measurement.truncated ? "Yes" : "No"]);
+    rows = element("div", "item-tag-row", evidenceButtons(items.map(item => item.id)));
+  } else {
+    meta.push(["Results", count(data.result_count)]);
+  }
+  if (patterns || data.kind === "group") {
+    const columns = [["Row", "cell-number"]];
+    if (!patterns) columns.push(["Rank", "cell-number"]);
+    columns.push([patterns ? "Pattern" : "Group", "cell-mono"], ["Count", "cell-number"], ["Representative", ""]);
+    const captures = (patterns ? measurement.patterns : items).map((item, i) => ({ ...item, row: i + 1 }));
+    rows = table(columns, captures, item => {
+      const cells = patterns ? [item.pattern, count(item.records)]
+        : [offset == null ? "—" : count(offset + item.row), savedGroupLabel(item), count(item.count)];
+      return [count(item.row), ...cells, item.representative_id == null ? "—" : evidenceButtons([item.representative_id])];
+    }, "No captured rows.");
+  }
+  return element("div", "",
+    element("dl", "evidence-meta", meta.flatMap(([name, value]) => [element("dt", "", name), element("dd", "", value)])),
+    element("p", "item-meta", "Historical measurement. Open a record to verify its original evidence."),
+    patterns ? element("p", "hint", "A record can match more than one pattern.") : null,
+    incompleteNotice({ ...measurement, complete: data.complete }, "Incomplete at capture"),
+    rows, description("Saved selector and coverage", data));
+}
+
+async function showSavedQuery(id, reportId = null) {
   const token = ++evidenceGeneration;
-  const title = `Saved query Q${id}`;
+  const title = reportId == null ? `Saved query Q${id}` : `Q${id} at publication`;
   openDrawer(title, empty("Loading saved query…"));
   try {
-    const data = await fetchJson("/api/case/saved-queries", { id });
+    // The report endpoint checks publication hashes and resolves older embedded captures.
+    const data = reportId == null ? await fetchJson("/api/case/saved-queries", { id })
+      : list((await fetchJson("/api/case/report-evidence", { id: reportId }))?.queries)
+        .find(item => String(item.query_id) === String(id));
     if (token !== evidenceGeneration || !drawer.open) return;
-    const { selector, revision, measurement = {} } = data.payload ?? {};
-    const counts = data.kind === "count" ? [
-      ["With timestamp", count(measurement.with_timestamp)],
-      ["Without timestamp", count(measurement.without_timestamp)],
-    ] : [];
-    const resultLabel = { query: "Selected records", count: "Matching records", group: "Captured groups" }[data.kind];
-    const meta = element("dl", "evidence-meta", [
-      ["Captured", data.captured_at],
-      [resultLabel ?? "Results", count(data.result_count)],
-      ...counts,
-    ].flatMap(([name, value]) => [element("dt", "", name), element("dd", "", value)]));
-    // The result is a capture. Opening an E citation checks its original separately.
-    const scope = element("p", "item-meta", "Historical measurement. Open a record to verify its original evidence.");
-    const partialPage = measurement.truncated || measurement.more_uncaptured_buckets
-      ? element("p", "query-notice", "The saved result covers a page of matches.") : null;
-    const incomplete = incompleteNotice({ ...measurement, complete: data.complete }, "Incomplete at capture");
-    const items = list(measurement.items);
-    const matches = data.kind === "query" && items.length > 0
-      ? element("div", "item-tag-row", evidenceButtons(items.map((item) => item.id))) : null;
-    const buckets = items.map((item, index) => ({ ...item, rank: (measurement.start_offset ?? 0) + index + 1 }));
-    const groups = data.kind === "group" && items.length > 0
-      ? table([["Rank", "cell-number"], ["Count", "cell-number"], ["Representative", ""]], buckets,
-        (item) => [count(item.rank), count(item.count), item.representative_id != null
-          ? evidenceButtons([item.representative_id]) : "—"], "No captured groups.") : null;
-    const details = description("Saved selector and coverage", {
-      selector, revision,
-      bucket_scope: measurement.bucket_scope,
-      omitted: measurement.omitted,
-      inventory_scope: measurement.inventory_scope,
-      source_scope: measurement.source_scope,
-    });
-    openDrawer(title, element("div", "", meta, scope, partialPage, incomplete, matches, groups, details));
+    openDrawer(title, data ? savedQueryView(data) : empty("No saved query snapshot is available for this report."));
   } catch (error) {
     if (token !== evidenceGeneration || !drawer.open) return;
-    const retry = button("Retry", () => void showSavedQuery(id));
+    const retry = button("Retry", () => void showSavedQuery(id, reportId));
     drawerContent.replaceChildren(empty(error.message, true), retry);
     retry.focus();
   }
@@ -1082,6 +1126,7 @@ async function showEvidence(id, offset = 0, previousOffsets = [], snapshotToken 
       ["End line", data.end_line], ["Byte offset", data.byte_offset], ["Byte length", data.byte_length],
       ["Position space", data.offset_space], ["SHA-256", data.sha256], [statusLabel, data.status],
     ];
+    if (data.materialized) rows.push(["Record text", "Materialized copy"]);
     if (pageSnapshot) {
       rows.push(["Evidence snapshot", data.verified_at
         ? "Verified " + data.verified_at + " · Shared across pages"
@@ -1153,7 +1198,7 @@ function navigate() {
   if (activeView === "timeline") timeline.deactivate();
   if (drawer.open) drawer.close();
   findingId = /^findings\/([1-9]\d*)$/.exec(route)?.[1] ?? null;
-  const item = /^(todos|reports)\/([1-9]\d*)$/.exec(route);
+  const item = /^(todos|reports|traces)\/([1-9]\d*)$/.exec(route);
   caseItemId = item?.[2] ?? null;
   const assetMatch = /^assets(?:\/(sample|saved|[1-9]\d*))?$/.exec(route);
   assetRoute = assetMatch?.[1];
@@ -1163,18 +1208,21 @@ function navigate() {
   resetPagination();
   renderedMetadataRevision = undefined;
   renderedFindingsCount = undefined;
-  renderedFindingReviews = undefined;
+  renderedFindingRevision = undefined;
   renderedCaseRevision = undefined;
   const title = views[activeView];
   document.querySelector("#title").textContent = title;
   document.title = title + " · LIA";
   const eventView = ["timeline", "files", "groups", "classifications"].includes(activeView);
-  const mainTab = eventView ? "timeline" : ["todos", "findings"].includes(activeView) ? "overview" : activeView;
+  const historyView = ["activity", "traces"].includes(activeView);
+  const mainTab = eventView ? "timeline" : historyView ? "activity"
+    : ["todos", "findings"].includes(activeView) ? "overview" : activeView;
   document.querySelector("#event-nav").hidden = !eventView;
+  document.querySelector("#activity-nav").hidden = !historyView;
   document.querySelector("#explore-events").hidden = activeView !== "overview";
   window.scrollTo(0, 0);
-  for (const anchor of document.querySelectorAll("#navigation a, #event-nav a, .tools a")) {
-    if (anchor.hash === "#" + (anchor.closest("#event-nav") ? activeView : mainTab)) anchor.setAttribute("aria-current", "page");
+  for (const anchor of document.querySelectorAll("#navigation a, .subnav a, .tools a")) {
+    if (anchor.hash === "#" + (anchor.closest(".subnav") ? activeView : mainTab)) anchor.setAttribute("aria-current", "page");
     else anchor.removeAttribute("aria-current");
   }
   void render();
@@ -1208,7 +1256,7 @@ window.setInterval(async () => {
   const readingDetails = content.contains(document.activeElement) || content.querySelector("details[open]");
   const metadataChanged = metadataViews.has(activeView) && metadataRevision() !== renderedMetadataRevision;
   const newFindings = findingId == null && pageOffset === 0 && snapshot.counts?.findings !== renderedFindingsCount;
-  const findingReviewsChanged = snapshot.counts?.finding_reviews !== renderedFindingReviews;
+  const findingReviewsChanged = findingRevision() !== renderedFindingRevision;
   const findingsChanged = activeView === "findings"
     && (newFindings || findingReviewsChanged) && (!readingDetails || findingId != null);
   const graphChanged = activeView === "overview" && renderedGraphRevision !== graphRevision();

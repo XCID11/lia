@@ -188,8 +188,11 @@ export function describeActivity(entry, { activeOperationId, sourceLabel } = {})
     }
     case "count": {
       const {target: scope, criteria} = target();
-      if (hasInputs) summary = "Count " + scope + (criteria ? " where " + criteria : "");
-      if (returned != null) resultLabel = quantity(returned, "matching indexed record");
+      const patterns = list(input.patterns).length;
+      if (hasInputs) summary = (patterns ? "Check " + quantity(patterns, "pattern") + " in " : "Count ")
+        + scope + (criteria ? " where " + criteria : "");
+      if (returned != null) resultLabel = patterns || !hasInputs
+        ? quantity(returned, "record") + " in scope" : quantity(returned, "matching indexed record");
       break;
     }
     case "classify":
@@ -325,4 +328,87 @@ export function renderActivityDetails(entry, options = {}) {
     sections.push(node("h3", "", "Stored result metadata"), node("pre", "log-full", JSON.stringify(entry.result, null, 2)));
   }
   return node("section", "activity-detail", sections);
+}
+function elapsed(ms) {
+  if (ms == null) return "";
+  if (ms < 1000) return ms + " ms";
+  if (ms < 60000) return (ms / 1000).toFixed(1) + " s";
+  return Math.floor(ms / 60000) + " min " + Math.floor(ms / 1000 % 60) + " s";
+}
+
+function traceDate(value) {
+  return value.slice(0, 10) + " " + value.slice(11, 19) + " UTC";
+}
+
+function traceRun(run, linked) {
+  const name = "Run #" + run.id + (run.model ? " · " + run.model : "");
+  const title = linked
+    ? Object.assign(node("a", "trace-title", name), { href: "#traces/" + run.id })
+    : node("h2", "trace-title", name);
+  return node("div", "trace-run", title,
+    node("div", "item-meta", [traceDate(run.started_at), run.provider, elapsed(run.duration_ms)].filter(Boolean).join(" · ")),
+    node("span", "pill " + (run.status === "completed" ? "good" : run.status === "failed" ? "danger" : "warning"),
+      label(run.status)));
+}
+
+function toolLine(entry) {
+  if (entry.kind === "skill.read") return node("div", "trace-action", "Read skill", node("code", "", entry.name));
+  return node("div", "trace-action", node("code", "", entry.tool || "Tool"),
+    entry.status === "completed" ? node("span", "hint", "Completed") : statusPill(entry.status),
+    entry.code ? node("span", "activity-error", label(entry.code)) : null);
+}
+
+function traceSteps(entries) {
+  const steps = [];
+  let current;
+  for (const entry of entries) {
+    const action = ["tool.status", "skill.read"].includes(entry.kind);
+    if (action && current && (entry.request === current.request || entry.kind === "skill.read")) {
+      current.body.append(toolLine(entry));
+      continue;
+    }
+    current = null;
+    const body = node("div", "trace-body");
+    const heading = node("div", "item-meta activity-meta");
+    if (entry.kind === "provider.completion") {
+      const title = entry.request ? "Response " + entry.request : "Model response";
+      const calls = entry.calls ? quantity(entry.calls, "tool call") : "";
+      const stop = entry.stop === "toolUse" || entry.stop === "stop" ? ""
+        : entry.stop === "length" ? "Output limit" : label(entry.stop);
+      heading.append(node("strong", "", title), [calls, elapsed(entry.duration_ms), stop].filter(Boolean).join(" · "));
+      if (entry.thinking) body.append(node("p", "trace-quote", node("b", "", "Reasoning"), entry.thinking));
+      if (entry.text) body.append(node("p", "trace-quote", node("b", "", "Reply"), entry.text));
+      const notices = [
+        entry.unavailable ? "Response text unavailable" : entry.truncated ? "Partial capture" : "",
+        entry.redacted ? "Redacted" : "",
+      ].filter(Boolean);
+      if (notices.length) body.append(node("p", "hint", notices.join(" · ")));
+      current = { request: entry.request, body };
+    } else if (entry.kind === "session.compacted") {
+      heading.append(node("strong", "", "Context compacted"));
+    } else if (entry.kind === "run.finished") {
+      heading.append(node("strong", "", "Run " + entry.status));
+      if (id(entry.report_id)) heading.append(linkedResult("reports", entry.report_id));
+      else if (entry.report_status) heading.append("Report " + entry.report_status);
+      if (entry.delivery_errors) body.append(node("p", "activity-error",
+        quantity(entry.delivery_errors, "trace delivery error") + ". History may be incomplete."));
+    } else if (action) {
+      if (entry.request) heading.append("Response " + entry.request);
+      body.append(toolLine(entry));
+    }
+    if (heading.childNodes.length) body.prepend(heading);
+    steps.push(node("li", "trace-step", activityTime(entry.at), body));
+  }
+  return node("ol", "item-list trace-steps", steps);
+}
+
+export function renderTraces(data, runId) {
+  if (!runId) {
+    if (!data.items.length) return node("p", "empty", "No model traces recorded for this case.");
+    return node("ol", "item-list trace-runs", data.items.map(run => node("li", "", traceRun(run, true))));
+  }
+  if (!data.run) return node("p", "empty", "This run is unavailable.");
+  return node("div", "", traceRun(data.run, false),
+    node("p", "trace-note", "Excerpts show up to 480 characters each. Reasoning appears only when recorded as text."),
+    data.items.length ? traceSteps(data.items) : node("p", "empty", "No recorded steps for this run."));
 }
