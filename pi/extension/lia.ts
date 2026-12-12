@@ -1597,6 +1597,13 @@ export default async function lia(pi: ExtensionAPI) {
       annotations: { readOnlyHint: !tool.mutating && !tool.mutatingIf && !tool.mutatingUnless },
       executionMode: "sequential",
       async execute(toolCallId, args, signal, _onUpdate, ctx) {
+        // Pi only stops when every result in a batch requests termination. Keep
+        // publication separate so other calls cannot restart a finished review.
+        if (tool.name === "finalize_report" && (lastResponse?.structured_tool_calls ?? 0) > 1) {
+          const code = "publish_separately";
+          toolReceipts.set(toolCallId, { status: "not_executed", code });
+          return modelResult({ code, error: "Report not published. Check the other results, then call lia_finalize_report alone." }, true);
+        }
         if (tool.name === "work_write" && Object.hasOwn(args, "retry_content")) {
           if (!rejectedDraft || args.retry_content !== rejectedDraft.key || Object.keys(args).length !== 2
             || typeof args.path !== "string" || credentials.inValue(rejectedDraft.content)) {
@@ -1667,12 +1674,31 @@ export default async function lia(pi: ExtensionAPI) {
         if (automatic && status === "completed" && !response.details?.presentation_truncated && object(value.result)) {
           progress.leads.observe(tool.name, value.result);
         }
+        const published = tool.name === "finalize_report" && status === "completed"
+          && object(reply.result) && typeof reply.result.id === "number" && reply.result.id > 0
+          && typeof reply.result.path === "string" ? reply.result : undefined;
         toolReceipts.set(toolCallId, {
           operation_id: id, status, code: reply.code, repetition: repetitionTrace(advisory),
+          ...(published && { ends_turn: true, report_id: published.id }),
           investigation_leads: leadCounts(leads),
           model_result_truncated: response.details?.presentation_truncated ?? false,
           core_result_omitted: mutating && object(reply.result) && reply.result.omitted === true || undefined,
         });
+        if (published) {
+          // Pi's print mode normally prints a final assistant message. The Core
+          // receipt is authoritative and needs no further provider request.
+          const path = credentials.text(String(published.path)).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "?");
+          const notice = [automatic ? `Report file: ${path}` : `Saved report #${published.id} at ${path}`];
+          if (typeof published.evidence_count === "number" && published.evidence_count > 0
+            && typeof published.verified_evidence === "number") {
+            notice.push(`Verified ${published.verified_evidence}/${published.evidence_count} cited records against originals.`);
+          }
+          const changed = typeof published.evidence_state_changes === "number" && published.evidence_state_changes > 0;
+          if (changed) notice.push("Evidence status changed since review. See the evidence JSON.");
+          if (ctx.hasUI) ctx.ui.notify(notice.join("\n"), changed ? "warning" : "info");
+          else console.error(notice.join("\n"));
+          return { ...response, terminate: true };
+        }
         return response;
       },
     });

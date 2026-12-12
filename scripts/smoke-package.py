@@ -28,7 +28,6 @@ INVESTIGATION_PROMPT = "Write a short report about the indexed synthetic evidenc
 DEFAULT_OBJECTIVE = "Investigate the supplied logs according to the system investigation policy."
 OBJECTIVE_OPEN = "<lia-investigation-objective>\n"
 CHECKPOINT = "LIA case checkpoint."
-INVESTIGATION_ANSWER = "The packaged investigation saved its evidence report."
 REPORT_TITLE = "Packaged evidence report"
 REPORT_PATH = "package-evidence.md"
 COUNT_TEXT = "text absent from the fixture"
@@ -180,6 +179,7 @@ class Provider(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         delta, finish = {"role": "assistant", "content": self.server.answer}, "stop"
+        tool = None
         if summarizing:
             # A provider-generated summary must never be needed for automatic compaction.
             delta["content"] = "Unexpected fixture summary."
@@ -219,6 +219,11 @@ class Provider(BaseHTTPRequestHandler):
                     "index": 0, "id": call, "type": "function",
                     "function": {"name": tool, "arguments": json.dumps(args)},
                 }]}
+                if call == "manual-mixed":
+                    delta["tool_calls"].append({
+                        "index": 1, "id": "manual-parallel", "type": "function",
+                        "function": {"name": "lia_work_list", "arguments": "{}"},
+                    })
                 finish = "tool_calls"
             elif self.server.output_limited:
                 delta, finish = {"role": "assistant", "content": "Partial investigation."}, "length"
@@ -232,7 +237,7 @@ class Provider(BaseHTTPRequestHandler):
                     "choices": [{"index": 0, "delta": update, "finish_reason": stop}],
                 }
                 self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
-            if finish == "stop" and self.server.compaction_fixture:
+            if self.server.compaction_fixture and (finish == "stop" or tool == "lia_finalize_report"):
                 input_tokens = 2048 if summarizing else 30_000
                 usage = {"prompt_tokens": input_tokens, "completion_tokens": 10, "total_tokens": input_tokens + 10}
                 chunk.update(choices=[], usage=usage)
@@ -361,18 +366,14 @@ def message_texts(payload, role):
 
 
 def run_investigation(args, source, case, original_sha, env, server):
-    server.tool_steps = REPORT_STEPS
-    server.answer = INVESTIGATION_ANSWER
-    before = len(server.fixture_requests)
-    result = invoke([*args, "investigate", str(source), "--prompt", INVESTIGATION_PROMPT], env)
-    assert INVESTIGATION_ANSWER in result.stdout, (result.stdout, result.stderr)
-    assert "Saved report #1" in result.stderr, result.stderr
+    result, first, last = run_steps(
+        [*args, "investigate", str(source), "--prompt", INVESTIGATION_PROMPT], env, server, REPORT_STEPS,
+        EXPLICIT_TOKEN,
+    )
+    assert REPORT_PATH in result.stderr and "Verified 1/1 cited records" in result.stderr, result
+    assert "Saved report #1" in result.stderr, result
     assert not (case / ".lia-web.json").exists(), "Dashboard descriptor survived noninteractive Pi exit."
 
-    requests = server.fixture_requests[before:]
-    assert len(requests) == len(REPORT_STEPS) + 1, requests
-    payloads = [verify_provider_request(request, EXPLICIT_TOKEN) for request in requests]
-    first, last = payloads[0], payloads[-1]
     objectives = list(message_texts(first, "user"))
     assert any(
         f"{OBJECTIVE_OPEN}{INVESTIGATION_PROMPT}" in prompt and "Publish a reviewed report." in prompt
@@ -381,7 +382,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     expected_skill = (Path(args[0]).parent / "pi" / REPORTING_SKILL).read_bytes()
     verify_reporting_skill(last, expected_skill, origin="bundled", call=AUTOMATIC_REPORTING_CALL)
     assert "investigation_leads" not in read_tool_reply(last, AUTOMATIC_REPORTING_CALL)
-    verify_reporting_trace(args, env, DRAFT_CALL, expected_skill, origin="bundled")
+    verify_reporting_trace(args, env, DRAFT_CALL, expected_skill, origin="bundled", published=True)
     indexed = read_result(last, "fixture-index")
     assert indexed["source_id"] == 1 and indexed["records"] == 1, indexed
     evidence = read_result(last, "fixture-read-original")
@@ -472,9 +473,8 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert cards["E1"]["original_status"] == "verified", cards
     assert cards["Q3"]["total_groups"] == 1, cards
     assert [warning["candidate"] for warning in review["result"]["citation_warnings"]] == ["Q4"], review
-    saved = read_tool_reply(last, REPORT_CALL)
-    assert saved["status"] == "completed" and saved["result"]["verified_evidence"] == 1, saved
-    assert saved["result"]["query_count"] == 3, saved
+    saved = published_result(case, REPORT_CALL)
+    assert saved["verified_evidence"] == 1 and saved["query_count"] == 3, saved
 
     report = (case / "reports" / REPORT_PATH).read_text(encoding="utf-8")
     assert (case / "work" / REPORT_PATH).read_text(encoding="utf-8") == REPORT_DRAFT
@@ -560,6 +560,19 @@ def read_result(payload, call):
     return reply["result"]
 
 
+def published_result(case, call):
+    # No follow-up model request carries this receipt. Check the persisted tool result directly.
+    [session] = (case / "pi-sessions").glob("*.jsonl")
+    entries = list(map(json.loads, session.read_text(encoding="utf-8").splitlines()))
+    [saved] = [item["message"] for item in entries if item.get("message", {}).get("toolCallId") == call]
+    assert saved["toolName"] == "lia_finalize_report" and not saved["isError"], saved
+    reply = json.loads(saved["content"][0]["text"])
+    assert reply["status"] == "completed", reply
+    settled = next(item["data"] for item in reversed(entries) if item.get("customType") == "lia.provider-settled")
+    assert settled["status"] == "completed", settled
+    return reply["result"]
+
+
 def verify_incomplete_trace(args, env, stop_reason):
     runs = json.loads(invoke([*args, "trace", "list"], env).stdout)
     latest = max(runs, key=lambda run: run["id"])
@@ -577,7 +590,9 @@ def run_steps(args, env, server, steps, token=TOKEN, *, input_text=None):
     before = len(server.fixture_requests)
     result = invoke(args, env, input_text=input_text)
     payloads = [verify_provider_request(request, token) for request in server.fixture_requests[before:]]
-    assert len(payloads) == len(steps) + 1, payloads
+    published = steps and steps[-1][1] == "lia_finalize_report"
+    expected = len(steps) if published else len(steps) + 1
+    assert len(payloads) == expected, (len(payloads), expected)
     return result, payloads[0], payloads[-1]
 
 
@@ -627,7 +642,7 @@ def verify_reporting_skill(payload, expected, *, origin, call=REPORTING_CALL):
     assert skill["markdown"].encode("utf-8") == expected[:next_offset], "Pi returned different reporting instructions."
 
 
-def verify_reporting_trace(args, env, draft_call, expected, *, origin):
+def verify_reporting_trace(args, env, draft_call, expected, *, origin, published=False):
     runs = json.loads(invoke([*args, "trace", "list"], env).stdout)
     latest = max(runs, key=lambda run: run["id"])
     lines = invoke([*args, "trace", "export", str(latest["id"])], env).stdout.splitlines()
@@ -641,6 +656,14 @@ def verify_reporting_trace(args, env, draft_call, expected, *, origin):
                        and event["data"]["tool"] == "work_write" and event["data"]["status"] == "completed")
     assert first_draft["data"]["provider_call_sha256"] == sha256(draft_call.encode()).hexdigest(), first_draft["data"]
     assert read["sequence"] < first_draft["sequence"], "Draft was written before reading the reporting skill."
+    if published:
+        assert latest["status"] == "completed", latest
+        publications = [event for event in events if event["kind"] == "tool.status"
+                        and event["data"]["tool"] == "finalize_report"]
+        [saved] = [event for event in publications if event["data"].get("ends_turn")]
+        assert saved["data"]["status"] == "completed" and saved["data"]["report_id"] == 1, saved
+        assert not any(event["kind"] == "provider.request" and event["sequence"] > saved["sequence"]
+                       for event in events)
 
 
 def verify_reporting_prompt(payload, binary):
@@ -714,7 +737,7 @@ def verify_case_compaction(binary, root, source, env, server):
     assert "Saved report #2" in second.stderr, second.stderr
     requests = [request[2] for request in server.fixture_requests[before:]]
     assert any(new_objective in text for text in message_texts(requests[0], "user"))
-    assert len(requests) == len(server.tool_steps) + 1, len(requests)
+    assert len(requests) == len(server.tool_steps), len(requests)
     [session] = (case / "pi-sessions").glob("*.jsonl")
     compaction = [entry for entry in map(json.loads, session.read_text(encoding="utf-8").splitlines())
                   if entry.get("type") == "compaction"][-1]
@@ -955,9 +978,9 @@ def verify_default_investigation(binary, root, env, server):
     assert read_result(last, "fixture-seen")["original_status"] == "verified"
     assert read_result(last, "fixture-omitted")["items"][0]["omitted_fields"] == ["detail"]
     verify_investigation_leads(last, REVIEW_CALL, "action")
-    verify_reporting_trace(args, env, DEFAULT_DRAFT_CALL, expected_skill, origin="bundled")
-    assert INVESTIGATION_ANSWER in result.stdout and "Saved report #1" in result.stderr, result
-    assert read_result(last, REPORT_CALL)["verified_evidence"] == 1
+    verify_reporting_trace(args, env, DEFAULT_DRAFT_CALL, expected_skill, origin="bundled", published=True)
+    assert DEFAULT_REPORT_PATH in result.stderr and "Saved report #1" in result.stderr, result
+    assert published_result(case, REPORT_CALL)["verified_evidence"] == 1
     assert (case / "reports" / DEFAULT_REPORT_PATH).is_file()
     proof = json.loads((case / "reports" / "default-objective.evidence.json").read_text(encoding="utf-8"))
     assert proof["direct_evidence"] == [1], proof
@@ -968,7 +991,7 @@ def verify_default_investigation(binary, root, env, server):
         assert (case / "reports" / DEFAULT_REPORT_PATH).stat().st_mode & 0o077 == 0
 
     # Switch the configured model on resume while the previous one remains available.
-    # Fail diagnostic writes after schema validation, then publish and hit the output cap.
+    # Fail diagnostic writes after schema validation. Any request after publication would hit the output cap.
     profile = root / "updated profile"
     profile.mkdir()
     models = json.loads((Path(env["LIA_PI_PROFILE"]) / "models.json").read_text(encoding="utf-8"))
@@ -1001,14 +1024,13 @@ def verify_default_investigation(binary, root, env, server):
                          for call, tool, values in steps]
     server.output_limited = True
     try:
-        limited = invoke([*args, "investigate", str(source)], resumed_env, check=False)
+        published = invoke([*args, "investigate", str(source)], resumed_env)
     finally:
         server.output_limited = False
         server.tool_steps = ()
-    assert limited.returncode == 2 and "output token limit" in limited.stderr, limited
-    assert (case / "reports" / "second.md").is_file(), limited
+    assert "Saved report #2" in published.stderr and (case / "reports" / "second.md").is_file(), published
     resumed = server.fixture_requests[before:]
-    assert resumed and all(request[2]["model"] == selected for request in resumed)
+    assert len(resumed) == len(steps) and all(request[2]["model"] == selected for request in resumed)
     last = verify_provider_request(resumed[-1], EXPLICIT_TOKEN)
     discovery = read_tool_reply(last, "second-discovery")
     assert discovery["name"] == "log-discovery" and "investigation_leads" not in discovery, discovery
@@ -1028,11 +1050,28 @@ def verify_custom_reporting(binary, root, env, server):
         b"# Local triage report\n\nWrite a short triage note.\n"
     )
     path.write_bytes(custom)
-    args = [str(binary), "-w", str(root / "custom reporting case")]
-    _, _, last = run_steps([*args, "--skill-dir", str(config), "chat"], env, server, MANUAL_REPORT_STEPS,
-                           EXPLICIT_TOKEN, input_text="Prepare a short triage report.\n")
+    case = root / "custom reporting case"
+    args = [str(binary), "-w", str(case)]
+    publication = {"path": MANUAL_DRAFT_PATH, "title": "Manual fixture", "no_findings": True}
+    steps = (*MANUAL_REPORT_STEPS,
+             ("manual-premature", "lia_finalize_report", publication),
+             (REVIEW_CALL, "lia_report_review", {"path": MANUAL_DRAFT_PATH}),
+             ("manual-mixed", "lia_finalize_report", publication),
+             (REPORT_CALL, "lia_finalize_report", publication))
+    result, _, last = run_steps([*args, "--skill-dir", str(config), "chat"], env, server, steps,
+                                EXPLICIT_TOKEN, input_text="Prepare a short triage report.\n")
+    assert "Saved report #1" in result.stderr and MANUAL_DRAFT_PATH in result.stderr, result
     verify_reporting_skill(last, custom, origin="user")
-    verify_reporting_trace(args, env, MANUAL_DRAFT_CALL, custom, origin="user")
+    verify_reporting_trace(args, env, MANUAL_DRAFT_CALL, custom, origin="user", published=True)
+    assert read_tool_reply(last, "manual-premature")["status"] == "failed"
+    assert read_result(last, REVIEW_CALL)["publishable"]
+    assert read_tool_reply(last, "manual-mixed")["code"] == "publish_separately"
+    assert read_tool_reply(last, "manual-parallel")["status"] == "completed"
+    assert published_result(case, REPORT_CALL)["no_findings"]
+    assert (case / "reports" / MANUAL_DRAFT_PATH).is_file()
+    followup, _, _ = run_steps([*args, "--skill-dir", str(config), "chat"], env, server, (),
+                               EXPLICIT_TOKEN, input_text="What remains open?\n")
+    assert ANSWER in followup.stdout, followup
 
 
 def verify_append(args, source, raw, evidence, env, server):

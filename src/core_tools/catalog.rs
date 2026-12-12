@@ -357,7 +357,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!(["path"])),
         ("materialize", "Cache indexed log text for a selected window of one source. Evidence IDs remain stable. Returns counts and byte totals.", cache_write, json!(["source_id"])),
         ("unmaterialize", "Evict cached log text for a selected window after verifying the original. Returns counts and byte totals.", cache_window, json!(["source_id"])),
-        ("finalize_report", "Publish only after assessing coverage and conclusions. publishable confirms mechanical checks only. Copy next_args from report_review and add title.", json!({
+        ("finalize_report", "Publish after assessing coverage and conclusions. publishable confirms mechanical checks only. Copy next_args from report_review and add title. Call alone. Success ends this turn.", json!({
             "path":{"type":"string","description":"Relative .md path under work/. Publishes at the same relative path under reports/."},
             "title":{"type":"string"}, "scope":selector,
             "expected_sha256":{"type":"string","description":"Optional additional check against the current draft hash."},
