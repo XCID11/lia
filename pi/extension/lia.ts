@@ -6,7 +6,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { StopReason } from "@earendil-works/pi-ai";
 import { CustomEditor, type CompactionEntry, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { operatorMessages, registerCaseCompaction, type ReplayStats } from "./compaction.ts";
+import { DraftProgress, operatorMessages, registerCaseCompaction, type ReplayStats } from "./compaction.ts";
 
 type ObjectValue = Record<string, unknown>;
 type TraceOutcome = "completed" | "incomplete" | "failed" | "cancelled";
@@ -390,7 +390,8 @@ const RESULT_FIELDS = [
   "next_before", "open_todos_next_offset", "offset", "offset_unit", "citation_warning_next_args",
   "field_check_args", "field_check_guidance", "timeline", "timeline_guidance", "no_field_checks_reason",
   "preview_next_args", "review_progress", "query_scope", "unpassed_checks", "unresolved_citations", "finding_review", "detail_args",
-  "publishable", "narrative_assessed_by_core", "missing_citations", "citation_warning_summary", "citation_repair",
+  "publishable", "narrative_assessed_by_core", "missing_citations", "citation_warning_summary", "citation_warning_offset",
+  "citation_warning_remaining", "citation_warnings", "citation_repair",
   "check_repair", "failed_checks_omitted", "failed_check_guidance", "failed_check_details_limited",
   "direct_citations_omitted", "direct_citation_guidance", "direct_citations", "citation_index", "saved_page", "measurement_basis", "count_guidance",
   "classification", "status", "kind", "complete", "truncated", "omitted", "bytes", "measurement_insert",
@@ -727,7 +728,7 @@ class ProgressObserver {
   readonly leads = new InvestigationLeads();
   #calls = new Map<string, RepeatedCall>();
   #failures = new Map<string, RepeatedCall>();
-  #drafts = new Map<string, string>();
+  #drafts = new Map<string, { revision: string; progress: DraftProgress }>();
   #indexedRevision = 0;
 
   reset() {
@@ -757,8 +758,19 @@ class ProgressObserver {
     const restart = object(reply.restart_args) ? reply.restart_args : {};
     const observed = work ? fileRevision(tool === "report_review" ? data.draft_sha256 : data.sha256)
       ?? fileRevision(reply.current_sha256) ?? fileRevision(restart.expected_sha256) : undefined;
-    if (path && observed) remember(this.#drafts, path, observed);
-    const revision = observed ?? (path ? this.#drafts.get(path) : undefined) ?? fileRevision(request.expected_sha256);
+    const draft = path ? this.#drafts.get(path) : undefined;
+    const revision = observed ?? draft?.revision ?? fileRevision(request.expected_sha256);
+    if (path && observed) {
+      const progress = draft?.revision === observed ? draft.progress : new DraftProgress();
+      remember(this.#drafts, path, { revision: observed, progress });
+      if (reply.status === "completed" && (tool === "work_read" || tool === "report_review")
+        && progress.observe(data) && (tool === "work_read" || action === "read_warnings")) {
+        return {
+          code: "repeated_page", match: "same_revision_range", action,
+          next: progress.action() ?? "This range was already returned for this revision. Use it for a targeted edit or inspect the outstanding evidence.",
+        };
+      }
+    }
     if (reply.status === "completed" && !reply.replayed) {
       if (mutating && ["index_source", "materialize", "unmaterialize", "classify"].includes(tool)
         && data.changed !== false && !(tool === "classify" && request.action === "preview")

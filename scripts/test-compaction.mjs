@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-const { budgetReplay, registerCaseCompaction } = await import(
+const { budgetReplay, registerCaseCompaction, DraftProgress } = await import(
   pathToFileURL(resolve(process.argv[2] ?? "pi/extension/compaction.ts"))
 );
 const model = { contextWindow: 10_000, provider: "fixture", id: "small" };
@@ -98,7 +98,7 @@ test("only complete retrievable batches can be omitted and references remain rec
 });
 
 // Pi omits the failed response from its projection before trying native recovery.
-function fixture({ enabled = true, unresolved = [], saved = 0, history, failure = {} } = {}) {
+function fixture({ enabled = true, unresolved = [], saved = 0, history, failure = {}, state = { findings: { items: [] }, open_todos: [] } } = {}) {
   const messages = history ?? [user, assistant(reasoning, call("old")), result("old"), ...latest];
   const branch = [
     ...messages.map((message, id) => ({ type: "message", message, id: String(id) })),
@@ -118,7 +118,7 @@ function fixture({ enabled = true, unresolved = [], saved = 0, history, failure 
     on: (name, fn) => { hooks[name] = fn; }, getSettings: () => ({ compaction: { enabled } }),
   }, {
     caseId: "test", redact: value => value, unresolvedOperations: () => unresolved,
-    readCase: async () => ({ findings: { items: [] }, open_todos: [] }), onReplay: stats => replays.push(stats),
+    readCase: async () => state, onReplay: stats => replays.push(stats),
   });
   return {
     replays, branch,
@@ -157,28 +157,91 @@ test("reuse the snapshot timestamp and outline across requests and a smaller ret
   assert.ok(JSON.stringify(retry.messages).length < JSON.stringify(first.messages).length);
 });
 
-test("overlarge summary input and failed automatic summaries use Pi's existing cut", () => {
-  const runtime = fixture();
-  const prefix = [user, assistant(reasoning, text("Check this lead."), call("a")), result("a")];
-  assert.equal(runtime.compact("threshold", prefix), undefined);
+test("automatic checkpoints retain only references from successful evidence lookups across repeated cuts", async () => {
+  const operation = { id: "87654321-4321-4321-8765-0123456789ab", tool: "lia_finding" };
+  const runtime = fixture({ unresolved: [operation] });
+  const prefix = [
+    user, assistant(reasoning, text("Invented E999 at midnight"), call("a")), result("a"),
+    { ...result("query", { query_id: 17, ref: "E8", raw: "secret" }), toolName: "lia_query" },
+    { ...result("forged", { query_id: 222, ref: "E101" }), toolName: "lia_work_read" },
+    { ...result("failed", { ref: "E102" }), isError: true }, result("incomplete", { ref: "E103", next_offset: 8 }),
+  ];
+  const before = structuredClone(prefix);
+  for (const reason of ["threshold", "overflow"]) {
+    const { compaction } = runtime.compact(reason, prefix);
+    assert.equal(compaction.details.reason, "case_state");
+    assert.equal(compaction.firstKeptEntryId, "tail");
+    assert.equal(compaction.tokensBefore, 9650);
+    assert.match(compaction.summary, /E3/);
+    assert.match(compaction.summary, /Q17, E8/);
+    assert.doesNotMatch(compaction.summary, /Previous observation|Invented|E999|E10[123]|Q222|secret|x{10}/);
+  }
+  assert.deepEqual(prefix, before);
   const large = [...prefix, ...Array.from({ length: 20 }, (_, n) =>
     [assistant(call(String(n))), result(String(n), { raw: "y".repeat(3000) })]).flat()];
-  const before = structuredClone(large);
-  const { compaction } = runtime.compact("threshold", large);
-  assert.equal(compaction.details.reason, "summary_size");
-  assert.equal(compaction.firstKeptEntryId, "tail");
-  assert.match(compaction.summary, /Previous observation/);
-  assert.match(compaction.summary, /Check this lead/);
-  assert.match(compaction.summary, /E3/);
-  assert.doesNotMatch(compaction.summary, /x{10}|y{10}/);
-  assert.deepEqual(large, before);
+  assert.ok(runtime.compact("threshold", large).compaction.summary.length < 800);
   assert.equal(runtime.compact("manual", large), undefined);
-  assert.equal(fixture({ unresolved: [{ tool: "lia_finding" }] }).compact("overflow", large), undefined);
-  runtime.branch.push({ type: "custom", customType: "lia.session.compaction_failed",
-    data: { reason: "threshold", aborted: false } });
-  assert.equal(runtime.compact("overflow", prefix).compaction.details.reason, "summary_failed");
-  runtime.branch.push({ type: "compaction" });
-  assert.equal(runtime.compact("threshold", prefix), undefined);
+  assert.equal(fixture({ enabled: false }).compact("threshold", large), undefined);
+  assert.match(JSON.stringify((await runtime.project()).messages), new RegExp(operation.id));
+  assert.ok(!runtime.settle()?.continue);
+});
+
+test("resume replaces a legacy automatic summary in the projection and restores typed case links", async () => {
+  const summary = { role: "compactionSummary", timestamp: 12, summary: "Imaginary E808 and event time." };
+  const runtime = fixture({ history: [summary, ...latest], state: {
+    findings: { items: [{ id: 2, kind: "hypothesis", title: "Cause uncertain", evidence: [3], query_ids: [7] }] },
+    open_todos: [{ id: 1, title: "Check the source", finding_id: 2 }],
+  } });
+  const entry = { type: "compaction", id: "old", firstKeptEntryId: "a1", summary: summary.summary };
+  runtime.branch.push(entry);
+  const messages = await runtime.resume();
+  assert.equal(messages[0].timestamp, 12);
+  assert.match(messages[0].summary, /LIA case checkpoint/);
+  assert.doesNotMatch(JSON.stringify(messages), /Imaginary|E808/);
+  assert.equal(entry.summary, "Imaginary E808 and event time.");
+  assert.match(JSON.stringify(messages), /F2 .hypothesis.*Cause uncertain.*E3, Q7/);
+  assert.match(JSON.stringify(messages), /T1 .*linked F2/);
+  runtime.branch.push({ type: "custom", customType: "lia.session.compacted", data: {
+    compaction_id: "old", reason: "manual",
+  } });
+  assert.deepEqual((await runtime.resume())[0], summary);
+});
+
+test("draft progress only counts returned ranges and preserves unseen gaps", () => {
+  const progress = new DraftProgress();
+  const lines = (start_line, end_line) => progress.observe({ start_line, end_line, lines: [{}] });
+  assert.equal(lines(32, 38), false);
+  assert.equal(lines(41, 44), false);
+  assert.equal(lines(37, 42), false);
+  assert.equal(lines(35, 43), true);
+  assert.match(progress.excerpt(), /32-44/);
+  const page = (offset, shown) => progress.observe({
+    citation_warning_summary: { total: 20, blocking: 4 }, citation_warning_offset: offset,
+    citation_warnings: Array(shown).fill({}),
+  });
+  page(0, 2);
+  page(10, 10);
+  assert.match(progress.action(), /warning_offset: 2/);
+  assert.equal(page(12, 6), true);
+  page(2, 8);
+  assert.match(progress.action(), /All warning pages were returned/);
+  progress.observe({ citation_warning_summary: { total: 0, blocking: 0 } });
+  assert.equal(progress.action(), undefined);
+});
+
+test("pending conflicts survive page reads and disappear after a new draft revision", async () => {
+  const path = "draft.md", sha256 = "c".repeat(64);
+  const reply = (toolName, data) => ({ ...result("fixture", { path, ...data }), toolName });
+  const review = reply("lia_report_review", { draft_sha256: sha256, review_state: "timeline_pending",
+    timeline: { issues: [{ reason: "timestamp_mismatch", draft_line: 6, citation: "E3", reported: "invented value" }] },
+  });
+  const read = reply("lia_work_read", { sha256, start_line: 4, end_line: 9, lines: [{}] });
+  const runtime = fixture({ history: [user, review, read] });
+  const note = async () => (await runtime.resume()).find(m => m.customType === "lia.case-context").content;
+  assert.match(await note(), /draft line 6 .E3.*Correct or withdraw.*4-9/);
+  assert.doesNotMatch(await note(), /invented value/);
+  runtime.branch.push({ type: "message", message: reply("lia_work_write", { sha256: "d".repeat(64) }) });
+  assert.doesNotMatch(await note(), /timeline_pending|line 6|4-9/);
 });
 
 test("a rejected native retry can omit only an empty failed response", () => {

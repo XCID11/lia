@@ -1,4 +1,4 @@
-import { convertToLlm, serializeConversation, type ExtensionAPI, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isContextOverflow } from "@earendil-works/pi-ai";
 
 type Message = Extract<SessionEntry, { type: "message" }>["message"];
@@ -34,11 +34,73 @@ interface OperatorMessage {
 interface Draft {
   path: string;
   sha256: string;
+  progress: DraftProgress;
   review?: string;
   continuation?: string;
   currentChecks?: string;
   unresolvedChecks?: string;
   unresolvedCitations?: string;
+}
+
+// Track only ranges actually returned for one draft hash. A displayed page
+// says nothing about whether its contents were assessed or approved.
+function includeRange(ranges: [number, number][], start: number, end: number) {
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start) return false;
+  if (ranges.some(([a, b]) => a <= start && b >= end)) return true;
+  for (let i = ranges.length - 1; i >= 0; i--) {
+    const [a, b] = ranges[i];
+    if (b < start || a > end) continue;
+    start = Math.min(start, a);
+    end = Math.max(end, b);
+    ranges.splice(i, 1);
+  }
+  ranges.push([start, end]);
+  ranges.sort((a, b) => a[0] - b[0]);
+  if (ranges.length > 32) ranges.pop();
+  return false;
+}
+
+export class DraftProgress {
+  #lines: [number, number][] = [];
+  #warnings: [number, number][] = [];
+  #total = 0;
+  #blocking = 0;
+  #conflict?: string;
+
+  observe(data: JsonObject) {
+    if (typeof data.start_line === "number" && typeof data.end_line === "number" && Array.isArray(data.lines)) {
+      return includeRange(this.#lines, data.start_line, data.end_line + 1);
+    }
+    if (typeof data.review_state === "string") {
+      const issue = object(data.timeline) && rows(data.timeline.issues).find(i => i.reason === "timestamp_mismatch");
+      this.#conflict = issue && id(issue.draft_line) && typeof issue.citation === "string" && /^E[1-9]\d{0,18}$/.test(issue.citation)
+        ? `Timestamp mismatch at draft line ${issue.draft_line} (${issue.citation}). Compare the whole claim with the original. Correct or withdraw unsupported passages and review the edit.`
+        : undefined;
+    }
+    const summary = data.citation_warning_summary;
+    if (!object(summary) || typeof summary.total !== "number" || typeof summary.blocking !== "number") return false;
+    if (this.#total !== summary.total || this.#blocking !== summary.blocking) this.#warnings = [];
+    this.#total = summary.total;
+    this.#blocking = summary.blocking;
+    const offset = data.citation_warning_offset;
+    return typeof offset === "number" && Array.isArray(data.citation_warnings)
+      && includeRange(this.#warnings, offset, offset + data.citation_warnings.length);
+  }
+
+  action() {
+    if (this.#blocking) {
+      const shown = this.#warnings[0]?.[0] === 0 ? this.#warnings[0][1] : 0;
+      const next = shown < this.#total ? `Next unseen warning_offset: ${shown}.`
+        : "All warning pages were returned. Apply confirmed citation_fixes together. Reopen only missing details.";
+      return `${this.#blocking} blocking citation warnings. ${next}`;
+    }
+    return this.#conflict;
+  }
+
+  excerpt() {
+    const ranges = this.#lines.slice(0, 6).map(([a, b]) => a + 1 === b ? String(a) : `${a}-${b - 1}`);
+    return ranges.length ? `Previously returned draft lines: ${ranges.join(", ")}${this.#lines.length > ranges.length ? ", …" : ""}` : undefined;
+  }
 }
 
 function object(value: unknown): value is JsonObject {
@@ -108,7 +170,7 @@ export function operatorMessages(branch: readonly SessionEntry[]): OperatorMessa
 function operatorExcerpt(text: string, bytes: number): string {
   const encoded = Buffer.from(text);
   if (encoded.length <= bytes) return text;
-  const marker = "\n[Middle omitted from this excerpt. See Pi's conversation summary.]\n";
+  const marker = "\n[Middle omitted from this excerpt. Check the full operator message in the session before acting outside the visible scope.]\n";
   const available = bytes - Buffer.byteLength(marker);
   const front = Math.floor(available / 2);
   let tail = encoded.length - (available - front);
@@ -227,8 +289,7 @@ function shortenWrite(messages: Message[], batch: number, receiptIndex: number):
 }
 
 // Pi's estimate for the retained tail can be optimistic for dense JSON. Only
-// shorten old, recoverable data in this request. Pi still gets the complete
-// conversation for its native summary, and the session file is unchanged.
+// shorten recoverable data in this request. The session file is unchanged.
 export function budgetReplay(messages: Message[], window: number, pressure: Pressure = {}): ReplayStats {
   const summary = messages.findLast(m => m.role === "compactionSummary");
   const latest = messages.findLastIndex(m => m.role === "assistant" && m.stopReason !== "error"
@@ -424,7 +485,8 @@ function workNotes(branch: SessionEntry[], redact: Options["redact"], openedAt: 
       || typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) continue;
     const previous = drafts.get(path);
     if (tool === "lia_work_read" && !previous) continue;
-    const draft: Draft = previous?.sha256 === sha256 ? previous : { path, sha256 };
+    const draft: Draft = previous?.sha256 === sha256 ? previous : { path, sha256, progress: new DraftProgress() };
+    draft.progress.observe(data);
     if (review && typeof data.review_state === "string") {
       draft.review = line(data.review_state, 40, redact);
       const progress = object(data.review_progress) ? data.review_progress : {};
@@ -454,7 +516,8 @@ function workNotes(branch: SessionEntry[], redact: Options["redact"], openedAt: 
     draft.currentChecks ? `checks on this revision: ${draft.currentChecks}` : "",
     draft.unresolvedChecks && draft.unresolvedChecks !== "0" ? `unresolved checks: ${draft.unresolvedChecks}` : "",
     draft.unresolvedCitations && draft.unresolvedCitations !== "0" ? `unresolved citations: ${draft.unresolvedCitations}` : "",
-    draft.continuation,
+    draft.progress.action(), draft.progress.excerpt(),
+    draft.review === "restart_required" || !draft.progress.action() ? draft.continuation : undefined,
   ].filter(Boolean).join(" | "));
   return published ? [published, ...recent] : recent;
 }
@@ -506,6 +569,7 @@ function savedState(snapshot: unknown, operations: unknown[], redact: Options["r
   const findings = rows(findingPage.items).flatMap((finding) => {
     const known = id(finding.id);
     return known ? [{ id: known, title: line(finding.title, 112, redact) || "Untitled",
+      kind: line(finding.kind, 32, redact),
       evidence: ids(finding.evidence), queryIds: ids(finding.query_ids) }] : [];
   }).sort((first, second) => Number(openFindings.has(second.id)) - Number(openFindings.has(first.id))).slice(0, SAVED_ITEMS);
   const evidence = [...findings.flatMap((finding) => finding.evidence.slice(0, 1)), ...findings.flatMap((finding) => finding.evidence)];
@@ -550,7 +614,10 @@ function outline(state: ReturnType<typeof savedState>): string[] {
   const references = [];
   if (!state.available) references.push("Findings:", unavailable);
   else if (state.findings.length) {
-    references.push("Findings:", ...state.findings.map((finding) => `- F${finding.id}: ${finding.title}`));
+    references.push("Findings:", ...state.findings.map((finding) => {
+      const links = [...finding.evidence.slice(0, 3).map(e => `E${e}`), ...finding.queryIds.slice(0, 2).map(q => `Q${q}`)];
+      return `- F${finding.id}${finding.kind ? ` (${finding.kind})` : ""}: ${finding.title}${links.length ? ` | links include ${links.join(", ")}` : ""}`;
+    }));
   } else references.push("Findings:", "- No saved findings returned.");
   if (evidence.length) references.push(`Relevant evidence: ${evidence.map((record) => `E${record}`).join(", ")}`);
   if (state.queries.length) references.push("Saved query previews (retrieve exact results with lia_case_state and query_id):", ...state.queries);
@@ -590,36 +657,46 @@ function lastPressure(branch: SessionEntry[], window: number, model?: { provider
   return { recovery, minimumSavings, measured };
 }
 
-// Pi summarizes the persisted history, not the smaller requests produced by
-// the context hook. If that history no longer fits, use Pi's own cut point
-// and rebuild the objective, case state and work receipts in the context hook.
-function emergencySummary(history: Message[], previous: string | undefined, redact: Options["redact"]) {
+// Pi selects a safe turn boundary and retains the recent exchanges. The
+// checkpoint contains pointers from successful Core replies only. Never
+// recursively summarize generated prose or copy IDs from a draft or call.
+function caseCheckpoint(history: Message[], cut: string) {
   const refs = new Set<string>();
   const tools: string[] = [];
-  let progress = "";
   for (let i = history.length - 1; i >= 0; i--) {
     const m = history[i];
-    if (m.role === "assistant" && !progress) {
-      const visible = m.content.find(p => p.type === "text" && p.text.trim());
-      if (visible?.type === "text") progress = line(visible.text, 800, redact);
-    }
+    if (m.role === "user" && automaticObjective(operatorText(m) ?? "") !== undefined) break;
     if (m.role !== "toolResult") continue;
-    if (tools.length < 8 && /^lia_[a-z_]{1,48}$/.test(m.toolName)) tools.unshift(m.toolName + (m.isError ? " (failed)" : ""));
-    if (refs.size >= MAX_EVIDENCE) continue;
-    const data = successfulToolResult(m);
-    if (!data) continue;
-    const query = id(data.query_id);
+    if (tools.length < 6 && /^lia_[a-z_]{1,48}$/.test(m.toolName)) tools.unshift(m.toolName + (m.isError ? " (failed)" : ""));
+    if (m.toolName === "lia_index_source" && successfulToolResult(m)) break;
+    if (refs.size >= MAX_EVIDENCE || !["lia_query", "lia_read", "lia_group", "lia_count"].includes(m.toolName)) continue;
+    const result = successfulToolResult(m);
+    if (!result || (m.toolName === "lia_read" && incompleteRead(result))) continue;
+    const query = id(result.query_id);
     if (query) refs.add(`Q${query}`);
-    for (const ref of recordRefs(data)) refs.add(ref);
+    for (const ref of recordRefs(result)) refs.add(ref);
   }
   return [
-    "LIA recovery checkpoint. Earlier details are omitted from this request but preserved in the session.",
-    "Use the operator objective and saved case state. Reopen necessary evidence before relying on it.",
+    `LIA case checkpoint. Retained from entry ${cut}.`,
+    "Use saved case state and the operator objective. Reopen evidence before relying on a value. Drafts and earlier conclusions can be wrong.",
     tools.length ? `Recent tools before the retained conversation: ${tools.join(", ")}.` : "",
-    refs.size ? `Recent references, not conclusions: ${[...refs].slice(0, MAX_EVIDENCE).join(", ")}.` : "",
-    progress ? `Earlier assistant text (unverified excerpt): ${progress}` : "",
-    previous ? `Earlier summary (unverified excerpt): ${line(previous, 1800, redact)}` : "",
+    refs.size ? `Recent lookup references: ${[...refs].slice(0, MAX_EVIDENCE).join(", ")}.` : "",
   ].filter(Boolean).join("\n");
+}
+
+// Old automatic summaries can reintroduce unsupported claims on resume.
+// Keep the timestamp for tail budgeting and leave the audit log untouched.
+// An explicit manual /compact still belongs to the operator.
+function projectSummary(messages: Message[], branch: SessionEntry[]) {
+  const index = messages.findLastIndex(m => m.role === "compactionSummary");
+  const summary = messages[index];
+  if (summary?.role !== "compactionSummary") return;
+  const entry = branch.findLast(e => e.type === "compaction");
+  if (entry?.type !== "compaction" || entry.summary !== summary.summary) return;
+  if (entry.fromHook && object(entry.details) && entry.details.reason === "case_state") return;
+  if (branch.some(e => e.type === "custom" && e.customType === "lia.session.compacted" &&
+    object(e.data) && e.data.compaction_id === entry.id && e.data.reason === "manual")) return;
+  messages[index] = { ...summary, summary: caseCheckpoint([], entry.firstKeptEntryId) };
 }
 
 export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
@@ -637,23 +714,13 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
   pi.on("session_compact", refreshContext);
   pi.on("before_agent_start", () => { retried = false; refreshContext(); });
 
-  pi.on("session_before_compact", (event, ctx) => {
-    if (event.reason === "manual" || event.signal.aborted || options.unresolvedOperations().length
-      || pi.getSettings().compaction?.enabled === false) return;
-    const window = ctx.model?.contextWindow;
-    if (!window) return;
-    const { messagesToSummarize, turnPrefixMessages, previousSummary, tokensBefore, firstKeptEntryId } = event.preparation;
-    // Pi sends these as separate requests. Reserve space for its instructions
-    // and output. This byte guard is a heuristic, not a tokenizer.
-    const bytes = (messages: Message[]) => Buffer.byteLength(serializeConversation(convertToLlm(messages)));
-    const largest = Math.max(bytes(messagesToSummarize) + Buffer.byteLength(previousSummary ?? ""), bytes(turnPrefixMessages));
-    const last = event.branchEntries.findLast(e => e.type === "compaction" ||
-      (e.type === "custom" && e.customType === "lia.session.compaction_failed"));
-    const failed = last?.type === "custom" && object(last.data) && !last.data.aborted && last.data.reason !== "manual";
-    if (!failed && largest <= window * 2.75) return;
-    const summary = emergencySummary([...messagesToSummarize, ...turnPrefixMessages], previousSummary, options.redact);
-    return { compaction: { firstKeptEntryId, tokensBefore, summary,
-      details: { reason: failed ? "summary_failed" : "summary_size", summary_input_bytes: largest } } };
+  pi.on("session_before_compact", event => {
+    if (event.reason === "manual" || event.signal.aborted || pi.getSettings().compaction?.enabled === false) return;
+    const { messagesToSummarize, turnPrefixMessages, tokensBefore, firstKeptEntryId } = event.preparation;
+    // The context hook refreshes the DB, in-flight operations and draft
+    // receipts after the cut, even when an earlier operation is unresolved.
+    const summary = caseCheckpoint([...messagesToSummarize, ...turnPrefixMessages], firstKeptEntryId);
+    return { compaction: { firstKeptEntryId, tokensBefore, summary, details: { reason: "case_state" } } };
   });
 
   // Native compaction can return without firing any hooks when its retained
@@ -689,7 +756,7 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
     return { continue: true, entries };
   });
 
-  // Pi owns summary generation and the retained conversation.
+  // Rebuild the case outline once per checkpoint or resumed turn.
   pi.on("context", async (event, ctx) => {
     const usage = ctx.getContextUsage?.();
     const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 32_768;
@@ -728,6 +795,7 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
     if (missing) notes.push({ role: "custom", customType: "lia.operator-context", content: missing, display: false, timestamp: prefixTimestamp });
     notes.push({ role: "custom", customType: "lia.case-context", content: caseNote, display: false, timestamp: prefixTimestamp });
     const messages = event.messages.slice();
+    projectSummary(messages, branch);
     const afterSummary = messages.findLastIndex((message) => message.role === "compactionSummary" || message.role === "branchSummary") + 1;
     messages.splice(afterSummary, 0, ...notes);
     options.onReplay(budgetReplay(messages, contextWindow, pressure));

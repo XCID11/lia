@@ -1590,18 +1590,23 @@ fn mechanical_review_covers_hidden_references_without_preview_pages_or_tokens() 
             .iter()
             .all(|item| item["citation"] != "E99")
     );
-    context.execute(
+    let revised = context.execute(
         "work_write",
         &json!({
             "path":path,"expected_sha256":saved["sha256"],"replace":{"old":"[E99]","new":"[E20]"}
         }),
     )?;
-    let checked = context.execute(
+    let restart = context.execute(
         "report_review",
-        &json!({"path":path,"checks":[
+        &json!({"path":path,"expected_sha256":revised["sha256"],"add_checks":true,"checks":[
             {"evidence_id":20,"field":"decision","equals":"allowed"}
         ]}),
     )?;
+    assert_eq!(restart["review_state"], "restart_required");
+    assert_eq!(restart["publishable"], false);
+    assert_eq!(restart["next_args"]["expected_sha256"], revised["sha256"]);
+    assert!(restart["next_args"].get("add_checks").is_none());
+    let checked = context.execute("report_review", &restart["next_args"])?;
     assert_eq!(checked["review_state"], "checks_pending", "{checked}");
     assert_eq!(checked["failed_checks"][0]["record_id"], 20);
     assert_eq!(checked["unpassed_checks"], 1);
@@ -2163,9 +2168,11 @@ fn timeline_and_original_fields_gate_publication_independently() -> Result<()> {
     assert_eq!(mismatch["citation"], "E1");
     assert_eq!(mismatch["draft_line"], 7);
     assert_ne!(mismatch["line"], mismatch["draft_line"]);
-    assert_eq!(review["next_tool"], "lia_work_read");
-    let page = context.execute("work_read", &review["next_args"])?;
-    assert_eq!(page["start_line"], 7);
+    assert_eq!(mismatch["draft_row"], draft.lines().nth(6).unwrap());
+    assert_eq!(mismatch["draft_row_truncated"], false);
+    assert_eq!(review["next_tool"], "lia_read");
+    let record = context.execute("read", &review["next_args"])?;
+    assert_eq!(record["items"][0]["ref"], "E1");
     assert!(context.execute("finalize_report", &publish).is_err());
     let retry = context.execute(
         "report_review",
@@ -2216,6 +2223,24 @@ fn timeline_and_original_fields_gate_publication_independently() -> Result<()> {
     assert_eq!(audit["coverage"]["records_with_verified_field_matches"], 1);
     assert!(audit.get("no_field_checks_reason").is_none());
     assert_eq!(audit["narrative_assessed_by_core"], false);
+
+    // A clipped claim needs the exact draft line before it can be revised.
+    // Reserve room for this row even with many other timestamp advisories.
+    let long =
+        draft.replace("held", &"\"é🌒".repeat(100)) + "\n" + &"At 01:00:00 [E1].\n".repeat(50);
+    let written = context.execute("work_write", &json!({"path":"long.md","content":long}))?;
+    let review = context.execute("report_review", &json!({"path":"long.md"}))?;
+    assert_eq!(review["review_state"], "timeline_pending");
+    assert!(serde_json::to_vec(&review["timeline"])?.len() < 4096);
+    let issue = &review["timeline"]["issues"][0];
+    assert_eq!(issue["draft_row_truncated"], true);
+    let preview = issue["draft_row"].as_str().unwrap();
+    assert!(!preview.is_empty() && long.lines().nth(6).unwrap().starts_with(preview));
+    assert_eq!(review["next_tool"], "lia_work_read");
+    assert_eq!(review["next_args"]["expected_sha256"], written["sha256"]);
+    assert_eq!(review["next_args"]["line_count"], 1);
+    let page = context.execute("work_read", &review["next_args"])?;
+    assert_eq!(page["start_line"], 7);
     Ok(())
 }
 

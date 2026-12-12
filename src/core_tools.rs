@@ -438,7 +438,16 @@ impl Context<'_> {
             return Ok(page);
         }
         let scope_sha256 = crate::report_review::scope_sha256(self.state, markdown)?;
-        self.reviews.page(
+        // An edit invalidates the live review. Preserve a small, explicitly
+        // revision-bound set of new checks for a fresh review on confirmation.
+        // Replacements and resolutions must stay tied to their prior audit.
+        let new_checks = request.add_checks
+            && request.snapshot.is_none()
+            && request.expected_sha256.is_some()
+            && request.resolve_checks.is_empty()
+            && (1..=crate::report_review::MAX_ADD_CHECKS).contains(&request.checks.len())
+            && request.checks.iter().all(|check| check.check_id.is_none());
+        let mut page = self.reviews.page(
             self.state,
             self.session,
             request,
@@ -448,7 +457,22 @@ impl Context<'_> {
                 rendered_sha256: &rendered_sha256,
             },
             read,
-        )
+        )?;
+        if new_checks
+            && page["review_state"] == "restart_required"
+            && page["recovery_reason"] == "snapshot_unavailable"
+        {
+            let mut retry = options.clone();
+            retry.remove("add_checks");
+            retry.insert("restart".into(), json!(true));
+            page["field_check_guidance"] = json!(
+                "No checks were applied. Confirm the claims still apply. Start a fresh review with checks and any decode_json paths, omitting add_checks."
+            );
+            if serde_json::to_vec(&retry)?.len() <= 2048 {
+                page["next_args"] = Value::Object(retry);
+            }
+        }
+        Ok(page)
     }
 
     fn group(&mut self, args: &Value) -> Result<Value> {

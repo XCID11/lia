@@ -245,7 +245,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             }},
             "offset":{"type":"integer","minimum":0,"description":"Copy preview_next_args or detail next_args one page at a time. Page sizes vary."},
             "snapshot":{"type":"string","description":"Copy preview_next_args to continue optional citation previews. If lost, send only path to recover progress."},
-            "add_checks":{"type":"boolean","description":"Copy keys from field_check_args or replace_check at the top level. Add or replace up to four checks. Omit restart and offset."},
+            "add_checks":{"type":"boolean","description":"Add or replace up to four checks on an active review. After editing, start with path and checks alone. Omit add_checks."},
             "resolve_checks":{"type":"array","maxItems":4,"description":"After removing or qualifying the unsupported claim in the rendered report, review the edited draft again. Then send path and resolve_checks to record it as unverified.","items":{
                 "type":"object","additionalProperties":false,"required":["check_id","reason"],"properties":{
                     "check_id":{"type":"integer","minimum":1},
@@ -254,7 +254,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             }},
             "detail":{"type":"string","description":"Read saved Finding or Q details by citation. Does not advance review."},
             "expected_detail_sha256":{"type":"string","description":"Copy from next_args when continuing citation details."},
-            "warning_offset":{"type":"integer","minimum":0,"description":"List citation warnings only. Start at 0 or copy citation_warning_next_args."},
+            "warning_offset":{"type":"integer","minimum":0,"description":"List citation warnings only. Copy citation_warning_next_args for unseen candidates. Batch confirmed edits with lia_work_write."},
             "expected_sha256":{"type":"string","description":"Optional raw draft revision guard. Required when paging warnings past offset zero."}
         }), json!(["path"])),
         ("query", "Search indexed records. Returns evidence refs, excerpts or selected fields, and coverage omissions.", query_properties, json!([])),

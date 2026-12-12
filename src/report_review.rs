@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
+    case_files::WORK_SPAN_EDITS,
     ingest,
     projection::{self, EvidenceProjection, Selection},
     query,
@@ -25,14 +26,15 @@ const PAGE: usize = 16;
 const DIRECT_ID_PREVIEW: usize = 64;
 const PAGE_BYTES: usize = 14 * 1024;
 const PAGE_WITH_WARNINGS_BYTES: usize = 16 * 1024;
-const WARNING_PAGE_BYTES: usize = 8 * 1024;
+// Leave room for the operation envelope below Pi's 24 KiB result limit.
+const WARNING_PAGE_BYTES: usize = 22 * 1024;
 const DETAIL_BYTES: usize = 2048;
 const DRAFT_PREVIEWS: usize = 2;
 const OPENING_JSON_BYTES: usize = 1792;
 const OPEN_TODOS: usize = 3;
 const TODO_TITLE_JSON_BYTES: usize = 112;
 const RAW_PREVIEW_CHARS: usize = 256;
-const WARNING_PAGE: usize = 16;
+const WARNING_PREVIEW: usize = 16;
 const OBSERVED_FIELDS: usize = 6;
 const OBSERVED_NODES: usize = 32;
 const OBSERVED_VALUE_BYTES: usize = 160;
@@ -708,7 +710,7 @@ pub(crate) fn read(
             &draft_sha,
             rendered,
             citations.warnings(),
-            0,
+            None,
             budget,
         )?;
         if !citations.warnings().is_empty() {
@@ -731,6 +733,14 @@ pub(crate) fn read(
         // A saved measurement can expand into many lines. Only suggest edits
         // against the physical draft, never the generated Markdown coordinates.
         let lines = report::physical_line_starts(markdown);
+        let mut row_budget = if checked.timeline.mismatched > 0 {
+            // Preserve the line-mapping allowance for narrative warnings.
+            crate::report_timeline::PREVIEW_BYTES
+                .saturating_sub(serde_json::to_vec(&checked.timeline)?.len())
+                .saturating_sub(32 * checked.timeline.timestamp_warnings.len())
+        } else {
+            0
+        };
         for issue in checked
             .timeline
             .issues
@@ -748,10 +758,23 @@ pub(crate) fn read(
             };
             if let Some(&start) = lines.get(line as usize)
                 && let Some(ch) = markdown[start..].chars().next()
-                && let Some(ReportPosition::Draft { line, .. }) =
-                    rendered.position(start..start + ch.len_utf8())
+                && let Some(ReportPosition::Draft {
+                    line,
+                    line_start,
+                    line_end,
+                    ..
+                }) = rendered.position(start..start + ch.len_utf8())
             {
                 issue["draft_line"] = json!(line);
+                if issue["reason"] == "timestamp_mismatch" && row_budget > 64 {
+                    // Include the claim alongside the conflicting clock. Charge
+                    // the escaped text plus both JSON keys against Pi's preview.
+                    let row = &draft[line_start..line_end];
+                    let preview = review_prefix(row, (row_budget - 64).min(384));
+                    issue["draft_row"] = json!(preview);
+                    issue["draft_row_truncated"] = json!(preview.len() < row.len());
+                    row_budget = row_budget.saturating_sub(serde_json::to_vec(preview)?.len() + 48);
+                }
             }
         }
         result["citation_index"] = index;
@@ -836,27 +859,43 @@ fn read_warning_page(
     );
     let mut page = json!({"path":request.path,"draft_sha256":draft_sha,"draft_revision_sha256":draft_sha,
         "reviewed_markdown_sha256":draft_sha256(&rendered.markdown)});
+    if !citations.warnings().is_empty() {
+        page["citation_repair"] = citation_repair(&request.path, draft_sha);
+    }
+    let budget = WARNING_PAGE_BYTES.saturating_sub(serde_json::to_vec(&page)?.len());
     add_warning_page(
         &mut page,
         &request.path,
         draft_sha,
         rendered,
         citations.warnings(),
-        offset,
-        WARNING_PAGE_BYTES,
+        Some(offset),
+        budget,
     )?;
     Ok(page)
 }
 
-// Suggest only an explicit list of separate, fully typed IDs. The operator or
-// model still has to select the fix and work_write checks every reference.
-fn grouped_references(warning: &CitationWarning) -> Option<Vec<&str>> {
-    if !matches!(warning.kind, CitationWarningKind::Group)
-        || warning.candidate.len() != warning.byte_end - warning.byte_start
-    {
+pub(crate) fn citation_repair(path: &str, draft_sha: &str) -> Value {
+    json!({"tool":"lia_work_write","arguments":{"path":path,"expected_sha256":draft_sha},
+        "instruction":"Check each candidate in context. Leave ordinary labels alone. Batch confirmed proposed_fix objects or explicit byte_offset and references pairs in citation_fixes. Resolve blocking warnings and review the edited draft."})
+}
+
+// Propose only fully typed, explicit IDs from an editable span. Never expand
+// ranges, infer missing prefixes or turn a truncated candidate into an edit.
+fn suggested_references(warning: &CitationWarning) -> Option<Vec<&str>> {
+    if warning.candidate.len() != warning.byte_end - warning.byte_start {
         return None;
     }
-    let body = warning.candidate.strip_prefix('[')?.strip_suffix(']')?;
+    let raw = warning.candidate.as_str();
+    let body = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| raw.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
+        .unwrap_or(raw)
+        .trim();
+    if !matches!(warning.kind, CitationWarningKind::Group) {
+        return report::parse_reference(body).map(|_| vec![body]);
+    }
     let references = body.split(',').map(str::trim).collect::<Vec<_>>();
     let mut unique = BTreeSet::new();
     ((2..=report::MAX_CITATION_FIX_REFERENCES).contains(&references.len())
@@ -872,19 +911,40 @@ fn add_warning_page(
     draft_sha: &str,
     rendered: &RenderedReport<'_>,
     warnings: &[CitationWarning],
-    offset: usize,
+    warning_offset: Option<usize>,
     budget: usize,
 ) -> Result<()> {
+    let offset = warning_offset.unwrap_or(0);
     ensure!(
         offset == 0 || offset < warnings.len(),
         "Warning offset is outside the citation warnings"
     );
     let mut shown = Vec::new();
-    let mut remaining = budget.saturating_sub(512);
-    for warning in warnings.iter().skip(offset).take(WARNING_PAGE) {
-        let mut item = with_position(warning, warning.byte_start..warning.byte_end, rendered)?;
+    let continuation = warning_args(path, draft_sha, warnings.len());
+    let mut remaining = budget.saturating_sub(256 + serde_json::to_vec(&continuation)?.len());
+    // An ordinary review shares its budget with evidence cards. An explicit
+    // warning page can instead carry a full batch of actionable draft offsets.
+    let limit = if warning_offset.is_some() {
+        WORK_SPAN_EDITS
+    } else {
+        WARNING_PREVIEW
+    };
+    for warning in warnings.iter().skip(offset).take(limit) {
+        let span = warning.byte_start..warning.byte_end;
+        let mut item = match rendered.position(span.clone()) {
+            Some(ReportPosition::Draft {
+                line, byte_start, ..
+            }) if warning_offset.is_some() => {
+                json!({"kind":warning.kind, "candidate":warning.candidate, "blocking":warning.blocking,
+                    "line":warning.line, "draft_line":line, "byte_offset":byte_start})
+            }
+            _ => with_position(warning, span, rendered)?,
+        };
+        if warning.candidate.len() != warning.byte_end - warning.byte_start {
+            item["candidate_truncated"] = json!(true);
+        }
         if let Some(offset) = item["byte_offset"].as_u64()
-            && let Some(references) = grouped_references(warning)
+            && let Some(references) = suggested_references(warning)
         {
             item["proposed_fix"] = json!({"byte_offset":offset,"references":references});
         }
@@ -907,6 +967,9 @@ fn add_warning_page(
     }
     if next < warnings.len() {
         page["citation_warning_next_args"] = warning_args(path, draft_sha, next);
+    }
+    if warning_offset.is_some() {
+        page["citation_warning_remaining"] = json!(warnings.len() - next);
     }
     Ok(())
 }
@@ -1995,6 +2058,73 @@ mod tests {
             let prefix = task["title"].as_str().unwrap();
             assert!(title.starts_with(prefix) && !prefix.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn warning_batch_covers_many_explicit_ids_without_expanding_ranges() -> Result<()> {
+        let state = State::open(std::path::Path::new(":memory:"))?;
+        let draft = format!(
+            "{}{}[E5–E9] [E1, 2] [E1, E1] [{}]",
+            "Ordinary label E12345.\n".repeat(54),
+            "Context (E12345, F23456, Q34567).\n".repeat(24),
+            (100_000..100_020)
+                .map(|n| format!("E{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let rendered = crate::report_measurement::render_with_map(&state, &draft)?;
+        let citations = Citations::scan(&draft);
+        let request = serde_json::from_value(json!({"path":"draft.md","warning_offset":0}))?;
+        let page = read_warning_page(&request, &draft_sha256(&draft), &rendered, &citations, 0)?;
+        assert!(serde_json::to_vec(&page)?.len() <= WARNING_PAGE_BYTES);
+        assert_eq!(page["citation_warning_remaining"], 0);
+        assert!(page.get("citation_warning_next_args").is_none());
+        let warnings = page["citation_warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 82);
+        assert_eq!(warnings[0]["blocking"], false);
+        assert_eq!(warnings[54]["blocking"], true);
+        assert_eq!(warnings[54]["draft_line"], 55);
+        assert_eq!(
+            warnings[54]["proposed_fix"],
+            json!({"byte_offset":draft.find("(E12345").unwrap(),"references":["E12345","F23456","Q34567"]})
+        );
+        assert!(
+            warnings[78..]
+                .iter()
+                .all(|item| item.get("proposed_fix").is_none())
+        );
+        assert_eq!(warnings[81]["candidate_truncated"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn large_warning_lists_page_once_per_offset_with_bounded_bytes() -> Result<()> {
+        let state = State::open(std::path::Path::new(":memory:"))?;
+        let draft = "Mention [E12345678901, F98765432101, Q12345678901].\n".repeat(300);
+        let rendered = crate::report_measurement::render_with_map(&state, &draft)?;
+        let citations = Citations::scan(&draft);
+        let mut args = json!({"path":"draft.md","warning_offset":0});
+        let mut seen = 0;
+        loop {
+            let request: Request = serde_json::from_value(args)?;
+            assert_eq!(request.warning_offset, Some(seen));
+            let page =
+                read_warning_page(&request, &draft_sha256(&draft), &rendered, &citations, seen)?;
+            assert!(serde_json::to_vec(&page)?.len() <= WARNING_PAGE_BYTES);
+            let shown = page["citation_warnings"].as_array().unwrap();
+            assert!((1..=WORK_SPAN_EDITS).contains(&shown.len()));
+            for warning in shown {
+                seen += 1;
+                assert_eq!(warning["draft_line"], seen);
+            }
+            assert_eq!(page["citation_warning_remaining"], 300 - seen);
+            let Some(next) = page.get("citation_warning_next_args") else {
+                break;
+            };
+            args = next.clone();
+        }
+        assert_eq!(seen, 300);
         Ok(())
     }
 

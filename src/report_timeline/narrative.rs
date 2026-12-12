@@ -166,7 +166,12 @@ impl Timeline {
         }
         // Reserve space for the table checks and draft line mappings within
         // the Pi preview. Always report how many other warnings remain.
-        let mut remaining = 3600usize.saturating_sub(serde_json::to_vec(review).unwrap().len());
+        let mut remaining =
+            super::PREVIEW_BYTES.saturating_sub(serde_json::to_vec(review).unwrap().len());
+        if review.mismatched > 0 {
+            // Keep the first blocking row visible even in a long list of advisories.
+            remaining = remaining.saturating_sub(512);
+        }
         for mention in &self.mentions {
             let record = &self.clocks[&mention.id];
             if mention.matches(record) != Some(false) {

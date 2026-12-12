@@ -27,7 +27,7 @@ RESUME_PROMPT = "Continue the same fixture conversation and prepare an investiga
 INVESTIGATION_PROMPT = "Write a short report about the indexed synthetic evidence."
 DEFAULT_OBJECTIVE = "Investigate the supplied logs according to the system investigation policy."
 OBJECTIVE_OPEN = "<lia-investigation-objective>\n"
-NATIVE_SUMMARY = "The native Pi compaction retained this fixture summary."
+CHECKPOINT = "LIA case checkpoint."
 INVESTIGATION_ANSWER = "The packaged investigation saved its evidence report."
 REPORT_TITLE = "Packaged evidence report"
 REPORT_PATH = "package-evidence.md"
@@ -107,6 +107,7 @@ REPORT_STEPS = (
         "path": REPORT_PATH, "content": INITIAL_DRAFT,
     }),
     (LINE_READ_CALL, "lia_work_read", {"path": REPORT_PATH, "start_line": 1, "line_count": 2}),
+    ("subset-lines", "lia_work_read", {"path": REPORT_PATH, "start_line": 1, "line_count": 1}),
     *((call, "lia_work_write", {
         "path": REPORT_PATH, "replace": {"old": f"Absent literal {n}", "new": "unused"},
     }) for n, call in enumerate(MISSING_REPLACEMENT_CALLS)),
@@ -180,7 +181,8 @@ class Provider(BaseHTTPRequestHandler):
         self.end_headers()
         delta, finish = {"role": "assistant", "content": self.server.answer}, "stop"
         if summarizing:
-            delta["content"] = NATIVE_SUMMARY
+            # A provider-generated summary must never be needed for automatic compaction.
+            delta["content"] = "Unexpected fixture summary."
         elif self.server.reasoning_only:
             delta = {"role": "assistant", "reasoning_content": (
                 'Call lia_work_write with {"path":"from-thought.md","content":"fixture"}.'
@@ -440,6 +442,9 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert invalid_kind["invalid"][0]["allowed"] == ["fact", "hypothesis", "finding", "evidence"]
     assert "evidence" in invalid_kind["fix"] and "query_ids" in invalid_kind["fix"], invalid_kind
     lines = read_tool_reply(last, LINE_READ_CALL)["result"]
+    subset = read_tool_reply(last, "subset-lines")
+    assert subset["progress_advisory"]["code"] == "repeated_page", subset
+    assert subset["result"]["lines"] == lines["lines"][:1], subset
     assert lines["lines"][0]["line"] == 1 and lines["lines"][0]["text"] == "# Draft — C:\\logs", lines
     for call in MISSING_REPLACEMENT_CALLS:
         failed = read_tool_reply(last, call)
@@ -647,7 +652,17 @@ def verify_reporting_prompt(payload, binary):
     assert re.search(r"\b(?:Read|Load) (?:the )?`reporting`(?: [Ss]kill)? before drafting\b", policy), policy
 
 
-def verify_native_compaction(binary, root, source, env, server):
+def verify_checkpoint(entry):
+    assert entry["fromHook"] and entry["details"]["reason"] == "case_state", entry
+    assert entry["summary"].startswith(CHECKPOINT) and not entry.get("usage"), entry
+
+
+def verify_checkpoint_trace(event):
+    assert event["from_extension"] and event["checkpoint_reason"] == "case_state", event
+    assert not event.get("summary_usage"), event
+
+
+def verify_case_compaction(binary, root, source, env, server):
     profile = root / "small context fixture profile"
     profile.mkdir()
     models = json.loads((Path(env["LIA_PI_PROFILE"]) / "models.json").read_text(encoding="utf-8"))
@@ -659,7 +674,7 @@ def verify_native_compaction(binary, root, source, env, server):
     }
     (profile / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
     context_env = dict(env, LIA_PI_PROFILE=str(profile))
-    case = root / "native compaction case"
+    case = root / "case checkpoint"
     args = [str(binary), "-w", str(case)]
     old_objective = "Review obsolete fixture objective A."
     tail = "Restrict the scope to window B. \u65e5\u672c\u8a9e\u3067\u78ba\u8a8d\u3059\u308b"
@@ -699,19 +714,20 @@ def verify_native_compaction(binary, root, source, env, server):
     assert "Saved report #2" in second.stderr, second.stderr
     requests = [request[2] for request in server.fixture_requests[before:]]
     assert any(new_objective in text for text in message_texts(requests[0], "user"))
-    assert any(map(summary_request, requests[1:])), "Pi never compacted the conversation."
+    assert len(requests) == len(server.tool_steps) + 1, len(requests)
     [session] = (case / "pi-sessions").glob("*.jsonl")
     compaction = [entry for entry in map(json.loads, session.read_text(encoding="utf-8").splitlines())
                   if entry.get("type") == "compaction"][-1]
-    assert NATIVE_SUMMARY in compaction["summary"] and not compaction.get("fromHook"), compaction
+    verify_checkpoint(compaction)
 
     followup = "Narrow objective B to the verified record and preserve this revised scope."
     _, first, _ = run_steps([*args, "chat"], context_env, server, (), EXPLICIT_TOKEN, input_text=followup + "\n")
     messages = "\n".join(message_texts(first, "user"))
-    assert NATIVE_SUMMARY in messages and followup in messages, messages
+    assert CHECKPOINT in messages and followup in messages, messages
+    assert "Original fixture record" in messages and "E1" in messages, messages
     assert tail in messages and old_objective not in messages, messages
-    # Force a second native summary with a later turn occupying Pi's retained
-    # tail. The fixture summarizer deliberately omits the previous clarification.
+    # Force another checkpoint so the earlier clarification falls out of Pi's
+    # retained tail and must be recovered directly from the operator messages.
     revision = "Apply the original source clock when interpreting this record."
     server.compaction_fixture = True
     try:
@@ -720,19 +736,22 @@ def verify_native_compaction(binary, root, source, env, server):
         server.compaction_fixture = False
     latest = [entry for entry in map(json.loads, session.read_text(encoding="utf-8").splitlines())
               if entry.get("type") == "compaction"][-1]
-    assert latest["id"] != compaction["id"] and NATIVE_SUMMARY in latest["summary"], latest
+    assert latest["id"] != compaction["id"], latest
+    verify_checkpoint(latest)
     continuation = "Continue the current investigation."
     _, first, _ = run_steps([*args, "chat"], context_env, server, (), EXPLICIT_TOKEN, input_text=continuation + "\n")
     messages = "\n".join(message_texts(first, "user"))
-    assert old_objective not in messages and NATIVE_SUMMARY in messages
+    assert old_objective not in messages and CHECKPOINT in messages
+    assert not any(summary_request(item[2]) for item in server.fixture_requests[before:])
     assert all(messages.count(text) == 1 for text in (tail, followup, revision, continuation)), messages
     assert messages.index(tail) < messages.index(followup) < messages.index(revision) < messages.index(continuation)
     runs = json.loads(invoke([*args, "trace", "list"], context_env).stdout)
     compaction_events = [event["data"] for run in runs for event in map(json.loads, invoke(
         [*args, "trace", "export", str(run["id"])], context_env,
     ).stdout.splitlines()) if event.get("kind") == "session.compacted"]
-    assert any(not event["from_extension"] and event["summary_usage"]["input_tokens"] >= 2048
-               for event in compaction_events), compaction_events
+    assert {compaction["id"], latest["id"]} <= {event["compaction_id"] for event in compaction_events}, compaction_events
+    for event in compaction_events:
+        verify_checkpoint_trace(event)
 
 
 def verify_draft_recovery(binary, root, source, env, server):
@@ -803,7 +822,7 @@ def verify_overflow_recovery(binary, root, source, env, server):
     finally:
         server.overflows_left = 0
     requests = server.fixture_requests[before:]
-    assert len(requests) >= 3 and all(summary_request(item[2]) for item in requests[1:-1]), len(requests)
+    assert len(requests) == 2 and not any(summary_request(item[2]) for item in requests), len(requests)
     original, retry = (verify_provider_request(requests[i], EXPLICIT_TOKEN) for i in (0, -1))
     assert server.answer in recovered.stdout, recovered.stderr
     assert "Fixture note 0." not in json.dumps(original) and "Fixture note 0." not in json.dumps(retry)
@@ -818,7 +837,7 @@ def verify_overflow_recovery(binary, root, source, env, server):
         assert work["next_args"] == page["next_args"] and work["sha256"] == page["sha256"]
     for payload, expected in ((retry, (goal, revision)), (resumed, (goal, revision, continuation))):
         messages = "\n".join(message_texts(payload, "user"))
-        assert NATIVE_SUMMARY in messages and finding in messages
+        assert CHECKPOINT in messages and finding in messages
         assert all(messages.count(text) == 1 for text in expected)
         positions = [messages.index(text) for text in expected]
         assert positions == sorted(positions)
@@ -835,6 +854,10 @@ def verify_overflow_recovery(binary, root, source, env, server):
                and item["replacement"] is None for item in entries)
     [event] = [item["data"] for item in entries if item.get("customType") == "lia.session.compacted"]
     assert event["reason"] == "overflow" and event["will_retry"], event
+    [checkpoint] = [item for item in entries if item["type"] == "compaction"]
+    verify_checkpoint(checkpoint)
+    verify_checkpoint_trace(event)
+    assert event["compaction_id"] == checkpoint["id"]
     [replay] = [item["data"]["replay"] for item in entries if item.get("customType") == "lia.provider.request"
                 and item["data"]["after_compaction_id"] == event["compaction_id"]]
     assert replay["window_tokens"] == 65_536 and replay["reduced_results"] == 2
@@ -1366,7 +1389,7 @@ def main():
                 evidence, report, metadata = run_investigation(args, source, case, sha256(raw).hexdigest(), override_env, server)
                 verify_default_investigation(binary, root, override_env, server)
                 verify_custom_reporting(binary, root, override_env, server)
-                verify_native_compaction(binary, root, source, override_env, server)
+                verify_case_compaction(binary, root, source, override_env, server)
                 verify_draft_recovery(binary, root, source, override_env, server)
                 verify_overflow_recovery(binary, root, source, override_env, server)
                 verify_interrupt(args, case, override_env, server)
@@ -1387,7 +1410,7 @@ def main():
 
         assert len(list((case / "pi-sessions").glob("*.jsonl"))) == 1
         verify_offline_view(args, case, report, metadata, env)
-    print("Extracted ZIP passed native compaction, overflow recovery, resumed chat, automatic reports, operator clocks, result paging, evidence, case lock, and offline view.")
+    print("Extracted ZIP passed case checkpoints, overflow recovery, resumed chat, automatic reports, operator clocks, result paging, evidence, case lock, and offline view.")
 
 
 if __name__ == "__main__":

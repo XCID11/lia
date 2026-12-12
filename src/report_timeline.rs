@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use crate::{query, report::Citations};
 
 const MAX_ISSUES: usize = 6;
+// Leave room below Pi's 4 KiB preview for the physical line numbers.
+pub(crate) const PREVIEW_BYTES: usize = 3600;
 
 // Keep the complete issue summary below Pi's 4 KiB per-field preview
 // even when a selected clock field contains escaped, non-time text.

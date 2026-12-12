@@ -12,8 +12,8 @@ use crate::{
     projection::MAX_DECODE_JSON_PATHS,
     report_review::{
         EvidenceState, MAX_ADD_CHECKS, MECHANICAL_AUDIT_KEY, MechanicalReview, Request,
-        ResolveCheck, WARNING_AUDIT_KEY, WarningAudit, decoder_applies, warning_args,
-        warning_summary,
+        ResolveCheck, WARNING_AUDIT_KEY, WarningAudit, citation_repair, decoder_applies,
+        warning_args, warning_summary,
     },
     report_timeline::TimelineReview,
     state::State,
@@ -966,7 +966,7 @@ impl Capture {
         }
         if self.timeline.mismatched > 0 {
             return Some(
-                "Timeline timestamps disagree with cited records. Correct the rows shown by report_review and review the draft again.",
+                "Timeline timestamps disagree with cited records. Verify the entire claim against each record, correct or withdraw unsupported claims and review again.",
             );
         }
         if matched.is_empty()
@@ -1083,6 +1083,16 @@ impl Capture {
             item["replace_check"] = replacement;
         }
         let matched_records = self.matched_original_records(ledger);
+        if let Some(audit) = self.citation_warnings.as_ref() {
+            if page.get("citation_warning_summary").is_none() {
+                page["citation_warning_summary"] = warning_summary(audit.total, 0, audit.blocking);
+                page["citation_warning_next_args"] =
+                    warning_args(path, &self.revision.draft_sha256, 0);
+            }
+            if audit.blocking > 0 {
+                page["citation_repair"] = citation_repair(path, &self.revision.draft_sha256);
+            }
+        }
         let ready = self.publication_blocker(ledger, &matched_records).is_none();
         let (review_state, next_tool, next_args) = if ready {
             (
@@ -1093,11 +1103,12 @@ impl Capture {
         } else if !failed.is_empty() {
             ("checks_pending", "lia_report_review", json!({"path":path}))
         } else if self.blocking_warnings() > 0 {
-            (
-                "citations_pending",
-                "lia_report_review",
-                warning_args(path, &self.revision.draft_sha256, 0),
-            )
+            // Never send the reviewer back to the start of a list already
+            // included in this response. An edit requires explicit confirmation.
+            match page.get("citation_warning_next_args") {
+                Some(next) => ("citations_pending", "lia_report_review", next.clone()),
+                None => ("citations_pending", "lia_work_write", Value::Null),
+            }
         } else if !self.missing_citations.is_empty() {
             (
                 "citations_pending",
@@ -1105,17 +1116,22 @@ impl Capture {
                 json!({"path":path}),
             )
         } else if self.timeline.mismatched > 0 {
-            let mut args = json!({"path":path, "expected_sha256":revision.draft_sha256});
-            if let Some(line) = self
-                .timeline
-                .issues
-                .first()
-                .and_then(|item| item["draft_line"].as_u64())
-            {
-                args["start_line"] = json!(line);
-                args["line_count"] = json!(8);
+            let first = self.timeline.issues.first();
+            if let Some(issue) = first.filter(|i| i["draft_row_truncated"] == false) {
+                // The row is visible. Check what its source actually describes.
+                (
+                    "timeline_pending",
+                    "lia_read",
+                    json!({"ids":[issue["citation"]]}),
+                )
+            } else {
+                let mut args = json!({"path":path, "expected_sha256":revision.draft_sha256});
+                if let Some(line) = first.and_then(|item| item["draft_line"].as_u64()) {
+                    args["start_line"] = json!(line);
+                    args["line_count"] = json!(1);
+                }
+                ("timeline_pending", "lia_work_read", args)
             }
-            ("timeline_pending", "lia_work_read", args)
         } else {
             // The caller has to supply a claim or an explanation. A bare
             // path here would just return this same review again.
@@ -1142,7 +1158,7 @@ impl Capture {
             || self.timeline.timestamp_warnings_omitted > 0
         {
             page["timeline_guidance"] = json!(
-                "Correct timestamp_mismatch rows and inspect unassessed rows. Check advisory timestamp_warnings against the cited event. Update all affected passages via draft_line and stale Findings via lia_edit_node, then review again."
+                "For timestamp_mismatch, verify the entire claim and citation against the original before changing a time. Correct or withdraw unsupported claims at draft_line, in repeated passages and in stale Findings. Inspect unassessed rows and advisory timestamp_warnings, then review again."
             );
         }
         if let Some(offset) = self.next_offset {
@@ -1151,17 +1167,6 @@ impl Capture {
         if !self.missing_citations.is_empty() {
             page["missing_citations"] =
                 json!(&self.missing_citations[..self.missing_citations.len().min(16)]);
-        }
-        if let Some(audit) = self.citation_warnings.as_ref() {
-            if page.get("citation_warning_summary").is_none() {
-                page["citation_warning_summary"] = warning_summary(audit.total, 0, audit.blocking);
-                page["citation_warning_next_args"] =
-                    warning_args(path, &self.revision.draft_sha256, 0);
-            }
-            if audit.blocking > 0 {
-                page["citation_repair"] = json!({"tool":"lia_work_write","arguments":{"path":path,
-                    "expected_sha256":self.revision.draft_sha256},"instruction":"Check each warning against the intended evidence. Send confirmed proposed_fix entries or explicit byte_offset and references pairs together in citation_fixes. Review the edited draft."});
-            }
         }
         let current_check_count = ledger
             .checks
@@ -1432,6 +1437,40 @@ mod tests {
     fn resolve(token: &Value, id: u64) -> Request {
         request(json!({"path":PATH,"snapshot":token,
             "resolve_checks":[{"check_id":id,"reason":"The revised draft describes this claim as unverified."}]}))
+    }
+
+    #[test]
+    fn blocking_warnings_continue_after_preview_then_require_explicit_edits() -> Result<()> {
+        let (_temp, state) = state()?;
+        for shown in [1, 2] {
+            let mut reviews = Reviews::default();
+            let result = reviews.page(&state, SESSION, start(), revision("draft"), |_| {
+                let mut response = page("draft", None, vec![])?;
+                response[WARNING_AUDIT_KEY] = json!({
+                    "total":2,"blocking":1,"kinds":["bare","malformed","range","group"],
+                    "rendered_byte_spans_delta":[[0,2,0],[3,4,1]]
+                });
+                response["citation_warning_summary"] = warning_summary(2, shown, 1);
+                if shown < 2 {
+                    response["citation_warning_next_args"] = warning_args(PATH, "draft", shown);
+                }
+                Ok(response)
+            })?;
+            assert_eq!(result["review_state"], "citations_pending");
+            assert_eq!(result["publishable"], false);
+            if shown < 2 {
+                assert_eq!(result["next_tool"], "lia_report_review");
+                assert_eq!(result["next_args"], warning_args(PATH, "draft", shown));
+            } else {
+                assert_eq!(result["next_tool"], "lia_work_write");
+                assert!(result["next_args"].is_null());
+                assert_eq!(
+                    result["citation_repair"]["arguments"]["expected_sha256"],
+                    "draft"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

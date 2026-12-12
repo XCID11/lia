@@ -47,7 +47,7 @@ Compare `result.json` → `provider_phases` using the same case, profile, model 
 
 The evaluator matches a request and completion by ordinal within the same trace run. `requests` counts observed requests, and `complete_pairs` counts those with exactly one match. `duration_ms_median` and `duration_ms_total` use the completion's request elapsed time in milliseconds. Those samples measure provider request time, with compaction time outside the measurement.
 
-Pi runs compaction summaries separately from ordinary investigation requests. `compaction_count` counts observed compactions by session and entry ID. `compaction_summary_usage` lists the token usage Pi reports for those summaries.
+`compaction_count` counts observed compactions by session and entry ID. Automatic checkpoints preserve Pi's recent conversation and rebuild context from case state and successful tool receipts. They use no summary request. `compaction_summary_usage` covers only summaries for which Pi reports usage, such as manual compaction.
 
 Cache fractions use pairs with measured `input_tokens`, `cache_read_tokens` and `cache_write_tokens` and a positive sum. `input_tokens` remains the provider's uncached input count. `cache_read_fraction_weighted` divides the summed cache-read tokens by the sum of all three counts. `cache_read_fraction_median` takes the median of these per-request fractions. Each phase reports the three token totals and its `cache_usage_samples`. An explicit zero is measured, so a request with cache writes and no cache reads contributes a zero fraction.
 
