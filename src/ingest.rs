@@ -5493,11 +5493,15 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let files = std::slice::from_ref(&path);
         crate::inventory::refresh(&conn, files, &options, &cancelled)?;
+        let (path, _) = crate::inventory::file_entry(&conn, 1)?;
 
         let error = import_inventory_entry(&mut conn, 100, &path, &options, true, &cancelled)
             .err()
             .context("Invalid inventory ID unexpectedly committed")?;
-        assert!(error.to_string().contains("Inventory source changed"));
+        assert!(
+            error.to_string().contains("Inventory source changed"),
+            "{error:#}"
+        );
         let pending: i64 = conn.query_row("SELECT count(*) FROM records", [], |row| row.get(0))?;
         assert_eq!(pending, 0);
         let (summary, receipt) =
