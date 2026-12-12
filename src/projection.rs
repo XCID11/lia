@@ -164,6 +164,7 @@ impl Selection {
         let mut fields = Map::new();
         let mut missing = Vec::new();
         let mut omitted = Vec::new();
+        let mut wide = Vec::new();
         let mut decodes = Vec::new();
         decodes.resize_with(self.decoders.len(), || None);
         let mut decode_budget = MAX_DECODE_RECORD_BYTES;
@@ -192,7 +193,17 @@ impl Selection {
                 missing.push(name);
                 continue;
             };
-            let limit = remaining.min(MAX_VALUE_BYTES);
+            // A structured value can contain many small fields. Allow the whole
+            // object or array to use spare space without displacing small values.
+            let structured = match &value {
+                SelectedValue::Parsed(v) => v.is_array() || v.is_object(),
+                SelectedValue::Cached(text) => text.starts_with(['{', '[']),
+            };
+            let limit = if structured {
+                remaining
+            } else {
+                remaining.min(MAX_VALUE_BYTES)
+            };
             let captured = match value {
                 SelectedValue::Cached(text) if text.len() <= limit => {
                     Some((serde_json::from_str(text)?, text.len()))
@@ -206,12 +217,25 @@ impl Selection {
                 _ => None,
             };
             if let Some((value, size)) = captured {
-                fields.insert(name.clone(), value);
-                remaining -= size;
+                if size > MAX_VALUE_BYTES {
+                    wide.push((name, value, size));
+                    omitted.push(name);
+                } else {
+                    fields.insert(name.clone(), value);
+                    remaining -= size;
+                }
             } else {
                 omitted.push(name);
             }
         }
+        // At most MAX_FIELDS candidates, each bounded by MAX_VALUES_BYTES.
+        for (name, value, size) in wide {
+            if size <= remaining {
+                fields.insert(name.clone(), value);
+                remaining -= size;
+            }
+        }
+        omitted.retain(|name| !fields.contains_key(name.as_str()));
         let mut result = json!({"parsed_fields": fields});
         if !missing.is_empty() {
             result["missing_fields"] = json!(missing);
@@ -467,6 +491,37 @@ mod tests {
         assert!(selection(&["/a/b"], &["/a", "/a/b"]).is_err());
         assert!(selection(&["/a"], &["/b"]).is_err());
         assert!(selection(&["/a"], &["a"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn wide_objects_share_spare_space_without_displacing_scalar_fields() -> Result<()> {
+        let fields = json!({"entry":{"details":"d".repeat(900)},"items":["x".repeat(800)],
+            "id":"v".repeat(450),"text":"w".repeat(600),"empty":null});
+        let selected = selection(&["entry", "items", "id", "text", "empty", "absent"], &[])?;
+        let projected = selected.project_fields(&fields)?;
+        assert_eq!(
+            projected["parsed_fields"],
+            json!({"entry":fields["entry"],"id":fields["id"],"empty":null})
+        );
+        assert_eq!(projected["omitted_fields"], json!(["items", "text"]));
+        assert_eq!(projected["missing_fields"], json!(["absent"]));
+        let encoded: BTreeMap<_, _> = fields
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.to_string()))
+            .collect();
+        let cached =
+            selected.select(|name, _| Ok(encoded.get(name).map(|v| SelectedValue::Cached(v))))?;
+        assert_eq!(cached, projected);
+        let decoded = selection(&["items"], &["/items"])?
+            .project_fields(&json!({"items":encoded["items"]}))?;
+        assert_eq!(decoded["parsed_fields"]["items"], fields["items"]);
+        let crowded = selection(&["entry", "id", "last"], &[])?.project_fields(&json!({
+            "entry":fields["entry"],"id":fields["id"],"last":"z".repeat(300)}))?;
+        assert_eq!(crowded["omitted_fields"], json!(["entry"]));
+        assert_eq!(crowded["parsed_fields"]["last"], "z".repeat(300));
         Ok(())
     }
 

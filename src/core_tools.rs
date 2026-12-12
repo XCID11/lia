@@ -1693,7 +1693,7 @@ pub(crate) fn tools() -> Vec<Tool> {
     let selected_fields = json!({
         "type":"array","minItems":1,"maxItems":projection::MAX_FIELDS,"uniqueItems":true,
         "items":{"type":"string","minLength":1,"maxLength":256},
-        "description":"Exact top-level keys or JSON Pointers from source schema, e.g. /event/action. Check missing_fields and omitted_fields separately from explicit nulls."
+        "description":"Exact keys or JSON Pointers, e.g. /event/action. omitted_fields exist but exceed display limits. Request child paths or read the raw record. Distinguish missing_fields from explicit nulls."
     });
     let decode_json = json!({
         "type":"array","minItems":1,"maxItems":projection::MAX_DECODE_JSON_PATHS,"uniqueItems":true,
