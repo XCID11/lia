@@ -1,5 +1,7 @@
 # LIA: Log Investigation Agent
 
+![lia-logo](https://github.com/user-attachments/assets/b16558f2-347a-4a83-b7f4-92682a8fd1de)
+
 LIA is an **AI harness for investigating text-based logs and producing reports that can be verified against the original records**. With Skills tailored to log investigation and a graph structure that preserves investigation state, LIA combines statistical methods with reasoning to investigate even large, unfamiliar log files.
 
 LIA offers two modes: Automatic for initial triage and Manual for assisting investigators.
