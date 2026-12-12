@@ -2155,7 +2155,7 @@ fn core_tools_preview_import_classify_and_export_verified_citations() -> Result<
     assert_eq!(query["complete"], false);
     let count = context.execute("count", &json!({"text":"sample action"}))?;
     assert_eq!(count["records"], 1);
-    assert_eq!(count["with_timestamp"], 1);
+    assert_eq!(count["with_utc_timestamp"], 1);
     assert_eq!(count["complete"], false);
     let decision_args = json!({"action":"set","status":"undetermined","reason":"Synthetic indexed scope check","evidence":[1]});
     let missing_selector = context.execute("classify", &decision_args).unwrap_err();
@@ -3581,11 +3581,21 @@ fn bucket_replay_preserves_filters_and_rejects_conflicting_scope() -> Result<()>
     assert_eq!(group.key_sha256, digest);
     assert!(matches!(group.mode, GroupMode::Field { field } if field == "user"));
 
+    let regroup: GroupArgs = serde_json::from_value(json!({
+        "within": within, "source": 3, "field": "outcome"
+    }))?;
+    let (search, mode) = regroup.selector()?;
+    assert_eq!(search.source, Some(3));
+    assert_eq!(search.group.unwrap().key_sha256, digest);
+    assert!(matches!(mode, GroupMode::Field { field } if field == "outcome"));
+
     for args in [
         json!({"within":within,"source":4}),
         json!({"within":within,"text":"different"}),
         json!({"within":within,"from":"2026-10-01T01:00:00Z"}),
     ] {
+        let regroup: GroupArgs = serde_json::from_value(args.clone())?;
+        assert!(regroup.selector().is_err());
         let request: QueryArgs = serde_json::from_value(args)?;
         assert!(request.selector().is_err());
     }

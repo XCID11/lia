@@ -151,8 +151,8 @@ class Provider(BaseHTTPRequestHandler):
             self.send_error(503)
             return
         summarizing = summary_request(payload)
-        if self.server.overflow_once and not summarizing:
-            self.server.overflow_once = False
+        if self.server.overflows_left and not summarizing:
+            self.server.overflows_left -= 1
             body = json.dumps({"error": {
                 "type": "invalid_request_error", "code": "context_length_exceeded",
                 "message": "Fixture prompt exceeds the context window of 65536 tokens.",
@@ -186,6 +186,9 @@ class Provider(BaseHTTPRequestHandler):
                     step = (f"{RESULT_PAGE_PREFIX}{count}", "lia_operation", next_args)
             if step is not None:
                 call, tool, args = step
+                if call in ("fallback-read", "blocked-read"):
+                    # Fail the next request, after Pi has received the final tool result.
+                    self.server.overflows_left = 1 if call == "fallback-read" else 4
                 if call in ("save-rejected", "reuse-rejected", "mixed-rejected"):
                     rejected = read_tool_reply(payload, "missing-draft-path")
                     args = dict(args, retry_content=rejected.get("retry_content", "missing"))
@@ -274,6 +277,9 @@ def verify_archive(archive, root):
     if os.name != "nt":
         binary.chmod(0o700)
         (app / "pi" / "node" / "bin" / "node").chmod(0o700)
+    subprocess.run([str(app / "pi" / "node" / "bin" / f"node{suffix}"), "--no-warnings",
+                    str(Path(__file__).with_name("test-compaction.mjs")),
+                    str(app / "pi" / "extension" / "compaction.ts")], check=True)
     return binary
 
 
@@ -756,11 +762,11 @@ def verify_overflow_recovery(binary, root, source, env, server):
     revision = "Restrict conclusions to the confirmed observations."
     server.tool_steps = ()
     before = len(server.fixture_requests)
-    server.overflow_once = True
+    server.overflows_left = 1
     try:
         recovered = invoke(args, env, input_text=revision + "\n")
     finally:
-        server.overflow_once = False
+        server.overflows_left = 0
     requests = server.fixture_requests[before:]
     assert len(requests) >= 3 and all(summary_request(item[2]) for item in requests[1:-1]), len(requests)
     original, retry = (verify_provider_request(requests[i], EXPLICIT_TOKEN) for i in (0, -1))
@@ -798,6 +804,64 @@ def verify_overflow_recovery(binary, root, source, env, server):
                 and item["data"]["after_compaction_id"] == event["compaction_id"]]
     assert replay["window_tokens"] == 65_536 and replay["reduced_results"] == 2
     assert replay["reduced_writes"] >= 1 and replay["saved_bytes"] > 0, replay
+    verify_overflow_without_cut(binary, root, env, server)
+
+
+def verify_overflow_without_cut(binary, root, env, server):
+    # Stay below Pi's 20k retained tail so it has no history to summarize.
+    source = root / "short-history.jsonl"
+    source.write_text("".join(
+        json.dumps({"action": f"step-{i}", "detail": "fixture " * 55}) + "\n" for i in range(10)
+    ), encoding="utf-8")
+    goal = "Compare the last recorded step with the prior activity."
+    for final_call in ("fallback-read", "blocked-read"):
+        case = root / final_call
+        steps = (
+            ("fallback-index", "lia_index_source", {"id": 1}),
+            ("fallback-query", "lia_query", {"source": 1, "fields": ["detail"], "limit": 10, "save": True}),
+            (final_call, "lia_read", {"id": "E10", "fields": ["action", "detail"]}),
+        )
+        server.tool_steps = steps
+        before = len(server.fixture_requests)
+        try:
+            result = invoke([str(binary), "-w", str(case), "chat", str(source)], env,
+                            input_text=goal + "\n", check=False)
+        finally:
+            server.overflows_left = 0
+            server.tool_steps = ()
+        requests = server.fixture_requests[before:]
+        assert not any(summary_request(item[2]) for item in requests)
+        attempts = [verify_provider_request(item, EXPLICIT_TOKEN) for item in requests[len(steps):]]
+        assert len(attempts) == 2, "Expected exactly one smaller retry after the rejected request."
+        original, retry = attempts
+        assert len(json.dumps(retry)) < len(json.dumps(original))
+        assert "\n".join(message_texts(retry, "user")).count(goal) == 1
+        query = read_result(original, "fallback-query")
+        assert len(query["items"]) == 10
+        excerpt = read_tool_reply(retry, "fallback-query")
+        assert excerpt["replay_excerpt"] and excerpt["query_id"] == query["query_id"], excerpt
+        recent = read_result(original, final_call)
+        assert recent["original_status"] == "verified" and recent["parsed_fields"]["action"] == "step-9"
+        assert read_result(retry, final_call) == recent
+        assert any(call["id"] == final_call for message in retry["messages"]
+                   for call in message.get("tool_calls", []))
+        [session] = (case / "pi-sessions").glob("*.jsonl")
+        entries = list(map(json.loads, session.read_text(encoding="utf-8").splitlines()))
+        assert not any(item["type"] == "compaction" for item in entries)
+        [stored] = [item["message"] for item in entries if item.get("message", {}).get("toolCallId") == "fallback-query"]
+        assert json.loads(stored["content"][0]["text"])["result"] == query
+        failed = next(item for item in entries if item.get("message", {}).get("stopReason") == "error")
+        assert any(item["type"] == "context_edit" and item["targetId"] == failed["id"]
+                   and item["replacement"] is None for item in entries)
+        provider = [item["data"] for item in entries if item.get("customType") == "lia.provider.request"]
+        assert provider[-1]["replay"]["recovery"] == "overflow"
+        [settled] = [item["data"] for item in entries if item.get("customType") == "lia.provider-settled"]
+        if final_call == "blocked-read":
+            assert result.returncode != 0 and server.answer not in result.stdout, result
+            assert settled["status"] == "failed", settled
+        else:
+            assert result.returncode == 0 and server.answer in result.stdout, result
+            assert settled["status"] == "completed", settled
 
 
 def verify_investigation_leads(payload, call, field):
@@ -1218,7 +1282,7 @@ def main():
             server.output_limited = False
             server.reasoning_only = False
             server.compaction_fixture = False
-            server.overflow_once = False
+            server.overflows_left = 0
             server.recover_result_fixture = False
             provider = {
                 "api": "openai-completions",

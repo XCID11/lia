@@ -1041,7 +1041,12 @@ fn read_complete_file(file: &mut File, size: u64, limit: usize) -> Result<Vec<u8
     Ok(bytes)
 }
 
-fn persist(directory: &Dir, destination: &str, bytes: &[u8], replace: bool) -> Result<()> {
+pub(crate) fn persist(
+    directory: &Dir,
+    destination: &str,
+    bytes: &[u8],
+    replace: bool,
+) -> Result<()> {
     let mut random = [0; 16];
     getrandom::fill(&mut random)
         .map_err(|error| anyhow!("Generate temporary case file name: {error}"))?;

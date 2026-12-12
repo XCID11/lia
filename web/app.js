@@ -1042,7 +1042,7 @@ function savedQueryView(data) {
   if (data.kind === "count") {
     meta.push([patterns ? "Records in scope" : "Matching records", count(measurement.records ?? data.result_count)]);
     for (const [name, value] of [
-      ["With UTC time", measurement.with_timestamp], ["Without UTC time", measurement.without_timestamp],
+      ["With UTC time", measurement.with_utc_timestamp], ["Without UTC time", measurement.without_utc_timestamp],
       ["With local time", measurement.with_local_timestamp], ["Without local time", measurement.without_local_timestamp],
       ["Truncated for pattern search", measurement.omitted?.pattern_truncated_records],
       ["Unavailable for pattern search", measurement.omitted?.pattern_unavailable_records],

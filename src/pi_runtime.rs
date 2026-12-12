@@ -1,6 +1,6 @@
 use crate::skills::{MAX_DOCUMENT_BYTES, configured_system_prompt, selected_skills};
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsString,
@@ -231,8 +231,64 @@ impl Launch {
                 .env("LIA_EXPECTED_PROVIDER", provider)
                 .env("LIA_EXPECTED_MODEL", model);
         }
+        seed_compaction_settings(self.profile_dir())?;
         Ok(command)
     }
+}
+
+// Pi counts roughly four characters per token when selecting the retained
+// tail. With dense tool results its default 20k tail can leave no cut point
+// even when the provider reports a full window. Seed new profiles once.
+fn seed_compaction_settings(profile: &Path) -> Result<()> {
+    let path = profile.join("settings.json");
+    if metadata_if_present(&path)?.is_some() {
+        return Ok(());
+    }
+    // Keep Pi's native 16k reserve except for smaller declared windows.
+    let mut settings = json!({"compaction": {"keepRecentTokens": 8192}});
+    let models = profile_file(profile, "models.json")?.unwrap_or_default();
+    let mut room = MAX_CONFIG_BYTES as usize;
+    for (provider, config) in models["providers"].as_object().into_iter().flatten() {
+        let mut windows = std::collections::BTreeMap::new();
+        for model in config["models"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(window)) =
+                (model["id"].as_str(), model["contextWindow"].as_u64())
+            {
+                windows.insert(id, window);
+            }
+        }
+        for (id, model) in config["modelOverrides"].as_object().into_iter().flatten() {
+            if let Some(window) = model["contextWindow"].as_u64() {
+                windows.insert(id, window);
+            }
+        }
+        for (id, window) in windows {
+            if !(8..65_536).contains(&window) {
+                continue;
+            }
+            // Pi repeats the provider name for each model in settings.json.
+            let Some(left) = room.checked_sub(provider.len() + id.len() + 64) else {
+                return Ok(());
+            };
+            room = left;
+            settings["compaction"]["modelOverrides"][format!("{provider}/{id}")] =
+                json!({"reserveTokens": window / 4, "keepRecentTokens": window / 8});
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&settings)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Ok(());
+    }
+    let directory = cap_std::fs::Dir::open_ambient_dir(profile, cap_std::ambient_authority())?;
+    if let Err(error) = crate::case_files::persist(&directory, "settings.json", &bytes, false) {
+        if metadata_if_present(&path)?.is_some() {
+            return Err(error)
+                .context("Pi settings changed during initialization. Retry the launch");
+        }
+        // Read-only profiles may already have writable tmp and cloud directories.
+        eprintln!("Cannot initialize settings.json. Using Pi's built-in compaction defaults.");
+    }
+    Ok(())
 }
 
 fn automatic_model(profile: &Path) -> Result<(String, String)> {
@@ -717,6 +773,58 @@ mod tests {
     }
 
     #[test]
+    fn native_compaction_defaults_scale_only_for_smaller_declared_windows() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let profile = directory.path();
+        fs::write(
+            profile.join("models.json"),
+            r#"{
+            "providers": {"local": {
+                "models": [
+                    {"id": "normal", "contextWindow": 65536},
+                    {"id": "family/small", "contextWindow": 32768},
+                    {"id": "large", "contextWindow": 16384}
+                ],
+                "modelOverrides": {
+                    "large": {"contextWindow": 131072},
+                    "catalog": {"contextWindow": 16384}
+                }
+            }}
+        }"#,
+        )?;
+        seed_compaction_settings(profile)?;
+        let settings = read_json(&profile.join("settings.json"))?;
+        assert_eq!(
+            settings,
+            json!({"compaction": {
+                "keepRecentTokens": 8192,
+                "modelOverrides": {
+                    "local/family/small": {"reserveTokens": 8192, "keepRecentTokens": 4096},
+                    "local/catalog": {"reserveTokens": 4096, "keepRecentTokens": 2048}
+                }
+            }})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn existing_profile_settings_are_never_rewritten() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let profile = directory.path();
+        let path = profile.join("settings.json");
+        for settings in [
+            "{  }\n",
+            r#"{"compaction":{"enabled":false}}"#,
+            r#"{"compaction":{"keepRecentTokens":0,"modelOverrides":{"a/b":{"reserveTokens":12}}}}"#,
+        ] {
+            fs::write(&path, settings)?;
+            seed_compaction_settings(profile)?;
+            assert_eq!(fs::read_to_string(&path)?, settings);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn launch_selects_explicit_skills_and_separates_case_storage() -> Result<()> {
         let root = tempfile::tempdir()?;
         let bundle_root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -745,6 +853,10 @@ mod tests {
             Some(&selected),
         )?;
         let command = launch.command(false)?;
+        assert_eq!(
+            read_json(&profile.join("settings.json"))?,
+            json!({"compaction": {"keepRecentTokens": 8192}})
+        );
         let command = command.as_std();
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(command.get_current_dir(), Some(launch.work_dir()));

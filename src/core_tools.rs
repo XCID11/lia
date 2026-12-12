@@ -2039,14 +2039,7 @@ impl QueryArgs {
                     && self.local_to.is_none(),
                 "Use within to inherit source, time and group conditions, then add where or classification filters if needed"
             );
-            let mut search = within.selector(self.predicate)?;
-            ensure!(
-                self.source
-                    .is_none_or(|source| search.source == Some(source)),
-                "The source must match the source inherited from within. Omit source to use the bucket's scope."
-            );
-            search.restrict_classification(self.classification)?;
-            return Ok(search);
+            return bucket_search(within, self.source, self.predicate, self.classification);
         }
         let mut search = Search {
             text: self.text,
@@ -2090,6 +2083,21 @@ struct GroupArgs {
     snapshot: Option<String>,
     details: Option<bool>,
     save: Option<bool>,
+}
+
+fn bucket_search(
+    within: BucketSelection,
+    source: Option<i64>,
+    predicate: Option<Predicate>,
+    classification: Option<Vec<RecordStatus>>,
+) -> Result<Search> {
+    let mut search = within.selector(predicate)?;
+    ensure!(
+        source.is_none_or(|id| search.source == Some(id)),
+        "The source must match the source inherited from within. Omit source to use the bucket's scope."
+    );
+    search.restrict_classification(classification)?;
+    Ok(search)
 }
 
 impl GroupArgs {
@@ -2136,15 +2144,13 @@ impl GroupArgs {
         if let Some(within) = self.within {
             ensure!(
                 self.text.is_none()
-                    && self.source.is_none()
                     && self.from.is_none()
                     && self.to.is_none()
                     && self.local_from.is_none()
                     && self.local_to.is_none(),
                 "Use within to inherit source, time and group conditions, then add where or classification filters if needed"
             );
-            let mut search = within.selector(self.predicate)?;
-            search.restrict_classification(self.classification)?;
+            let search = bucket_search(within, self.source, self.predicate, self.classification)?;
             return Ok((search, mode));
         }
         let mut search = Search {

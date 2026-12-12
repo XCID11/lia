@@ -1,4 +1,5 @@
-import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, serializeConversation, type ExtensionAPI, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { isContextOverflow } from "@earendil-works/pi-ai";
 
 type Message = Extract<SessionEntry, { type: "message" }>["message"];
 type JsonObject = Record<string, unknown>;
@@ -34,6 +35,8 @@ interface Draft {
   path: string;
   sha256: string;
   review?: string;
+  continuation?: string;
+  currentChecks?: string;
   unresolvedChecks?: string;
   unresolvedCitations?: string;
 }
@@ -157,10 +160,34 @@ function recordRefs(data: JsonObject): string[] {
 
 export interface ReplayStats {
   window_tokens: number;
+  estimated_tokens?: number;
   conversation_bytes: number;
   reduced_results: number;
   reduced_writes: number;
+  reduced_reasoning: number;
+  omitted_batches: number;
   saved_bytes: number;
+  recovery?: "pressure" | "compaction_failed" | "overflow" | "retained";
+}
+
+interface Pressure {
+  tokens?: number | null;
+  measured?: boolean;
+  recovery?: ReplayStats["recovery"];
+  minimumSavings?: number;
+  disabled?: boolean;
+}
+
+function contentBytes(message: Message): number {
+  if (message.role === "system") return 0;
+  if ("summary" in message) return Buffer.byteLength(message.summary);
+  return "content" in message ? Buffer.byteLength(JSON.stringify(message.content)) : 0;
+}
+
+function incompleteRead(data: JsonObject): boolean {
+  return (Array.isArray(data.items) ? rows(data.items) : [data])
+    .some(item => item.next_offset != null || item.payload_available === false
+      || !["verified", "verified_prefix", "verified_indexed"].includes(String(item.original_status)));
 }
 
 function workReceipt(data: JsonObject): boolean {
@@ -189,26 +216,36 @@ function shortenWrite(messages: Message[], batch: number, receipt: Extract<Messa
 // Pi's estimate for the retained tail can be optimistic for dense JSON. Only
 // shorten old, recoverable data in this request. Pi still gets the complete
 // conversation for its native summary, and the session file is unchanged.
-export function budgetReplay(messages: Message[], window: number): ReplayStats {
+export function budgetReplay(messages: Message[], window: number, pressure: Pressure = {}): ReplayStats {
   const summary = messages.findLast(m => m.role === "compactionSummary");
-  const latest = messages.findLastIndex(m => m.role === "assistant" && m.stopReason !== "error");
+  const latest = messages.findLastIndex(m => m.role === "assistant" && m.stopReason !== "error"
+    && m.content.some(p => p.type === "toolCall"));
   let retained = 0;
   let total = 0;
   for (const m of messages) {
-    if (m.role === "system") continue;
-    const bytes = "summary" in m ? Buffer.byteLength(m.summary)
-      : "content" in m ? Buffer.byteLength(JSON.stringify(m.content)) : 0;
+    const bytes = contentBytes(m);
     total += bytes;
     if (summary && m.timestamp <= summary.timestamp) retained += bytes;
   }
-  const stats = { window_tokens: window, conversation_bytes: total, reduced_results: 0, reduced_writes: 0, saved_bytes: 0 };
+  const stats: ReplayStats = { window_tokens: window, estimated_tokens: pressure.tokens ?? undefined,
+    conversation_bytes: total, reduced_results: 0, reduced_writes: 0, reduced_reasoning: 0, omitted_batches: 0, saved_bytes: 0 };
   if (window <= 0) return stats;
-  // Budget bytes, not inferred provider tokens. Aim for a smaller stable
-  // prefix after compaction, then free space in chunks to avoid cache churn.
+  // Provider-backed usage includes the fixed system prompt and tools. Pi may
+  // return null after compaction, so keep a separate byte budget for dense JSON.
+  const load = (pressure.tokens ?? 0) / window;
   const retainedExcess = Math.max(0, retained - window * 0.75);
   const step = window / 4;
-  const excess = Math.max(0, total - window * 1.25);
-  const target = Math.max(retainedExcess, Math.ceil(excess / step) * step);
+  const floor = pressure.minimumSavings ?? 0;
+  const excess = pressure.measured ? (load >= 0.6 ? floor + step : 0)
+    : Math.max(0, total - window * 1.25, load >= 0.6 ? step : 0);
+  // Do not keep shrinking an already small request just because the full
+  // on-disk transcript (including opaque provider blocks) keeps growing.
+  const emergency = !pressure.disabled && (load >= 0.9 || (!load && total - floor >= window * 2.25));
+  stats.recovery = emergency && (!pressure.recovery || pressure.recovery === "retained") ? "pressure" : pressure.recovery;
+  const shrink = stats.recovery && stats.recovery !== "retained";
+  const target = Math.max(floor, retainedExcess, Math.ceil(excess / step) * step,
+    shrink ? Math.max(total - window, Math.ceil((total + floor) / 2)) : 0);
+  const shortened = new Map<Message, JsonObject>();
   let batch = -1;
   for (let i = 0; i < latest && stats.saved_bytes < target; i++) {
     const m = messages[i];
@@ -216,7 +253,7 @@ export function budgetReplay(messages: Message[], window: number): ReplayStats {
     if (m.role === "user") batch = -1;
     if (m.role !== "toolResult" || m.content.length !== 1) continue;
     // Only reduce post-compaction results if the whole request is still large.
-    if (summary && m.timestamp > summary.timestamp && stats.saved_bytes >= excess) break;
+    if (!stats.recovery && summary && m.timestamp > summary.timestamp && stats.saved_bytes >= Math.max(excess, floor)) break;
     if (m.toolName === "lia_work_write") {
       const bytes = shortenWrite(messages, batch, m);
       if (bytes > 0) {
@@ -231,9 +268,7 @@ export function budgetReplay(messages: Message[], window: number): ReplayStats {
     const data = successfulToolResult(m);
     if (!data) continue;
     // Preserve verification failures and any unfinished original-read window.
-    if (m.toolName === "lia_read" && (Array.isArray(data.items) ? rows(data.items) : [data])
-      .some(item => item.next_offset != null || item.payload_available === false
-        || !["verified", "verified_prefix", "verified_indexed"].includes(String(item.original_status)))) continue;
+    if (m.toolName === "lia_read" && incompleteRead(data)) continue;
     const saved = object(data.saved_query) ? data.saved_query : undefined;
     const query = saved ? saved.id : data.query_id;
     const measurement = saved && object(saved.measurement) ? saved.measurement : data;
@@ -261,10 +296,70 @@ export function budgetReplay(messages: Message[], window: number): ReplayStats {
     const savedBytes = Buffer.byteLength(JSON.stringify(part.text)) - Buffer.byteLength(JSON.stringify(text));
     if (savedBytes <= 0) continue;
     messages[i] = { ...m, content: [{ type: "text", text }] };
+    if (stats.recovery) shortened.set(messages[i], data);
     stats.reduced_results++;
     stats.saved_bytes += savedBytes;
   }
+  if (stats.recovery && stats.saved_bytes < target) reduceHistory(messages, latest, target, stats, shortened);
   return stats;
+}
+
+// Keep the newest tool exchange, text, unsaved writes, partial original reads
+// and errors. Pi stores plain OpenAI-compatible reasoning field names in the
+// signature slot as well as genuinely opaque signatures. Never edit the latter.
+function protectedContent(m: Extract<Message, { role: "assistant" }>): boolean {
+  return m.content.some(p => p.type === "toolCall" ? p.thoughtSignature : p.type === "thinking" &&
+    (p.redacted || (p.thinkingSignature && (m.api !== "openai-completions" ||
+      !["reasoning", "reasoning_text", "reasoning_content"].includes(p.thinkingSignature)))));
+}
+
+function reduceHistory(messages: Message[], latest: number, target: number, stats: ReplayStats, shortened: Map<Message, JsonObject>) {
+  for (let i = 0; i < latest && stats.saved_bytes < target; i++) {
+    const m = messages[i];
+    if (m.role !== "assistant" || m.api !== "openai-completions" || protectedContent(m)
+      || !m.content.some(p => p.type === "toolCall")) continue;
+    const content = m.content.filter(p => p.type !== "thinking");
+    if (content.length === m.content.length) continue;
+    messages[i] = { ...m, content };
+    stats.saved_bytes += contentBytes(m) - contentBytes(messages[i]);
+    stats.reduced_reasoning++;
+  }
+  // Only replace atomic, fully acknowledged batches. Never slice across
+  // assistant calls or carry an orphan result into the next model request.
+  for (let i = 0; i < latest && stats.saved_bytes < target; i++) {
+    const m = messages[i];
+    if (m.role !== "assistant" || m.stopReason !== "toolUse" || protectedContent(m)
+      || m.content.some(p => p.type === "text" && p.text.trim())) continue;
+    const calls = m.content.filter(p => p.type === "toolCall");
+    const pending = new Map(calls.map(p => [p.id, p.name]));
+    if (!calls.length || pending.size !== calls.length || calls.some(c => c.argumentsError)) continue;
+    let end = i + 1;
+    const refs = new Set<string>();
+    for (; end < latest; end++) {
+      const result = messages[end];
+      if (result.role !== "toolResult") break;
+      if (pending.get(result.toolCallId) !== result.toolName || !RETRIEVABLE_TOOLS.has(result.toolName)) break;
+      const data = shortened.get(result) ?? successfulToolResult(result);
+      if (!data || (result.toolName === "lia_read" && incompleteRead(data))) break;
+      const query = object(data.saved_query) ? data.saved_query.id : data.query_id;
+      if (id(query)) refs.add(`Q${query}`);
+      const records = recordRefs(data);
+      for (const ref of records) refs.add(ref);
+      if (!id(query) && !records.length && result.toolName !== "lia_case_state"
+        && !(result.toolName === "lia_work_read" && workReceipt(data))) break;
+      pending.delete(result.toolCallId);
+    }
+    if (pending.size || messages[end]?.role === "toolResult") continue;
+    const keys = [...refs].slice(0, MAX_EVIDENCE).join(", ");
+    const note: Message = { role: "custom", customType: "lia.replay", display: false, timestamp: m.timestamp,
+      content: `Older ${[...new Set(calls.map(c => c.name))].join(", ")} results omitted. Reopen before use. Example references: ${keys || "see case state"}.` };
+    const delta = messages.slice(i, end).reduce((n, message) => n + contentBytes(message), 0) - contentBytes(note);
+    if (delta <= 0) continue;
+    messages.splice(i, end - i, note);
+    latest -= end - i - 1;
+    stats.saved_bytes += delta;
+    stats.omitted_batches++;
+  }
 }
 
 function unsavedProgress(branch: SessionEntry[]): string[] {
@@ -285,7 +380,7 @@ function unsavedProgress(branch: SessionEntry[]): string[] {
   ];
 }
 
-function workNotes(branch: SessionEntry[], redact: Options["redact"]): string[] {
+function workNotes(branch: SessionEntry[], redact: Options["redact"], openedAt: number): string[] {
   const drafts = new Map<string, Draft>();
   const calls = new Map<string, JsonObject>();
   let published: string | undefined;
@@ -320,8 +415,19 @@ function workNotes(branch: SessionEntry[], redact: Options["redact"]): string[] 
     if (review && typeof data.review_state === "string") {
       draft.review = line(data.review_state, 40, redact);
       const progress = object(data.review_progress) ? data.review_progress : {};
+      draft.currentChecks = quantity(progress.current_check_count);
       draft.unresolvedChecks = quantity(progress.unpassed_checks);
       draft.unresolvedCitations = quantity(progress.unresolved_citations);
+      // A review cursor belongs to the running Core. A new process must
+      // recover the review by path, never replay a stale snapshot token.
+      const next = data.preview_next_args;
+      const live = message.timestamp >= openedAt;
+      draft.continuation = !live || draft.review === "restart_required"
+        ? "Resume lia_report_review with path alone for current status and preview cursor."
+        : object(next) && next.path === path && id(next.offset) && typeof next.snapshot === "string"
+          && /^[0-9a-f]{64}$/.test(next.snapshot) && next.snapshot === data.snapshot
+          ? `Optional next citation preview for this path: offset ${next.offset}, snapshot ${next.snapshot}.`
+          : undefined;
     }
     drafts.delete(path);
     drafts.set(path, draft);
@@ -332,8 +438,10 @@ function workNotes(branch: SessionEntry[], redact: Options["redact"]): string[] 
     `Draft ${line(draft.path, 180, redact)}`,
     `SHA-256 ${draft.sha256}`,
     draft.review ? `last observed review: ${draft.review}` : "",
+    draft.currentChecks ? `checks on this revision: ${draft.currentChecks}` : "",
     draft.unresolvedChecks && draft.unresolvedChecks !== "0" ? `unresolved checks: ${draft.unresolvedChecks}` : "",
     draft.unresolvedCitations && draft.unresolvedCitations !== "0" ? `unresolved citations: ${draft.unresolvedCitations}` : "",
+    draft.continuation,
   ].filter(Boolean).join(" | "));
   return published ? [published, ...recent] : recent;
 }
@@ -438,22 +546,150 @@ function outline(state: ReturnType<typeof savedState>): string[] {
   return [...work, ...references];
 }
 
+// Pi omits a rejected response from the projection before trying to compact.
+// The source branch still records it, including when a user resumes later.
+function lastPressure(branch: SessionEntry[], window: number, model?: { provider: string; id: string }): Pressure {
+  let recovery: Pressure["recovery"];
+  let minimumSavings = 0;
+  let measured = false;
+  let seenAssistant = false;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const e = branch[i];
+    if (e.type === "compaction") break;
+    if (e.type === "custom" && e.customType === "lia.provider.request") {
+      if (!object(e.data) || !object(e.data.replay) || e.data.replay.window_tokens !== window
+        || (model && (model.id !== e.data.model || model.provider !== e.data.provider))) break;
+      const r = e.data.replay;
+      if (typeof r.saved_bytes === "number") minimumSavings = r.saved_bytes;
+      if (r.recovery && !recovery && minimumSavings) recovery = "retained";
+      break;
+    }
+    if (e.type === "custom" && e.customType === "lia.session.compaction_failed"
+      && object(e.data) && !e.data.aborted) recovery = "compaction_failed";
+    if (e.type !== "message" || e.message.role !== "assistant" || seenAssistant) continue;
+    seenAssistant = true;
+    const m = e.message;
+    if (model && (model.id !== m.model || model.provider !== m.provider)) break;
+    const input = m.usage.input + m.usage.cacheRead + m.usage.cacheWrite;
+    measured = input > 0;
+    if (isContextOverflow(m, window) || (m.stopReason === "length" && input >= window * 0.9)) recovery = "overflow";
+  }
+  return { recovery, minimumSavings, measured };
+}
+
+// Pi summarizes the persisted history, not the smaller requests produced by
+// the context hook. If that history no longer fits, use Pi's own cut point
+// and rebuild the objective, case state and work receipts in the context hook.
+function emergencySummary(history: Message[], previous: string | undefined, redact: Options["redact"]) {
+  const refs = new Set<string>();
+  const tools: string[] = [];
+  let progress = "";
+  for (let i = history.length - 1; i >= 0; i--) {
+    const m = history[i];
+    if (m.role === "assistant" && !progress) {
+      const visible = m.content.find(p => p.type === "text" && p.text.trim());
+      if (visible?.type === "text") progress = line(visible.text, 800, redact);
+    }
+    if (m.role !== "toolResult") continue;
+    if (tools.length < 8 && /^lia_[a-z_]{1,48}$/.test(m.toolName)) tools.unshift(m.toolName + (m.isError ? " (failed)" : ""));
+    if (refs.size >= MAX_EVIDENCE) continue;
+    const data = successfulToolResult(m);
+    if (!data) continue;
+    const query = id(data.query_id);
+    if (query) refs.add(`Q${query}`);
+    for (const ref of recordRefs(data)) refs.add(ref);
+  }
+  return [
+    "LIA recovery checkpoint. Earlier details are omitted from this request but preserved in the session.",
+    "Use the operator objective and saved case state. Reopen necessary evidence before relying on it.",
+    tools.length ? `Recent tools before the retained conversation: ${tools.join(", ")}.` : "",
+    refs.size ? `Recent references, not conclusions: ${[...refs].slice(0, MAX_EVIDENCE).join(", ")}.` : "",
+    progress ? `Earlier assistant text (unverified excerpt): ${progress}` : "",
+    previous ? `Earlier summary (unverified excerpt): ${line(previous, 1800, redact)}` : "",
+  ].filter(Boolean).join("\n");
+}
+
 export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
+  const openedAt = Date.now();
   let refresh = true;
   let operator: OperatorMessage[] = [];
   let caseNote = "";
+  let prefixTimestamp = 0;
+  let retried = false;
+  let retryPending = false;
 
-  function refreshContext() { refresh = true; }
+  function refreshContext() { refresh = true; retryPending = false; }
   pi.on("session_start", refreshContext);
   pi.on("session_tree", refreshContext);
   pi.on("session_compact", refreshContext);
-  pi.on("before_agent_start", refreshContext);
+  pi.on("before_agent_start", () => { retried = false; refreshContext(); });
+
+  pi.on("session_before_compact", (event, ctx) => {
+    if (event.reason === "manual" || event.signal.aborted || options.unresolvedOperations().length
+      || pi.getSettings().compaction?.enabled === false) return;
+    const window = ctx.model?.contextWindow;
+    if (!window) return;
+    const { messagesToSummarize, turnPrefixMessages, previousSummary, tokensBefore, firstKeptEntryId } = event.preparation;
+    // Pi sends these as separate requests. Reserve space for its instructions
+    // and output. This byte guard is a heuristic, not a tokenizer.
+    const bytes = (messages: Message[]) => Buffer.byteLength(serializeConversation(convertToLlm(messages)));
+    const largest = Math.max(bytes(messagesToSummarize) + Buffer.byteLength(previousSummary ?? ""), bytes(turnPrefixMessages));
+    const last = event.branchEntries.findLast(e => e.type === "compaction" ||
+      (e.type === "custom" && e.customType === "lia.session.compaction_failed"));
+    const failed = last?.type === "custom" && object(last.data) && !last.data.aborted && last.data.reason !== "manual";
+    if (!failed && largest <= window * 2.75) return;
+    const summary = emergencySummary([...messagesToSummarize, ...turnPrefixMessages], previousSummary, options.redact);
+    return { compaction: { firstKeptEntryId, tokensBefore, summary,
+      details: { reason: failed ? "summary_failed" : "summary_size", summary_input_bytes: largest } } };
+  });
+
+  // Native compaction can return without firing any hooks when its retained
+  // tail leaves no cut point. Retry only after Pi's own recovery has stopped,
+  // only with a smaller projection, and never re-execute an uncertain write.
+  pi.on("agent_before_settle", (event, ctx) => {
+    if (retried || event.continue || event.outcome === "aborted" || ctx.signal?.aborted
+      || event.context.pendingMessages.length
+      || options.unresolvedOperations().length || pi.getSettings().compaction?.enabled === false) return;
+    const window = ctx.model?.contextWindow;
+    if (!window) return;
+    const branch = ctx.sessionManager.getBranch();
+    const pressure = lastPressure(branch, window, ctx.model);
+    if (pressure.recovery !== "overflow") return;
+    const entries = event.entries.slice();
+    const messages = event.context.contextMessages.slice();
+    if (!event.context.canContinue) {
+      // A second rejection after a native retry is still projected. As Pi
+      // does for its first rejection, omit only the empty failed response.
+      const failed = branch.findLast(e => e.type === "message");
+      const last = messages.at(-1);
+      if (last?.role !== "assistant" || last.stopReason !== "error" || last.content.length
+        || failed?.type !== "message" || failed.message.role !== "assistant"
+        || failed.message.timestamp !== last.timestamp || !isContextOverflow(last)
+        || !["toolResult", "user", "custom"].includes(messages.at(-2)?.role ?? "")) return;
+      entries.push({ type: "context_edit", targetId: failed.id, replacement: null });
+      messages.pop();
+    }
+    const plan = budgetReplay(messages, window, pressure);
+    if (plan.saved_bytes <= (pressure.minimumSavings ?? 0)) return;
+    retried = true;
+    retryPending = true;
+    return { continue: true, entries };
+  });
 
   // Pi owns summary generation and the retained conversation.
   pi.on("context", async (event, ctx) => {
+    const usage = ctx.getContextUsage?.();
+    const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow ?? 32_768;
+    const branch = ctx.sessionManager.getBranch();
+    const enabled = pi.getSettings().compaction?.enabled !== false;
+    const pressure = enabled ? lastPressure(branch, contextWindow, ctx.model) : { disabled: true };
+    if (enabled) pressure.tokens = usage?.tokens;
+    // The retry must not grow a new case outline larger than its savings.
+    if (!retryPending && ((pressure.recovery && pressure.recovery !== "retained")
+      || (usage?.tokens ?? 0) >= contextWindow * 0.9)) refreshContext();
+    retryPending = false;
     if (refresh) {
       refresh = false;
-      const branch = ctx.sessionManager.getBranch();
       operator = operatorMessages(branch);
       const timeout = AbortSignal.timeout(CASE_READ_TIMEOUT_MS);
       let snapshot: unknown;
@@ -464,22 +700,24 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
       }
       const saved = savedState(snapshot, options.unresolvedOperations(), options.redact);
       const current = operator[0]?.automatic ? branch.slice(branch.findIndex(e => e.id === operator[0].id)) : branch;
-      const work = workNotes(current, options.redact);
+      const work = workNotes(current, options.redact, openedAt);
       const reminder = saved.available && !saved.findings.length && !saved.openTasks.length
-        && !work.length && !saved.uncertain.length && current.some(e => e.type === "compaction")
+        && !work.length && !saved.uncertain.length && (pressure.recovery || current.some(e => e.type === "compaction"))
         ? unsavedProgress(current) : [];
       caseNote = [`LIA case ${options.caseId}. Saved case data and work receipts.`,
         ...work, ...outline(saved), ...reminder].join("\n");
+      // Pi discards measured usage when a newer prefix precedes an assistant
+      // response. Timestamp the snapshot once, not each request that reuses it.
+      prefixTimestamp = Date.now();
     }
     const notes: Message[] = [];
-    const contextWindow = ctx.getContextUsage?.()?.contextWindow ?? ctx.model?.contextWindow ?? 32_768;
     const missing = omittedOperatorText(operator, event.messages, options.redact, contextWindow);
-    if (missing) notes.push({ role: "custom", customType: "lia.operator-context", content: missing, display: false, timestamp: Date.now() });
-    notes.push({ role: "custom", customType: "lia.case-context", content: caseNote, display: false, timestamp: Date.now() });
+    if (missing) notes.push({ role: "custom", customType: "lia.operator-context", content: missing, display: false, timestamp: prefixTimestamp });
+    notes.push({ role: "custom", customType: "lia.case-context", content: caseNote, display: false, timestamp: prefixTimestamp });
     const messages = event.messages.slice();
     const afterSummary = messages.findLastIndex((message) => message.role === "compactionSummary" || message.role === "branchSummary") + 1;
     messages.splice(afterSummary, 0, ...notes);
-    options.onReplay(budgetReplay(messages, contextWindow));
+    options.onReplay(budgetReplay(messages, contextWindow, pressure));
     return { messages };
   });
 }

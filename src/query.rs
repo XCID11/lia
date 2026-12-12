@@ -2074,12 +2074,6 @@ fn count_with_literals(
     let mut params = Vec::new();
     let metadata = search.metadata_predicate(&mut params, false)?;
     let filter = search.with_content_predicate(&mut params, metadata, false)?;
-    let local_chronology = search.uses_local_chronology(false);
-    let local_count = if local_chronology {
-        ", count(local_timestamp)"
-    } else {
-        ""
-    };
     let sql = if let Some(patterns) = patterns {
         let mut mask = Vec::new();
         let mut aggregates = Vec::new();
@@ -2104,7 +2098,7 @@ fn count_with_literals(
                      END AS mask
                  FROM {RECORDS_FROM} WHERE {filter}
              )
-             SELECT count(*), count(normalized_timestamp){local_count}, {},
+             SELECT count(*), count(normalized_timestamp), count(local_timestamp), {},
                     count(*) FILTER (WHERE mask IS NULL AND truncated),
                     count(*) FILTER (WHERE mask IS NULL AND NOT truncated)
              FROM scored",
@@ -2113,7 +2107,7 @@ fn count_with_literals(
         )
     } else {
         format!(
-            "SELECT count(*), count(normalized_timestamp){local_count} FROM {RECORDS_FROM} WHERE {filter}"
+            "SELECT count(*), count(normalized_timestamp), count(local_timestamp) FROM {RECORDS_FROM} WHERE {filter}"
         )
     };
     let (page, pattern_truncated, pattern_unavailable) = conn.query_row(
@@ -2121,16 +2115,14 @@ fn count_with_literals(
         params_from_iter(params),
         |row| {
             let count = row.get::<_, i64>(0)?;
-            let dated = row.get::<_, i64>(1)?;
-            let mut result = json!({"records":count,"with_timestamp":dated,"without_timestamp":count-dated});
-            if local_chronology {
-                let local = row.get::<_, i64>(2)?;
-                result["with_local_timestamp"] = json!(local);
-                result["without_local_timestamp"] = json!(count - local);
-            }
+            let utc = row.get::<_, i64>(1)?;
+            let local = row.get::<_, i64>(2)?;
+            let mut result = json!({"records":count,
+                "with_utc_timestamp":utc,"without_utc_timestamp":count-utc,
+                "with_local_timestamp":local,"without_local_timestamp":count-local});
             let mut omissions = (0_i64, 0_i64);
             if let Some(patterns) = patterns {
-                let mut column = 2 + usize::from(local_chronology);
+                let mut column = 3;
                 let mut items = Vec::with_capacity(patterns.len());
                 for pattern in patterns {
                     let id: Option<i64> = row.get(column + 1)?;
@@ -4337,6 +4329,19 @@ mod tests {
         assert_eq!(first["time_basis"], "source_local");
         assert_eq!(first["omitted"]["unknown_local_timestamps"], 1);
         assert_eq!(first["omitted"]["unknown_timestamps"], 0);
+        let all = Search {
+            source: Some(1),
+            ..Default::default()
+        };
+        for count in [
+            count_records(&conn, &all)?,
+            count_literal_patterns(&conn, &all, &["match".into()])?,
+        ] {
+            assert_eq!(count["with_utc_timestamp"], 1);
+            assert_eq!(count["without_utc_timestamp"], 4);
+            assert_eq!(count["with_local_timestamp"], 4);
+            assert_eq!(count["without_local_timestamp"], 1);
+        }
         assert_eq!(first["complete"], false);
         let resumed =
             records_page_projected(&conn, &window, 2, 0, RecordOrder::Local, Some(1), None)?;

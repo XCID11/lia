@@ -394,7 +394,8 @@ const RESULT_FIELDS = [
   "direct_citations_omitted", "direct_citation_guidance", "direct_citations", "citation_index", "saved_page", "measurement_basis", "count_guidance",
   "classification", "status", "kind", "complete", "truncated", "omitted", "bytes",
   "records", "count", "total_groups", "matching_records", "grouped_records", "excluded_records",
-  "with_timestamp", "without_timestamp", "key", "key_sha256", "key_fields", "representative_id", "capture_row",
+  "with_utc_timestamp", "without_utc_timestamp", "with_local_timestamp", "without_local_timestamp",
+  "key", "key_sha256", "key_fields", "representative_id", "capture_row",
   "capture_range", "bucket_scope", "timestamp", "original_status", "persistence", "source_scope",
   "inventory_scope", "coverage", "single_record_groups", "remaining_buckets", "parse_failures", "parse_recovery", "timestamp_status_counts", "suggested_parser",
 ];
@@ -1192,11 +1193,14 @@ export default async function lia(pi: ExtensionAPI) {
   }
 
   function compactionMetadata(entry: CompactionEntry) {
+    const fallback = entry.fromHook && object(entry.details) ? entry.details : undefined;
     return {
       compaction_id: credentials.text(entry.id), compacted_at: entry.timestamp,
       first_kept_entry_id: credentials.text(entry.firstKeptEntryId),
       tokens_before: entry.tokensBefore, summary_bytes: Buffer.byteLength(entry.summary),
       from_extension: entry.fromHook ?? false,
+      checkpoint_reason: fallback?.reason,
+      summary_input_bytes: fallback?.summary_input_bytes,
       summary_usage: entry.usage && {
         input_tokens: entry.usage.input, output_tokens: entry.usage.output,
         cache_read_tokens: entry.usage.cacheRead, cache_write_tokens: entry.usage.cacheWrite,
@@ -1322,6 +1326,7 @@ export default async function lia(pi: ExtensionAPI) {
     const started = performance.now();
     const startedAt = new Date().toISOString();
     const payload = object(event.payload) ? event.payload : {};
+    const outputLimit = payload.max_output_tokens ?? payload.max_completion_tokens ?? payload.max_tokens;
     const system = ctx.getSystemPrompt();
     const ordinal = ++providerRequests;
     activeRequest = { ordinal, started, httpResponses: 0, streamEvents: 0 };
@@ -1335,6 +1340,7 @@ export default async function lia(pi: ExtensionAPI) {
     if (compaction && compaction.recordedBy !== trace) trace?.record("session.compacted", compaction.metadata);
     const delivery = traceEvent("provider.request", {
       request: ordinal, started_at: startedAt, after_compaction_id: compaction?.metadata.compaction_id ?? null,
+      requested_output_limit: typeof outputLimit === "number" ? outputLimit : undefined,
       replay,
       response_retry: responseRetry ?? null,
       provider: credentials.text(ctx.model?.provider ?? ""),

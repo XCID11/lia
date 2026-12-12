@@ -861,7 +861,7 @@ mod tests {
             4,
             false,
             &json!({"selector":{"source":1},"revision":{"max_batch_id":1},"measurement":{
-                "records":4,"with_timestamp":3,"without_timestamp":1,"complete":false,
+                "records":4,"with_utc_timestamp":3,"without_utc_timestamp":1,"complete":false,
             }}),
         )?;
         let body = format!("# Synthetic report\n\nSee [Q{query}].");

@@ -224,7 +224,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "body_offset":{"type":"integer","minimum":0,"description":"For one finding, pass its body_next_offset to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
-        ("report_review", "Verify citations by draft path. Check key fields and clocks. Compare citation_index with the draft, including record sources, exact timestamps and count filters.", json!({
+        ("report_review", "Verify draft citations. Include checks for key values and timestamps on the first call. A path alone checks references without comparing claimed values. Compare citation_index and count filters with the draft.", json!({
             "path":{"type":"string","description":"Relative .md draft path under work/. Verification covers all cited IDs. Page previews with preview_next_args."},
             "restart":{"type":"boolean","description":"Rerun verification without snapshot, offset or check IDs. Restarting or editing does not clear mismatches."},
             "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact source fields or JSON Pointers. Defaults to a short evidence excerpt."},
@@ -242,8 +242,8 @@ pub(crate) fn tools() -> Vec<Tool> {
                     ]}
                 }
             }},
-            "offset":{"type":"integer","minimum":0,"description":"Copy from preview_next_args or the detail response's next_args."},
-            "snapshot":{"type":"string","description":"Copy preview_next_args to continue citation previews. Omit for a fresh review."},
+            "offset":{"type":"integer","minimum":0,"description":"Copy preview_next_args or detail next_args one page at a time. Page sizes vary."},
+            "snapshot":{"type":"string","description":"Copy preview_next_args to continue optional citation previews. If lost, send only path to recover progress."},
             "add_checks":{"type":"boolean","description":"Use field_check_args or replace_check to add or replace up to four checks on the reviewed draft. Omit restart and offset."},
             "resolve_checks":{"type":"array","maxItems":4,"description":"After removing or qualifying the unsupported claim in the rendered report, review the edited draft again. Then send path and resolve_checks to record it as unverified.","items":{
                 "type":"object","additionalProperties":false,"required":["check_id","reason"],"properties":{
@@ -258,8 +258,8 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!(["path"])),
         ("query", "Search indexed records. Returns evidence refs, excerpts or selected fields, and coverage omissions.", query_properties, json!([])),
         ("count", "Count with lia_query filters. Include every requested condition, even if a file appears uniform. Set explicit time bounds when applicable. Check complete and omitted.", count_properties, json!([])),
-        ("group", "Group with lia_query filters. Check total_groups and capture_range. tail_preview shows examples outside the saved capture. Copy next_args alone for full pages. To find exceptions within a large group, regroup by a different field using within or a field predicate.", group_properties, json!([])),
-        ("read", "Read original evidence by ID or copied E ref. Check original_status. Set fields for typed values without raw text.", json!({
+        ("group", "Pick one grouping key (field, fields, paths, pattern, interval, local_interval or exact) with lia_query filters. Check total_groups and capture_range. tail_preview samples outside the capture. Copy next_args alone for pages. Use within to regroup a bucket.", group_properties, json!([])),
+        ("read", "Read one original or up to 16 E refs. Batch reads omit offset and snapshot. Check original_status. Select fields for typed values, or follow each truncated record's own next_args.", json!({
             "id":read_id,
             "ids":{"type":"array","minItems":1,"maxItems":ingest::MAX_EVIDENCE_IDS,"items":read_id,
                    "description":"Batch up to 16 refs or IDs. For longer lists split the input. Continue each truncated item separately with its next_args."},
