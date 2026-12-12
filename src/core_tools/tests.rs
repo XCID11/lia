@@ -2133,6 +2133,11 @@ fn partial_review_surfaces_shared_records_query_scope_and_stale_clocks() -> Resu
     assert_eq!(fields["unchecked_examples"], json!(["E2", "E3"]));
     assert_eq!(fields["findings_with_gaps"], 2);
     assert_eq!(fields["selector_examples"], json!(["category"]));
+    assert_eq!(fields["single_selector_records"], 1);
+    assert_eq!(
+        fields["single_selector_examples"],
+        json!([{"ref":"E1","field":"category"}])
+    );
     assert_eq!(
         coverage["indexed_sources_at_review"]["period_warning"]["draft_line"],
         5
@@ -2168,6 +2173,11 @@ fn partial_review_surfaces_shared_records_query_scope_and_stale_clocks() -> Resu
         1
     );
     assert_eq!(coverage["matches_at_review"]["cross_record_comparisons"], 0);
+    // Both sides of the repaired comparison apply to the same record.
+    assert_eq!(
+        coverage["fields_except_original_time"]["single_selector_records"],
+        1
+    );
     assert!(context.execute("report_review",&json!({"path":path,"add_checks":true,"checks":[
         {"evidence_id":1,"field":"category","equals":{"evidence_id":1,"field":"/category"}}
     ]})).is_err());

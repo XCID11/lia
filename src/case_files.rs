@@ -61,6 +61,14 @@ pub(crate) enum WorkReadTarget<'a> {
 
 #[derive(Debug)]
 pub(crate) enum WorkReadError {
+    AnchorNotFound {
+        restart_args: Value,
+    },
+    AnchorAmbiguous {
+        first_line: usize,
+        last_line: usize,
+        restart_args: Value,
+    },
     InvalidOffset {
         restart_args: Value,
     },
@@ -84,6 +92,10 @@ pub(crate) enum WorkReadError {
 impl fmt::Display for WorkReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AnchorNotFound { .. } => f.write_str(
+                "Anchor was not found. Use restart_args for a suggested line page and verify the exact text before editing."),
+            Self::AnchorAmbiguous { first_line, last_line, .. } => write!(f,
+                "Anchor occurs more than once. First match on line {first_line}, last on line {last_line}. Inspect the intended lines before editing."),
             Self::InvalidOffset { .. } => {
                 f.write_str("The UTF-8 byte offset is outside the file or starts inside a character. Copy the last next_args or use restart_args.")
             }
@@ -104,6 +116,17 @@ impl std::error::Error for WorkReadError {}
 impl WorkReadError {
     pub(crate) fn response(&self) -> Value {
         match self {
+            Self::AnchorNotFound { restart_args } => {
+                json!({"code":"work_anchor_not_found","error":self.to_string(),"restart_args":restart_args})
+            }
+            Self::AnchorAmbiguous {
+                first_line,
+                last_line,
+                restart_args,
+            } => {
+                json!({"code":"work_anchor_ambiguous","error":self.to_string(),
+                    "first_line":first_line,"last_line":last_line,"restart_args":restart_args})
+            }
             Self::InvalidOffset { restart_args } => {
                 json!({"code":"invalid_work_offset","error":self.to_string(),"restart_args":restart_args})
             }
@@ -367,7 +390,7 @@ impl CaseFiles {
                     .context("Anchor reads are limited to work files of up to 512 KiB")?;
                 let text =
                     std::str::from_utf8(bytes).context("Anchor reads require UTF-8 work files")?;
-                let (start, end) = work_excerpt(text, anchor, limit)?;
+                let (start, end) = work_excerpt(path, digest, text, anchor, limit)?;
                 return Ok(
                     json!({"path":path,"offset":start,"offset_unit":"utf8_bytes",
                     "text":&text[start..end],"byte_size":size,"sha256":digest,"mode":"anchor"}),
@@ -1031,14 +1054,36 @@ fn replace_line_text(replacement: &str, target: &str, previous_ending: &str) -> 
     result
 }
 
-fn work_excerpt(text: &str, anchor: &str, limit: usize) -> Result<(usize, usize)> {
+fn work_excerpt(
+    path: &str,
+    digest: &str,
+    text: &str,
+    anchor: &str,
+    limit: usize,
+) -> Result<(usize, usize)> {
+    let page = |line| work_line_args(path, line, 4, WORK_LINE_READ_BYTES, Some(digest));
     let matched = text
         .find(anchor)
-        .context("Anchor was not found. Use a literal passage from the current file.")?;
-    ensure!(
-        text.rfind(anchor) == Some(matched),
-        "Anchor occurs more than once. Include more surrounding text or use paged work_read."
-    );
+        .ok_or_else(|| WorkReadError::AnchorNotFound {
+            restart_args: page(replacement_line_hint(text, anchor).unwrap_or(1)),
+        })?;
+    // rfind also catches overlapping matches. Never choose one for an edit.
+    if let Some(last) = text.rfind(anchor).filter(|last| *last != matched) {
+        let line = |at| {
+            text.as_bytes()[..at]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+                + 1
+        };
+        let first_line = line(matched);
+        return Err(WorkReadError::AnchorAmbiguous {
+            first_line,
+            last_line: line(last),
+            restart_args: page(first_line),
+        }
+        .into());
+    }
     let mut start = matched.saturating_sub((limit - anchor.len()) / 2);
     while !text.is_char_boundary(start) {
         start += 1;
@@ -1618,6 +1663,29 @@ mod tests {
                 ["name"],
             "second.txt"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_anchors_offer_revision_bound_line_reads_without_guessing_a_match() -> Result<()> {
+        let text = "€\r\nbanana\r\nReview pending decision\nbanana\n";
+        let digest = sha256(text.as_bytes());
+        let failed = |anchor| {
+            work_excerpt("draft.md", &digest, text, anchor, 64)
+                .unwrap_err()
+                .downcast_ref::<WorkReadError>()
+                .unwrap()
+                .response()
+        };
+        let ambiguous = failed("ana");
+        assert_eq!(ambiguous["first_line"], 2);
+        assert_eq!(ambiguous["last_line"], 4);
+        assert_eq!(ambiguous["restart_args"]["start_line"], 2);
+        let missing = failed("Review final decision");
+        assert_eq!(missing["restart_args"]["start_line"], 3);
+        assert_eq!(missing["restart_args"]["expected_sha256"], digest);
+        assert_eq!(failed("unknown")["restart_args"]["start_line"], 1);
+        assert!(work_excerpt("draft.md", &digest, "banana", "ana", 64).is_err());
         Ok(())
     }
 

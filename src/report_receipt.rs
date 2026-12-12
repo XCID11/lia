@@ -783,7 +783,7 @@ impl Capture {
         let mut records = BTreeSet::new();
         let mut fields = BTreeSet::new();
         let mut other_fields = BTreeSet::new();
-        let mut other_records = BTreeSet::new();
+        let mut by_record = BTreeMap::<i64, BTreeSet<&str>>::new();
         let mut timestamps = 0;
         let mut comparisons = 0;
         for check in &ledger.checks {
@@ -801,7 +801,7 @@ impl Capture {
                 if original_records.contains(&check.record_id)
                     && result["matches_original_time"] != true
                 {
-                    other_records.insert(check.record_id);
+                    by_record.entry(check.record_id).or_default().insert(field);
                     other_fields.insert(field);
                 }
             }
@@ -813,7 +813,7 @@ impl Capture {
                     if original_records.contains(&other)
                         && result["compared_matches_original_time"] != true
                     {
-                        other_records.insert(other);
+                        by_record.entry(other).or_default().insert(field);
                         other_fields.insert(field);
                     }
                 }
@@ -836,21 +836,35 @@ impl Capture {
             let missing = self
                 .evidence
                 .iter()
-                .filter(|(id, state)| state.is_verified() && !other_records.contains(id));
+                .filter(|(id, state)| state.is_verified() && !by_record.contains_key(id));
             let mut gaps = Vec::new();
             let mut gap_count = 0;
             for (finding, ids) in &self.finding_records {
-                let checked = ids.iter().filter(|id| other_records.contains(id)).count();
+                let checked = ids.iter().filter(|id| by_record.contains_key(id)).count();
                 if checked < ids.len() {
                     gap_count += 1;
                     if gaps.len() < 5 {
                         gaps.push(json!({"finding":format!("F{finding}"),"matched":checked,"linked":ids.len(),
-                            "unchecked":ids.iter().filter(|id| !other_records.contains(id)).take(3).map(|id|format!("E{id}")).collect::<Vec<_>>()}));
+                            "unchecked":ids.iter().filter(|id| !by_record.contains_key(id)).take(3).map(|id|format!("E{id}")).collect::<Vec<_>>()}));
                     }
                 }
             }
+            // Aggregate coverage can hide a record where only a single
+            // label was checked. Show the exact selector without inferring
+            // any field's meaning or treating a count as a quality score.
+            let single = by_record.iter().filter(|(_, fields)| fields.len() == 1);
+            let examples = single
+                .clone()
+                .filter_map(|(id, fields)| {
+                    let field = fields.first()?;
+                    (field.len() <= 48 && !field.chars().any(char::is_control))
+                        .then(|| json!({"ref":format!("E{id}"),"field":field}))
+                })
+                .take(5)
+                .collect::<Vec<_>>();
             coverage["fields_except_original_time"] = json!({
-                "verified_records_checked":other_records.len(),
+                "single_selector_records":single.count(), "single_selector_examples":examples,
+                "verified_records_checked":by_record.len(),
                 "verified_records_unchecked":missing.clone().count(),
                 "unchecked_examples":missing.take(5).map(|(id,_)| format!("E{id}")).collect::<Vec<_>>(),
                 "distinct_selectors":other_fields.len(),
@@ -1209,10 +1223,12 @@ impl Capture {
             && (field_scope["verified_records_unchecked"]
                 .as_u64()
                 .is_some_and(|n| n > 0)
-                || (matched_records.len() > 1 && field_scope["distinct_selectors"] == 1))
+                || field_scope["single_selector_records"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0))
         {
             page["review_progress"]["check_scope_note"] = json!(
-                "See fields_except_original_time. A shared record or type code does not verify a whole Finding. Add checks for decisive subjects, targets and outcomes on their own records or qualify those claims."
+                "Review unchecked and single_selector_examples in fields_except_original_time. A type or location alone cannot verify roles. Match each asserted identifier to its own subject or target field. Compare full values across records for a claimed link, or qualify the claim."
             );
         }
         if !failed.is_empty() {

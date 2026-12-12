@@ -622,7 +622,7 @@ function failureCause(tool: string, reply: ObjectValue): string | undefined {
   if (reply.status !== "failed") return;
   if (reply.code === "invalid_arguments") return "invalid_arguments";
   if (tool !== "work_write" && tool !== "work_read") return;
-  if (typeof reply.code === "string" && /^(?:work_(?:revision_required|revision_changed|revision_invalid|replace_not_found|replace_ambiguous|line_exceeds_limit)|(?:invalid|overlapping)_work_(?:line_ranges?|spans?)|invalid_work_(?:line|offset))$/.test(reply.code)) {
+  if (typeof reply.code === "string" && /^(?:work_(?:revision_required|revision_changed|revision_invalid|replace_not_found|replace_ambiguous|anchor_not_found|anchor_ambiguous|line_exceeds_limit)|(?:invalid|overlapping)_work_(?:line_ranges?|spans?)|invalid_work_(?:line|offset))$/.test(reply.code)) {
     return reply.code;
   }
 }
