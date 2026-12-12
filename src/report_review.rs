@@ -36,6 +36,7 @@ const MAX_CHECKS: usize = 8;
 pub(crate) const MAX_ADD_CHECKS: usize = 4;
 const MAX_EXPECTED_BYTES: usize = 256;
 pub(crate) const WARNING_AUDIT_KEY: &str = "_citation_warning_audit";
+pub(crate) const MECHANICAL_AUDIT_KEY: &str = "_mechanical_review";
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct WarningAudit {
@@ -93,6 +94,8 @@ pub(crate) struct Request {
     pub(crate) checks: Vec<FieldCheck>,
     #[serde(default)]
     pub(crate) resolve_checks: Vec<ResolveCheck>,
+    #[serde(skip)]
+    pub(crate) verify_all: bool,
 }
 
 impl Request {
@@ -167,6 +170,13 @@ pub(crate) struct EvidenceState {
     pub(crate) indexed_sha256: String,
     pub(crate) verified_sha256: Option<String>,
     pub(crate) materialized: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct MechanicalReview {
+    pub(crate) evidence: BTreeMap<i64, EvidenceState>,
+    pub(crate) missing: Vec<String>,
+    pub(crate) checks: Option<Value>,
 }
 
 impl EvidenceState {
@@ -249,6 +259,53 @@ impl ReviewScope {
     fn sha256(&self) -> Result<String> {
         let dependencies = serde_json::to_vec(&(&self.findings, &self.evidence, &self.queries))?;
         Ok(format!("{:x}", Sha256::digest(dependencies)))
+    }
+
+    fn verify(
+        &self,
+        conn: &Connection,
+        state: &State,
+        cancelled: &AtomicBool,
+    ) -> Result<MechanicalReview> {
+        let mut missing = self
+            .findings
+            .iter()
+            .filter(|(_, value)| value.is_null())
+            .map(|(&id, _)| Citation::Finding(id).label())
+            .collect::<Vec<_>>();
+        let ids = self.evidence.iter().copied().collect::<Vec<_>>();
+        let records = query::citation_times(conn, &ids)?;
+        let known = ids
+            .into_iter()
+            .filter(|id| {
+                let exists = records.contains_key(id);
+                if !exists {
+                    missing.push(Citation::Evidence(*id).label());
+                }
+                exists
+            })
+            .collect::<Vec<_>>();
+        let evidence = if known.is_empty() {
+            BTreeMap::new()
+        } else {
+            ingest::read_citation_metadata(conn, &known, cancelled)?
+                .into_iter()
+                .map(|record| (record.record_id, evidence_audit(&record)))
+                .collect()
+        };
+        for &id in &self.queries {
+            if let Err(error) = report::saved_query_evidence(state, id) {
+                if !error.is::<StateItemNotFound>() {
+                    return Err(error);
+                }
+                missing.push(Citation::Query(id).label());
+            }
+        }
+        Ok(MechanicalReview {
+            evidence,
+            missing,
+            checks: None,
+        })
     }
 }
 
@@ -433,7 +490,7 @@ pub(crate) fn read(
         "references":all.len(),"occurrences":occurrences,"review_items":total,
         "offset":offset,"next_offset":(next < total).then_some(next),"items":items,
         "unresolved_citations":unresolved,"unpassed_checks":unpassed,
-        "review":"Compare important draft claims with cited evidence using the relevant fields or clock. Supply the expected value from the draft. Page completion confirms citation review coverage. Use detail with an F or Q citation for its full saved content."});
+        "review":"Evidence previews are optional. Check important draft claims against the cited fields and assess the interpretation yourself. Use detail with an F or Q citation for its full saved content."});
     if offset == 0 {
         let budget = PAGE_WITH_WARNINGS_BYTES.saturating_sub(serde_json::to_vec(&result)?.len());
         add_warning_page(
@@ -449,6 +506,15 @@ pub(crate) fn read(
             result[WARNING_AUDIT_KEY] =
                 serde_json::to_value(WarningAudit::new(citations.warnings()))?;
         }
+    }
+    if request.verify_all {
+        let mut checked = scope.verify(conn, state, cancelled)?;
+        if !checks.is_empty() {
+            checked.checks = Some(read_check_cards(
+                conn, checks, &draft_sha, &scope_sha, cancelled,
+            )?);
+        }
+        result[MECHANICAL_AUDIT_KEY] = serde_json::to_value(checked)?;
     }
     Ok(result)
 }

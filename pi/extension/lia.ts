@@ -6,7 +6,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { StopReason } from "@earendil-works/pi-ai";
 import { CustomEditor, type CompactionEntry, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { registerCaseCompaction } from "./compaction.ts";
+import { operatorMessages, registerCaseCompaction } from "./compaction.ts";
 
 type ObjectValue = Record<string, unknown>;
 type TraceOutcome = "completed" | "incomplete" | "failed" | "cancelled";
@@ -51,6 +51,7 @@ interface Operation {
 const OPERATION_ENTRY = "lia.operation";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[48][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MAX_MODEL_RESULT_BYTES = 24 * 1024;
+const RECEIPT_PAGE_BYTES = 8 * 1024;
 // The LIA launcher supplies the Rust document limit. Preserve the default for direct Pi tooling.
 const MAX_SKILL_BYTES = Number(process.env.LIA_SKILL_MAX_BYTES ?? 256 * 1024);
 const MAX_SKILL_PAGE_BYTES = 16 * 1024;
@@ -125,6 +126,16 @@ class Credentials {
     if (Array.isArray(value)) return value.some((item) => this.inValue(item));
     if (object(value)) return Object.entries(value).some(([key, item]) => this.inValue(key) || this.inValue(item));
     return false;
+  }
+
+  modelJson(value: unknown): string {
+    return JSON.stringify(value, (_key, item: unknown) => {
+      if (typeof item === "string") return this.text(item);
+      if (object(item)) return Object.fromEntries(
+        Object.entries(item).map(([name, field]) => [this.text(name), field]),
+      );
+      return item;
+    });
   }
 }
 
@@ -279,8 +290,10 @@ class Core {
     return value;
   }
 
-  tool(tool: string, args: ObjectValue, session: string, id: string, signal?: AbortSignal, actor: "model" | "runtime" = "model") {
-    return this.request("/api/core/tool", signal, { tool, arguments: args, operation_id: id, session, actor });
+  tool(tool: string, args: ObjectValue, session: string, id: string, signal?: AbortSignal, actor: "model" | "runtime" = "model", clockMessageId?: string) {
+    return this.request("/api/core/tool", signal, {
+      tool, arguments: args, operation_id: id, session, actor, timestamp_offset_message_id: clockMessageId,
+    });
   }
 
   operation(id: string, signal?: AbortSignal) {
@@ -365,7 +378,75 @@ class CaseTrace {
   }
 }
 
-function modelResult(value: ObjectValue, isError = false, advisory?: ObjectValue) {
+const RECEIPT_FIELDS = [
+  "status", "operation_id", "tool", "code", "error", "started_at", "finished_at", "replayed",
+  "next_tool", "next_args", "restart_args",
+];
+const RESULT_FIELDS = [
+  "id", "ref", "citation", "path", "query_id", "report_id", "finding_id", "todo_id", "inventory_id",
+  "record_id", "record_ids", "source_id", "evidence", "query_ids", "sha256", "draft_sha256",
+  "review_state", "review_token", "snapshot", "next_tool", "next_args", "next_offset", "next_after_id",
+  "next_before", "open_todos_next_offset", "offset", "offset_unit", "citation_warning_next_args",
+  "classification", "status", "kind", "complete", "truncated", "omitted", "bytes",
+  "records", "count", "total_groups", "matching_records", "grouped_records", "excluded_records",
+  "with_timestamp", "without_timestamp", "key", "key_sha256", "representative_id", "capture_row",
+  "capture_range", "bucket_scope", "timestamp", "original_status", "persistence", "source_scope",
+  "inventory_scope", "coverage",
+];
+
+function presentFields(source: ObjectValue, fields: readonly string[], budget: number): ObjectValue {
+  const selected: ObjectValue = {};
+  for (const field of fields) {
+    const value = source[field];
+    if (value === undefined) continue;
+    const bytes = Buffer.byteLength(JSON.stringify([field, value]));
+    if (bytes <= Math.min(budget, 4096)) {
+      selected[field] = value;
+      budget -= bytes;
+    }
+  }
+  return selected;
+}
+
+function compactResult(value: ObjectValue, bytes: number, durable: boolean): ObjectValue {
+  const response = presentFields(value, RECEIPT_FIELDS, 6 * 1024);
+  if (typeof value.error === "string" && response.error === undefined) {
+    response.error = "The error message exceeds the model result limit. See the operation status and code.";
+  }
+  const result = object(value.result) ? value.result : undefined;
+  if (result) {
+    const summary = presentFields(result, RESULT_FIELDS, 8 * 1024);
+    let remaining = 6 * 1024;
+    for (const key of ["items", "neighbors"]) {
+      const rows = result[key];
+      if (!Array.isArray(rows)) continue;
+      const items = [];
+      for (const row of rows) {
+        const item = object(row) ? presentFields(row, RESULT_FIELDS, 768) : row;
+        const size = Buffer.byteLength(JSON.stringify(item)) + 1;
+        if (size > remaining) break;
+        remaining -= size;
+        items.push(item);
+      }
+      summary[key] = items;
+    }
+    response.result = summary;
+  }
+  const recover = durable && result?.omitted !== true && value.status === "completed"
+    && typeof value.operation_id === "string";
+  response.presentation = {
+    truncated: true, reason: "model_result_limit", original_bytes: bytes,
+    ...(recover ? {
+      next_tool: "lia_operation", next_args: { id: value.operation_id, result_offset: 0 },
+      message: "Read the existing operation result without repeating the completed operation.",
+    } : {
+      message: "Use preserved references or the tool's continuation for details. For a read without a continuation, request fewer records or fields.",
+    }),
+  };
+  return response;
+}
+
+function modelResult(value: ObjectValue, isError = false, advisory?: ObjectValue, durable = false) {
   if (isError) {
     const status = typeof value.status === "string" && value.status !== "completed" ? value.status : "failed";
     value = {
@@ -375,21 +456,63 @@ function modelResult(value: ObjectValue, isError = false, advisory?: ObjectValue
     };
     delete value.result;
   }
+  if (durable && value.status === "completed" && object(value.result)
+    && value.result.omitted === true && value.presentation === undefined) {
+    value = {
+      ...value,
+      presentation: {
+        truncated: true, reason: "stored_receipt_limit", original_bytes: value.result.bytes,
+        message: "The operation completed and retained receipt metadata. Use its saved IDs or references for details without repeating it.",
+      },
+    };
+  }
   let text = JSON.stringify(value);
   if (advisory) {
     const annotated = JSON.stringify({ ...value, progress_advisory: advisory });
     if (Buffer.byteLength(annotated) <= MAX_MODEL_RESULT_BYTES) text = annotated;
   }
-  if (Buffer.byteLength(text) > MAX_MODEL_RESULT_BYTES) {
-    isError = true;
-    text = JSON.stringify({
-      status: "failed",
-      code: "result_too_large",
-      operation_id: value.operation_id,
-      error: "Response exceeded the model result limit. Request fewer records or a narrower scope.",
-    });
+  const bytes = Buffer.byteLength(text);
+  const truncated = bytes > MAX_MODEL_RESULT_BYTES;
+  if (truncated) text = JSON.stringify(compactResult(value, bytes, durable));
+  return {
+    content: [{ type: "text" as const, text }],
+    details: truncated ? { presentation_truncated: true } : undefined,
+    isError,
+  };
+}
+
+function readReceiptPage(receipt: ObjectValue, id: string, offset: number, credentials: Credentials, expected?: string) {
+  const header = presentFields(receipt, RECEIPT_FIELDS, 2048);
+  if (receipt.result === undefined || (object(receipt.result) && receipt.result.omitted === true)) {
+    return {
+      ...header, result: receipt.result,
+      presentation: { code: "receipt_result_unavailable", message: "Use the identifiers retained in the operation receipt." },
+    };
   }
-  return { content: [{ type: "text" as const, text }], details: undefined, isError };
+  // Redact the complete serialized result before splitting it, including credentials
+  // that would otherwise straddle two pages. The receipt never includes original args.
+  const content = Buffer.from(credentials.modelJson(receipt.result));
+  const digest = sha256(content);
+  const invalidOffset = offset >= content.byteLength || (content[offset] & 0xc0) === 0x80;
+  if (invalidOffset || (expected !== undefined && expected !== digest)) {
+    return {
+      ...header,
+      presentation: {
+        code: invalidOffset ? "invalid_result_offset" : "result_presentation_changed",
+        next_tool: "lia_operation", next_args: { id, result_offset: 0 },
+      },
+    };
+  }
+  let end = Math.min(offset + RECEIPT_PAGE_BYTES, content.byteLength);
+  while (end < content.byteLength && (content[end] & 0xc0) === 0x80) end -= 1;
+  return {
+    ...header,
+    result_page: {
+      format: "json", offset, offset_unit: "utf8_bytes", total_bytes: content.byteLength, sha256: digest,
+      content: content.toString("utf8", offset, end),
+    },
+    next_args: end < content.byteLength ? { id, result_offset: end, result_sha256: digest } : undefined,
+  };
 }
 
 function canonicalDigest(value: unknown): string {
@@ -440,15 +563,6 @@ interface RepeatedCall {
   operationId?: string;
 }
 
-interface ReviewStage {
-  path: string;
-  revision: string;
-  state: string;
-  unresolvedChecks: unknown;
-  unresolvedCitations: unknown;
-  failedChecks: unknown[];
-}
-
 function remember<K, V>(map: Map<K, V>, key: K, value: V) {
   map.delete(key);
   map.set(key, value);
@@ -497,29 +611,16 @@ function failureCause(tool: string, reply: ObjectValue): string | undefined {
   if (reply.error.startsWith("Work file changed.")) return "work_revision_changed";
 }
 
-function reportStage(path: string, revision: string, data: ObjectValue): ReviewStage | undefined {
-  const state = typeof data.review_state === "string" ? data.review_state
-    : typeof data.review_token === "string" ? "publishable" : undefined;
-  if (!state) return;
-  const progress = object(data.review_progress) ? data.review_progress : {};
-  const failedChecks = Array.isArray(data.failed_checks) ? data.failed_checks.slice(0, 4)
-    .flatMap((check) => object(check) && Number.isSafeInteger(check.check_id) ? [check.check_id] : []) : [];
-  return { path, revision, state, unresolvedChecks: progress.unpassed_checks,
-    unresolvedCitations: progress.unresolved_citations, failedChecks };
-}
-
 class ProgressObserver {
   #calls = new Map<string, RepeatedCall>();
   #failures = new Map<string, RepeatedCall>();
   #drafts = new Map<string, string>();
-  #stage?: ReviewStage;
   #indexedRevision = 0;
 
   reset() {
     this.#calls.clear();
     this.#failures.clear();
     this.#drafts.clear();
-    this.#stage = undefined;
     this.#indexedRevision = 0;
   }
 
@@ -544,17 +645,9 @@ class ProgressObserver {
     const restart = object(reply.restart_args) ? reply.restart_args : {};
     const observed = work ? fileRevision(operation === "report_review" ? data.draft_sha256 : data.sha256)
       ?? fileRevision(reply.current_sha256) ?? fileRevision(restart.expected_sha256) : undefined;
-    if (path && observed) {
-      if (this.#stage?.path === path && this.#stage.revision !== observed) this.#stage = undefined;
-      remember(this.#drafts, path, observed);
-    }
+    if (path && observed) remember(this.#drafts, path, observed);
     const revision = observed ?? (path ? this.#drafts.get(path) : undefined) ?? fileRevision(request.expected_sha256);
     if (reply.status === "completed" && !reply.replayed) {
-      if (path && observed && operation === "report_review" && action !== "read_warnings" && action !== "read_detail") {
-        this.#stage = reportStage(path, observed, data) ?? this.#stage;
-      } else if (tool === "finalize_report" && this.#stage?.path === path) {
-        this.#stage = undefined;
-      }
       if (mutating && ["index_source", "materialize", "unmaterialize", "classify"].includes(tool)
         && data.changed !== false && !(tool === "classify" && request.action === "preview")
         && !(tool === "index_source" && data.sources === 0 && data.skipped_sources === 1)) {
@@ -576,32 +669,14 @@ class ProgressObserver {
     const match = exactMatch ? exact : related && (related.varied || args === undefined) && due(related.occurrences) ? related : undefined;
     if (!match) return;
 
-    const latest = !path || path === this.#stage?.path ? this.#stage : undefined;
     return {
       code: cause === "invalid_arguments" ? "repeated_argument_error" : exactMatch ? "repeated_result" : "repeated_failure",
       match: exactMatch ? "exact" : "same_failure",
       occurrences: match.occurrences,
       previous_operation_id: match.previousOperation,
       action, failure_code: cause,
-      report_state: latest?.state,
-      report_path: latest?.path,
-      report_sha256: latest?.revision,
-      unresolved_checks: latest?.unresolvedChecks,
-      unresolved_citations: latest?.unresolvedCitations,
-      failed_check_ids: latest?.failedChecks.length ? latest.failedChecks : undefined,
       next: repeatedNext(tool, input, reply, data, cause),
-      report_guidance: operation !== "report_review" ? reportGuidance(latest) : undefined,
-      if_unresolved: match.occurrences >= 6
-        ? "If useful verification is exhausted, keep the draft, save open questions with lia_todo, and report an incomplete investigation that can be resumed."
-        : undefined,
     };
-  }
-}
-
-function reportGuidance(review?: ReviewStage): string | undefined {
-  if (review?.state === "publishable") return "The draft has reached publication review. Identify the specific unresolved claim before more reads or edits. If no material issue remains, resume the current draft review by path and use its publication arguments.";
-  if (review?.state === "checks_pending" || review?.state === "citations_pending") {
-    return "Resume the draft review and resolve its specific checks or citations. If the issue remains material and cannot be verified, keep the draft for a later investigation.";
   }
 }
 
@@ -622,16 +697,7 @@ function repeatedNext(tool: string, args: ObjectValue, reply: ObjectValue, data:
       : "Read the reported error and current state before retrying. Change the arguments only when you can address the cause.";
   }
   if (reviewCall(tool, args)) {
-    if (data.review_state === "publishable") return object(data.field_check_args)
-      ? "Use field_check_args to batch checks for the draft's key record values before publishing when applicable."
-      : "If ready to publish, add the title to the returned next_args and pass them to lia_finalize_report.";
-    if (data.review_state === "reviewing") return "Pass the returned next_args to lia_report_review to continue at the next page.";
-    if (data.review_state === "checks_pending") return "Correct the failed check by snapshot and check_id with add_checks, or explicitly resolve it with resolve_checks and a reason.";
-    if (data.review_state === "citations_pending") return "Check the unresolved citations and repair the draft before reviewing it again.";
-    if (data.review_state === "restart_required") return "Reopen the draft review with the returned next_args because the previous snapshot is unavailable for this revision.";
-    if (typeof data.review_token === "string") return "The current review receipt is available. If the report is ready, use it with lia_finalize_report.";
-    if (object(data.next_args)) return "Pass the returned next_args inside report_review on lia_case_state.";
-    return "Resolve the outstanding review checks or use the returned offset and snapshot to read a new review page.";
+    return "The review result is unchanged. Use the reported draft revision and review state when deciding what needs review.";
   }
   if (object(data.next_args)) return `Use the returned next_args with ${resultTool}.`;
   if (tool === "work_read") return "Reuse the excerpt and its SHA-256. For another page use the returned next_offset and expected_sha256.";
@@ -645,7 +711,7 @@ function repeatedNext(tool: string, args: ObjectValue, reply: ObjectValue, data:
 function repetitionTrace(advisory?: ObjectValue): ObjectValue | undefined {
   if (advisory) return { code: advisory.code, occurrences: advisory.occurrences,
     previous_operation_id: advisory.previous_operation_id, match: advisory.match, action: advisory.action,
-    failure_code: advisory.failure_code, report_state: advisory.report_state };
+    failure_code: advisory.failure_code };
 }
 
 function rejectedCallArguments(ctx: ExtensionContext, callId: string): ObjectValue | undefined {
@@ -964,7 +1030,6 @@ export default async function lia(pi: ExtensionAPI) {
 
   registerCaseCompaction(pi, {
     caseId,
-    reportReviewTool: tools.some((tool) => tool.name === "report_review") ? "lia_report_review" : "lia_case_state",
     redact: (text) => credentials.text(text),
     unresolvedOperations: () => [...possible.values()],
     async readCase(session, signal) {
@@ -991,6 +1056,11 @@ export default async function lia(pi: ExtensionAPI) {
       compaction_id: credentials.text(entry.id), compacted_at: entry.timestamp,
       first_kept_entry_id: credentials.text(entry.firstKeptEntryId),
       tokens_before: entry.tokensBefore, summary_bytes: Buffer.byteLength(entry.summary),
+      from_extension: entry.fromHook ?? false,
+      summary_usage: entry.usage && {
+        input_tokens: entry.usage.input, output_tokens: entry.usage.output,
+        cache_read_tokens: entry.usage.cacheRead, cache_write_tokens: entry.usage.cacheWrite,
+      },
     };
   }
 
@@ -1316,7 +1386,22 @@ export default async function lia(pi: ExtensionAPI) {
         if (mutating) saveOperation(operation);
         let reply: ObjectValue;
         try {
-          reply = await core.tool(tool.name, args, ctx.sessionManager.getSessionId(), id, signal);
+          let clockMessageId: string | undefined;
+          if ((tool.name === "preview_import" || tool.name === "index_source") && object(args.options)
+            && object(args.options.parser) && typeof args.options.parser.timestamp_offset === "string") {
+            const quote = args.options.parser.timestamp_offset_quote;
+            if (typeof quote === "string" && quote.trim() && Buffer.byteLength(quote) <= 512) {
+              clockMessageId = operatorMessages(ctx.sessionManager.getBranch()).findLast(({ text }) => {
+                // A bare token inside a denial or a description of missing data is not an operator statement.
+                const clauses = text.split(/\r?\n|(?<=[.!?;])\s+|(?<=[。！？])/u);
+                return text.trim() === quote || clauses.some((clause) => {
+                  const line = clause.trim();
+                  return line === quote || line.replace(/[.。]$/u, "") === quote;
+                });
+              })?.id;
+            }
+          }
+          reply = await core.tool(tool.name, args, ctx.sessionManager.getSessionId(), id, signal, "model", clockMessageId);
         } catch {
           const stopping = signal?.aborted && await core.cancel(id);
           reply = {
@@ -1331,8 +1416,13 @@ export default async function lia(pi: ExtensionAPI) {
         if (mutating) saveOperation({ ...operation, status });
         const value = { ...reply, status, operation_id: id };
         const advisory = progress.observe(tool.name, args, value, mutating, id);
-        toolReceipts.set(toolCallId, { operation_id: id, status, code: reply.code, repetition: repetitionTrace(advisory) });
-        return modelResult(value, status !== "completed", advisory);
+        const response = modelResult(value, status !== "completed", advisory, mutating);
+        toolReceipts.set(toolCallId, {
+          operation_id: id, status, code: reply.code, repetition: repetitionTrace(advisory),
+          model_result_truncated: response.details?.presentation_truncated ?? false,
+          core_result_omitted: mutating && object(reply.result) && reply.result.omitted === true || undefined,
+        });
+        return response;
       },
     });
   }
@@ -1370,17 +1460,32 @@ export default async function lia(pi: ExtensionAPI) {
   pi.registerTool({
     name: "lia_operation",
     label: "LIA operation",
-    description: "Check whether a previous case operation completed, is running, failed, or needs review. Use the returned operation ID.",
-    parameters: Type.Object({ id: Type.String({ pattern: UUID.source }) }, { additionalProperties: false }),
+    description: "Read the durable status of a case operation. For an omitted result use result_offset: 0, then copy next_args to read the existing receipt without executing the operation.",
+    parameters: Type.Object({
+      id: Type.String({ pattern: UUID.source }),
+      result_offset: Type.Optional(Type.Integer({
+        minimum: 0, maximum: MAX_CORE_REPLY_BYTES, description: "UTF-8 byte offset in the saved result JSON. Copy next_args after the first page.",
+      })),
+      result_sha256: Type.Optional(Type.String({ pattern: "^[0-9a-f]{64}$" })),
+    }, { additionalProperties: false }),
     annotations: { readOnlyHint: true },
-    async execute(_toolCallId, { id }, signal) {
+    async execute(toolCallId, { id, result_offset: offset, result_sha256: expected }, signal) {
       try {
         const reply = await core.operation(id, signal);
         const operation = possible.get(id);
         if (operation && (reply.status === "completed" || reply.status === "failed")) {
           saveOperation({ ...operation, status: reply.status });
         }
-        return modelResult({ ...reply, operation_id: id }, reply.status !== "completed");
+        const value = { ...reply, operation_id: id };
+        const presented = reply.status === "completed" && offset !== undefined
+          ? readReceiptPage(value, id, offset, credentials, expected) : value;
+        const response = modelResult(presented, reply.status !== "completed", undefined, true);
+        toolReceipts.set(toolCallId, {
+          operation_id: id, status: reply.status, code: reply.code,
+          model_result_truncated: response.details?.presentation_truncated ?? false,
+          core_result_omitted: object(reply.result) && reply.result.omitted === true || undefined,
+        });
+        return response;
       } catch {
         return modelResult({ error: "The LIA Core operation status could not be retrieved.", operation_id: id }, true);
       }

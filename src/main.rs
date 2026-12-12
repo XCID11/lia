@@ -363,6 +363,10 @@ fn case_api(
             };
             let mut audit = request.arguments.clone();
             audit["_lia_session"] = json!(request.session);
+            let operator_message_id = request.timestamp_offset_message_id.as_deref();
+            if let Some(message_id) = operator_message_id {
+                audit["_lia_timestamp_offset_message_id"] = json!(message_id);
+            }
             let actor = match request.actor {
                 core::ToolActor::Model => state::ActivityActor::Model,
                 core::ToolActor::Runtime => state::ActivityActor::Runtime,
@@ -372,7 +376,15 @@ fn case_api(
                     !cancelled.load(Ordering::Relaxed),
                     "Operation cancelled before execution"
                 );
-                let value = context.execute(&request.tool, &request.arguments)?;
+                let value = if operator_message_id.is_some() {
+                    context.execute_with_clock(
+                        &request.tool,
+                        &request.arguments,
+                        operator_message_id,
+                    )?
+                } else {
+                    context.execute(&request.tool, &request.arguments)?
+                };
                 ensure!(
                     serde_json::to_vec(&value)?.len() <= 256 * 1024,
                     "Tool result exceeds the response budget. Narrow the scope or retrieve a shorter page."
@@ -448,7 +460,7 @@ async fn launch_pi(
     if let PiMode::Automatic { objective } = mode {
         let objective = objective.as_deref().unwrap_or(DEFAULT_OBJECTIVE);
         command.arg("--print").arg(format!(
-            "Investigate the user's objective below. Publish a reviewed report.\n\nInvestigation objective\n{objective}"
+            "<lia-investigation-objective>\n{objective}\n</lia-investigation-objective>\n\nPublish a reviewed report."
         ));
         command.stdin(std::process::Stdio::null());
     }

@@ -175,7 +175,18 @@ pub enum Predicate<T = FieldOperand> {
         pattern: String,
     },
     Field {
-        field: String,
+        #[serde(
+            default,
+            deserialize_with = "present_operand",
+            skip_serializing_if = "Option::is_none"
+        )]
+        field: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present_operand",
+            skip_serializing_if = "Option::is_none"
+        )]
+        path: Option<String>,
         #[serde(
             default,
             deserialize_with = "present_operand",
@@ -269,10 +280,12 @@ impl<T> Predicate<T> {
             },
             Self::Field {
                 field,
+                path,
                 value,
                 value_json,
             } => Predicate::Field {
                 field: field.clone(),
+                path: path.clone(),
                 value: Some(match (value, value_json) {
                     (Some(value), None) => convert(value)?,
                     (None, Some(input)) => parse(input)?,
@@ -1313,12 +1326,13 @@ fn diagnostic_predicates(
     predicate: &Predicate<String>,
     term: String,
     targets: &mut Vec<DiagnosticTarget>,
-) {
+) -> Result<()> {
     match predicate {
-        Predicate::Field { field, value, .. } => targets.push(DiagnosticTarget {
+        Predicate::Field {
+            field, path, value, ..
+        } => targets.push(DiagnosticTarget {
             field: reference::DiagnosticField {
-                name: field.clone(),
-                path: None,
+                target: reference::FieldTarget::new(field.as_deref(), path.as_deref())?,
                 expected: value.clone(),
             },
             role: "predicate",
@@ -1326,14 +1340,15 @@ fn diagnostic_predicates(
         }),
         Predicate::And { terms } | Predicate::Or { terms } => {
             for (index, part) in terms.iter().enumerate() {
-                diagnostic_predicates(part, format!("{term}/terms/{index}"), targets);
+                diagnostic_predicates(part, format!("{term}/terms/{index}"), targets)?;
             }
         }
         Predicate::Not { term: part } => {
-            diagnostic_predicates(part, format!("{term}/term"), targets)
+            diagnostic_predicates(part, format!("{term}/term"), targets)?;
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn diagnostic_group(
@@ -1351,8 +1366,10 @@ fn diagnostic_group(
     for name in names {
         targets.push(DiagnosticTarget {
             field: reference::DiagnosticField {
-                name: name.clone(),
-                path: paths.then(|| reference::parse_pointer(name)).transpose()?,
+                target: reference::FieldTarget::new(
+                    (!paths).then_some(name),
+                    paths.then_some(name),
+                )?,
                 expected: None,
             },
             role,
@@ -1614,7 +1631,7 @@ fn diagnostic_item(
     } else {
         "schema_unknown"
     };
-    json!({"field":field.name,"field_path":field.path.is_some(),"role":target.role,"term":target.term,
+    json!({"field":field.target.name,"field_path":field.target.path.is_some(),"role":target.role,"term":target.term,
            "status":status,"expected_type":expected,"observed_types":observed,"declared_types":declared,
            "sampled_present_records":present,"sampled_matching_records":equal})
 }
@@ -1633,7 +1650,7 @@ pub(crate) fn field_diagnostics(
         .filter(|predicate| predicate.uses_fields())
     {
         let canonical = predicate.map_fields(FieldOperand::canonical, canonical_json_operand)?;
-        diagnostic_predicates(&canonical, "/where".to_owned(), &mut targets);
+        diagnostic_predicates(&canonical, "/where".to_owned(), &mut targets)?;
     }
     if let Some(mode) = grouping {
         diagnostic_group(mode, "grouping", "/grouping", &mut targets)?;
@@ -3104,25 +3121,29 @@ pub(crate) fn matching_members(
     Ok((count, members))
 }
 
-/// Nearest indexed neighbors from the same source, in record order.
+/// Nearest indexed neighbors from the same source, in original byte order.
 pub fn neighbor_ids(conn: &Connection, id: i64, radius: i64) -> Result<Vec<i64>> {
     let mut statement = conn.prepare(
-        "WITH anchor AS MATERIALIZED (SELECT source_id FROM records WHERE id = ?),
+        "WITH anchor AS MATERIALIZED (
+            SELECT id, source_id, byte_offset FROM records WHERE id = ?
+          ),
           adjacent AS (
-            SELECT id FROM (
-              SELECT records.id FROM records WHERE source_id = (SELECT source_id FROM anchor)
-              AND records.id < ? ORDER BY records.id DESC LIMIT ?
+            SELECT id, byte_offset FROM (
+              SELECT r.id, r.byte_offset FROM records r JOIN anchor a USING (source_id)
+              WHERE (r.byte_offset, r.id) < (a.byte_offset, a.id)
+              ORDER BY r.byte_offset DESC, r.id DESC LIMIT ?
             )
             UNION ALL
-            SELECT id FROM (
-              SELECT records.id FROM records WHERE source_id = (SELECT source_id FROM anchor)
-              AND records.id > ? ORDER BY records.id LIMIT ?
+            SELECT id, byte_offset FROM (
+              SELECT r.id, r.byte_offset FROM records r JOIN anchor a USING (source_id)
+              WHERE (r.byte_offset, r.id) > (a.byte_offset, a.id)
+              ORDER BY r.byte_offset, r.id LIMIT ?
             )
           )
-          SELECT id FROM adjacent ORDER BY id",
+          SELECT id FROM adjacent ORDER BY byte_offset, id",
     )?;
     Ok(statement
-        .query_map([id, id, radius, id, radius], |row| row.get(0))?
+        .query_map([id, radius, radius], |row| row.get(0))?
         .collect::<duckdb::Result<Vec<_>>>()?)
 }
 
@@ -3505,6 +3526,114 @@ mod tests {
                 .to_string()
                 .contains("must contain valid JSON")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pointer_predicates_keep_types_and_literal_keys_across_cache_and_audit_replay() -> Result<()>
+    {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("paths.jsonl");
+        let records_json = [
+            r#"{"event":{"~a/b":[18446744073709551615]}}"#,
+            r#"{"event":{"~a/b":[18446744073709551614]}}"#,
+            r#"{"event":{"~a/b":["18446744073709551615"]}}"#,
+            r#"{"event":{"~a/b":[null]}}"#,
+            r#"{"event":{},"/event/~0a~1b/0":"literal slash","event.action":"literal dot"}"#,
+            r#"[{"item":true}]"#,
+        ];
+        fs::write(&source, records_json.join("\n") + "\n")?;
+        let conn = import(
+            &source,
+            ingest::ImportOptions {
+                format: Some(ingest::LogFormat::Jsonl),
+                ..Default::default()
+            },
+        )?;
+        let path = "/event/~0a~1b/0";
+        let exact = json!({"op":"field","path":path,"value_json":"18446744073709551615"});
+        let scope: Search = serde_json::from_value(json!({"where":exact.clone()}))?;
+        let audit = scope.audit_scope()?;
+        assert_eq!(
+            audit["canonical_where"],
+            json!({"op":"field","path":path,"value":"18446744073709551615"})
+        );
+        let replay =
+            Search::from_audit_scope(serde_json::from_str(&serde_json::to_string(&audit)?)?)?;
+        let unsafe_int_string = json!({"op":"field","path":path,"value":"18446744073709551615"});
+        let explicit_null = json!({"op":"field","path":path,"value":null});
+        let literal_slash = json!({"op":"field","field":path,"value":"literal slash"});
+        let literal_dot = json!({"op":"field","field":"event.action","value":"literal dot"});
+        let array_root = json!({"op":"field","path":"/0/item","value":true});
+        let missing = json!({"op":"not","term":explicit_null});
+        for cached in [false, true] {
+            if cached {
+                for (index, raw) in records_json.iter().enumerate() {
+                    let parsed: Value = serde_json::from_str(raw)?;
+                    conn.execute(
+                        "UPDATE records SET parsed_fields=? WHERE id=?",
+                        duckdb::params![parsed.to_string(), index as i64 + 1],
+                    )?;
+                }
+            }
+            for (condition, ids) in [
+                (&exact, vec![1]),
+                (&unsafe_int_string, vec![3]),
+                (&explicit_null, vec![4]),
+                (&literal_slash, vec![5]),
+                (&literal_dot, vec![5]),
+                (&array_root, vec![6]),
+                (&missing, vec![1, 2, 3, 5, 6]),
+            ] {
+                let search: Search = serde_json::from_value(json!({"where":condition}))?;
+                let result = records(&conn, &search, 10, 0, false)?;
+                let actual: Vec<_> = result["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["id"].as_i64().unwrap())
+                    .collect();
+                assert_eq!(actual, ids, "{condition}, cached={cached}");
+            }
+            assert_eq!(count_records(&conn, &replay)?["records"], 1);
+            assert_eq!(
+                classification_scope(&conn, &replay, false)?.members,
+                vec![(1, 1)]
+            );
+            let diagnostics =
+                field_diagnostics(&conn, &scope, None, RecordOrder::Id, false)?.unwrap();
+            assert_eq!(diagnostics["items"][0]["field"], path);
+            assert_eq!(diagnostics["items"][0]["field_path"], true);
+            assert_eq!(diagnostics["items"][0]["status"], "value_observed");
+        }
+        fs::remove_file(&source)?;
+        assert_eq!(count_records(&conn, &replay)?["records"], 1);
+        for (condition, error) in [
+            (
+                json!({"op":"field","field":"literal","path":path,"value":null}),
+                "exactly one of field or path",
+            ),
+            (
+                json!({"op":"field","value":null}),
+                "exactly one of field or path",
+            ),
+            (
+                json!({"op":"field","path":"event.action","value":null}),
+                "JSON Pointers starting with /",
+            ),
+            (
+                json!({"op":"field","path":"/event/~2a","value":null}),
+                "Use ~0 for ~ and ~1 for /",
+            ),
+        ] {
+            let invalid: Search = serde_json::from_value(json!({"where":condition}))?;
+            assert!(
+                count_records(&conn, &invalid)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(error)
+            );
+        }
         Ok(())
     }
 
@@ -4061,10 +4190,10 @@ mod tests {
     fn neighbors_keep_source_membership_across_noncontiguous_ids() -> Result<()> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(
-            "CREATE TABLE records (id BIGINT, source_id BIGINT);
-             INSERT INTO records VALUES (1, 1), (2, 2), (3, 1), (4, 2), (5, 1);",
+            "CREATE TABLE records (id BIGINT, source_id BIGINT, byte_offset BIGINT);
+             INSERT INTO records VALUES (1, 1, 30), (2, 2, 10), (3, 1, 20), (4, 2, 40), (5, 1, 0);",
         )?;
-        assert_eq!(neighbor_ids(&conn, 3, 1)?, vec![1, 5]);
+        assert_eq!(neighbor_ids(&conn, 3, 1)?, vec![5, 1]);
         assert!(neighbor_ids(&conn, 100, 1)?.is_empty());
         Ok(())
     }

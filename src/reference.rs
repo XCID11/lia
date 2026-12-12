@@ -1145,7 +1145,10 @@ const MAX_PREDICATE_REGEX_CACHE: usize = 512 * 1024;
 enum CompiledExpr {
     Text(LiteralNeedle),
     Regex(regex::Regex),
-    Field { field: String, expected: String },
+    Field {
+        target: FieldTarget,
+        expected: String,
+    },
     And(Vec<Self>),
     Or(Vec<Self>),
     Not(Box<Self>),
@@ -1184,6 +1187,7 @@ impl CompiledExpr {
             }
             Predicate::Field {
                 field,
+                path,
                 value,
                 value_json,
             } => {
@@ -1191,13 +1195,9 @@ impl CompiledExpr {
                     .as_ref()
                     .filter(|_| value_json.is_none())
                     .context("Compiled field predicate requires a canonical value")?;
-                ensure!(
-                    (1..=256).contains(&field.len()),
-                    "Field name must be 1–256 bytes"
-                );
                 ensure!(value.len() <= 4096, "Field match value exceeds 4096 bytes");
                 Self::Field {
-                    field: field.clone(),
+                    target: FieldTarget::new(field.as_deref(), path.as_deref())?,
                     expected: value.clone(),
                 }
             }
@@ -1228,7 +1228,7 @@ impl CompiledExpr {
                 .text
                 .map(|text| needle.matches_text(text, &mut row.folded)),
             Self::Regex(regex) => row.text.map(|text| regex.is_match(text)),
-            Self::Field { field, expected } => row.field_matches(field, expected),
+            Self::Field { target, expected } => row.field_matches(target, expected),
             Self::And(terms) => Self::combine(terms, row, false),
             Self::Or(terms) => Self::combine(terms, row, true),
             Self::Not(term) => term.evaluate(row).map(|value| !value),
@@ -1322,7 +1322,7 @@ enum FieldSource<'a> {
 
 enum PredicateFields<'a> {
     Parsed(Value),
-    Cached(HashMap<String, &'a RawValue>),
+    Cached(CachedFields<'a>),
 }
 
 struct PredicateRow<'a> {
@@ -1342,32 +1342,41 @@ impl<'a> PredicateRow<'a> {
         }
     }
 
-    fn field_matches(&self, field: &str, expected: &str) -> Option<bool> {
+    fn field_matches(&self, target: &FieldTarget, expected: &str) -> Option<bool> {
         let fields = self.parsed.get_or_init(|| match self.fields {
             FieldSource::Unknown => None,
             FieldSource::FromRecord(parser) => self
                 .text
                 .map(|text| PredicateFields::Parsed(parser.fields_value(text, false))),
-            FieldSource::Cached(json) if json.trim_start().starts_with('{') => {
-                serde_json::from_str(json).ok().map(PredicateFields::Cached)
-            }
-            FieldSource::Cached(_) => Some(PredicateFields::Parsed(Value::Null)),
-        });
-        fields.as_ref().map(|fields| match fields {
-            PredicateFields::Cached(values) => values
-                .get(field)
-                .is_some_and(|value| value.get() == expected),
-            PredicateFields::Parsed(values) => values.get(field).is_some_and(|value| {
-                let mut comparator = JsonComparator(expected.as_bytes());
-                serde_json::to_writer(&mut comparator, value).is_ok() && comparator.0.is_empty()
+            FieldSource::Cached(json) => CachedFields::parse(json, true).ok().map(|fields| {
+                fields.map_or(
+                    PredicateFields::Parsed(Value::Null),
+                    PredicateFields::Cached,
+                )
             }),
-        })
+        });
+        match fields.as_ref()? {
+            PredicateFields::Cached(values) => target
+                .cached(values)
+                .ok()
+                .map(|value| value == Some(expected)),
+            PredicateFields::Parsed(values) => Some(
+                target
+                    .parsed(values)
+                    .is_some_and(|value| exact_json_eq(value, expected)),
+            ),
+        }
     }
 }
 
 // Compare the parser's canonical value with the selector without hashing the
 // record body or allocating a second copy of a long field.
 struct JsonComparator<'a>(&'a [u8]);
+
+fn exact_json_eq(value: &Value, expected: &str) -> bool {
+    let mut comparator = JsonComparator(expected.as_bytes());
+    serde_json::to_writer(&mut comparator, value).is_ok() && comparator.0.is_empty()
+}
 
 impl Write for JsonComparator<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -1936,16 +1945,54 @@ pub(crate) fn declared_sample_fields(
     }
 }
 
-pub(crate) struct DiagnosticField {
+pub(crate) struct FieldTarget {
     pub(crate) name: String,
     pub(crate) path: Option<Vec<String>>,
+}
+
+impl FieldTarget {
+    pub(crate) fn new(field: Option<&str>, path: Option<&str>) -> Result<Self> {
+        let name = match (field, path) {
+            (Some(name), None) | (None, Some(name)) => name,
+            _ => anyhow::bail!("Field predicate requires exactly one of field or path"),
+        };
+        ensure!(
+            (1..=256).contains(&name.len()),
+            "Field name or path must be 1–256 bytes"
+        );
+        Ok(Self {
+            name: name.to_owned(),
+            path: path.map(parse_pointer).transpose()?,
+        })
+    }
+
+    fn parsed<'a>(&self, value: &'a Value) -> Option<&'a Value> {
+        match &self.path {
+            Some(path) => projection::value_at(value, path),
+            None => value.get(&self.name),
+        }
+    }
+
+    fn cached<'a>(&self, fields: &CachedFields<'a>) -> serde_json::Result<Option<&'a str>> {
+        match (&self.path, fields) {
+            (Some(path), _) => fields.at_path(path),
+            (None, CachedFields::Object(members)) => {
+                Ok(members.get(&self.name).map(|value| value.get()))
+            }
+            (None, CachedFields::Array(_)) => Ok(None),
+        }
+    }
+}
+
+pub(crate) struct DiagnosticField {
+    pub(crate) target: FieldTarget,
     pub(crate) expected: Option<String>,
 }
 
 impl DiagnosticField {
     pub(crate) fn declared_type(&self, fields: &[String]) -> Option<&'static str> {
-        let name = match self.path.as_deref() {
-            None => &self.name,
+        let name = match self.target.path.as_deref() {
+            None => &self.target.name,
             Some([name]) => name,
             _ => return None,
         };
@@ -1997,13 +2044,11 @@ impl FieldSample {
                 fields
                     .iter()
                     .map(|field| {
-                        let value = match (&cached, &field.path) {
-                            (Some(CachedFields::Object(members)), None) => {
-                                members.get(&field.name).map(|value| value.get())
-                            }
-                            (Some(cached), Some(path)) => cached.at_path(path)?,
-                            _ => None,
-                        };
+                        let value = cached
+                            .as_ref()
+                            .map(|values| field.target.cached(values))
+                            .transpose()?
+                            .flatten();
                         Ok(value.map(|value| FieldObservation {
                             kind: diagnostic_json_type(value),
                             equal: field.expected.as_deref() == Some(value),
@@ -2014,16 +2059,12 @@ impl FieldSample {
             Self::Parsed(fields_value) => Ok(fields
                 .iter()
                 .map(|field| {
-                    let value = match &field.path {
-                        Some(path) => projection::value_at(fields_value, path),
-                        None => fields_value.get(&field.name),
-                    };
+                    let value = field.target.parsed(fields_value);
                     value.map(|value| {
-                        let equal = field.expected.as_deref().is_some_and(|expected| {
-                            let mut comparator = JsonComparator(expected.as_bytes());
-                            serde_json::to_writer(&mut comparator, value).is_ok()
-                                && comparator.0.is_empty()
-                        });
+                        let equal = field
+                            .expected
+                            .as_deref()
+                            .is_some_and(|expected| exact_json_eq(value, expected));
                         FieldObservation {
                             kind: diagnostic_value_type(value),
                             equal,

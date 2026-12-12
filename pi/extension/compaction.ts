@@ -1,21 +1,17 @@
-import type { ExtensionAPI, ProjectedSessionEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 
 type Message = Extract<SessionEntry, { type: "message" }>["message"];
 type JsonObject = Record<string, unknown>;
 
-const MAX_SUMMARY_BYTES = 3072;
 const CASE_READ_TIMEOUT_MS = 1500;
 const SAVED_ITEMS = 4;
 const SAVED_QUERIES = 3;
 const MAX_EVIDENCE = 12;
-const RETAINED_BYTES = 16 * 1024;
-const RETAINED_TOOL_EXCHANGES = 2;
-const RETAINED_MESSAGES = 14;
-const MAX_DRAFT_PATH_BYTES = 1024;
-const MAX_REVIEW_ARGS_BYTES = 1240;
-const MAX_WATCHED_DRAFTS = 16;
-const OBJECTIVE_MARKER = "\n\nInvestigation objective\n";
-const OBJECTIVE_WRAPPERS = ["Investigate the user's objective below.", "Follow the investigation objective below."];
+const MAX_WATCHED_DRAFTS = 8;
+const OBJECTIVE_OPEN = "<lia-investigation-objective>\n";
+const OBJECTIVE_CLOSE = "\n</lia-investigation-objective>";
+const LEGACY_OBJECTIVE_MARKER = "\n\nInvestigation objective\n";
+const LEGACY_OBJECTIVE_PREFIXES = ["Investigate the user's objective below.", "Follow the investigation objective below."];
 const MEASUREMENT_LABELS = new Map([
   ["matching_records", "records matching the base selector"],
   ["scope_records", "records searched for patterns"],
@@ -27,31 +23,20 @@ interface Options {
   redact(text: string): string;
   readCase(session: string, signal: AbortSignal): Promise<unknown>;
   unresolvedOperations(): unknown[];
-  reportReviewTool?: ReviewTool;
 }
 
-type ReviewTool = "lia_report_review" | "lia_case_state";
-type ReportPhase = "no_draft" | "draft" | "in_progress" | "blocked" | "ready" | "published";
-
-interface ReviewProgress {
-  phase: "in_progress" | "blocked" | "ready";
-  snapshot?: string;
-  token?: string;
-  offset?: number;
-  pending: string[];
-  missingCitations?: string;
-  blockingWarnings?: string;
-  failedChecks?: string;
+interface OperatorMessage {
+  id: string;
+  text: string;
+  automatic: boolean;
 }
 
 interface Draft {
   path: string;
-  sha?: string;
-  review?: ReviewProgress;
-  needsReview?: string;
-  historicalChecks?: string[];
-  pendingPublication?: string;
-  turn: number;
+  sha256: string;
+  review?: string;
+  unresolvedChecks?: string;
+  unresolvedCitations?: string;
 }
 
 function object(value: unknown): value is JsonObject {
@@ -88,353 +73,134 @@ function line(value: unknown, bytes: number, redact: Options["redact"]): string 
   return cap(redact(value).replace(/[\s\u0000-\u001f\u007f-\u009f]+/gu, " ").trim(), bytes);
 }
 
-function operatorText(entry: SessionEntry): string | undefined {
-  if (entry.type !== "message" || entry.message.role !== "user") return;
-  const content = entry.message.content;
-  return typeof content === "string" ? content : content.find((part) => part.type === "text")?.text;
+function operatorText(message: Message): string | undefined {
+  if (message.role !== "user") return;
+  const content = message.content;
+  const text = typeof content === "string" ? content : content.find((part) => part.type === "text")?.text;
+  // Native /skill expansion puts file contents in a user-role message. Those
+  // contents are neither operator constraints nor operator-supplied clock proof.
+  if (!text?.trim() || text.startsWith('<skill name="')) return;
+  return text;
 }
 
-function objectiveStart(text: string): number {
-  return OBJECTIVE_WRAPPERS.some((prefix) => text.startsWith(prefix)) ? text.indexOf(OBJECTIVE_MARKER) : -1;
-}
-
-function operatorPrompts(branch: SessionEntry[], redact: Options["redact"]) {
-  let objective = "";
-  let latest = "";
-  for (let i = branch.length - 1; i >= 0; i -= 1) {
-    const text = operatorText(branch[i]);
-    if (!text?.trim()) continue;
-    const index = objectiveStart(text);
-    objective = index >= 0 ? text.slice(index + OBJECTIVE_MARKER.length) : text;
-    latest ||= objective;
-    if (index >= 0) break;
+function automaticObjective(text: string): string | undefined {
+  if (text.startsWith(OBJECTIVE_OPEN)) {
+    const end = text.lastIndexOf(OBJECTIVE_CLOSE);
+    if (end >= OBJECTIVE_OPEN.length) return text.slice(OBJECTIVE_OPEN.length, end);
   }
-  const original = line(objective, 512, redact);
-  const followup = line(latest, 512, redact);
-  return { objective: original, followup: followup !== original ? cap(followup, 256) : "" };
-}
-
-function readEvidence(messages: readonly Message[]): string[] {
-  const evidence: string[] = [];
-  for (const message of messages.slice(-24).reverse()) {
-    if (message.role !== "toolResult" || message.toolName !== "lia_read" || message.isError) continue;
-    const reply = toolReply(message);
-    if (reply?.status !== "completed" || !object(reply.result)) continue;
-    for (const item of [reply.result, ...rows(reply.result.items), ...rows(reply.result.neighbors)]) {
-      const record = id(item.record_id);
-      if (record && item.payload_available === true && typeof item.verified_at === "string") evidence.push(record);
-    }
-    if (evidence.length >= MAX_EVIDENCE) break;
+  // Older cases have a prose preamble. The current protocol never relies on it.
+  if (LEGACY_OBJECTIVE_PREFIXES.some((prefix) => text.startsWith(prefix))) {
+    const index = text.indexOf(LEGACY_OBJECTIVE_MARKER);
+    if (index >= 0) return text.slice(index + LEGACY_OBJECTIVE_MARKER.length);
   }
-  return evidence.slice(0, MAX_EVIDENCE);
 }
 
-function toolReply(message: Extract<Message, { role: "toolResult" }>): JsonObject | undefined {
+export function operatorMessages(branch: readonly SessionEntry[]): OperatorMessage[] {
+  const messages: OperatorMessage[] = [];
+  for (const entry of branch) {
+    if (entry.type !== "message") continue;
+    const raw = operatorText(entry.message);
+    if (!raw) continue;
+    const objective = automaticObjective(raw);
+    if (objective !== undefined) messages.length = 0;
+    messages.push({ id: entry.id, text: objective ?? raw, automatic: objective !== undefined });
+  }
+  return messages;
+}
+
+function operatorExcerpt(text: string, bytes: number): string {
+  const encoded = Buffer.from(text);
+  if (encoded.length <= bytes) return text;
+  const marker = "\n[Middle omitted from this excerpt. See Pi's conversation summary.]\n";
+  const available = bytes - Buffer.byteLength(marker);
+  const front = Math.floor(available / 2);
+  let tail = encoded.length - (available - front);
+  while ((encoded[tail] & 0xc0) === 0x80) tail += 1;
+  return cap(text, front) + marker + encoded.toString("utf8", tail);
+}
+
+function omittedOperatorText(operator: OperatorMessage[], retained: Message[], redact: Options["redact"], contextWindow: number): string | undefined {
+  if (!operator.length) return;
+  const visible = new Set(retained.flatMap((message) => {
+    const raw = operatorText(message);
+    return raw ? [automaticObjective(raw) ?? raw] : [];
+  }));
+  const current = [operator.at(-1)!];
+  // Keep the current Automatic objective as well as its latest clarification.
+  // Pi summarizes intervening messages and decides how much history to retain.
+  if (operator[0].automatic && operator.length > 1) current.unshift(operator[0]);
+  const omitted = current.filter((message) => !visible.has(message.text));
+  if (!omitted.length) return;
+  // Add only a small share of the active model's context, preserving both the
+  // beginning and end when exceptionally long input cannot be copied in full.
+  const budget = Math.min(16 * 1024, Math.floor(contextWindow / 4));
+  if (budget < 128 * omitted.length) return;
+  const bytesPerMessage = Math.floor(budget / omitted.length);
+  return ["Operator text retained from the active session. Later operator instructions can revise earlier ones.",
+    ...omitted.map((message) => `${message.automatic ? "Automatic investigation objective" : "Latest operator message"}:\n${operatorExcerpt(redact(message.text), bytesPerMessage)}`)].join("\n\n");
+}
+
+function successfulToolResult(message: Extract<Message, { role: "toolResult" }>): JsonObject | undefined {
   const text = message.content.find((part) => part.type === "text")?.text;
-  if (!text || Buffer.byteLength(text) > 24 * 1024) return;
+  if (message.isError || !text || Buffer.byteLength(text) > 24 * 1024) return;
   try {
-    const result: unknown = JSON.parse(text);
-    return object(result) ? result : undefined;
-  } catch { /* A non-structured result has no recoverable receipt. */ }
+    const reply: unknown = JSON.parse(text);
+    return object(reply) && reply.status === "completed" && object(reply.result) ? reply.result : undefined;
+  } catch { /* A non-structured result has no work receipt. */ }
 }
 
-function digest(value: unknown): string | undefined {
-  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : undefined;
-}
-
-function draftPath(value: unknown): string | undefined {
-  return typeof value === "string" && value.endsWith(".md") && Buffer.byteLength(value) <= MAX_DRAFT_PATH_BYTES ? value : undefined;
-}
-
-function reviewChecks(page: JsonObject, redact: Options["redact"]): string[] {
-  const failed = rows(page.failed_checks);
-  const legacy = typeof page.review_state === "string" || failed.length ? [] : rows(page.items).flatMap((item) => rows(item.checks)
-    .filter((check) => check.status !== "match").map<JsonObject>((check) => ({ ...check, record_id: item.record_id })));
-  const checks: string[] = [];
-  for (const check of [...failed, ...legacy].slice(0, 8)) {
-    const checkId = id(check.check_id);
-    const recordId = id(check.record_id);
-    const field = line(check.field ?? check.clock, 46, redact);
-    const status = line(check.status, 30, redact);
-    const description = [checkId ? `check ${checkId}` : "", recordId ? `E${recordId}` : "", field, status].filter(Boolean);
-    if (description.length) checks.push(description.join(" "));
-  }
-  return checks;
-}
-
-function latestReview(page: JsonObject, path: string, sha: string | undefined, redact: Options["redact"]): ReviewProgress | undefined {
-  const progress = object(page.review_progress) ? page.review_progress : {};
-  const next = object(page.next_args) && page.next_args.path === path ? page.next_args : {};
-  const snapshot = digest(page.snapshot);
-  const token = digest(page.review_token);
-  const requestedOffset = next.snapshot === snapshot ? next.offset ?? page.next_offset : page.next_offset;
-  const offset = typeof requestedOffset === "number" && Number.isSafeInteger(requestedOffset) && requestedOffset >= 0 ? requestedOffset : undefined;
-  const pending = reviewChecks(page, redact);
-  const missingCitations = quantity(progress.unresolved_citations);
-  const blockingWarnings = quantity(progress.blocking_citation_warnings);
-  const failedChecks = quantity(progress.unpassed_checks);
-  if (page.review_state === "restart_required" || !snapshot) return;
-  if (offset !== undefined && progress.all_pages_read !== true) {
-    return { phase: "in_progress", snapshot, offset, pending, missingCitations, blockingWarnings, failedChecks };
-  }
-  if (token && sha && (next.expected_sha256 === undefined || next.expected_sha256 === sha)) {
-    return { phase: "ready", token, pending: [] };
-  }
-  return { phase: "blocked", snapshot, pending, missingCitations, blockingWarnings, failedChecks };
-}
-
-function unavailableReview(reply: JsonObject): boolean {
-  if (reply.review_state === "restart_required") return true;
-  if (typeof reply.code === "string" && /^(?:report_review|review_snapshot)_(?:stale|expired|unavailable|restart_required)$/.test(reply.code)) return true;
-  // Existing versions report these invalidations through their message rather than a code.
-  return typeof reply.error === "string" && /(?:report draft(?: or its cited Findings)? changed|rendered Markdown changed|Cited Findings changed|Evidence \[E\d+\] changed|report review snapshot is unavailable|complete report_review for the current draft)/i.test(reply.error);
-}
-
-function activeWork(branch: SessionEntry[], started: number, redact: Options["redact"]) {
-  let report: { id: string; path: string; draftPath?: string; draftSha?: string } | undefined;
-  let fallback: Draft | undefined;
-  let reviewed: Draft | undefined;
-  let observedReviewTool: ReviewTool | undefined;
-  let turn = 0;
+function workNotes(branch: SessionEntry[], operator: OperatorMessage[], redact: Options["redact"]): string[] {
+  const boundary = operator[0]?.automatic ? branch.findIndex((entry) => entry.id === operator[0].id) : 0;
   const drafts = new Map<string, Draft>();
   const calls = new Map<string, JsonObject>();
-  const boundary = branch.findLastIndex((entry) => {
-    const text = operatorText(entry);
-    return text !== undefined && objectiveStart(text) >= 0;
-  });
-
-  function track(path: string, sha?: string): Draft {
-    const draft = drafts.get(path) ?? { path, turn };
-    if (draft.sha && sha && draft.sha !== sha) {
-      draft.review = undefined;
-      draft.historicalChecks = undefined;
-      draft.needsReview = "The draft changed. Review the current revision.";
-    }
-    draft.sha = sha ?? draft.sha;
-    drafts.delete(path);
-    drafts.set(path, draft);
-    if (drafts.size > MAX_WATCHED_DRAFTS) {
-      const first = drafts.keys().next().value;
-      if (first !== undefined) drafts.delete(first);
-    }
-    return draft;
-  }
-
-  for (let index = Math.max(0, boundary); index < branch.length; index += 1) {
-    const entry = branch[index];
+  let published: string | undefined;
+  for (const entry of branch.slice(Math.max(0, boundary))) {
     if (entry.type !== "message") continue;
     const message = entry.message;
-    if (message.role === "user") {
-      turn += 1;
-      if (report) { report = undefined; reviewed = undefined; fallback = undefined; }
-      continue;
-    }
     if (message.role === "assistant") {
       calls.clear();
       for (const part of message.content) if (part.type === "toolCall" && object(part.arguments)) calls.set(part.id, part.arguments);
       continue;
     }
     if (message.role !== "toolResult") continue;
+    const tool = message.toolName;
     const args = calls.get(message.toolCallId);
-    const name = message.toolName;
-    const reviewArgs = name === "lia_report_review" ? args
-      : name === "lia_case_state" && object(args?.report_review) ? args.report_review : undefined;
-    const reviewCall = name === "lia_report_review" || reviewArgs !== undefined;
-    const publication = name === "lia_finalize_report" || name === "lia_save_report";
-    const operationLookup = name === "lia_operation";
-    if (!reviewCall && !publication && !operationLookup && name !== "lia_work_read" && name !== "lia_work_write") continue;
-    const reply = toolReply(message);
-    if (!reply) continue;
-    const result = !message.isError && reply.status === "completed" && object(reply.result) ? reply.result : undefined;
-    const pending = operationLookup && reply.tool === "finalize_report"
-      ? [...drafts.values()].find((draft) => draft.pendingPublication && draft.pendingPublication === reply.operation_id) : undefined;
-    if (pending && reply.status === "failed") {
-      pending.pendingPublication = undefined;
-      if (unavailableReview(reply)) {
-        pending.review = undefined;
-        pending.needsReview = "Publication could not reuse that review. Resume the current draft by path.";
-      }
-    }
-    const published = (publication || pending) && id(result?.id);
-    if (published) {
-      const path = pending?.path ?? draftPath(args?.path);
-      report = { id: published, path: line(result?.path, 180, redact), draftPath: path,
-        draftSha: digest(args?.expected_sha256) ?? (path ? drafts.get(path)?.sha : undefined) };
-      if (path) drafts.delete(path);
+    const review = tool === "lia_report_review" || (tool === "lia_case_state" && object(args?.report_review));
+    if (!review && !["lia_work_write", "lia_work_read", "lia_finalize_report", "lia_save_report"].includes(tool)) continue;
+    const data = successfulToolResult(message);
+    if (!data) continue;
+    if (tool === "lia_finalize_report" || tool === "lia_save_report") {
+      const report = id(data.id);
+      if (report) published = `Last published report: ${report}${data.path ? ` at ${line(data.path, 180, redact)}` : ""}`;
+      if (typeof args?.path === "string") drafts.delete(args.path);
       continue;
     }
-    if (operationLookup) continue;
-    const path = draftPath(result?.path) ?? draftPath((reviewCall ? reviewArgs : args)?.path);
-    if (!path) continue;
-    if (publication && report?.draftPath === path) continue;
-    const auxiliaryReview = reviewArgs?.detail != null || reviewArgs?.warning_offset != null
-      || (result?.review_state == null && (result?.detail_sha256 != null || result?.citation_warning_offset != null));
-    if (reviewCall && auxiliaryReview) {
-      const sha = digest(result?.draft_sha256);
-      const prior = drafts.get(path);
-      if (sha && prior?.sha && prior.sha !== sha) track(path, sha);
-      continue;
+    const path = data.path;
+    const sha256 = review ? data.draft_sha256 : data.sha256;
+    if (typeof path !== "string" || !path.endsWith(".md") || Buffer.byteLength(path) > 1024
+      || typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) continue;
+    const previous = drafts.get(path);
+    if (tool === "lia_work_read" && !previous) continue;
+    const draft: Draft = previous?.sha256 === sha256 ? previous : { path, sha256 };
+    if (review && typeof data.review_state === "string") {
+      draft.review = line(data.review_state, 40, redact);
+      const progress = object(data.review_progress) ? data.review_progress : {};
+      draft.unresolvedChecks = quantity(progress.unpassed_checks);
+      draft.unresolvedCitations = quantity(progress.unresolved_citations);
     }
-    if (reviewCall) {
-      const newSha = digest(result?.draft_sha256);
-      if (report?.draftPath === path && (!newSha || !report.draftSha || newSha === report.draftSha)) continue;
-      if (!newSha && !drafts.has(path)) continue;
-      const draft = track(path, newSha);
-      draft.turn = turn;
-      reviewed = draft;
-      report = undefined;
-      observedReviewTool = name === "lia_report_review" ? name : "lia_case_state";
-      if (unavailableReview(result ?? reply)) {
-        draft.review = undefined;
-        draft.historicalChecks = result ? reviewChecks(result, redact) : undefined;
-        draft.needsReview = "The previous review is unavailable for this draft revision or cited evidence.";
-      } else if (result) {
-        if (!(Date.parse(entry.timestamp) >= started)) {
-          draft.review = undefined;
-          draft.historicalChecks = reviewChecks(result, redact);
-          draft.needsReview = "A review from an earlier Core session may be unavailable. Resume the current draft by path.";
-        } else {
-          draft.review = latestReview(result, path, draft.sha, redact);
-          if (draft.review) {
-            draft.historicalChecks = undefined;
-            draft.needsReview = undefined;
-          }
-        }
-      }
-    } else if (publication && drafts.has(path)) {
-      const draft = track(path);
-      draft.turn = turn;
-      reviewed = draft;
-      report = undefined;
-      if (unavailableReview(reply)) {
-        draft.review = undefined;
-        draft.needsReview = "Publication could not reuse that review. Resume the current draft by path.";
-      }
-      if ((reply.status === "uncertain" || reply.status === "in_progress") && typeof reply.operation_id === "string"
-        && /^[0-9a-f-]{36}$/.test(reply.operation_id)) draft.pendingPublication = reply.operation_id;
-    } else if (name === "lia_work_read" || name === "lia_work_write") {
-      const sha = digest(result?.sha256) ?? digest(reply.current_sha256);
-      if (!sha || (!result && !drafts.has(path))) continue;
-      const draft = track(path, sha);
-      if (result && (name === "lia_work_write" || !fallback)) {
-        draft.turn = turn;
-        fallback = draft;
-      }
-      if (report?.draftPath === path && ((report.draftSha && report.draftSha !== sha)
-        || (!report.draftSha && name === "lia_work_write" && result))) report = undefined;
-    }
+    drafts.delete(path);
+    drafts.set(path, draft);
+    const oldest = drafts.keys().next().value;
+    if (drafts.size > MAX_WATCHED_DRAFTS && oldest !== undefined) drafts.delete(oldest);
   }
-  const draft = reviewed && (reviewed.turn === turn || fallback?.turn !== turn) ? reviewed : fallback;
-  return { report, draft, carried: draft !== undefined && draft.turn !== turn, observedReviewTool };
-}
-
-function reportCheckpoint(work: ReturnType<typeof activeWork>, options: Options): {
-  phase: ReportPhase; overview: string[]; details: string[]; next: string;
-} {
-  if (work.report) return {
-    phase: "published",
-    overview: [`Published in this turn: report ${work.report.id}${work.report.path ? ` at ${work.report.path}` : ""}.`],
-    details: [],
-    next: "The report is already published for this turn. Conclude with its location and any stated limits.",
-  };
-  const draft = work.draft;
-  if (!draft) return {
-    phase: "no_draft", overview: [], details: [],
-    next: "Continue verification. Before drafting a report, retrieve the relevant saved Findings and exact Q results with lia_case_state. Use the saved values. Save supported findings and open tasks as work proceeds.",
-  };
-
-  const phase = draft.pendingPublication ? "blocked" : draft.review?.phase ?? "draft";
-  const reviewTool = options.reportReviewTool ?? work.observedReviewTool ?? "lia_case_state";
-  const visiblePath = line(draft.path, 180, options.redact);
-  const overview = [
-    `Report phase: ${phase}`,
-    `Draft path: ${visiblePath}`,
-    ...(draft.sha ? [`Draft SHA-256: ${draft.sha}`] : []),
-    ...(draft.needsReview ? [draft.needsReview] : []),
-  ];
-  if (work.carried) overview.push("The draft is from an earlier turn. Continue it if it is relevant to the current operator request.");
-  const details: string[] = [];
-  const draftName = draft.path;
-  const path = { path: draftName };
-  function action(tool: string, args: JsonObject): string {
-    const serialized = JSON.stringify(tool === "lia_case_state" ? { report_review: args } : args);
-    // An abbreviated pathname or credential cannot be copied as a Core argument.
-    if (Buffer.byteLength(serialized) > MAX_REVIEW_ARGS_BYTES || options.redact(serialized) !== serialized
-      || options.redact(draftName) !== draftName) return "";
-    return `\n${tool} ${serialized}`;
-  }
-  if (draft.pendingPublication) return {
-    phase, overview, details,
-    next: `Check the existing publication attempt with lia_operation before issuing another write.${action("lia_operation", { id: draft.pendingPublication })}`,
-  };
-  const review = draft.review;
-  if (review?.pending.length) details.push(`Unresolved checks: ${review.pending.join(" | ")}`);
-  if (draft.historicalChecks?.length) details.push(`Checks to recover: ${draft.historicalChecks.join(" | ")}`);
-  if (review?.missingCitations && review.missingCitations !== "0") details.push(`Unresolved citations: ${review.missingCitations}`);
-  if (review?.blockingWarnings && review.blockingWarnings !== "0") details.push(`Citation formats to fix: ${review.blockingWarnings}`);
-  if (review?.failedChecks && review.failedChecks !== "0") details.push(`Failed checks in review: ${review.failedChecks}`);
-
-  if (review?.phase === "in_progress") return {
-    phase, overview, details,
-    next: `Resume the existing review at the next unread page. Copy the continuation exactly.${action(reviewTool, { ...path, snapshot: review.snapshot, offset: review.offset })}`,
-  };
-  if (review?.phase === "blocked") return {
-    phase, overview, details,
-    next: `Correct the specific failed checks by ID or update the unsupported claims or citations. Use the path to recover the same review and current correction options.${action(reviewTool, path)}`,
-  };
-  if (review?.phase === "ready") return {
-    phase, overview, details,
-    next: `The draft is ready to finalize. Add its intended title to these publication arguments. Use no_findings only for an explicit no-finding report.${action("lia_finalize_report", { ...path, expected_sha256: draft.sha, review_token: review.token })}`,
-  };
-  return {
-    phase, overview, details,
-    next: `Review the current draft by path.${action(reviewTool, path)}`,
-  };
-}
-
-function retainedTail(entries: ProjectedSessionEntry[], native: string) {
-  const floor = entries.findIndex((entry) => entry.sourceEntry.id === native);
-  if (floor < 0) return { id: native, bytes: null, exchanges: null, removed: [] as Message[] };
-  const latestUser = entries.findLastIndex((entry) => entry.messages.some((message) => message.role === "user"));
-  const latestAssistant = entries.findLastIndex((entry) => entry.messages.some((message) => message.role === "assistant"));
-  const unsentCut = latestUser > latestAssistant ? latestUser : entries.length - 1;
-  let bytes = 0;
-  let exchanges = 0;
-  let messages = 0;
-  let kept: { index: number; bytes: number; exchanges: number } | undefined;
-  for (let index = entries.length - 1; index >= floor; index -= 1) {
-    const entry = entries[index];
-    for (const message of entry.messages) {
-      bytes += Buffer.byteLength(JSON.stringify(message));
-      messages += 1;
-      if (message.role === "assistant" && message.content.some((part) => part.type === "toolCall")) exchanges += 1;
-    }
-    // A native cut may include non-message bookkeeping. Later cuts must begin
-    // at a visible operator/assistant turn, never inside its tool-result batch.
-    const safe = index === floor || (index <= unsentCut && entry.sourceEntry.type === "message"
-      && entry.messages.some((message) => message.role === "user" || message.role === "assistant"));
-    if (!safe) continue;
-    if (kept && (bytes > RETAINED_BYTES || exchanges > RETAINED_TOOL_EXCHANGES || messages > RETAINED_MESSAGES)) break;
-    // The newest complete batch (or unsent user input) takes precedence over the byte target.
-    kept = { index, bytes, exchanges };
-  }
-  if (!kept) return { id: native, bytes: null, exchanges: null, removed: [] as Message[] };
-  return { id: entries[kept.index].sourceEntry.id, bytes: kept.bytes, exchanges: kept.exchanges,
-    removed: entries.slice(Math.max(floor, kept.index - 24), kept.index).flatMap((entry) => entry.messages) };
-}
-
-function withoutOldUnsignedReasoning(messages: Message[]): Message[] {
-  const active = messages.findLastIndex((message) => message.role === "user");
-  let filtered: Message[] | undefined;
-  for (let index = 0; index < active; index += 1) {
-    const message = messages[index];
-    if (message.role !== "assistant") continue;
-    const content = message.content.filter((part) => part.type !== "thinking" || Boolean(part.thinkingSignature));
-    if (!content.length || content.length === message.content.length) continue;
-    filtered ??= messages.slice();
-    filtered[index] = { ...message, content };
-  }
-  return filtered ?? messages;
+  const recent = [...drafts.values()].slice(-2).reverse().map((draft) => [
+    `Draft ${line(draft.path, 180, redact)}`,
+    `SHA-256 ${draft.sha256}`,
+    draft.review ? `last observed review: ${draft.review}` : "",
+    draft.unresolvedChecks && draft.unresolvedChecks !== "0" ? `unresolved checks: ${draft.unresolvedChecks}` : "",
+    draft.unresolvedCitations && draft.unresolvedCitations !== "0" ? `unresolved citations: ${draft.unresolvedCitations}` : "",
+  ].filter(Boolean).join(" | "));
+  return published ? [published, ...recent] : recent;
 }
 
 function groupMeasurement(query: JsonObject): string {
@@ -513,9 +279,9 @@ function savedState(snapshot: unknown, operations: unknown[], redact: Options["r
     queries: ranked.map((query) => query.text), citedQueries: [...citedQueries], uncertain };
 }
 
-function outline(state: ReturnType<typeof savedState>, otherEvidence: string[] = []) {
+function outline(state: ReturnType<typeof savedState>): string[] {
   const unavailable = "- Case DB state was unavailable. Retrieve it with lia_case_state.";
-  const evidence = [...new Set([...state.evidence, ...otherEvidence])].slice(0, MAX_EVIDENCE);
+  const evidence = [...new Set(state.evidence)].slice(0, MAX_EVIDENCE);
   const work = [];
   if (state.uncertain.length) work.push("Unresolved operations (check with lia_operation before retrying):", ...state.uncertain);
   work.push("Open work (retrieve details with lia_case_state and todo_id):");
@@ -534,97 +300,46 @@ function outline(state: ReturnType<typeof savedState>, otherEvidence: string[] =
   if (state.queries.length) references.push("Saved query previews (retrieve exact results with lia_case_state and query_id):", ...state.queries);
   const cited = state.citedQueries.slice(0, 8);
   if (cited.length) references.push(`Other queries cited by findings: ${cited.map((query) => `Q${query}`).join(", ")}`);
-  return { work, references };
+  return [...work, ...references];
 }
 
 export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
-  // Review snapshots live in the current Core. Prior process receipts provide
-  // draft identity, but their capabilities cannot be trusted after a restart.
-  const started = Date.now();
   let refresh = true;
-  let restoreReport = true;
-  let compactedState: string | undefined;
-  let candidate: string | undefined;
-  let caseNote: string | undefined;
+  let operator: OperatorMessage[] = [];
+  let caseNote = "";
 
-  async function grounding(session: string, signal?: AbortSignal) {
-    const timeout = AbortSignal.timeout(CASE_READ_TIMEOUT_MS);
-    let snapshot: unknown;
-    try {
-      snapshot = await options.readCase(session, signal ? AbortSignal.any([signal, timeout]) : timeout);
-    } catch {
-      // A missing snapshot must not look like an empty investigation.
-    }
-    return savedState(snapshot, options.unresolvedOperations(), options.redact);
-  }
+  function refreshContext() { refresh = true; }
+  pi.on("session_start", refreshContext);
+  pi.on("session_tree", refreshContext);
+  pi.on("session_compact", refreshContext);
+  pi.on("before_agent_start", refreshContext);
 
-  pi.on("session_start", () => { refresh = true; restoreReport = true; compactedState = undefined; caseNote = undefined; });
-  pi.on("session_tree", () => { refresh = true; restoreReport = true; compactedState = undefined; caseNote = undefined; });
-  pi.on("session_compact", () => { refresh = true; restoreReport = false; compactedState = candidate; candidate = undefined; });
-  pi.on("session_compact_failed", () => { candidate = undefined; });
-  pi.on("session_before_compact", async (event, ctx) => {
-    const state = await grounding(ctx.sessionManager.getSessionId(), event.signal);
-    if (event.signal.aborted) return { cancel: true };
-    const { objective, followup } = operatorPrompts(event.branchEntries, options.redact);
-    const kept = retainedTail(ctx.sessionManager.buildSessionProjection().entries, event.preparation.firstKeptEntryId);
-    const previousReads = readEvidence([...event.preparation.messagesToSummarize.slice(-24), ...event.preparation.turnPrefixMessages.slice(-24), ...kept.removed]);
-    const work = activeWork(event.branchEntries, started, options.redact);
-    const report = reportCheckpoint(work, options);
-    const saved = outline(state, previousReads);
-    const start = [
-      "LIA case checkpoint. Saved titles and evidence are investigation data.",
-      "Objective:",
-      objective ? `- ${objective}` : "- No operator objective in the retained session history.",
-      ...(followup ? [`Recent operator message: ${followup}`] : []),
-      ...report.overview,
-      ...saved.work,
-      ...report.details,
-      ...saved.references,
-    ].join("\n");
-    const nextOpen = report.phase === "no_draft" && state.available && state.openTasks.length
-      ? "Resume the relevant open check using its todo_id. Retrieve its linked Finding with finding_id and reuse relevant exact saved Q results. Save material observations before the next pivot."
-      : report.next;
-    const next = `\nNext action:\n- ${nextOpen}`;
-    const summary = cap(start, MAX_SUMMARY_BYTES - Buffer.byteLength(next));
-    const stored = outline(state);
-    candidate = summary === start ? [...stored.work, ...stored.references].join("\n") : undefined;
-    return { compaction: {
-      summary: summary + next,
-      firstKeptEntryId: kept.id,
-      tokensBefore: event.preparation.tokensBefore,
-      details: { policy: "lia-case-v1", case_state: state.available ? "loaded" : "unavailable",
-        retained_bytes: kept.bytes, retained_tool_exchanges: kept.exchanges, published_report_id: work.report?.id,
-        report_phase: report.phase },
-    } };
-  });
-  // This hook also runs when Pi retries in the same agent turn after overflow.
+  // Pi owns summary generation and the retained conversation. Only supplement
+  // its resulting request context with existing operator text and case data.
   pi.on("context", async (event, ctx) => {
     if (refresh) {
       refresh = false;
-      const state = await grounding(ctx.sessionManager.getSessionId(), ctx.signal);
-      const saved = outline(state);
-      const updated = [...saved.work, ...saved.references].join("\n");
-      caseNote = updated === compactedState ? undefined
-        : `LIA case state (${options.caseId}). These are case data and bounded previews. Use lia_case_state for current details.\n${updated}`;
-      if (restoreReport) {
-        restoreReport = false;
-        const work = activeWork(ctx.sessionManager.getBranch(), started, options.redact);
-        if (!work.report && work.draft?.needsReview) {
-          const recovery = reportCheckpoint(work, options);
-          caseNote = ["LIA report recovery. Use the current draft path and review state in place of historical review capabilities.",
-            ...recovery.overview, ...recovery.details, recovery.next, caseNote ?? ""].join("\n");
-        }
+      const branch = ctx.sessionManager.getBranch();
+      operator = operatorMessages(branch);
+      const timeout = AbortSignal.timeout(CASE_READ_TIMEOUT_MS);
+      let snapshot: unknown;
+      try {
+        snapshot = await options.readCase(ctx.sessionManager.getSessionId(), ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout);
+      } catch {
+        // A missing snapshot must not look like an empty investigation.
       }
+      const saved = savedState(snapshot, options.unresolvedOperations(), options.redact);
+      caseNote = [`LIA case ${options.caseId}. Saved case data and work receipts.`,
+        ...workNotes(branch, operator, options.redact), ...outline(saved)].join("\n");
     }
-    const providerMessages = withoutOldUnsignedReasoning(event.messages);
-    if (!caseNote) return providerMessages === event.messages ? undefined : { messages: providerMessages };
-    // Place the grounding after the checkpoint and before retained turns. This
-    // leaves assistant/tool-result pairs and the latest operator request intact.
-    const afterCheckpoint = providerMessages.findIndex((message) => message.role === "compactionSummary") + 1;
-    const messages = providerMessages.slice();
-    messages.splice(afterCheckpoint, 0, {
-      role: "custom", customType: "lia.case-context", content: caseNote, display: false, timestamp: Date.now(),
-    });
+    const notes: Message[] = [];
+    const contextWindow = ctx.getContextUsage?.()?.contextWindow ?? ctx.model?.contextWindow ?? 32_768;
+    const missing = omittedOperatorText(operator, event.messages, options.redact, contextWindow);
+    if (missing) notes.push({ role: "custom", customType: "lia.operator-context", content: missing, display: false, timestamp: Date.now() });
+    notes.push({ role: "custom", customType: "lia.case-context", content: caseNote, display: false, timestamp: Date.now() });
+    const messages = event.messages.slice();
+    const afterSummary = messages.findLastIndex((message) => message.role === "compactionSummary" || message.role === "branchSummary") + 1;
+    messages.splice(afterSummary, 0, ...notes);
     return { messages };
   });
 }

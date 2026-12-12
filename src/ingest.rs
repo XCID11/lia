@@ -91,7 +91,16 @@ pub struct ParserDefinition {
     pub timestamp_format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp_offset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp_offset_provenance: Option<OperatorClock>,
     pub record_start: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorClock {
+    pub session: String,
+    pub message_id: String,
+    pub quote: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +151,14 @@ impl Default for ImportOptions {
             excluded_directory: None,
             replace_scope: false,
         }
+    }
+}
+
+impl ImportOptions {
+    fn clock_override(&self) -> Option<Value> {
+        let parser = self.parser.as_ref()?;
+        Some(json!({"offset":parser.timestamp_offset.as_deref()?,
+            "provenance":parser.timestamp_offset_provenance.as_ref()?}))
     }
 }
 
@@ -315,6 +332,7 @@ pub(crate) fn source_import_scope_details(
         "filtered_records": filtered_records,
         "all_records_selected": filtered_records == 0,
         "indexed_revision": indexed_revision,
+        "clock_override": serde_json::from_str::<ImportOptions>(&options)?.clock_override(),
         "import_scopes": scopes,
         "truncated": has_more,
         "next_offset": has_more.then_some(offset + limit),
@@ -826,7 +844,7 @@ fn parser_sample(
     let mut partial_frame = header_at_cutoff;
     let mut schema = FieldSchema::new(preview);
     let mut clock_fields = BTreeSet::new();
-    let mut clock_bases = [0; 3];
+    let mut clock_bases = [0; 4];
     let mut timestamp_status_counts = TimestampStatusCounts::default();
     let mut timestamp_validation = TimestampValidation::default();
     let configured_clock = options
@@ -905,7 +923,8 @@ fn parser_sample(
             match parsed.timestamp_basis {
                 TimestampBasis::Source => clock_bases[0] += 1,
                 TimestampBasis::ConfiguredOffset => clock_bases[1] += 1,
-                TimestampBasis::Unknown => clock_bases[2] += 1,
+                TimestampBasis::OperatorOffset => clock_bases[2] += 1,
+                TimestampBasis::Unknown => clock_bases[3] += 1,
             }
             if !failed {
                 schema.add_record(&parsed.fields);
@@ -959,7 +978,9 @@ fn parser_sample(
         "timestamp_field":timestamp_field,
         "sampled_timestamp_fields":clock_fields,
         "timestamp_fields_truncated":clock_paths_truncated,
-        "timestamp_basis_counts":{"source":clock_bases[0],"configured_offset":clock_bases[1],"unknown":clock_bases[2]},
+        "timestamp_basis_counts":{"source":clock_bases[0],"configured_offset":clock_bases[1],
+            "operator_offset":clock_bases[2],"unknown":clock_bases[3]},
+        "clock_override": options.clock_override(),
         "timestamp_status_counts":timestamp_status_counts,
         "offset_space":offset_space, "sampled_bytes":extent, "sampled_records":records,
         "sampled_matching_records":matching, "sampled_filtered_records":records-matching,
@@ -4020,6 +4041,7 @@ impl TimestampStatusCounts {
 enum TimestampBasis {
     Source,
     ConfiguredOffset,
+    OperatorOffset,
     #[default]
     Unknown,
 }
@@ -4304,12 +4326,11 @@ impl Parser {
                     .captures(message)
                     .map(|value| value[1].to_owned())
             });
-        let clock =
-            original_timestamp
-                .as_deref()
-                .map_or_else(ClockResolution::default, |timestamp| {
-                    resolve_timestamp(timestamp, self.timestamp_format(), self.timestamp_offset)
-                });
+        let clock = original_timestamp
+            .as_deref()
+            .map_or_else(ClockResolution::default, |timestamp| {
+                self.resolve_clock(timestamp)
+            });
         Parsed {
             failed: fields.is_none(),
             fields: fields.unwrap_or_else(|| Value::Object(Map::new())),
@@ -4325,6 +4346,21 @@ impl Parser {
             .parser
             .as_ref()
             .and_then(|parser| parser.timestamp_format.as_deref())
+    }
+
+    fn resolve_clock(&self, timestamp: &str) -> ClockResolution {
+        let mut clock =
+            resolve_timestamp(timestamp, self.timestamp_format(), self.timestamp_offset);
+        if clock.basis == TimestampBasis::ConfiguredOffset
+            && self
+                .options
+                .parser
+                .as_ref()
+                .is_some_and(|parser| parser.timestamp_offset_provenance.is_some())
+        {
+            clock.basis = TimestampBasis::OperatorOffset;
+        }
+        clock
     }
 
     fn compare_timestamp(&self, proposed: &Parsed) -> Option<TimestampComparison> {
@@ -4395,7 +4431,7 @@ impl Parser {
     }
 }
 
-fn timestamp_offset(value: &str) -> Result<FixedOffset> {
+pub(crate) fn timestamp_offset(value: &str) -> Result<FixedOffset> {
     let seconds = if value == "Z" {
         0
     } else {
@@ -4589,11 +4625,7 @@ impl ReferenceParser {
     }
 
     pub(crate) fn indexed_timestamp_basis(&self, original: &str, indexed: &str) -> &'static str {
-        let clock = resolve_timestamp(
-            original,
-            self.parser.timestamp_format(),
-            self.parser.timestamp_offset,
-        );
+        let clock = self.parser.resolve_clock(original);
         let indexed = DateTime::parse_from_rfc3339(indexed)
             .ok()
             .map(|value| value.to_utc());
@@ -4603,6 +4635,9 @@ impl ReferenceParser {
                 if indexed.is_some() && indexed == clock.normalized =>
             {
                 "configured_offset"
+            }
+            TimestampBasis::OperatorOffset if indexed.is_some() && indexed == clock.normalized => {
+                "operator_offset"
             }
             _ => "unknown",
         }
@@ -5623,6 +5658,7 @@ mod tests {
                 timestamp_field: Some("time".to_owned()),
                 timestamp_format: Some("%Y/%m/%d %H:%M:%S%.f %z".to_owned()),
                 timestamp_offset: None,
+                timestamp_offset_provenance: None,
                 record_start: None,
             }),
             ..Default::default()

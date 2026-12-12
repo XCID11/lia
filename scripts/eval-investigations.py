@@ -37,6 +37,7 @@ class Case:
     parsed_source: str | None = None
     phase_one: str | None = None
     saved_count_claims: dict[str, dict] = field(default_factory=dict)
+    expected_utc_start: str | None = None
 
     def prompt(self):
         return (
@@ -72,26 +73,52 @@ def suite():
     return {
         "unknown-format": Case(
             {"dispatch.log": unknown},
-            "A dispatch service emitted a custom text format. Its clock is UTC. Preview a parser, index the file "
-            "with it, and determine which node reported throttling and how often. Cite the throttled records.",
+            "A dispatch service emitted a custom text format. The dispatch.log clock is UTC. "
+            "Determine which node reported throttling and how often. Cite the records and the scoped saved count.",
             'node (string), throttled_records (integer)',
             {"node": "relay-c", "throttled_records": 2},
             [("dispatch.log", 3), ("dispatch.log", 31)],
-            ("preview_import", "index_source"),
             parsed_source="dispatch.log",
+            expected_utc_start="2026-04-19T08:00:01Z",
             saved_count_claims={"throttled_dispatches": {
                 "path": "dispatch.log", "records": 2, "equals": {"result": "throttled"},
             }},
         ),
+        "unknown-clock": Case(
+            {"dispatch.log": unknown},
+            "Determine which node reported throttling in this custom dispatch log and how often. Cite the "
+            "records and identify the available time basis. The clock's UTC offset is unavailable.",
+            'node (string), throttled_records (integer), time_basis ("source_local" or "utc")',
+            {"node": "relay-c", "throttled_records": 2, "time_basis": "source_local"},
+            [("dispatch.log", 3), ("dispatch.log", 31)],
+            parsed_source="dispatch.log",
+        ),
+        "nested-fields": Case(
+            {"transfers.jsonl": events(
+                {"transfer": {"channel": "review", "attempts": 2}, "outcome": "accepted"},
+                {"transfer": {"channel": "review", "attempts": "2"}, "outcome": "pending"},
+                {"transfer": {"channel": "release", "attempts": 2}, "outcome": "accepted"},
+                {"transfer": {"channel": "review", "attempts": None}, "outcome": "skipped"},
+                {"/transfer/channel": "review", "/transfer/attempts": 2, "outcome": "blocked"},
+            )},
+            "Count review-channel transfers whose nested attempts value is the number 2. Save and cite a scoped "
+            "count and cite a matching original record. Distinguish the typed values from strings and literal keys.",
+            "matching_records (integer), outcome (exact string in the matching record's top-level outcome field)",
+            {"matching_records": 1, "outcome": "accepted"},
+            [("transfers.jsonl", 1)],
+            saved_count_claims={"review_attempts": {
+                "path": "transfers.jsonl", "records": 1,
+                "pointer_equals": {"/transfer/channel": "review", "/transfer/attempts": 2},
+            }},
+        ),
         "mass-classification": Case(
             {"requests.jsonl": mass},
-            "Find unusual requests among the routine traffic. Group related records and persist evidence-backed "
+            "Find unusual requests among the routine traffic. Persist evidence-backed "
             "classifications for routine and suspicious traffic, preferably as two scoped decisions. Cite the "
             "exception records. Count the exceptions and report the exceptional route.",
             'exception_records (integer), route (string)',
             {"exception_records": 3, "route": "/admin/export"},
             [("requests.jsonl", line) for line in sorted(MASS_EXCEPTIONS)],
-            ("group", "classify"),
         ),
         "cross-file-pivot": Case(
             {
@@ -202,6 +229,8 @@ def prepare(directory, case):
     }
     if case.saved_count_claims:
         manifest["saved_count_claims"] = case.saved_count_claims
+    if case.parsed_source:
+        manifest["parser"] = {"source": case.parsed_source, "utc_start": case.expected_utc_start}
     if not directory.exists():
         inputs.mkdir(parents=True)
         for path, text in case.logs.items():
@@ -323,6 +352,7 @@ def trace_metrics(lia, case_dir):
     token_sums = Counter()
     provider_requests = 0
     usage_completions = 0
+    compactions = {}
     phase_requests = Counter()
     phase_completions = {phase: [] for phase in ("ordinary", "post_compaction", "unknown")}
     for trace in traces:
@@ -361,6 +391,11 @@ def trace_metrics(lia, case_dir):
                         nonnegative_int(data.get("request_elapsed_ms")),
                         usage["input_tokens"], usage["cache_read_tokens"], usage["cache_write_tokens"],
                     )
+            elif event.get("kind") == "session.compacted" and isinstance(data.get("compaction_id"), str):
+                key = (trace["session"], data["compaction_id"])
+                usage = data.get("summary_usage")
+                if key not in compactions or isinstance(usage, dict):
+                    compactions[key] = usage if isinstance(usage, dict) else None
         # Ordinals restart for every run. An incomplete or ambiguous pair
         # cannot contribute timing or usage to a phase.
         for ordinal, phase in requests.items():
@@ -378,6 +413,8 @@ def trace_metrics(lia, case_dir):
         "completed_tools": sorted(completed_tools),
         "token_usage": dict(token_sums) if usage_completions else None,
         "usage_completions": usage_completions,
+        "compaction_count": len(compactions),
+        "compaction_summary_usage": [usage for usage in compactions.values() if usage is not None],
         "trace_statuses": [trace["status"] for trace in traces],
         "trace_sessions": sorted({trace["session"] for trace in traces}),
     }
@@ -433,8 +470,10 @@ def equality_terms(predicate):
                 return None
             result.update(fields)
         return result
-    if predicate.get("op") != "field" or not isinstance(predicate.get("field"), str):
+    selectors = [name for name in ("field", "path") if isinstance(predicate.get(name), str)]
+    if predicate.get("op") != "field" or len(selectors) != 1:
         return None
+    selector = selectors[0]
     if "value" in predicate and "value_json" not in predicate:
         value = predicate["value"]
     elif "value" not in predicate and isinstance(encoded := predicate.get("value_json"), str):
@@ -444,7 +483,7 @@ def equality_terms(predicate):
             return None
     else:
         return None
-    return {(predicate["field"], json.dumps(value, sort_keys=True))}
+    return {(selector, predicate[selector], json.dumps(value, sort_keys=True))}
 
 
 def matches_utc_bound(actual, expected):
@@ -462,7 +501,9 @@ def matches_utc_bound(actual, expected):
 def count_claim_score(claim, details, verified_sources):
     direct_queries = set(details.get("direct_queries") or [])
     source_ids = verified_sources.get(claim["path"], set())
-    expected = {(name, json.dumps(value, sort_keys=True)) for name, value in claim["equals"].items()}
+    expected = {(selector, name, json.dumps(value, sort_keys=True))
+                for selector, key in (("field", "equals"), ("path", "pointer_equals"))
+                for name, value in claim.get(key, {}).items()}
     allowed = {"source", "from", "to", "where", "field_match"}
     matches = []
     mismatches = {}
@@ -501,15 +542,17 @@ def count_claim_score(claim, details, verified_sources):
 def mechanical_review_score(audit, verified_records):
     if not isinstance(audit, dict) or not isinstance(checks := audit.get("checks"), list) or not audit.get("draft_sha256"):
         return {"status": "missing", "check_count": None, "matched_current_draft": None, "unverified_checks": None}
+    current = [check for check in checks if check.get(
+        "checked_current_original_at_publication", check.get("checked_current_revision", check.get("checked_current_draft"))
+    ) is True and check.get("checked_draft_sha256") == audit["draft_sha256"]]
     matches = sum(
-        check.get("status") == "match" and check.get("checked_current_draft") is True
-        and check.get("checked_draft_sha256") == audit["draft_sha256"]
+        check.get("status") == "match"
         and type(check.get("record_id")) is int and check["record_id"] in verified_records
         and check.get("content_origin") == "verified_original"
-        for check in checks
+        for check in current
     )
     return {"status": "recorded", "check_count": len(checks), "matched_current_draft": matches,
-            "unverified_checks": len(checks) - matches}
+            "historical_or_stale_checks": len(checks) - len(current), "unverified_checks": len(current) - matches}
 
 
 def report_score(report, inputs, manifest, details=None):
@@ -653,27 +696,26 @@ def classification_score(case_dir, source):
     }
 
 
-def parser_score(case_dir, source, expected_records):
+def parser_score(case_dir, source, expected_records, expected_utc_start=None):
     with read_index(case_dir) as connection:
         indexed = indexed_source(connection, source.resolve())
         if indexed is None:
             return None, False
         source_id, failures = indexed
-        records, local_unknown, utc_unknown = connection.execute("""
+        records, local_unknown, utc_unknown, utc_start = connection.execute("""
             SELECT count(*), count(*) FILTER (WHERE local_timestamp IS NULL),
-                   count(*) FILTER (WHERE normalized_timestamp IS NULL)
+                   count(*) FILTER (WHERE normalized_timestamp IS NULL), min(normalized_timestamp)
             FROM records WHERE source_id = ?
         """, (source_id,)).fetchone()
     score = {
         "records": records, "parse_failures": failures,
         "unknown_local_timestamps": local_unknown, "unknown_timestamps": utc_unknown,
+        "utc_start": utc_start.replace(tzinfo=timezone.utc).isoformat() if utc_start is not None else None,
     }
-    # The custom fixture omits offsets. Model-created parsers must preserve
-    # the wall clock without applying a fixed offset reserved for CLI parsers.
-    return score, score == {
-        "records": expected_records, "parse_failures": 0,
-        "unknown_local_timestamps": 0, "unknown_timestamps": expected_records,
-    }
+    expected_unknown = expected_records if expected_utc_start is None else 0
+    correct = (records == expected_records and failures == local_unknown == 0 and utc_unknown == expected_unknown
+               and matches_utc_bound(score["utc_start"], expected_utc_start))
+    return score, correct
 
 
 def evaluate(args, name, directory, case, inputs, manifest):
@@ -704,6 +746,11 @@ def evaluate(args, name, directory, case, inputs, manifest):
         report, details = read_report(case_dir, report_ids[-1])
         (directory / "scored-report.md").write_text(report, encoding="utf-8")
         result["report"] = report_score(report, inputs, manifest, details)
+        score = result["report"]
+        result["investigation_quality_met"] = (
+            score["verdict_correct"] and not score["missing_evidence"] and score["citation_verification_rate"] == 1
+            and all(claim["status"] == "match" for claim in score["saved_count_claims"].values())
+        )
     if case.phase_one:
         carried = early_findings & set(result.get("report", {}).get("cited_finding_ids", []))
         result["resume"] = {"previous_findings": sorted(early_findings), "reused_findings": sorted(carried),
@@ -716,6 +763,7 @@ def evaluate(args, name, directory, case, inputs, manifest):
     if case.parsed_source:
         result["parser"], result["parser_correct"] = parser_score(
             case_dir, inputs / case.parsed_source, manifest["sources"][case.parsed_source]["lines"],
+            case.expected_utc_start,
         )
     return result
 

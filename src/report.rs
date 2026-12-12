@@ -545,7 +545,7 @@ impl Citations {
                 || !self.ids.findings.is_empty()
                 || !self.ids.evidence.is_empty()
                 || !self.ids.queries.is_empty(),
-            "Provide Finding, record or saved query citations, or set no_findings for an explicit no-finding report."
+            "Cite relevant Findings, records, or saved queries. For a report with no citations, acknowledge the absence of cited Findings with no_findings."
         );
         Ok(())
     }

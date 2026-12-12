@@ -6,7 +6,7 @@ use crate::{
     },
     core::tool_arguments,
     coverage,
-    ingest::{self, ImportOptions, LogFormat, ParserDefinition, ParserRule},
+    ingest::{self, ImportOptions, LogFormat, OperatorClock, ParserDefinition, ParserRule},
     inventory, materialize, projection,
     query::{
         self, BucketSelection, GroupMode, GroupScope, Predicate, RecordOrder, RecordStatus, Search,
@@ -34,7 +34,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -95,6 +98,15 @@ pub(crate) struct Context<'a> {
 
 impl Context<'_> {
     pub(crate) fn execute(&mut self, name: &str, args: &Value) -> Result<Value> {
+        self.execute_with_clock(name, args, None)
+    }
+
+    pub(crate) fn execute_with_clock(
+        &mut self,
+        name: &str,
+        args: &Value,
+        operator_message_id: Option<&str>,
+    ) -> Result<Value> {
         let protected =
             |path: &Path, include_roots| inventory::protected_path(self.conn, path, include_roots);
         match name {
@@ -161,9 +173,7 @@ impl Context<'_> {
                     self.state,
                     self.scope.session,
                     &input.path,
-                    input.review_token.as_deref().context(
-                        "Complete report_review and pass its review_token before publishing.",
-                    )?,
+                    input.review_token.as_deref(),
                     crate::report_receipt::ReviewRevision {
                         draft_sha256: &draft_sha256,
                         scope_sha256: &scope_sha256,
@@ -186,15 +196,26 @@ impl Context<'_> {
             "group" => return self.group(args),
             _ => {}
         }
-        let mut result = execute(
-            self.conn,
-            self.state,
-            self.scope,
-            name,
-            args,
-            self.cancelled,
-            self.evidence,
-        )?;
+        let mut result = if operator_message_id.is_some() {
+            import_tool(
+                self.conn,
+                name,
+                args,
+                self.scope.session,
+                operator_message_id,
+                self.cancelled,
+            )
+        } else {
+            execute(
+                self.conn,
+                self.state,
+                self.scope,
+                name,
+                args,
+                self.cancelled,
+                self.evidence,
+            )
+        }?;
         if matches!(
             name,
             "inspect_source" | "index_source" | "materialize" | "unmaterialize"
@@ -397,12 +418,12 @@ impl Context<'_> {
                     "resolve_checks",
                     "expected_sha256"
                 ]),
-                "Finish paging, then add or correct checks with path and snapshot or the raw expected_sha256. Omit restart and offset."
+                "Add, correct or resolve checks for the reviewed draft by path. Omit restart and offset."
             );
         } else if request.snapshot.is_some() {
             ensure!(
                 only(&["path", "snapshot", "offset", "expected_sha256"]),
-                "Continue report_review using the previous result's next_args."
+                "For a fresh review, send path and any fields or restart without snapshot. For another preview, copy preview_next_args."
             );
         }
         let draft = self.files.read_report_draft(&request.path, protected)?;
@@ -410,13 +431,6 @@ impl Context<'_> {
         request.validate_draft_sha256(&draft_sha256)?;
         let rendered = report_measurement::render_with_map(self.state, &draft)?;
         let markdown = rendered.markdown.as_ref();
-        for resolution in &request.resolve_checks {
-            let reason = resolution.reason.trim();
-            ensure!(
-                !reason.is_empty() && markdown.contains(reason),
-                "Use the exact statement of uncertainty from the revised draft as the resolution reason."
-            );
-        }
         let rendered_sha256 = crate::report_review::draft_sha256(markdown);
         let read = |request| {
             let mut page = crate::report_review::read(
@@ -781,6 +795,22 @@ impl Context<'_> {
         details["queries"] = Value::Array(queries);
         details["published_body_sha256"] = json!(crate::report_review::draft_sha256(markdown));
         let mut audit = serde_json::to_value(review)?;
+        if let Some(checks) = audit["checks"].as_array_mut() {
+            let mut current = 0;
+            let mut passed = 0;
+            for check in checks {
+                let at_review = check["checked_current_revision"] == true;
+                let changed = check["record_id"]
+                    .as_i64()
+                    .is_some_and(|id| changed_evidence_ids.contains(&id));
+                let at_publication = at_review && !changed;
+                check["checked_current_original_at_publication"] = json!(at_publication);
+                current += usize::from(at_publication);
+                passed += usize::from(at_publication && check["status"] == "match");
+            }
+            audit["current_check_count_at_publication"] = json!(current);
+            audit["current_passed_checks_at_publication"] = json!(passed);
+        }
         audit["evidence_state_changes"] = json!(changed_evidence_ids.len());
         audit["unverified_at_publication"] = json!(unverified_evidence_ids.len());
         details["mechanical_review"] = audit;
@@ -814,6 +844,7 @@ impl Context<'_> {
         receipt["changed_evidence_ids"] = json!(changed_evidence_ids);
         receipt["unverified_evidence_ids"] = json!(unverified_evidence_ids);
         receipt["query_count"] = json!(query_count);
+        receipt["cited_finding_count"] = json!(details["findings"].as_array().map_or(0, Vec::len));
         receipt["no_findings"] = json!(args.no_findings);
         Ok(receipt)
     }
@@ -1418,12 +1449,13 @@ pub(crate) fn tools() -> Vec<Tool> {
         "description":"Saved query IDs (Q citations) from a query, count or group capture."});
     let compound = json!({
         "type":"object","additionalProperties":false,"required":["op"],
-        "description":"Predicate node. Use text for a literal, pattern for regex, field with value or value_json for equality, terms for and/or, or term for not.",
+        "description":"Predicate node. For op:field choose field or path, and value or value_json. Use text for a literal, pattern for regex, terms for and/or, or term for not.",
         "properties":{
             "op":{"type":"string","enum":["text","regex","field","and","or","not"]},
             "text":{"type":"string"},"pattern":{"type":"string"},
-            "field":{"type":"string","description":"Literal top-level field name."},
-            "value":{"description":"Typed JSON, including null."},
+            "field":{"type":"string","description":"Literal top-level field name, including any dots or slashes."},
+            "path":{"type":"string","description":"JSON Pointer to a field or array element, e.g. /event/action or /entries/0/id. Use a tilde followed by 0 for tilde and 1 for slash inside a key."},
+            "value":{"description":"Typed JSON. Null matches an explicit null, while a missing value does not match."},
             "value_json":{"type":"string","maxLength":4096,"description":"JSON text preserves large integers, including inside arrays and objects."},
             "terms":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object"}},
             "term":{"type":"object"}
@@ -1487,6 +1519,8 @@ pub(crate) fn tools() -> Vec<Tool> {
                 "fields":{"type":"array","items":{"type":"string"},"description":"Column names for a delimited parser."},
                 "timestamp_field":{"type":"string"},
                 "timestamp_format":{"type":"string","description":"Chrono strftime layout. Use an offset directive when present in the source. Local times without a trusted offset remain unknown."},
+                "timestamp_offset":{"type":"string","description":"Operator-stated UTC (Z) or a fixed offset such as +09:00 for this source. Requires timestamp_offset_quote. Embedded offsets take precedence."},
+                "timestamp_offset_quote":{"type":"string","maxLength":512,"description":"Copy the operator's complete sentence or configuration line assigning this source's offset."},
                 "record_start":{"type":"string","description":"Text-only regex for the first physical line of a multiline record."}
             },"required":["type"]}
         }
@@ -1588,9 +1622,9 @@ pub(crate) fn tools() -> Vec<Tool> {
             "body_offset":{"type":"integer","minimum":0,"description":"For one finding, pass its body_next_offset to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
-        ("report_review", "Verify a draft's citations and field claims. Start or resume by path. Follow next_tool and next_args.", json!({
+        ("report_review", "Verify all citations and check original availability by draft path. Review the summary and resolve current issues. Evidence preview pages are optional.", json!({
             "path":{"type":"string","description":"Relative .md draft path under work/."},
-            "restart":{"type":"boolean","description":"Recheck citation pages from the beginning. Omit when adding or resolving checks. Existing check history is preserved."},
+            "restart":{"type":"boolean","description":"Run a fresh verification without snapshot or offset. Existing check history is preserved."},
             "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact source fields or JSON Pointers. Defaults to a short evidence excerpt."},
             "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"Decode inspected JSON strings at these pointers before selecting fields or checking decoded paths."},
             "checks":{"type":"array","maxItems":8,"description":"Copy check templates from available_fields or clock_checks and supply equals from the draft.","items":{
@@ -1602,19 +1636,19 @@ pub(crate) fn tools() -> Vec<Tool> {
                     "equals":{"description":"Value claimed by the draft.","anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"}]}
                 }
             }},
-            "offset":{"type":"integer","minimum":0,"description":"Copy from next_args. Resume by path alone."},
-            "snapshot":{"type":"string","description":"Copy from next_args, field_check_args or replace_check."},
-            "add_checks":{"type":"boolean","description":"After the last page, use field_check_args or replace_check. Add up to four checks. Omit restart and offset."},
+            "offset":{"type":"integer","minimum":0,"description":"Copy from preview_next_args or the detail response's next_args."},
+            "snapshot":{"type":"string","description":"Copy from preview_next_args or field_check_args. Omit for a fresh review."},
+            "add_checks":{"type":"boolean","description":"Use field_check_args or replace_check to add or replace up to four checks on the reviewed draft. Omit restart and offset."},
             "resolve_checks":{"type":"array","maxItems":4,"description":"Keep unresolved evidence in the audit after revising the draft to explain the uncertainty.","items":{
                 "type":"object","additionalProperties":false,"required":["check_id","reason"],"properties":{
                     "check_id":{"type":"integer","minimum":1},
-                    "reason":{"type":"string","description":"Copy the exact statement of uncertainty from the revised report."}
+                    "reason":{"type":"string","description":"Explain the uncertainty or how the revised draft addressed the unsupported claim."}
                 }
             }},
             "detail":{"type":"string","description":"Read saved Finding or Q details by citation. Does not advance review."},
             "expected_detail_sha256":{"type":"string","description":"Copy from next_args when continuing citation details."},
             "warning_offset":{"type":"integer","minimum":0,"description":"List citation warnings only. Start at 0 or copy citation_warning_next_args."},
-            "expected_sha256":{"type":"string","description":"Raw draft hash. Can replace snapshot for add_checks. Required when paging warnings past offset zero."}
+            "expected_sha256":{"type":"string","description":"Optional raw draft revision guard. Required when paging warnings past offset zero."}
         }), json!(["path"])),
         ("query", "Search indexed records. Returns evidence refs, excerpts or selected fields, and coverage omissions.", query_properties, json!([])),
         ("count", "Count indexed records with lia_query filters. Set explicit bounds for time-bounded questions. Check complete and omitted.", count_properties, json!([])),
@@ -1624,7 +1658,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "ids":{"type":"array","minItems":1,"maxItems":8,"items":read_id,
                    "description":"Read a list of refs or IDs; a single result can continue from items[0]."},
             "offset":{"type":"integer","minimum":0,"description":"For one record, use next_offset with its snapshot. Counts Unicode scalar values."},
-            "context":{"type":"integer","minimum":1,"maximum":4,"description":"Nearby records before and after one id. Use id for the center. Omit offset and snapshot."},
+            "context":{"type":"integer","minimum":1,"maximum":4,"description":"Up to this many indexed neighbors per side in the same source's original byte order. Use one center record and omit offset and snapshot."},
             "snapshot":{"type":"string","description":"Copy the token from that record's previous page in this run. For fresh verification, omit it and start at offset 0."},
             "fields":selected_fields,
             "decode_json":decode_json
@@ -1719,9 +1753,9 @@ pub(crate) fn tools() -> Vec<Tool> {
             "path":{"type":"string","description":"Relative .md path under work/. Publishes at the same relative path under reports/."},
             "title":{"type":"string"}, "scope":selector,
             "expected_sha256":{"type":"string","description":"Optional additional check against the current draft hash."},
-            "review_token":{"type":"string","description":"Copy from the last report_review page after resolving missing citations or failed checks."},
-            "no_findings":{"type":"boolean","description":"Set true for a report without Finding citations when reporting no findings."}
-        }), json!(["path","title","review_token"])),
+            "review_token":{"type":"string","description":"Optional legacy review token. By default use the current review for this path."},
+            "no_findings":{"type":"boolean","description":"Acknowledge that this report cites no saved Findings. Required only for a report without any E, F or Q citations. A negative or undetermined conclusion may cite Findings."}
+        }), json!(["path","title"])),
     ].into_iter().map(|(name, description, properties, required)| {
         let mutating_if = (name == "query").then_some("save");
         let mutating_unless = matches!(name, "count" | "group").then_some("save");
@@ -1802,22 +1836,23 @@ struct ImportConfig {
     group_index: Option<bool>,
 }
 
-impl TryFrom<ImportConfig> for ImportOptions {
-    type Error = anyhow::Error;
-
-    fn try_from(input: ImportConfig) -> Result<Self> {
-        Ok(Self {
-            format: input.format,
-            contains: input.contains,
-            regex: input.regex,
-            since: input.since,
-            until: input.until,
-            parser: input.parser.map(TryInto::try_into).transpose()?,
-            max_record_bytes: input
+impl ImportConfig {
+    fn into_options(self, session: &str, message_id: Option<&str>) -> Result<ImportOptions> {
+        Ok(ImportOptions {
+            format: self.format,
+            contains: self.contains,
+            regex: self.regex,
+            since: self.since,
+            until: self.until,
+            parser: self
+                .parser
+                .map(|parser| parser.into_parser(session, message_id))
+                .transpose()?,
+            max_record_bytes: self
                 .max_record_bytes
-                .unwrap_or(Self::default().max_record_bytes),
-            group_index: input.group_index.unwrap_or_default(),
-            ..Self::default()
+                .unwrap_or(ImportOptions::default().max_record_bytes),
+            group_index: self.group_index.unwrap_or_default(),
+            ..ImportOptions::default()
         })
     }
 }
@@ -1833,6 +1868,7 @@ struct ImportParserConfig {
     timestamp_field: Option<String>,
     timestamp_format: Option<String>,
     timestamp_offset: Option<String>,
+    timestamp_offset_quote: Option<String>,
     record_start: Option<String>,
 }
 
@@ -1845,14 +1881,15 @@ enum ImportParserKind {
     KeyValue,
 }
 
-impl TryFrom<ImportParserConfig> for ParserDefinition {
-    type Error = anyhow::Error;
-
-    fn try_from(input: ImportParserConfig) -> Result<Self> {
-        ensure!(
-            input.timestamp_offset.is_none(),
-            "A model cannot set timestamp_offset. Use offsets recorded in the source. Keep UTC unknown for timestamps without a verified offset."
-        );
+impl ImportParserConfig {
+    fn into_parser(self, session: &str, message_id: Option<&str>) -> Result<ParserDefinition> {
+        let input = self;
+        let clock = operator_clock(
+            input.timestamp_offset.as_deref(),
+            input.timestamp_offset_quote,
+            session,
+            message_id,
+        )?;
         let rule = match (input.kind, input.pattern, input.delimiter, input.fields) {
             (ImportParserKind::Native, None, None, None) => ParserRule::Native,
             (ImportParserKind::KeyValue, None, None, None) => ParserRule::KeyValue,
@@ -1864,28 +1901,132 @@ impl TryFrom<ImportParserConfig> for ParserDefinition {
                 "Supply only the selected parser's required options: pattern for regex, or delimiter and fields for delimited"
             ),
         };
-        Ok(Self {
+        Ok(ParserDefinition {
             rule,
             timestamp_field: input.timestamp_field,
             timestamp_format: input.timestamp_format,
-            timestamp_offset: None,
+            timestamp_offset: clock.as_ref().map(|(offset, _)| offset.clone()),
+            timestamp_offset_provenance: clock.map(|(_, provenance)| provenance),
             record_start: input.record_start,
         })
     }
+}
+
+fn operator_clock(
+    offset: Option<&str>,
+    quote: Option<String>,
+    session: &str,
+    message_id: Option<&str>,
+) -> Result<Option<(String, OperatorClock)>> {
+    let Some(offset) = offset else {
+        ensure!(
+            quote.is_none(),
+            "Use timestamp_offset_quote together with timestamp_offset."
+        );
+        return Ok(None);
+    };
+    let quote = quote.filter(|quote| !quote.trim().is_empty() && quote.len() <= 512)
+        .context("A model cannot set timestamp_offset without an exact operator quote of at most 512 UTF-8 bytes. Keep UTC unknown until an offset is established.")?;
+    let message_id = message_id.context(
+        "A model cannot set timestamp_offset without a matching quote from an operator message in this conversation branch.",
+    )?;
+    let requested = ingest::timestamp_offset(if offset.eq_ignore_ascii_case("UTC") {
+        "Z"
+    } else {
+        offset
+    })?;
+    static AMBIGUOUS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+        r"(?i)\b(?:not|never|unknown|unavailable|unconfirmed|uncertain|undetermined|unspecified|assume|assumed|guess|maybe|perhaps)\b|[?\x{ff1f}]|\x{4e0d}\x{660e}|\x{672a}\x{78ba}\x{8a8d}|\x{3067}\x{306f}\x{306a}\x{3044}"
+    ).expect("valid ambiguous clock pattern")
+    });
+    ensure!(
+        !AMBIGUOUS.is_match(&quote),
+        "The operator quote does not establish an offset. Keep UTC unknown until the operator supplies it."
+    );
+    static CONFIG: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i-u:\btimestamp_offset\b)["']?\s*[:=]\s*["']?(?P<offset>UTC|Z|[+-][0-9:]+)"#,
+        )
+        .expect("explicit parser clock setting")
+    });
+    static CLOCKS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+        r"(?i-u:\b(?:UTC|GMT|Z)\b)(?:[ \t]*(?P<signed>[+-][0-9:]+))?|(?:^|[^0-9:])(?P<bare>[+-][0-9]{2}:[0-9]{2})(?:$|[^0-9:])"
+    ).expect("valid explicit clock pattern")
+    });
+    let mut declarations = CONFIG.captures_iter(&quote).peekable();
+    let matches = if declarations.peek().is_some() {
+        declarations.all(|capture| {
+            let value = &capture["offset"];
+            let value = if value.eq_ignore_ascii_case("UTC") || value.eq_ignore_ascii_case("Z") {
+                "Z"
+            } else {
+                value
+            };
+            ingest::timestamp_offset(value).ok() == Some(requested)
+        })
+    } else {
+        let mut quoted = CLOCKS.captures_iter(&quote).map(|capture| {
+            let value = capture.name("signed").or_else(|| capture.name("bare"));
+            ingest::timestamp_offset(value.map_or("Z", |value| value.as_str())).ok()
+        });
+        quoted.next() == Some(Some(requested)) && quoted.all(|value| value == Some(requested))
+    };
+    ensure!(
+        matches,
+        "Use an operator quote with one explicit clock setting matching timestamp_offset."
+    );
+    Ok(Some((
+        requested.to_string(),
+        OperatorClock {
+            session: session.to_owned(),
+            message_id: message_id.to_owned(),
+            quote,
+        },
+    )))
 }
 
 fn model_import_options(
     conn: &Connection,
     id: i64,
     options: Option<ImportConfig>,
+    session: &str,
+    operator_message_id: Option<&str>,
 ) -> Result<Option<ImportOptions>> {
     if let Some(options) = options {
-        return Ok(Some(options.try_into()?));
+        let mut requested = options.into_options(session, operator_message_id)?;
+        if let Some(parser) = requested.parser.as_mut()
+            && parser.timestamp_offset_provenance.is_some()
+        {
+            let (_, stored) = inventory::file_entry(conn, id)?;
+            let stored: ImportOptions = serde_json::from_str(&stored)?;
+            if let Some(previous) = stored.parser
+                && previous.timestamp_offset_provenance.is_some()
+                && previous
+                    .timestamp_offset
+                    .as_deref()
+                    .map(ingest::timestamp_offset)
+                    .transpose()?
+                    == parser
+                        .timestamp_offset
+                        .as_deref()
+                        .map(ingest::timestamp_offset)
+                        .transpose()?
+            {
+                // Keep the original proof for existing indexed records. The new quote
+                // and journal entry still appear in the current operation's audit.
+                parser.timestamp_offset = previous.timestamp_offset;
+                parser.timestamp_offset_provenance = previous.timestamp_offset_provenance;
+            }
+        }
+        return Ok(Some(requested));
     }
     let previously_assumed: bool = conn
         .query_row(
             "SELECT coalesce(options_overridden,FALSE)
             AND json_extract_string(options,'$.parser.timestamp_offset') IS NOT NULL
+            AND json_extract_string(options,'$.parser.timestamp_offset_provenance.message_id') IS NULL
          FROM inventory_files WHERE id=?",
             [id],
             |row| row.get(0),
@@ -1897,6 +2038,41 @@ fn model_import_options(
         "The registered parser has a fixed timezone from earlier agent settings. Preview explicit parser options that omit timestamp_offset and review the clock interpretation before reindexing."
     );
     Ok(None)
+}
+
+fn import_tool(
+    conn: &Connection,
+    tool: &str,
+    args: &Value,
+    session: &str,
+    operator_message_id: Option<&str>,
+    cancelled: &AtomicBool,
+) -> Result<Value> {
+    let input: ImportArgs = tool_arguments(args.clone())?;
+    let options =
+        model_import_options(conn, input.id, input.options, session, operator_message_id)?;
+    match tool {
+        "preview_import" => {
+            ensure!(
+                !input.replace_scope,
+                "replace_scope applies only to index_source"
+            );
+            let (path, stored) = inventory::file_entry(conn, input.id)?;
+            let options = options.map_or_else(|| serde_json::from_str(&stored), Ok)?;
+            let mut preview = ingest::preview_import(&path, &options, cancelled)?;
+            if let Some(samples) = preview["samples"].as_array_mut() {
+                for sample in samples {
+                    preserve_model_integers(sample, "fields", "fields_json");
+                }
+            }
+            preview["inventory_id"] = json!(input.id);
+            Ok(preview)
+        }
+        "index_source" => {
+            inventory::index_with_options(conn, input.id, options, input.replace_scope, cancelled)
+        }
+        _ => bail!("Operator clock provenance applies only to import tools."),
+    }
 }
 
 #[derive(Deserialize)]
@@ -2719,37 +2895,8 @@ fn execute(
             sample["inventory_id"] = json!(input.id);
             Ok(sample)
         }
-        "preview_import" => {
-            let input: ImportArgs = tool_arguments(args.clone())?;
-            ensure!(
-                !input.replace_scope,
-                "replace_scope applies only to index_source"
-            );
-            let (path, stored) = inventory::file_entry(conn, input.id)?;
-            let options =
-                if let Some(options) = model_import_options(conn, input.id, input.options)? {
-                    options
-                } else {
-                    serde_json::from_str(&stored)?
-                };
-            let mut preview = ingest::preview_import(&path, &options, cancelled)?;
-            if let Some(samples) = preview["samples"].as_array_mut() {
-                for sample in samples {
-                    preserve_model_integers(sample, "fields", "fields_json");
-                }
-            }
-            preview["inventory_id"] = json!(input.id);
-            Ok(preview)
-        }
-        "index_source" => {
-            let input: ImportArgs = tool_arguments(args.clone())?;
-            inventory::index_with_options(
-                conn,
-                input.id,
-                model_import_options(conn, input.id, input.options)?,
-                input.replace_scope,
-                cancelled,
-            )
+        "preview_import" | "index_source" => {
+            import_tool(conn, tool, args, scope.session, None, cancelled)
         }
         "source_no_finding" => {
             let input: SourceReviewArgs = tool_arguments(args.clone())?;
@@ -2771,7 +2918,7 @@ fn execute(
                         field.as_str(),
                         "query_id" | "query_offset" | "queries"
                     )),
-                    "Use query_id and optional query_offset to reopen a saved query"
+                    "Reopen a saved query with query_id and optional query_offset only. Read Findings in a separate call."
                 );
                 return saved_query(conn, state, id, input.query_offset);
             }
@@ -3182,7 +3329,7 @@ fn read_records(
         }
         if input.context.is_some() {
             let neighbors = items.split_off(1);
-            items[0]["neighbors"] = json!(neighbors);
+            set_evidence_neighbors(&mut items[0], neighbors);
         }
         return if list {
             Ok(json!({"items":items}))
@@ -3200,11 +3347,12 @@ fn read_records(
             let (primary, adjacent) =
                 ingest::read_evidence_with_neighbors(conn, *id, &neighbors, cancelled)?;
             let mut page = evidence_page(&primary, 0, 1024)?;
-            page["neighbors"] = json!(
+            set_evidence_neighbors(
+                &mut page,
                 adjacent
                     .iter()
                     .map(|item| evidence_page(item, 0, 192))
-                    .collect::<Result<Vec<_>>>()?
+                    .collect::<Result<Vec<_>>>()?,
             );
             page
         } else {
@@ -3232,6 +3380,11 @@ fn read_records(
         .map(|item| evidence_page(item, 0, 256))
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({"items":items}))
+}
+
+fn set_evidence_neighbors(page: &mut Value, neighbors: Vec<Value>) {
+    page["neighbors"] = json!(neighbors);
+    page["neighbor_scope"] = json!({"records":"indexed_only","order":"source_byte_offset"});
 }
 
 fn evidence_neighbors(conn: &Connection, id: i64, radius: i64) -> Result<Vec<i64>> {
@@ -3555,17 +3708,9 @@ mod tests {
     use super::*;
 
     fn complete_report_review(context: &mut Context<'_>, path: &str) -> Result<Value> {
-        let mut page = context.execute("case_state", &json!({"report_review":{"path":path}}))?;
-        while let Some(offset) = page["next_offset"].as_u64() {
-            page = context.execute(
-                "case_state",
-                &json!({
-                    "report_review":{"path":path, "snapshot":page["snapshot"], "offset":offset}
-                }),
-            )?;
-        }
+        let page = context.execute("case_state", &json!({"report_review":{"path":path}}))?;
         ensure!(
-            page["review_token"].is_string(),
+            page["publishable"] == true,
             "Fixture review did not complete: {page}"
         );
         Ok(page)
@@ -4672,8 +4817,126 @@ mod tests {
     }
 
     #[test]
-    fn standalone_review_recovers_failed_check_across_restart_and_requires_resolution() -> Result<()>
-    {
+    fn mechanical_review_covers_hidden_references_without_preview_pages_or_tokens() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("case");
+        fs::create_dir(&root)?;
+        let source = fixture.path().join("decisions.jsonl");
+        let records = (1..=20)
+            .map(|id| format!("{{\"sequence\":{id},\"decision\":\"denied\"}}\n"))
+            .collect::<String>();
+        fs::write(&source, records)?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        crate::reference::register(&conn)?;
+        ingest::import(&mut conn, &[source], &ImportOptions::default())?;
+        let state = State::open(&root.join("investigation.sqlite"))?;
+        let files = CaseFiles::new(&root, None)?;
+        let cancelled = AtomicBool::new(false);
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &scope,
+            cancelled: &cancelled,
+            evidence: &mut EvidencePager::default(),
+            groups: &mut GroupPager::default(),
+            reviews: &mut Reviews::default(),
+            files: &files,
+            case_id: "fixture",
+        };
+        let finding = context.execute("finding", &json!({
+            "kind":"fact","title":"Indexed decisions","body":"The previewed decisions were denied.",
+            "evidence":[1,20],
+        }))?;
+        let refs = (1..=19)
+            .map(|id| format!("[E{id}]"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let path = "scope.md";
+        let draft = format!(
+            "# Undetermined outcome\n\nThe investigation remains undetermined in this scope [F{}].\n\n{refs} [E99]",
+            finding["id"]
+        );
+        let saved = context.execute("work_write", &json!({"path":path,"content":draft}))?;
+        let missing = context.execute("report_review", &json!({"path":path}))?;
+        assert_eq!(missing["review_state"], "citations_pending");
+        assert_eq!(missing["missing_citations"], json!(["E99"]));
+        assert!(missing["preview_next_args"].is_object());
+        assert!(
+            missing["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["citation"] != "E99")
+        );
+        context.execute("work_write", &json!({
+            "path":path,"expected_sha256":saved["sha256"],"replace":{"old":"[E99]","new":"[E20]"}
+        }))?;
+        let checked = context.execute(
+            "report_review",
+            &json!({"path":path,"checks":[
+                {"evidence_id":20,"field":"decision","equals":"allowed"}
+            ]}),
+        )?;
+        assert_eq!(checked["review_state"], "checks_pending", "{checked}");
+        assert_eq!(checked["failed_checks"][0]["record_id"], 20);
+        assert!(
+            checked["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["citation"] != "E20")
+        );
+        let id = checked["failed_checks"][0]["check_id"].as_u64().unwrap();
+        let ready = context.execute(
+            "report_review",
+            &json!({"path":path,"add_checks":true,"checks":[
+                {"check_id":id,"evidence_id":20,"field":"decision","equals":"denied"}
+            ]}),
+        )?;
+        assert_eq!(ready["review_state"], "publishable", "{ready}");
+        assert_eq!(ready["review_progress"]["all_pages_read"], false);
+        assert_eq!(ready["review_progress"]["mechanical_review_complete"], true);
+        assert_eq!(ready["narrative_assessed_by_core"], false);
+        assert!(
+            context
+                .execute(
+                    "finalize_report",
+                    &json!({
+                        "path":path,"title":"Undetermined outcome","no_findings":true
+                    })
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be combined with Finding citations")
+        );
+        let published = context.execute(
+            "finalize_report",
+            &json!({"path":path,"title":"Undetermined outcome"}),
+        )?;
+        assert_eq!(published["cited_finding_count"], 1);
+        assert_eq!(published["verified_evidence"], 20);
+        let stored = state.report_markdown(published["id"].as_i64().unwrap())?;
+        let audit = report::report_evidence(&state, &stored)?.unwrap()["mechanical_review"].clone();
+        assert_eq!(audit["current_passed_checks_at_publication"], 1);
+        let attempt = &audit["checks"][0]["attempts"][0];
+        assert_eq!(attempt["result"]["status"], "mismatch");
+        assert_eq!(attempt["result"]["record_id"], 20);
+        assert_eq!(attempt["scope_sha256"], ready["review_scope_sha256"]);
+        assert_eq!(
+            attempt["rendered_sha256"],
+            ready["reviewed_markdown_sha256"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_review_recovers_current_failures_and_archives_revised_claims() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path().join("case");
         fs::create_dir(&root)?;
@@ -4730,13 +4993,6 @@ mod tests {
             )
             .unwrap_err();
         assert!(missing_mode.to_string().contains("add_checks: true"));
-        let no_guard = context
-            .execute(
-                "report_review",
-                &json!({"path":path,"add_checks":true,"checks":checks}),
-            )
-            .unwrap_err();
-        assert!(no_guard.to_string().contains("expected_sha256"));
         let mut update = json!({"path":path,"add_checks":true,"checks":checks,
             "expected_sha256":first["reviewed_markdown_sha256"]});
         let bad_hash = context.execute("report_review", &update).unwrap_err();
@@ -4745,14 +5001,14 @@ mod tests {
         let unchanged = context.execute("report_review", &args)?;
         assert_eq!(unchanged["review_token"], first["review_token"]);
         assert_eq!(unchanged["review_state"], "publishable");
-        update["expected_sha256"] = staged["sha256"].clone();
+        update.as_object_mut().unwrap().remove("expected_sha256");
         let result = context.execute("report_review", &update)?;
         assert_eq!(result["review_state"], "checks_pending", "{result}");
         assert_eq!(result["review_progress"]["all_pages_read"], true);
         let id = result["failed_checks"][0]["check_id"]
             .as_u64()
             .context("Missing failed check ID")?;
-        let denied = json!({"path":path,"title":"Audit","review_token":first["review_token"]});
+        let denied = json!({"path":path,"title":"Audit"});
         assert!(context.execute("finalize_report", &denied).is_err());
         let same = context.execute("report_review", &args)?;
         assert_eq!(same["snapshot"], result["snapshot"]);
@@ -4764,7 +5020,7 @@ mod tests {
         assert_eq!(reopened["failed_checks"][0]["check_id"], id);
         let repaired = context.execute(
             "report_review",
-            &json!({"path":path,"snapshot":reopened["snapshot"],"add_checks":true,"checks":[
+            &json!({"path":path,"add_checks":true,"checks":[
                 {"check_id":id,"evidence_id":1,"field":"status","equals":200},
             ]}),
         )?;
@@ -4774,14 +5030,12 @@ mod tests {
                 .as_array()
                 .is_none_or(Vec::is_empty)
         );
-        let receipt = context.execute(
-            "finalize_report",
-            &json!({"path":path,"title":"Audit","review_token":repaired["review_token"]}),
-        )?;
+        let receipt = context.execute("finalize_report", &json!({"path":path,"title":"Audit"}))?;
         let report = state.report_markdown(receipt["id"].as_i64().unwrap())?;
         let sidecar = report::report_evidence(&state, &report)?.unwrap();
         let audit = &sidecar["mechanical_review"];
         assert_eq!(audit["check_count"], 2);
+        assert_eq!(audit["current_passed_checks_at_publication"], 2);
         assert!(audit.to_string().contains("\"mismatch\""), "{audit}");
 
         let path = "uncertain.md";
@@ -4796,7 +5050,7 @@ mod tests {
             ]}),
         )?;
         let reasons = json!([{"check_id":blocked["failed_checks"][0]["check_id"],
-            "reason":"Status 500 remains unverified"}]);
+            "reason":"The revised text discloses that the observed status is unconfirmed."}]);
         assert!(
             context
                 .execute(
@@ -4819,15 +5073,17 @@ mod tests {
             .unwrap_err();
         assert!(stale.to_string().contains("The draft changed"));
         let changed = context.execute("report_review", &json!({"path":path}))?;
-        assert_eq!(changed["review_state"], "checks_pending", "{changed}");
+        assert_eq!(changed["review_state"], "publishable", "{changed}");
+        assert_eq!(changed["review_progress"]["historical_check_count"], 1);
+        assert_eq!(changed["review_progress"]["current_check_count"], 0);
         let resolved = context.execute(
             "report_review",
-            &json!({"path":path,"snapshot":changed["snapshot"],"resolve_checks":reasons}),
+            &json!({"path":path,"resolve_checks":reasons}),
         )?;
         assert_eq!(resolved["review_state"], "publishable", "{resolved}");
         let receipt = context.execute(
             "finalize_report",
-            &json!({"path":path,"title":"Limited audit","review_token":resolved["review_token"]}),
+            &json!({"path":path,"title":"Limited audit"}),
         )?;
         let saved = state.report_markdown(receipt["id"].as_i64().unwrap())?;
         let sidecar = report::report_evidence(&state, &saved)?.unwrap();
@@ -4936,12 +5192,18 @@ mod tests {
         assert_eq!(audit["decode_json"], json!(["/detail"]));
         assert_eq!(audit["check_count"], 2);
         assert_eq!(audit["evidence_state_changes"], 1);
+        assert_eq!(audit["current_passed_checks"], 2);
+        assert_eq!(audit["current_passed_checks_at_publication"], 0);
         assert_eq!(audit["narrative_assessed_by_core"], false);
         assert_eq!(audit["checks"][0]["record_id"], 1);
         assert_eq!(audit["checks"][0]["field"], "/detail/count");
         assert_eq!(audit["checks"][0]["expected"], 12);
         assert_eq!(audit["checks"][0]["actual"], 12);
         assert_eq!(audit["checks"][0]["status"], "match");
+        assert_eq!(
+            audit["checks"][0]["checked_current_original_at_publication"],
+            false
+        );
         assert_eq!(audit["checks"][1].get("actual"), Some(&Value::Null));
 
         context.execute(
@@ -5911,12 +6173,12 @@ mod tests {
         ] {
             let result = serde_json::from_value::<ImportConfig>(malformed)
                 .map_err(anyhow::Error::from)
-                .and_then(ImportOptions::try_from);
+                .and_then(|config| config.into_options("fixture", None));
             assert!(result.is_err());
         }
         let valid: ImportConfig =
             serde_json::from_value(json!({"parser":{"type":"regex","pattern":"(?P<user>\\w+)"}}))?;
-        assert!(ImportOptions::try_from(valid).is_ok());
+        assert!(valid.into_options("fixture", None).is_ok());
         Ok(())
     }
 
@@ -5982,6 +6244,149 @@ mod tests {
             "2026-12-10 12:00:00"
         );
         assert!(unconfirmed["samples"][0]["timestamp"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn operator_clock_preserves_embedded_offsets_and_old_evidence() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("events.csv");
+        fs::write(
+            &source,
+            concat!(
+                "clock,event\n",
+                "2026-12-10 12:00:00,source local\n",
+                "2026-12-10T12:00:00+02:00,source offset\n",
+            ),
+        )?;
+        let conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        let cancel = AtomicBool::new(false);
+        inventory::refresh(&conn, &[source], &ImportOptions::default(), &cancel)?;
+        let state = State::open(&fixture.path().join("investigation.sqlite"))?;
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut evidence = EvidencePager::default();
+        let mut call =
+            |tool, args| execute(&conn, &state, &scope, tool, &args, &cancel, &mut evidence);
+        let mut options = json!({"id":1,"options":{"parser":{
+            "type":"native","timestamp_field":"clock","timestamp_format":"%Y-%m-%d %H:%M:%S"
+        }}});
+        let old = call("index_source", options.clone())?;
+        assert_eq!(old["source_id"], 1);
+        assert_eq!(old["unknown_timestamps"], 1);
+        let zero = call(
+            "count",
+            json!({"from":"2026-12-10T03:00:00Z","to":"2026-12-10T03:01:00Z"}),
+        )?;
+        let query_id = zero["query_id"].as_i64().context("Expected saved count")?;
+        let saved_before = state.saved_query(query_id)?;
+
+        let parser = &mut options["options"]["parser"];
+        parser["timestamp_offset"] = json!("+09:00");
+        parser["timestamp_offset_quote"] = json!("The events.csv clock is UTC+09:00.");
+        assert!(
+            call("preview_import", options.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("operator message")
+        );
+        let proven = |tool: &str, args: &Value| {
+            import_tool(
+                &conn,
+                tool,
+                args,
+                scope.session,
+                Some("operator-entry"),
+                &cancel,
+            )
+        };
+        let preview = proven("preview_import", &options)?;
+        let local = &preview["samples"][0];
+        assert_eq!(local["timestamp"], "2026-12-10T03:00:00Z");
+        assert_eq!(local["original_timestamp"], "2026-12-10 12:00:00");
+        assert_eq!(local["timestamp_basis"], "operator_offset");
+        let explicit = &preview["samples"][1];
+        assert_eq!(explicit["timestamp"], "2026-12-10T10:00:00Z");
+        assert_eq!(explicit["timestamp_basis"], "source");
+
+        let replacement = proven("index_source", &options)?;
+        assert_eq!(replacement["source_id"], 2);
+        assert_eq!(
+            replacement["scope_replacements"][0]["previous_source_id"],
+            1
+        );
+        assert_eq!(
+            replacement["scope_replacements"][0]["reason"],
+            "parser_changed"
+        );
+        let receipt = call("sources", json!({"source":2}))?;
+        assert_eq!(receipt["clock_override"]["offset"], "+09:00");
+        assert_eq!(
+            receipt["clock_override"]["provenance"],
+            json!({
+                "session":"fixture","message_id":"operator-entry","quote":"The events.csv clock is UTC+09:00."
+            })
+        );
+        let reopened = call("preview_import", json!({"id":1}))?;
+        assert_eq!(reopened["clock_override"], receipt["clock_override"]);
+        options["options"]["parser"]["timestamp_offset_quote"] =
+            json!("Use +09:00 for the events.csv clock.");
+        let repeated = import_tool(
+            &conn,
+            "index_source",
+            &options,
+            "later-session",
+            Some("later-entry"),
+            &cancel,
+        )?;
+        assert_eq!(repeated["source_id"], 2);
+        assert_eq!(repeated["skipped_sources"], 1);
+        assert_eq!(
+            repeated["options"]["parser"]["timestamp_offset_provenance"],
+            receipt["clock_override"]["provenance"]
+        );
+        let old = call("read", json!({"id":"E1"}))?;
+        assert_eq!(old["source_id"], 1);
+        assert_eq!(old["original_status"], "verified");
+        assert_eq!(state.saved_query(query_id)?, saved_before);
+
+        for quote in [
+            "The events.csv clock is not UTC.",
+            "The UTC offset is unavailable.",
+            "Is this UTC?",
+        ] {
+            assert!(
+                operator_clock(
+                    Some("Z"),
+                    Some(quote.to_owned()),
+                    "fixture",
+                    Some("operator-entry")
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            operator_clock(
+                Some("Z"),
+                Some("The events.csv clock is UTC+01:00.".into()),
+                "fixture",
+                Some("operator-entry")
+            )
+            .is_err()
+        );
+        assert!(
+            operator_clock(
+                Some("Z"),
+                Some("The events.csv clock is UTC.".into()),
+                "fixture",
+                Some("operator-entry")
+            )
+            .is_ok()
+        );
         Ok(())
     }
 
@@ -6080,6 +6485,170 @@ mod tests {
             }),
         )?;
         assert_eq!(through_legacy_shape, selected_records);
+        Ok(())
+    }
+
+    #[test]
+    fn read_context_uses_original_order_after_extending_both_sides_of_an_index() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let original = root.join("context.jsonl");
+        fs::write(
+            &original,
+            concat!(
+                "{\"timestamp\":\"2026-12-05T00:00:00Z\",\"event\":\"first\"}\n",
+                "{\"timestamp\":\"2026-12-03T00:00:00Z\",\"event\":\"previous\"}\n",
+                "{\"timestamp\":\"2026-12-01T00:00:00Z\",\"event\":\"center\",\"band\":\"middle\"}\n",
+                "{\"timestamp\":\"2026-12-06T00:00:00Z\",\"event\":\"next\",\"band\":\"middle\"}\n",
+                "{\"timestamp\":\"2026-12-02T00:00:00Z\",\"event\":\"later\"}\n",
+                "{\"timestamp\":\"2026-12-04T00:00:00Z\",\"event\":\"last\"}\n",
+            ),
+        )?;
+        let conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        crate::reference::register(&conn)?;
+        let cancelled = AtomicBool::new(false);
+        inventory::refresh(&conn, &[original], &ImportOptions::default(), &cancelled)?;
+        let state = State::open(&root.join("case.sqlite"))?;
+        let files = CaseFiles::new(root, None)?;
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &scope,
+            cancelled: &cancelled,
+            evidence: &mut EvidencePager::default(),
+            groups: &mut GroupPager::default(),
+            reviews: &mut Reviews::default(),
+            files: &files,
+            case_id: "fixture",
+        };
+        let middle = context.execute(
+            "index_source",
+            &json!({"id":1,"options":{"contains":"middle"}}),
+        )?;
+        assert_eq!(middle["records"], 2);
+        assert_eq!(middle["filtered"], 4);
+        let read = json!({"id":"E1","context":2});
+        let partial = context.execute("read", &read)?;
+        assert_eq!(partial["record_id"], 1);
+        assert_eq!(partial["start_line"], 3);
+        assert_eq!(partial["neighbors"].as_array().unwrap().len(), 1);
+        assert_eq!(partial["neighbors"][0]["record_id"], 2);
+        let scope = json!({"records":"indexed_only","order":"source_byte_offset"});
+        assert_eq!(partial["neighbor_scope"], scope);
+
+        let widened = context.execute("index_source", &json!({"id":1,"options":{}}))?;
+        assert_eq!(widened["source_id"], middle["source_id"]);
+        assert_eq!(widened["extended_sources"], 1);
+        assert_eq!(widened["records"], 4);
+
+        let raw = context.execute("read", &read)?;
+        let projected =
+            context.execute("read", &json!({"id":"E1","context":2,"fields":["event"]}))?;
+        assert_eq!(raw["raw_message"], partial["raw_message"]);
+        for result in [&raw, &projected] {
+            assert_eq!(result["record_id"], 1);
+            assert_eq!(result["neighbor_scope"], scope);
+            let neighbors = result["neighbors"].as_array().unwrap();
+            let positions: Vec<_> = neighbors
+                .iter()
+                .map(|neighbor| (&neighbor["record_id"], &neighbor["start_line"]))
+                .collect();
+            assert_eq!(json!(positions), json!([[3, 1], [4, 2], [2, 4], [5, 5]]));
+        }
+        assert_eq!(projected["neighbors"][0]["parsed_fields"]["event"], "first");
+        assert_eq!(projected["neighbors"][3]["parsed_fields"]["event"], "later");
+        Ok(())
+    }
+
+    #[test]
+    fn nested_path_selector_is_shared_by_tools_and_kept_in_durable_captures() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("nested.jsonl");
+        fs::write(
+            &source,
+            concat!(
+                "{\"event\":{\"id\":9007199254740993,\"action\":\"open\"}}\n",
+                "{\"event\":{\"id\":9007199254740992,\"action\":\"open\"}}\n",
+                "{\"event\":{\"id\":\"9007199254740993\",\"action\":\"open\"}}\n",
+                "{\"event\":{\"id\":9007199254740993,\"action\":\"close\"}}\n",
+            ),
+        )?;
+        let conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        crate::reference::register(&conn)?;
+        let cancelled = AtomicBool::new(false);
+        inventory::refresh(&conn, &[source], &ImportOptions::default(), &cancelled)?;
+        let state = State::open(&fixture.path().join("case.sqlite"))?;
+        let files = CaseFiles::new(fixture.path(), None)?;
+        let scope = inventory::ReviewScope {
+            session: "fixture",
+            objective_sha256: "fixture",
+        };
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &scope,
+            cancelled: &cancelled,
+            evidence: &mut EvidencePager::default(),
+            groups: &mut GroupPager::default(),
+            reviews: &mut Reviews::default(),
+            files: &files,
+            case_id: "fixture",
+        };
+        context.execute("index_source", &json!({"id":1}))?;
+        let predicate = json!({"op":"field","path":"/event/id","value_json":"9007199254740993"});
+        let filtered = json!({"source":1,"where":predicate});
+        let query = context.execute(
+            "query",
+            &json!({"source":1,"where":predicate,"save":true,"fields":["/event/action"]}),
+        )?;
+        assert_eq!(query["items"].as_array().unwrap().len(), 2);
+        assert_eq!(query["items"][0]["id"], 1);
+        assert_eq!(query["items"][1]["id"], 4);
+        let count = context.execute("count", &filtered)?;
+        assert_eq!(count["records"], 2);
+        let group = context.execute(
+            "group",
+            &json!({"source":1,"where":predicate,"paths":["/event/action"]}),
+        )?;
+        assert_eq!(group["items"].as_array().unwrap().len(), 2);
+        assert_eq!(group["items"][0]["count"], 1);
+        let mut within = group["bucket_scope"].clone();
+        assert_eq!(within["canonical_where"]["path"], "/event/id");
+        within["key_sha256"] = group["items"][0]["key_sha256"].clone();
+        assert_eq!(
+            context.execute("count", &json!({"within":within,"save":false}))?["records"],
+            1
+        );
+        let preview =
+            context.execute("classify", &json!({"action":"preview","selector":filtered}))?;
+        assert_eq!(preview["required_evidence_ids"], json!([1, 4]));
+        let decision = context.execute("classify", &json!({"action":"set","selector":filtered,"status":"benign",
+            "reason":"The selected fixture events were expected.","evidence":preview["required_evidence_ids"],"review":preview["review"]}))?;
+        assert_eq!(decision["records"], 2);
+        for (tool, measured, count) in [
+            ("query", &query, 2),
+            ("count", &count, 2),
+            ("group", &group, 2),
+        ] {
+            let saved = context.execute("case_state", &json!({"query_id":measured["query_id"]}))?;
+            assert_eq!(saved["saved_query"]["result_count"], count);
+            let mut replay = saved["saved_query"]["selector"].clone();
+            assert_eq!(replay["where"], predicate);
+            replay["save"] = json!(false);
+            let replayed = context.execute(tool, &replay)?;
+            assert_eq!(
+                replayed.get("items").or_else(|| replayed.get("records")),
+                measured.get("items").or_else(|| measured.get("records"))
+            );
+        }
         Ok(())
     }
 

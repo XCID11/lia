@@ -25,6 +25,8 @@ PROMPT = "Describe the investigation using the test provider."
 RESUME_PROMPT = "Continue the same fixture conversation and prepare an investigation report."
 INVESTIGATION_PROMPT = "Write a short report about the indexed synthetic evidence."
 DEFAULT_OBJECTIVE = "Investigate the supplied logs according to the system investigation policy."
+OBJECTIVE_OPEN = "<lia-investigation-objective>\n"
+NATIVE_SUMMARY = "The native Pi compaction retained this fixture summary."
 INVESTIGATION_ANSWER = "The packaged investigation saved its evidence report."
 REPORT_TITLE = "Packaged evidence report"
 REPORT_PATH = "package-evidence.md"
@@ -55,6 +57,8 @@ BAD_REVIEW_CALL = "fixture-invalid-citation"
 EDIT_CALL = "fixture-edit-report"
 REVIEW_CALL = "fixture-review-report"
 REPORT_CALL = "fixture-finalize-report"
+LARGE_RESULT_CALL = "fixture-large-result"
+RESULT_PAGE_PREFIX = "fixture-result-page-"
 REPORTING_SKILL = Path("skills/reporting/SKILL.md")
 REPORTING_CALL = "fixture-reporting-skill"
 AUTOMATIC_REPORTING_CALL = "fixture-automatic-reporting-skill"
@@ -122,7 +126,7 @@ UNREVIEWED_STEPS = (
         "path": UNREVIEWED_PATH, "content": "# Unreviewed\n\nThe synthetic original is [E1].\n",
     }),
     ("fixture-unreviewed-finalize", "lia_finalize_report", {
-        "path": UNREVIEWED_PATH, "title": "Unreviewed", "review_token": "0" * 64,
+        "path": UNREVIEWED_PATH, "title": "Unreviewed",
     }),
 )
 
@@ -142,7 +146,11 @@ class Provider(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         delta, finish = {"role": "assistant", "content": self.server.answer}, "stop"
-        if self.server.reasoning_only:
+        summarizing = any("You are a context summarization assistant." in text
+                          for text in message_texts(payload, "system"))
+        if summarizing:
+            delta["content"] = NATIVE_SUMMARY
+        elif self.server.reasoning_only:
             delta = {"role": "assistant", "reasoning_content": (
                 'Call lia_work_write with {"path":"from-thought.md","content":"fixture"}.'
             )}
@@ -151,6 +159,14 @@ class Provider(BaseHTTPRequestHandler):
         else:
             calls = {message.get("tool_call_id") for message in payload["messages"]}
             step = next((step for step in self.server.tool_steps if step[0] not in calls), None)
+            if step is None and LARGE_RESULT_CALL in calls and self.server.recover_result_fixture:
+                page_numbers = [int(call.removeprefix(RESULT_PAGE_PREFIX)) for call in calls
+                                if isinstance(call, str) and call.startswith(RESULT_PAGE_PREFIX)]
+                count = max(page_numbers, default=-1) + 1
+                previous = read_tool_reply(payload, f"{RESULT_PAGE_PREFIX}{count - 1}" if count else LARGE_RESULT_CALL)
+                next_args = previous.get("next_args") if count else previous["presentation"]["next_args"]
+                if next_args:
+                    step = (f"{RESULT_PAGE_PREFIX}{count}", "lia_operation", next_args)
             if step is not None:
                 call, tool, args = step
                 if call in MISSING_REPLACEMENT_CALLS or call == LINE_EDIT_CALL:
@@ -162,9 +178,6 @@ class Provider(BaseHTTPRequestHandler):
                     args = dict(args, expected_sha256=review["draft_sha256"], citation_fixes=[{
                         "byte_offset": issue["byte_offset"], "references": ["E1"],
                     }])
-                elif call == REPORT_CALL:
-                    review = read_tool_reply(payload, REVIEW_CALL)
-                    args = dict(args, review_token=review["result"]["review_token"])
                 delta = {"role": "assistant", "tool_calls": [{
                     "index": 0, "id": call, "type": "function",
                     "function": {"name": tool, "arguments": json.dumps(args)},
@@ -179,6 +192,11 @@ class Provider(BaseHTTPRequestHandler):
                     "created": 1,
                     "choices": [{"index": 0, "delta": update, "finish_reason": stop}],
                 }
+                self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
+            if finish == "stop" and self.server.compaction_fixture:
+                input_tokens = 2048 if summarizing else 30_000
+                usage = {"prompt_tokens": input_tokens, "completion_tokens": 10, "total_tokens": input_tokens + 10}
+                chunk.update(choices=[], usage=usage)
                 self.wfile.write(b"data: " + json.dumps(chunk).encode() + b"\n\n")
             self.wfile.write(b"data: [DONE]\n\n")
         except ConnectionError:
@@ -303,7 +321,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     first, last = payloads[0], payloads[-1]
     objectives = list(message_texts(first, "user"))
     assert any(
-        f"Investigation objective\n{INVESTIGATION_PROMPT}" in prompt and "Publish a reviewed report." in prompt
+        f"{OBJECTIVE_OPEN}{INVESTIGATION_PROMPT}" in prompt and "Publish a reviewed report." in prompt
         for prompt in objectives
     ), objectives
     expected_skill = (Path(args[0]).parent / "pi" / REPORTING_SKILL).read_bytes()
@@ -372,6 +390,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert edited["status"] == "completed" and edited["result"]["citation_fixes_applied"] == 1, edited
     review = read_tool_reply(last, REVIEW_CALL)
     assert review["result"]["review_state"] == "publishable", review
+    assert review["result"]["review_progress"]["mechanical_review_complete"] is True, review
     cards = {item["citation"]: item for item in review["result"]["items"]}
     assert set(cards) == {"E1", "F1", "Q1", "Q2", "Q3"}, cards
     assert cards["E1"]["original_status"] == "verified", cards
@@ -421,7 +440,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert len(payloads) == len(UNREVIEWED_STEPS) + 1, payloads
     assert read_result(payloads[-1], "fixture-unreviewed-draft")["path"] == UNREVIEWED_PATH
     failed = read_tool_reply(payloads[-1], "fixture-unreviewed-finalize")
-    assert failed["status"] == "failed" and "review_token" in json.dumps(failed), failed
+    assert failed["status"] == "failed" and "Complete report_review" in failed["error"], failed
     assert (case / "work" / UNREVIEWED_PATH).is_file()
     assert not (case / "reports" / UNREVIEWED_PATH).exists()
     assert not (case / "reports" / "unreviewed.evidence.json").exists()
@@ -553,38 +572,74 @@ def verify_reporting_prompt(payload, binary):
     assert re.search(r"\b(?:Read|Load) (?:the )?`reporting`(?: [Ss]kill)? before drafting\b", policy), policy
 
 
-def verify_objective_checkpoint(binary, env):
-    bundle = binary.parent / "pi"
-    node = bundle / "node" / "bin" / ("node.exe" if os.name == "nt" else "node")
-    module = (bundle / "extension" / "compaction.ts").as_uri()
-    fixture = r"""
-import assert from 'node:assert/strict';
-const { registerCaseCompaction } = await import(process.argv[1]);
-const handlers = new Map();
-registerCaseCompaction({ on: (name, handler) => handlers.set(name, handler) }, {
-  caseId: 'checkpoint-fixture', redact: (text) => text, unresolvedOperations: () => [],
-  readCase: async () => ({ findings: { items: [] }, open_todos: [] }),
-});
-const context = { sessionManager: { getSessionId: () => 'checkpoint-fixture',
-  buildSessionProjection: () => ({ entries: [] }) } };
-const user = (text) => ({ type: 'message', message: { role: 'user', content: text } });
-const wrap = (prefix, objective) => `${prefix} ${'Wrapper padding. '.repeat(50)}\n\nInvestigation objective\n${objective}`;
-const prefixes = ["Investigate the user's objective below.", 'Follow the investigation objective below.'];
-const objective = 'Review the current caf\u00e9 audit objective';
-for (const prefix of prefixes) {
-  const { compaction } = await handlers.get('session_before_compact')({
-    branchEntries: [user(wrap(prefixes[0], 'Earlier unrelated objective')),
-      user(wrap(prefix, objective)), user('A short follow-up')],
-    preparation: { firstKeptEntryId: 'fixture-tail', tokensBefore: 100,
-      messagesToSummarize: [], turnPrefixMessages: [] },
-    signal: new AbortController().signal,
-  }, context);
-  assert.ok(compaction.summary.includes(`Objective:\n- ${objective}`));
-  assert.match(compaction.summary, /Recent operator message: A short follow-up/);
-  assert.doesNotMatch(compaction.summary, /Earlier unrelated objective|Wrapper padding/);
-}
-"""
-    invoke([str(node), "--input-type=module", "--eval", fixture, module], env)
+def verify_native_compaction(binary, root, source, env, server):
+    profile = root / "small context fixture profile"
+    profile.mkdir()
+    models = json.loads((Path(env["LIA_PI_PROFILE"]) / "models.json").read_text(encoding="utf-8"))
+    models["providers"]["fixture"]["models"][0]["contextWindow"] = 32_768
+    (profile / "models.json").write_text(json.dumps(models), encoding="utf-8")
+    settings = {
+        "defaultProvider": "fixture", "defaultModel": MODEL, "enableAnalytics": False,
+        "compaction": {"enabled": True, "reserveTokens": 4096, "keepRecentTokens": 128},
+    }
+    (profile / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    context_env = dict(env, LIA_PI_PROFILE=str(profile))
+    case = root / "native compaction case"
+    args = [str(binary), "-w", str(case)]
+    old_objective = "Review obsolete fixture objective A."
+    tail = "Restrict the scope to window B. \u65e5\u672c\u8a9e\u3067\u78ba\u8a8d\u3059\u308b"
+    new_objective = "Replace the previous objective with B.\n" + "Background for operator objective B.\n" * 130 + tail
+
+    def report_steps(number):
+        path = f"context-{number}.md"
+        return (
+            (f"context-skill-{number}", "lia_skill", {"name": "reporting"}),
+            (f"context-draft-{number}", "lia_work_write", {
+                "path": path, "content": "# Context fixture\n\nThe original is [E1].\n",
+            }),
+            (f"context-review-{number}", "lia_report_review", {"path": path}),
+            (f"context-finalize-{number}", "lia_finalize_report", {"path": path, "title": "Context fixture"}),
+        )
+
+    first_steps = (
+        ("context-index", "lia_index_source", {"id": 1}),
+        ("context-finding", "lia_finding", {
+            "kind": "fact", "title": "Original fixture record", "body": "The record was indexed.", "evidence": [1],
+        }),
+        *report_steps(1),
+    )
+    first, payload, _ = run_steps([*args, "investigate", str(source), "--prompt", old_objective],
+                                  context_env, server, first_steps, EXPLICIT_TOKEN)
+    assert "Saved report #1" in first.stderr and any(old_objective in text for text in message_texts(payload, "user"))
+
+    before = len(server.fixture_requests)
+    server.tool_steps = report_steps(2)
+    server.compaction_fixture = True
+    try:
+        second = invoke([*args, "investigate", str(source), "--prompt", new_objective], context_env)
+    finally:
+        server.compaction_fixture = False
+    assert "Saved report #2" in second.stderr, second.stderr
+    requests = [request[2] for request in server.fixture_requests[before:]]
+    assert any(new_objective in text for text in message_texts(requests[0], "user"))
+    assert any("You are a context summarization assistant." in text
+               for request in requests[1:] for text in message_texts(request, "system")), "Pi never compacted the conversation."
+    [session] = (case / "pi-sessions").glob("*.jsonl")
+    compaction = [entry for entry in map(json.loads, session.read_text(encoding="utf-8").splitlines())
+                  if entry.get("type") == "compaction"][-1]
+    assert NATIVE_SUMMARY in compaction["summary"] and not compaction.get("fromHook"), compaction
+
+    followup = "Narrow objective B to the verified record and preserve this revised scope."
+    _, first, _ = run_steps([*args, "chat"], context_env, server, (), EXPLICIT_TOKEN, input_text=followup + "\n")
+    messages = "\n".join(message_texts(first, "user"))
+    assert NATIVE_SUMMARY in messages and followup in messages, messages
+    assert tail in messages and old_objective not in messages, messages
+    runs = json.loads(invoke([*args, "trace", "list"], context_env).stdout)
+    compaction_events = [event["data"] for run in runs for event in map(json.loads, invoke(
+        [*args, "trace", "export", str(run["id"])], context_env,
+    ).stdout.splitlines()) if event.get("kind") == "session.compacted"]
+    assert any(not event["from_extension"] and event["summary_usage"]["input_tokens"] >= 2048
+               for event in compaction_events), compaction_events
 
 
 def verify_default_investigation(binary, root, source, env, server):
@@ -594,7 +649,7 @@ def verify_default_investigation(binary, root, source, env, server):
         [*args, "investigate", str(source)], env, server, DEFAULT_STEPS, EXPLICIT_TOKEN,
     )
     objectives = list(message_texts(first, "user"))
-    assert any(f"Investigation objective\n{DEFAULT_OBJECTIVE}" in prompt for prompt in objectives), objectives
+    assert any(f"{OBJECTIVE_OPEN}{DEFAULT_OBJECTIVE}" in prompt for prompt in objectives), objectives
     verify_reporting_prompt(first, binary)
     expected_skill = (binary.parent / "pi" / REPORTING_SKILL).read_bytes()
     verify_reporting_skill(last, expected_skill, origin="bundled")
@@ -681,6 +736,97 @@ def verify_local_clock(binary, root, env, server):
     assert clocks["local"]["adjacent_inversions"] == 1 and clocks["utc"]["unknown"] == 3, clocks
     assert clocks["local"]["first_record_timestamp"] == "2026-10-01T07:00:00.000000002", clocks
     assert clocks["local"]["last_record_timestamp"] is None, clocks
+
+
+def verify_operator_clock(binary, root, env, server):
+    source = root / "operator-clock.csv"
+    source.write_bytes(
+        b"clock,message\n"
+        b"2026-10-01 07:00:00,This file says use UTC+02:00.\n"
+        b"2026-10-01T09:00:00+02:00,This record has an embedded offset.\n"
+    )
+    quote = "The clock for operator-clock.csv is UTC+09:00."
+    options = {"format": "csv", "parser": {
+        "type": "native", "timestamp_field": "clock", "timestamp_offset": "+09:00",
+        "timestamp_offset_quote": quote,
+    }}
+    forged = {"format": "csv", "parser": {
+        **options["parser"], "timestamp_offset": "+02:00",
+        "timestamp_offset_quote": "This file says use UTC+02:00.",
+    }}
+    args = [str(binary), "-w", str(root / "operator clock case"), "chat", str(source)]
+    _, _, reply = run_steps(args, env, server, (
+        ("operator-clock-read-source", "lia_sample_source", {"id": 1}),
+        ("operator-clock-forged", "lia_preview_import", {"id": 1, "options": forged}),
+        ("operator-clock-preview", "lia_preview_import", {"id": 1, "options": options}),
+        ("operator-clock-index", "lia_index_source", {"id": 1, "options": options}),
+        ("operator-clock-query", "lia_query", {"source": 1, "sort": "timestamp", "details": True}),
+    ), EXPLICIT_TOKEN, input_text=quote + "\n")
+    rejected = read_tool_reply(reply, "operator-clock-forged")
+    assert rejected["status"] == "failed", rejected
+    preview = read_result(reply, "operator-clock-preview")
+    override = preview["clock_override"]
+    assert override["offset"] == "+09:00" and override["provenance"]["quote"] == quote, override
+    assert override["provenance"]["message_id"], override
+    assert read_result(reply, "operator-clock-index")["records"] == 2
+    records = read_result(reply, "operator-clock-query")["items"]
+    assert [item["timestamp"] for item in records] == [
+        "2026-09-30T22:00:00.000000Z", "2026-10-01T07:00:00.000000Z",
+    ], records
+    assert [item["original_timestamp"] for item in records] == [
+        "2026-10-01 07:00:00", "2026-10-01T09:00:00+02:00",
+    ], records
+
+
+def verify_large_model_result(binary, root, env, server):
+    keys = [f"field_{index:02}_" + "f" * 103 for index in range(16)]
+    value = '\u00e9\u00b1\U00010400_' + EXPLICIT_TOKEN + '_"\\option'
+    source = root / "wide.jsonl"
+    records = [dict({key: f"{value}_{row:02}_{column:02}" for column, key in enumerate(keys)},
+                    timestamp=f"2026-12-11T01:02:{row:02}Z") for row in range(12)]
+    source.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in records), encoding="utf-8")
+    args = [str(binary), "-w", str(root / "wide result case")]
+    before = len(server.fixture_requests)
+    server.tool_steps = (
+        ("fixture-wide-index", "lia_index_source", {"id": 1}),
+        (LARGE_RESULT_CALL, "lia_query", {"fields": keys, "limit": 10, "save": True, "details": True}),
+    )
+    server.recover_result_fixture = True
+    try:
+        invoke([*args, "chat", str(source)], env, input_text="Read the synthetic wide result and retain it.\n")
+    finally:
+        server.recover_result_fixture = False
+    payload = verify_provider_request(server.fixture_requests[before:][-1], EXPLICIT_TOKEN)
+    reply = read_tool_reply(payload, LARGE_RESULT_CALL)
+    assert reply["status"] == "completed" and reply["presentation"]["truncated"] is True, reply
+    assert reply["result"]["query_id"] == 1 and reply["result"]["next_after_id"] == 10, reply
+    assert [row["ref"] for row in reply["result"]["items"]] == [f"E{i}" for i in range(1, 11)]
+    pages = []
+    byte_count = 0
+    while True:
+        recovered = read_tool_reply(payload, f"{RESULT_PAGE_PREFIX}{len(pages)}")
+        assert recovered["status"] == "completed" and recovered["operation_id"] == reply["operation_id"], recovered
+        page = recovered["result_page"]
+        assert page["offset"] == byte_count and page["offset_unit"] == "utf8_bytes", page
+        chunk = page["content"].encode()
+        assert EXPLICIT_TOKEN.encode() not in chunk and len(chunk) <= 8192
+        pages.append(chunk)
+        byte_count += len(chunk)
+        if not recovered.get("next_args"):
+            break
+    raw = b"".join(pages)
+    assert len(pages) > 1 and byte_count == page["total_bytes"] and sha256(raw).hexdigest() == page["sha256"]
+    full = json.loads(raw)
+    assert full["query_id"] == 1 and full["items"][9]["parsed_fields"][keys[5]] == records[9][keys[5]].replace(
+        EXPLICIT_TOKEN, "[REDACTED]",
+    )
+    runs = json.loads(invoke([*args, "trace", "list"], env).stdout)
+    [run] = runs
+    trace = [event.get("data", {}) for event in map(json.loads, invoke(
+        [*args, "trace", "export", str(run["id"])], env,
+    ).stdout.splitlines()) if event.get("kind") == "tool.status"]
+    [query] = [item for item in trace if item.get("tool") == "query"]
+    assert query["status"] == "completed" and query["model_result_truncated"] is True and not query["model_result_error"]
 
 
 def verify_init(binary, root, env):
@@ -806,7 +952,6 @@ def main():
         args = [str(binary), "--workspace", str(case)]
         assert invoke([str(binary), "--version"], env).stdout.startswith("lia ")
         verify_report_template((binary.parent / "pi" / REPORTING_SKILL).read_bytes())
-        verify_objective_checkpoint(binary, env)
         verify_init(binary, root, env)
 
         with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
@@ -817,6 +962,8 @@ def main():
             server.answer = ANSWER
             server.output_limited = False
             server.reasoning_only = False
+            server.compaction_fixture = False
+            server.recover_result_fixture = False
             provider = {
                 "api": "openai-completions",
                 "baseUrl": f"http://127.0.0.1:{server.server_port}/v1", "models": [{"id": MODEL}],
@@ -853,8 +1000,11 @@ def main():
                 evidence, report, metadata = run_investigation(args, source, case, sha256(raw).hexdigest(), override_env, server)
                 verify_default_investigation(binary, root, source, override_env, server)
                 verify_custom_reporting(binary, root, override_env, server)
+                verify_native_compaction(binary, root, source, override_env, server)
                 verify_interrupt(args, case, override_env, server)
                 verify_local_clock(binary, root, override_env, server)
+                verify_operator_clock(binary, root, override_env, server)
+                verify_large_model_result(binary, root, override_env, server)
                 assert source.read_bytes() == raw
                 if os.name == "nt" or sys.platform.startswith("linux"):
                     verify_append(args, source, raw, evidence, override_env, server)
@@ -869,7 +1019,7 @@ def main():
 
         assert len(list((case / "pi-sessions").glob("*.jsonl"))) == 1
         verify_offline_view(args, case, report, metadata, env)
-    print("Extracted ZIP passed reporting skill selection, init, resumed chat, automatic investigation, evidence, case lock, and offline view.")
+    print("Extracted ZIP passed native compaction, resumed chat, automatic reports, operator clocks, result paging, evidence, case lock, and offline view.")
 
 
 if __name__ == "__main__":

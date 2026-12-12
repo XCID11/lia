@@ -126,9 +126,7 @@ The dashboard shows the files under investigation, the timeline, grouping result
 
 ## Architecture
 
-LIA consists of Pi Coding Agent, which handles LLM interactions, context management, and tool calling, and LIA Core, which provides the functionality needed for log investigation.
-
-General agent functionality is delegated to Pi Coding Agent, while LIA Core handles log-specific processing and investigation state management.
+The model chooses which logs to examine, tests explanations, and writes the report. Pi Coding Agent runs the conversation, calls the model and tools, and manages context. LIA Core indexes and searches logs, tracks original evidence, stores investigation state, and checks report citations and source integrity. Skills provide investigation guidance and the standard report structure.
 
 ```mermaid
 flowchart TD
@@ -145,7 +143,7 @@ flowchart TD
             A["Log Discovery & Indexing"]
             B["Search & Aggregation"]
             C["Investigation State Management"]
-            D["Report Generation & Verification"]
+            D["Report Publication & Evidence Verification"]
         end
     end
 
@@ -252,7 +250,7 @@ Give Pi the parser JSON and name the log file it applies to. Pi passes the confi
 $(cat ./parser.json)"
 ```
 
-For timestamps without an explicit or configured UTC offset, LIA preserves the original text and, where parsing is possible, the local date and time.
+To supply a known source clock, tell Pi which file it applies to and give the fixed offset. For example, say “The `access.log` clock is UTC+09:00.” Pi uses the quoted operator statement when applying `timestamp_offset` in the parser configuration. LIA records the offset and its origin with the indexed source. Embedded offsets in the logs take precedence. Without an established offset, LIA preserves the original timestamp text and any parsed local time.
 
 ## Tested Environment
 

@@ -21,6 +21,8 @@ pub struct ToolRequest {
     pub session: String,
     #[serde(default)]
     pub(crate) actor: ToolActor,
+    // Supplied by the bundled extension after checking the active user journal.
+    pub(crate) timestamp_offset_message_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -187,6 +189,13 @@ impl Api {
             || !valid_id(&request.session)
             || !request.arguments.is_object()
             || (request.actor == ToolActor::Runtime && request.tool != "case_state")
+            || request
+                .timestamp_offset_message_id
+                .as_deref()
+                .is_some_and(|message_id| {
+                    !matches!(request.tool.as_str(), "preview_import" | "index_source")
+                        || !valid_id(message_id)
+                })
             || !self.tools.as_array().is_some_and(|tools| {
                 tools
                     .iter()
@@ -742,6 +751,7 @@ mod tests {
                     tool: "read".into(),
                     arguments: json!({"offset":offset}),
                     actor: ToolActor::Model,
+                    timestamp_offset_message_id: None,
                 })
                 .await?;
             assert_eq!(reply["status"], "failed");
@@ -757,6 +767,7 @@ mod tests {
                 tool: "read".into(),
                 arguments: json!({"offset":0}),
                 actor: ToolActor::Model,
+                timestamp_offset_message_id: None,
             })
             .await?;
         assert_eq!(reply["status"], "completed");
@@ -803,6 +814,7 @@ mod tests {
             tool: "work_read".into(),
             arguments,
             actor: ToolActor::Model,
+            timestamp_offset_message_id: None,
         };
         let failed = api
             .clone()

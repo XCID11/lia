@@ -2225,7 +2225,35 @@ fn receipt_outcome(result: Result<Value>) -> Result<SavedOutcome> {
             let mut encoded = serde_json::to_string(&value)?;
             let truncated = encoded.len() > MAX_RECEIPT_BYTES;
             if truncated {
-                encoded = json!({"omitted":true, "bytes":encoded.len()}).to_string();
+                let mut summary = json!({"omitted":true, "bytes":encoded.len()});
+                for key in [
+                    "id",
+                    "ref",
+                    "path",
+                    "sha256",
+                    "query_id",
+                    "report_id",
+                    "finding_id",
+                    "todo_id",
+                    "inventory_id",
+                    "source_id",
+                    "record_id",
+                    "record_ids",
+                    "evidence",
+                    "query_ids",
+                    "next_tool",
+                    "next_args",
+                    "next_offset",
+                    "next_after_id",
+                    "snapshot",
+                ] {
+                    if let Some(field) = value.get(key)
+                        && serde_json::to_string(field)?.len() <= 1024
+                    {
+                        summary[key] = field.clone();
+                    }
+                }
+                encoded = summary.to_string();
             }
             SavedOutcome {
                 status: "completed",
@@ -3893,6 +3921,39 @@ mod tests {
                 .unwrap()
                 > discovery_id
         );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_receipt_keeps_saved_result_ids_and_completed_status() -> Result<()> {
+        let state = in_memory()?;
+        let operation = "query.large";
+        let receipt = state.run_operation(
+            operation,
+            "query",
+            &json!({"save":true,"private_argument":"input only"}),
+            OperationKind::Sqlite,
+            || {
+                Ok(json!({
+                    "query_id": 7,
+                    "evidence": [1, 2],
+                    "next_after_id": 2,
+                    "items": ["x".repeat(MAX_RECEIPT_BYTES)],
+                }))
+            },
+        )?;
+        assert_eq!(receipt.status, OperationStatus::Completed);
+        let result = receipt.result.as_ref().unwrap();
+        assert_eq!(result["omitted"], true);
+        assert!(result["bytes"].as_u64().unwrap() > MAX_RECEIPT_BYTES as u64);
+        assert_eq!(result["query_id"], 7);
+        assert_eq!(result["evidence"], json!([1, 2]));
+        assert_eq!(result["next_after_id"], 2);
+        assert!(result.get("items").is_none());
+        assert!(result.get("private_argument").is_none());
+        let looked_up = state.operation(operation)?.unwrap();
+        assert_eq!(looked_up.status, OperationStatus::Completed);
+        assert_eq!(looked_up.result, receipt.result);
         Ok(())
     }
 

@@ -79,6 +79,7 @@ impl Case {
                 arguments,
                 session: "workflow-fixture".to_owned(),
                 actor: ToolActor::Model,
+                timestamp_offset_message_id: None,
             })
             .await
     }
