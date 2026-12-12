@@ -108,7 +108,9 @@ impl Context<'_> {
                     },
                     (false, None, Some(anchor)) => WorkReadTarget::Anchor(anchor),
                     (false, offset, None) => WorkReadTarget::Offset(offset.unwrap_or_default()),
-                    _ => bail!("Choose physical lines, a UTF-8 byte offset, or an anchor."),
+                    _ => bail!(
+                        "Invalid arguments: use start_line with line_count for lines. Use offset alone for UTF-8 bytes or anchor alone for a literal."
+                    ),
                 };
                 return self.files.read_work(
                     &input.path,
@@ -238,8 +240,11 @@ impl Context<'_> {
                     .collect::<Vec<_>>();
                 apply(WorkEdit::ReplaceSpans(&spans))
             }
+            (_, _, Some(_), None, None) => bail!(
+                "Invalid arguments: for a literal edit send only path, expected_sha256 and replace (old, new). Remove content and append."
+            ),
             _ => bail!(
-                "Choose one of content, replace, replace_lines, or citation_fixes. Use append only with content."
+                "Invalid arguments: choose one of content, replace, replace_lines or citation_fixes. Omit top-level content and append for partial edits."
             ),
         }?;
         if let Some(digest) = result["sha256"].as_str() {

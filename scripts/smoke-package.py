@@ -112,7 +112,9 @@ REPORT_STEPS = (
     }),
     (BAD_REVIEW_CALL, "lia_report_review", {"path": REPORT_PATH}),
     (EDIT_CALL, "lia_work_write", {"path": REPORT_PATH}),
-    (REVIEW_CALL, "lia_report_review", {"path": REPORT_PATH}),
+    ("fixture-verify-only", "lia_report_review", {"path": REPORT_PATH}),
+    (REVIEW_CALL, "lia_report_review", {"path": REPORT_PATH,
+        "no_field_checks_reason": "The report cites an unstructured line and aggregate counts."}),
     (REPORT_CALL, "lia_finalize_report", {"path": REPORT_PATH, "title": REPORT_TITLE}),
 )
 DEFAULT_REPORT_PATH = "default-objective.md"
@@ -126,7 +128,8 @@ DEFAULT_REPORT_STEPS = (
     (DEFAULT_DRAFT_CALL, "lia_work_write", {
         "path": DEFAULT_REPORT_PATH, "content": "# Default objective\n\nThe synthetic original is [E1].\n",
     }),
-    (REVIEW_CALL, "lia_report_review", {"path": DEFAULT_REPORT_PATH}),
+    (REVIEW_CALL, "lia_report_review", {"path": DEFAULT_REPORT_PATH,
+        "checks": [{"evidence_id": 1, "field": "action", "equals": "ordinary"}]}),
     (REPORT_CALL, "lia_finalize_report", {"path": DEFAULT_REPORT_PATH, "title": "Default objective"}),
 )
 UNREVIEWED_PATH = "unreviewed.md"
@@ -444,6 +447,9 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert issue["kind"] == "range" and issue["draft_line"] == 3, issue
     edited = read_tool_reply(last, EDIT_CALL)
     assert edited["status"] == "completed" and edited["result"]["citation_fixes_applied"] == 1, edited
+    pending = read_tool_reply(last, "fixture-verify-only")["result"]
+    assert not pending["publishable"] and pending["review_state"] == "field_review_needed", pending
+    assert pending["next_tool"] == "lia_report_review" and pending["field_check_guidance"], pending
     review = read_tool_reply(last, REVIEW_CALL)
     assert review["result"]["review_state"] == "publishable", review
     assert review["result"]["review_progress"]["mechanical_review_complete"] is True, review
@@ -469,6 +475,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     audit = metadata["mechanical_review"]
     assert audit["draft_sha256"] == review["result"]["draft_sha256"], metadata
     assert audit["check_count"] == 0 and audit["checks"] == [], audit
+    assert audit["no_field_checks_reason"] == review["result"]["no_field_checks_reason"], audit
     assert audit["evidence_state_changes"] == audit["unverified_at_review"] == audit["unverified_at_publication"] == 0, audit
     assert not metadata["evidence"][0]["original_state_changed_since_review"], metadata
     assert metadata["evidence"][0]["reviewed_original"]["verified_sha256"] == original_sha, metadata
@@ -653,7 +660,9 @@ def verify_native_compaction(binary, root, source, env, server):
             (f"context-draft-{number}", "lia_work_write", {
                 "path": path, "content": "# Context fixture\n\nThe original is [E1].\n",
             }),
-            (f"context-review-{number}", "lia_report_review", {"path": path}),
+            (f"context-review-{number}", "lia_report_review", {
+                "path": path, "no_field_checks_reason": "Only the presence of a raw line is cited.",
+            }),
             (f"context-finalize-{number}", "lia_finalize_report", {"path": path, "title": "Context fixture"}),
         )
 
@@ -996,12 +1005,15 @@ def verify_append(args, source, raw, evidence, env, server):
     with source.open("ab") as original:
         original.write(suffix)
 
+    first_request = len(server.fixture_requests)
     _, _, reply = run_steps([*args, "chat", str(source)], env, server, (
         ("fixture-read-prefix", "lia_read", {"id": "E1"}),
         ("fixture-index-append", "lia_index_source", {"id": 1}),
         ("fixture-read-appended", "lia_read", {"ids": ["E1", "E2"]}),
     ), EXPLICIT_TOKEN, input_text="Check the appended synthetic original.\n")
-    prefix = read_result(reply, "fixture-read-prefix")
+    # Check the result when first delivered. Pi may shorten this retrievable
+    # read in later requests after indexing and reading the appended data.
+    prefix = read_result(server.fixture_requests[first_request + 1][2], "fixture-read-prefix")
     assert prefix["original_status"] == "verified_prefix", prefix
     assert prefix["payload_available"] and prefix["raw_message"] == evidence["raw_message"], prefix
     assert prefix["verified_byte_size"] == len(raw) and prefix["sha256"] == evidence["sha256"], prefix
@@ -1201,6 +1213,10 @@ def verify_offline_view(args, case, report, metadata, env):
                 sample = json.load(response)
                 assert 0 < sample["examined"] <= sample["limit"]
                 assert all(edge["kind"] == "co_occurrence" and edge["evidence"] for edge in sample["links"])
+            with opener.open(Request(f"{base}/api/logs/evidence?id=1", headers=headers), timeout=10) as response:
+                original = json.load(response)
+                assert original["indexed_time"]["original_timestamp"] == "2026-10-01T06:00:00Z", original
+                assert original["raw"].endswith("fixture original line"), original
             with opener.open(Request(f"{base}/api/case/reports?id=1", headers=headers), timeout=10) as response:
                 assert json.load(response)["markdown"] == report
             with opener.open(Request(f"{base}/api/case/report-evidence?id=1", headers=headers), timeout=10) as response:

@@ -15,6 +15,7 @@ use crate::{
         ResolveCheck, WARNING_AUDIT_KEY, WarningAudit, decoder_applies, warning_args,
         warning_summary,
     },
+    report_timeline::TimelineReview,
     state::State,
 };
 
@@ -361,6 +362,8 @@ struct Capture {
     missing_citations: Vec<String>,
     citation_warnings: Option<Arc<WarningAudit>>,
     evidence: BTreeMap<i64, EvidenceState>,
+    finding_records: BTreeMap<i64, Vec<i64>>,
+    timeline: TimelineReview,
     indexed_sources: Option<Value>,
     checked_at: Option<DateTime<Utc>>,
     invalidated: bool,
@@ -379,6 +382,9 @@ pub(crate) struct Receipt<'a> {
     decode_json: Vec<String>,
     unverified_at_review: usize,
     coverage: Value,
+    timeline: &'a TimelineReview,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    no_field_checks_reason: Option<&'a str>,
     resolved_unverified_checks: usize,
     narrative_assessed_by_core: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -405,6 +411,13 @@ impl Reviews {
         read: impl FnOnce(Request) -> Result<Value>,
     ) -> Result<Value> {
         request.validate_draft_sha256(revision.draft_sha256)?;
+        if let Some(reason) = &mut request.no_field_checks_reason {
+            *reason = reason.trim().to_owned();
+            ensure!(
+                (1..=512).contains(&reason.len()),
+                "Explain why there are no checkable record fields in 1–512 UTF-8 bytes."
+            );
+        }
         let offset = request.offset.unwrap_or_default();
         let path = request.path.clone();
         let mut ledger = CheckLedger::load(state, &path)?;
@@ -536,7 +549,10 @@ impl Reviews {
             offset == 0,
             "Start report_review with the draft path. Optional preview pages use preview_next_args."
         );
+        // A reason is an explicit decision about this draft and its cited
+        // evidence. Reinspect the current revision instead of reusing a page.
         if !request.restart
+            && request.no_field_checks_reason.is_none()
             && let Some(old) = self.captures.iter().find(|item| {
                 item.session == session
                     && item.request.path == path
@@ -578,6 +594,8 @@ impl Reviews {
             missing_citations: Vec::new(),
             citation_warnings: None,
             evidence: BTreeMap::new(),
+            finding_records: BTreeMap::new(),
+            timeline: TimelineReview::default(),
             indexed_sources: None,
             checked_at: None,
             invalidated: false,
@@ -628,10 +646,10 @@ impl Reviews {
             "The rendered Markdown changed since review. Review it again before publishing."
         );
         let ledger = CheckLedger::load(state, path)?;
-        ensure!(
-            capture.can_publish(&ledger),
-            "Report review cannot publish until current citation issues and check failures are addressed."
-        );
+        let matched = capture.matched_original_records(&ledger);
+        if let Some(reason) = capture.publication_blocker(&ledger, &matched) {
+            anyhow::bail!(reason);
+        }
         let checks: Vec<_> = ledger
             .checks
             .iter()
@@ -679,7 +697,9 @@ impl Reviews {
             checks,
             decode_json: decoders.into_iter().collect(),
             unverified_at_review: capture.unverified_at_review(),
-            coverage: capture.coverage(&ledger),
+            coverage: capture.coverage(&ledger, &matched),
+            timeline: &capture.timeline,
+            no_field_checks_reason: capture.field_exception(&matched),
             resolved_unverified_checks: ledger
                 .checks
                 .iter()
@@ -693,9 +713,45 @@ impl Reviews {
 }
 
 impl Capture {
+    // A clock, a cached excerpt, and a check on an earlier draft cannot
+    // establish the value of a field in a currently verified original.
+    fn matched_original_records(&self, ledger: &CheckLedger) -> BTreeSet<i64> {
+        let mut records = BTreeSet::new();
+        for history in &ledger.checks {
+            let attempt = history.current();
+            let result = &attempt.result;
+            if result["field"].is_string()
+                && result["status"] == "match"
+                && result["content_origin"] == "verified_original"
+                && attempt.applies(self.revision.revision(), &self.evidence)
+                && attempt
+                    .evidence
+                    .as_ref()
+                    .is_some_and(EvidenceState::is_verified)
+                && attempt
+                    .compared_evidence
+                    .as_ref()
+                    .is_none_or(EvidenceState::is_verified)
+            {
+                records.insert(history.record_id);
+                if let Some(id) = result["expected"]["evidence_id"].as_i64() {
+                    records.insert(id);
+                }
+            }
+        }
+        records
+    }
+
+    fn field_exception(&self, matched: &BTreeSet<i64>) -> Option<&str> {
+        // A later add_checks can supersede the original explanation.
+        self.request.no_field_checks_reason.as_deref().filter(|_| {
+            matched.is_empty() && self.evidence.values().any(EvidenceState::is_verified)
+        })
+    }
+
     // Preview pages advance sequentially. Count what Core returned, without
     // claiming the model read it or verified the narrative.
-    fn coverage(&self, ledger: &CheckLedger) -> Value {
+    fn coverage(&self, ledger: &CheckLedger, original_records: &BTreeSet<i64>) -> Value {
         let items = self.page["review_items"].as_u64();
         // Count only matches for this version of the draft, Findings and
         // originals. A comparison checks both values but is one comparison.
@@ -728,6 +784,7 @@ impl Capture {
         let mut coverage = json!({
             "evidence_records_located": self.evidence.len(),
             "verified_original_records": self.evidence.len() - self.unverified_at_review(),
+            "records_with_verified_field_matches": original_records.len(),
             "preview_items_total": items,
             "preview_items_returned": self.next_offset.map(|n| n as u64).or(items),
             "matches_at_review":{
@@ -735,6 +792,17 @@ impl Capture {
                 "timestamp_checks":timestamps, "cross_record_comparisons":comparisons,
             },
         });
+        if !self.finding_records.is_empty() {
+            let uncovered = self
+                .finding_records
+                .iter()
+                .filter(|(_, ids)| ids.iter().all(|id| !original_records.contains(id)))
+                .map(|(id, _)| format!("F{id}"))
+                .collect::<Vec<_>>();
+            coverage["findings_without_linked_field_matches"] = json!({
+                "count":uncovered.len(), "examples":uncovered.iter().take(8).collect::<Vec<_>>()
+            });
+        }
         if let Some(sources) = &self.indexed_sources {
             coverage["indexed_sources_at_review"] = sources.clone();
         }
@@ -777,6 +845,8 @@ impl Capture {
             let verified: MechanicalReview =
                 serde_json::from_value(verification.context("Missing mechanical review")?)?;
             self.evidence = verified.evidence;
+            self.finding_records = verified.finding_records;
+            self.timeline = verified.timeline;
             self.indexed_sources = verified.indexed_sources;
             self.missing_citations = verified.missing;
             self.checked_at = Some(Utc::now());
@@ -828,15 +898,38 @@ impl Capture {
             .any(|(id, original)| self.evidence.get(id) != Some(original)))
     }
 
-    fn can_publish(&self, ledger: &CheckLedger) -> bool {
-        self.checked_at.is_some()
-            && !self.invalidated
-            && self.missing_citations.is_empty()
-            && self.blocking_warnings() == 0
-            && !ledger
-                .checks
-                .iter()
-                .any(|check| check.pending(self.revision.revision()))
+    fn publication_blocker(
+        &self,
+        ledger: &CheckLedger,
+        matched: &BTreeSet<i64>,
+    ) -> Option<&'static str> {
+        if self.invalidated || self.checked_at.is_none() {
+            return Some("Evidence changed or is unchecked. Restart report_review.");
+        }
+        if ledger
+            .checks
+            .iter()
+            .any(|check| check.pending(self.revision.revision()))
+        {
+            return Some("Resolve failed checks in report_review before publishing.");
+        }
+        if !self.missing_citations.is_empty() || self.blocking_warnings() > 0 {
+            return Some("Resolve citation issues in report_review before publishing.");
+        }
+        if self.timeline.mismatched > 0 {
+            return Some(
+                "Timeline timestamps disagree with cited records. Correct the rows shown by report_review and review the draft again.",
+            );
+        }
+        if matched.is_empty()
+            && self.evidence.values().any(EvidenceState::is_verified)
+            && self.request.no_field_checks_reason.is_none()
+        {
+            return Some(
+                "No fields matched verified originals. Use report_review with add_checks and checks, or explain why none apply in no_field_checks_reason.",
+            );
+        }
+        None
     }
 
     fn response(&self, ledger: &CheckLedger) -> Value {
@@ -941,7 +1034,8 @@ impl Capture {
             }
             item["replace_check"] = replacement;
         }
-        let ready = self.can_publish(ledger);
+        let matched_records = self.matched_original_records(ledger);
+        let ready = self.publication_blocker(ledger, &matched_records).is_none();
         let (review_state, next_tool, next_args) = if ready {
             (
                 "publishable",
@@ -956,12 +1050,28 @@ impl Capture {
                 "lia_report_review",
                 warning_args(path, &self.revision.draft_sha256, 0),
             )
-        } else {
+        } else if !self.missing_citations.is_empty() {
             (
                 "citations_pending",
                 "lia_report_review",
                 json!({"path":path}),
             )
+        } else if self.timeline.mismatched > 0 {
+            let mut args = json!({"path":path, "expected_sha256":revision.draft_sha256});
+            if let Some(line) = self
+                .timeline
+                .issues
+                .first()
+                .and_then(|item| item["draft_line"].as_u64())
+            {
+                args["start_line"] = json!(line);
+                args["line_count"] = json!(8);
+            }
+            ("timeline_pending", "lia_work_read", args)
+        } else {
+            // The caller has to supply a claim or an explanation. A bare
+            // path here would just return this same review again.
+            ("field_review_needed", "lia_report_review", Value::Null)
         };
         page["path"] = json!(path);
         page["draft_revision_sha256"] = json!(self.revision.draft_sha256);
@@ -974,6 +1084,12 @@ impl Capture {
         page["unresolved_citations"] = json!(self.missing_citations.len());
         page["unpassed_checks"] = json!(failed.len());
         page["narrative_assessed_by_core"] = json!(false);
+        page["timeline"] = json!(self.timeline);
+        if self.timeline.mismatched > 0 || self.timeline.unassessed > 0 {
+            page["timeline_guidance"] = json!(
+                "Compare unassessed rows manually. For timestamp_mismatch, verify the E record, correct the time or citation and review again. Use draft_line for edits. line refers to rendered Markdown."
+            );
+        }
         if let Some(offset) = self.next_offset {
             page["preview_next_args"] = json!({"path":path,"snapshot":self.token,"offset":offset});
         }
@@ -998,13 +1114,16 @@ impl Capture {
             .filter(|check| check.current().applies(revision, &self.evidence))
             .count();
         page["review_progress"] = json!({"unresolved_citations":self.missing_citations.len(),
-            "coverage":self.coverage(ledger),
+            "coverage":self.coverage(ledger, &matched_records),
             "blocking_citation_warnings":self.blocking_warnings(),
             "unpassed_checks":failed.len(),"check_count":ledger.checks.len(),
             "current_check_count":current_check_count,"historical_check_count":ledger.checks.len()-current_check_count,
             "resolved_unverified_checks":ledger.checks.iter().filter(|check| check.resolution(revision).is_some()).count(),
             "unverified_at_review":self.unverified_at_review(),"all_pages_read":self.next_offset.is_none(),
             "mechanical_review_complete":self.checked_at.is_some() && !self.invalidated});
+        if let Some(reason) = self.field_exception(&matched_records) {
+            page["no_field_checks_reason"] = json!(reason);
+        }
         let matched = &page["review_progress"]["coverage"]["matches_at_review"];
         if ready
             && matched["records"].as_u64().is_some_and(|n| n > 1)
@@ -1022,14 +1141,11 @@ impl Capture {
                 "Correct the check using replace_check. If you removed or qualified the unsupported claim in the rendered report, use resolve_checks with its check_id and reason."
             );
         }
-        if ready
-            && current_check_count == 0
-            && self.evidence.values().any(EvidenceState::is_verified)
-        {
+        if review_state == "field_review_needed" {
             page["field_check_args"] =
                 json!({"path":path,"expected_sha256":revision.draft_sha256,"add_checks":true});
             page["field_check_guidance"] = json!(format!(
-                "For key record-level claims, copy checks from evidence cards and set equals to the value asserted in the draft or another cited record's field template to compare both values. Add checks to field_check_args, up to {MAX_ADD_CHECKS} per request, before publishing when applicable."
+                "No fields matched verified originals on this revision. Add checks to field_check_args (up to {MAX_ADD_CHECKS}). Set equals to the value asserted in the draft or another cited field. Check subject, target or result. If no field applies, send path and no_field_checks_reason explaining why."
             ));
         }
     }
@@ -1228,6 +1344,8 @@ mod tests {
             "unresolved_citations":unresolved,"unpassed_checks":unpassed,"items":items});
         let verified = MechanicalReview {
             indexed_sources: None,
+            finding_records: BTreeMap::new(),
+            timeline: TimelineReview::default(),
             evidence: reviewed_records(&page)?.into_iter().collect(),
             missing: page["items"]
                 .as_array()
@@ -1375,7 +1493,10 @@ mod tests {
         cached["verified_sha256"] = Value::Null;
         cached["content_origin"] = json!("cached_excerpt");
         cached["materialized"] = json!(true);
-        let first = reviews.page(&state, SESSION, start(), current, |request| {
+        let explained = request(
+            json!({"path":PATH,"no_field_checks_reason":"The original only establishes the record position."}),
+        );
+        let first = reviews.page(&state, SESSION, explained, current, |request| {
             assert!(request.verify_all);
             let mut page = page(
                 "draft",
@@ -1561,11 +1682,18 @@ mod tests {
             let (_temp, state) = state()?;
             let current = revision("draft");
             let mut reviews = Reviews::default();
-            let first = reviews.page(&state, SESSION, start(), current, |_| {
-                let mut page = page("draft", Some(1), vec![card(1, None), card(2, None)])?;
-                page["items"].as_array_mut().unwrap().pop();
-                Ok(page)
-            })?;
+            let first = reviews.page(
+                &state,
+                SESSION,
+                request(json!({"path":PATH,
+                "no_field_checks_reason":"The draft references unstructured excerpts."})),
+                current,
+                |_| {
+                    let mut page = page("draft", Some(1), vec![card(1, None), card(2, None)])?;
+                    page["items"].as_array_mut().unwrap().pop();
+                    Ok(page)
+                },
+            )?;
             assert_eq!(first["publishable"], true);
             assert_eq!(first["review_progress"]["current_check_count"], 0);
             let preview = reviews.page(
@@ -1645,13 +1773,10 @@ mod tests {
                 .unwrap()
                 .contains("value asserted in the draft")
         );
-        assert_eq!(first["next_tool"], "lia_finalize_report");
-        assert_eq!(
-            reviews
-                .completed(&state, SESSION, PATH, current)?
-                .check_count,
-            0
-        );
+        assert_eq!(first["next_tool"], "lia_report_review");
+        assert_eq!(first["review_state"], "field_review_needed");
+        assert!(first["next_args"].is_null());
+        assert!(reviews.completed(&state, SESSION, PATH, current).is_err());
         for evidence in [1, 2] {
             let failed = reviews.page(
                 &state,
@@ -1854,7 +1979,16 @@ mod tests {
             resolved["resolved_checks"][0]["observed_status"],
             "mismatch"
         );
-        assert_eq!(resolved["publishable"], true);
+        assert_eq!(resolved["review_state"], "field_review_needed");
+        let explained = reviews.page(
+            &state,
+            SESSION,
+            request(json!({"path":PATH,
+            "no_field_checks_reason":"All unsupported claims were removed."})),
+            amended_revision,
+            |_| page("amended", None, vec![card(1, None)]),
+        )?;
+        assert_eq!(explained["publishable"], true);
         let audit =
             serde_json::to_value(reviews.completed(&state, SESSION, PATH, amended_revision)?)?;
         assert_eq!(audit["resolved_unverified_checks"], 1);

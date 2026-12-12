@@ -138,13 +138,17 @@ function omittedOperatorText(operator: OperatorMessage[], retained: Message[], r
   return notes.join("\n\n");
 }
 
-function successfulToolResult(message: Extract<Message, { role: "toolResult" }>): JsonObject | undefined {
+function successfulReceipt(message: Extract<Message, { role: "toolResult" }>) {
   const text = message.content.find((part) => part.type === "text")?.text;
   if (message.isError || !text || Buffer.byteLength(text) > 24 * 1024) return;
   try {
     const reply: unknown = JSON.parse(text);
-    return object(reply) && reply.status === "completed" && object(reply.result) ? reply.result : undefined;
+    if (object(reply) && reply.status === "completed" && object(reply.result)) return { ...reply, result: reply.result };
   } catch { /* A non-structured result has no work receipt. */ }
+}
+
+function successfulToolResult(message: Extract<Message, { role: "toolResult" }>): JsonObject | undefined {
+  return successfulReceipt(message)?.result;
 }
 
 const RETRIEVABLE_TOOLS = new Set(["lia_query", "lia_read", "lia_group", "lia_count", "lia_case_state", "lia_work_read"]);
@@ -196,21 +200,30 @@ function workReceipt(data: JsonObject): boolean {
 
 // A write's body is in the assistant call, not in the small tool receipt.
 // Match only within its own batch. Call IDs may be reused later in the session.
-function shortenWrite(messages: Message[], batch: number, receipt: Extract<Message, { role: "toolResult" }>): number {
+function shortenWrite(messages: Message[], batch: number, receiptIndex: number): number {
   const source = messages[batch];
-  if (source?.role !== "assistant" || source.stopReason !== "toolUse" || receipt.isError) return 0;
-  const result = successfulToolResult(receipt);
-  if (!result || !workReceipt(result)) return 0;
+  const receipt = messages[receiptIndex];
+  if (source?.role !== "assistant" || source.stopReason !== "toolUse" || receipt.role !== "toolResult") return 0;
+  const reply = successfulReceipt(receipt);
+  if (!reply || !workReceipt(reply.result)) return 0;
   const index = source.content.findIndex(part => part.type === "toolCall" && part.id === receipt.toolCallId);
   const call = source.content[index];
   if (call?.type !== "toolCall" || call.name !== receipt.toolName || call.thoughtSignature || call.argumentsError
-    || call.arguments.path !== result.path || typeof call.arguments.content !== "string"
+    || call.arguments.path !== reply.result.path || typeof call.arguments.content !== "string"
     || Buffer.byteLength(call.arguments.content) < 800) return 0;
   const content = source.content.slice();
-  content[index] = { ...call, arguments: { ...call.arguments,
-    content: "[Saved body omitted from replay. Use lia_work_read for the current revision.]" } };
+  // A placeholder in an argument can be copied into a later write as actual file text.
+  const args = { ...call.arguments };
+  delete args.content;
+  content[index] = { ...call, arguments: args };
+  const text = JSON.stringify({ ...reply, note: "Saved body omitted from replay. Use lia_work_read for the current revision." });
+  const replay: Message = { ...receipt, content: [{ type: "text", text }] };
+  const saved = Buffer.byteLength(JSON.stringify(call)) - Buffer.byteLength(JSON.stringify(content[index]))
+    + contentBytes(receipt) - contentBytes(replay);
+  if (saved <= 0) return 0;
   messages[batch] = { ...source, content };
-  return Buffer.byteLength(JSON.stringify(call)) - Buffer.byteLength(JSON.stringify(content[index]));
+  messages[receiptIndex] = replay;
+  return saved;
 }
 
 // Pi's estimate for the retained tail can be optimistic for dense JSON. Only
@@ -255,7 +268,7 @@ export function budgetReplay(messages: Message[], window: number, pressure: Pres
     // Only reduce post-compaction results if the whole request is still large.
     if (!stats.recovery && summary && m.timestamp > summary.timestamp && stats.saved_bytes >= Math.max(excess, floor)) break;
     if (m.toolName === "lia_work_write") {
-      const bytes = shortenWrite(messages, batch, m);
+      const bytes = shortenWrite(messages, batch, i);
       if (bytes > 0) {
         stats.reduced_writes++;
         stats.saved_bytes += bytes;

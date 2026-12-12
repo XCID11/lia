@@ -9,7 +9,14 @@ use std::{
 };
 
 fn complete_report_review(context: &mut Context<'_>, path: &str) -> Result<Value> {
-    let page = context.execute("report_review", &json!({"path":path}))?;
+    let mut page = context.execute("report_review", &json!({"path":path}))?;
+    if page["review_state"] == "field_review_needed" {
+        page = context.execute(
+            "report_review",
+            &json!({"path":path,
+            "no_field_checks_reason":"This fixture tests citation retrieval only."}),
+        )?;
+    }
     ensure!(
         page["publishable"] == true,
         "Fixture review did not complete: {page}"
@@ -1197,6 +1204,71 @@ fn checkpoint_prioritizes_measurements_linked_through_open_tasks() -> Result<()>
 }
 
 #[test]
+fn work_edits_recover_through_verified_lines_without_guessing_a_write() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    let conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    let mut context = Context {
+        conn: &conn,
+        state: &State::open(&root.join("case.sqlite"))?,
+        session: "fixture",
+        cancelled: &AtomicBool::new(false),
+        evidence: &mut EvidencePager::default(),
+        groups: &mut GroupPager::default(),
+        reviews: &mut Reviews::default(),
+        files: &CaseFiles::new(root, None)?,
+        case_id: "fixture",
+    };
+    let path = "revision.md";
+    let draft = format!(
+        "{}Métrique région Δ: 7\r\ncommon entry\r\ncommon entry",
+        "heading\r\n".repeat(40)
+    );
+    let saved = context.execute("work_write", &json!({"path":path,"content":draft}))?;
+    let edit = |old: &str| {
+        json!({"path":path,"expected_sha256":saved["sha256"],
+        "replace":{"old":old,"new":"new text"}})
+    };
+    let mut mixed = edit("région");
+    mixed["content"] = json!("unrelated text");
+    let error = context
+        .execute("work_write", &mixed)
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with("Invalid arguments: ") && error.contains("Remove content"));
+    assert!(!error.contains("unrelated text"));
+    let read = context
+        .execute(
+            "work_read",
+            &json!({"path":path,"offset":41,"line_count":1}),
+        )
+        .unwrap_err();
+    assert!(read.to_string().contains("start_line"));
+
+    for (old, code, line) in [
+        ("common entry", "work_replace_ambiguous", 42),
+        ("common missing entry", "work_replace_not_found", 1),
+        ("Métrique région Δ: 8", "work_replace_not_found", 41),
+    ] {
+        let error = context.execute("work_write", &edit(old)).unwrap_err();
+        let reply = error.downcast_ref::<WorkEditError>().unwrap().response();
+        assert_eq!(reply["code"], code);
+        let args = &reply["restart_args"];
+        assert_eq!(args["start_line"], line);
+        assert_eq!(args["expected_sha256"], saved["sha256"]);
+        let page = context.execute("work_read", args)?;
+        assert_eq!(page["lines"][0]["line"], line);
+        assert_eq!(page["sha256"], saved["sha256"]);
+    }
+    assert_eq!(
+        context.files.read_report_draft(path, &|_, _| Ok(false))?,
+        draft
+    );
+    Ok(())
+}
+
+#[test]
 fn repair_warning_pages_map_to_work_lines_after_expanding_a_measurement() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path();
@@ -1615,7 +1687,7 @@ fn standalone_review_recovers_current_failures_and_archives_revised_claims() -> 
         "report_review",
         &json!({"path":path,"expected_sha256":staged["sha256"]}),
     )?;
-    assert_eq!(first["review_state"], "publishable", "{first}");
+    assert_eq!(first["review_state"], "field_review_needed", "{first}");
     assert_ne!(first["draft_sha256"], first["reviewed_markdown_sha256"]);
     let initial_journal = state.report_review_checks(path)?;
     let checks = json!([
@@ -1635,7 +1707,7 @@ fn standalone_review_recovers_current_failures_and_archives_revised_claims() -> 
     assert_eq!(state.report_review_checks(path)?, initial_journal);
     let unchanged = context.execute("report_review", &args)?;
     assert_eq!(unchanged["draft_sha256"], first["draft_sha256"]);
-    assert_eq!(unchanged["review_state"], "publishable");
+    assert_eq!(unchanged["review_state"], "field_review_needed");
     update.as_object_mut().unwrap().remove("expected_sha256");
     let result = context.execute("report_review", &update)?;
     assert_eq!(result["review_state"], "checks_pending", "{result}");
@@ -1752,13 +1824,26 @@ fn standalone_review_recovers_current_failures_and_archives_revised_claims() -> 
         "report_review",
         &json!({"path":path,"resolve_checks":reasons}),
     )?;
-    assert_eq!(resolved["review_state"], "publishable", "{resolved}");
+    assert_eq!(
+        resolved["review_state"], "field_review_needed",
+        "{resolved}"
+    );
+    let explanation = "The report leaves the reported value unverified.";
+    let limited = context.execute(
+        "report_review",
+        &json!({"path":path, "no_field_checks_reason":explanation}),
+    )?;
+    assert_eq!(limited["review_state"], "publishable");
     let receipt = context.execute(
         "finalize_report",
         &json!({"path":path,"title":"Limited audit"}),
     )?;
     let saved = state.report_markdown(receipt["id"].as_i64().unwrap())?;
     let sidecar = report::report_evidence(&state, &saved)?.unwrap();
+    assert_eq!(
+        sidecar["mechanical_review"]["no_field_checks_reason"],
+        explanation
+    );
     assert_eq!(
         sidecar["mechanical_review"]["resolved_unverified_checks"],
         1
@@ -1897,6 +1982,109 @@ fn publication_rechecks_both_sources_of_a_field_comparison() -> Result<()> {
 }
 
 #[test]
+fn timeline_and_original_fields_gate_publication_independently() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let input = root.path().join("status.jsonl");
+    fs::write(
+        &input,
+        concat!(
+            "{\"timestamp\":\"2025-05-10T02:04:05.123456787\",\"phase\":\"held\"}\n",
+            "{\"timestamp\":\"2025-05-10T02:04:07.000000001\",\"phase\":\"ready\"}\n",
+        ),
+    )?;
+    let mut conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    crate::reference::register(&conn)?;
+    ingest::import(&mut conn, &[input], &Default::default())?;
+    let mut context = Context {
+        conn: &conn,
+        state: &State::open(&root.path().join("investigation.sqlite"))?,
+        session: "fixture",
+        cancelled: &AtomicBool::new(false),
+        evidence: &mut EvidencePager::default(),
+        groups: &mut GroupPager::default(),
+        reviews: &mut Reviews::default(),
+        files: &CaseFiles::new(root.path(), None)?,
+        case_id: "fixture",
+    };
+    context.execute("group", &json!({"source":1,"field":"phase"}))?;
+    let path = "table.md";
+    let draft = concat!(
+        "# Status\n\n{{lia:table Q1 rows=1}}\n\n",
+        "| Timestamp | Phase | Ref |\n| --- | --- | --- |\n",
+        "| 2025-05-10 02:04:05.123456788 | held | [E1] |\n",
+        "| 2025-05-10 02:04:07 | ready | [E2] |\n",
+    );
+    let written = context.execute("work_write", &json!({"path":path,"content":draft}))?;
+    let publish = json!({"path":path,"title":"Status"});
+    let review = context.execute(
+        "report_review",
+        &json!({"path":path,
+        "checks":[{"evidence_id":2,"field":"phase","equals":"ready"}]}),
+    )?;
+    assert_eq!(review["review_state"], "timeline_pending", "{review}");
+    assert_eq!(review["timeline"]["matched"], 1);
+    let mismatch = &review["timeline"]["issues"][0];
+    assert_eq!(mismatch["citation"], "E1");
+    assert_eq!(mismatch["draft_line"], 7);
+    assert_ne!(mismatch["line"], mismatch["draft_line"]);
+    assert_eq!(review["next_tool"], "lia_work_read");
+    let page = context.execute("work_read", &review["next_args"])?;
+    assert_eq!(page["start_line"], 7);
+    assert!(context.execute("finalize_report", &publish).is_err());
+    let retry = context.execute(
+        "report_review",
+        &json!({"path":path,
+        "no_field_checks_reason":"The report only quotes records."}),
+    )?;
+    assert_eq!(retry["review_state"], "timeline_pending");
+    assert!(context.execute("finalize_report", &publish).is_err());
+
+    context.execute(
+        "work_write",
+        &json!({"path":path,"expected_sha256":written["sha256"],
+        "replace":{"old":"123456788","new":"123456787"}}),
+    )?;
+    let reviewed = context.execute("report_review", &json!({"path":path,
+        "checks":[{"evidence_id":2,"clock":"local_timestamp","equals":"2025-05-10T02:04:07.000000001"}]}))?;
+    assert_eq!(reviewed["timeline"]["matched"], 2);
+    assert_eq!(reviewed["review_state"], "field_review_needed");
+    assert!(context.execute("finalize_report", &publish).is_err());
+    for reason in ["   ", &"x".repeat(513)] {
+        assert!(
+            context
+                .execute(
+                    "report_review",
+                    &json!({"path":path,"no_field_checks_reason":reason})
+                )
+                .is_err()
+        );
+    }
+    // Reopening with an explanation must not leave a stale exception after
+    // a new check against the same draft succeeds.
+    let explained = context.execute(
+        "report_review",
+        &json!({"path":path,"no_field_checks_reason":"The time references were examined first."}),
+    )?;
+    assert!(explained["no_field_checks_reason"].is_string());
+    let mut checks = reviewed["field_check_args"].clone();
+    checks["checks"] = json!([{"evidence_id":1,"field":"phase","equals":"held"}]);
+    let ready = context.execute("report_review", &checks)?;
+    assert_eq!(ready["review_state"], "publishable");
+    assert_eq!(ready["timeline"], reviewed["timeline"]);
+    assert!(ready.get("no_field_checks_reason").is_none());
+    context.execute("finalize_report", &publish)?;
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(root.path().join("reports/table.evidence.json"))?)?;
+    let audit = &receipt["mechanical_review"];
+    assert_eq!(audit["timeline"], ready["timeline"]);
+    assert_eq!(audit["coverage"]["records_with_verified_field_matches"], 1);
+    assert!(audit.get("no_field_checks_reason").is_none());
+    assert_eq!(audit["narrative_assessed_by_core"], false);
+    Ok(())
+}
+
+#[test]
 fn review_distinguishes_source_edges_matched_bounds_and_finding_times() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().join("case");
@@ -1986,7 +2174,13 @@ fn review_distinguishes_source_edges_matched_bounds_and_finding_times() -> Resul
     )?;
     let publish = json!({"path":"test.md","title":"Review"});
     assert!(context.execute("finalize_report", &publish).is_err());
-    let fresh = complete_report_review(&mut context, "test.md")?;
+    let fresh = context.execute("report_review", &json!({"path":"test.md"}))?;
+    assert_eq!(fresh["review_state"], "field_review_needed");
+    assert_eq!(
+        fresh["review_progress"]["coverage"]["findings_without_linked_field_matches"]["examples"],
+        json!(["F1"])
+    );
+    assert!(context.execute("finalize_report", &publish).is_err());
     assert_eq!(fresh["review_progress"]["historical_check_count"], 2);
     assert_eq!(
         fresh["review_progress"]["coverage"]["matches_at_review"]["records"],
@@ -2001,6 +2195,11 @@ fn review_distinguishes_source_edges_matched_bounds_and_finding_times() -> Resul
         ]}),
     )?;
     let coverage = &updated["review_progress"]["coverage"];
+    assert_eq!(coverage["records_with_verified_field_matches"], 2);
+    assert_eq!(
+        coverage["findings_without_linked_field_matches"]["count"],
+        0
+    );
     assert_eq!(
         coverage["matches_at_review"],
         json!({

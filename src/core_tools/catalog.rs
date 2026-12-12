@@ -224,10 +224,11 @@ pub(crate) fn tools() -> Vec<Tool> {
             "body_offset":{"type":"integer","minimum":0,"description":"For one finding, pass its body_next_offset to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
-        ("report_review", "Verify citations. Include checks for key values and times on the first call. Compare Findings, Q filters and indexed source bounds with the draft. A path alone adds no value checks.", json!({
+        ("report_review", "Check citations and timeline rows. Supply checks for key record fields. Compare Findings, Q filters and indexed source bounds with the draft. Resolve issues before publication.", json!({
             "path":{"type":"string","description":"Relative .md draft path under work/. Verification covers all cited IDs. Page previews with preview_next_args."},
             "restart":{"type":"boolean","description":"Rerun verification without snapshot, offset or check IDs. Restarting or editing does not clear mismatches."},
             "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact source fields or JSON Pointers. Defaults to a short evidence excerpt."},
+            "no_field_checks_reason":{"type":"string","minLength":1,"maxLength":512,"description":"For a fresh review only, explain why no field check applies to the cited records (up to 512 UTF-8 bytes). Cannot waive mismatches."},
             "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"Repeat the decode_json pointers used by query/read for each side of an inner-field check. Verify the material value, not just its outer label."},
             "checks":{"type":"array","maxItems":8,"description":"Check claimed values or compare two cited fields with equals={evidence_id,field}. Use numeric evidence IDs.","items":{
                 "type":"object","additionalProperties":false,"required":["evidence_id","equals"],"properties":{
@@ -320,7 +321,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "path":{"type":"string"}, "after":{"type":"string","description":"Use the previous next_after to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":20}
         }), json!([])),
-        ("work_read", "Read a UTF-8 work file. Use start_line for physical lines before editing. Copy next_args to continue the same revision.", json!({
+        ("work_read", "Before editing read physical lines with start_line and line_count. Omit offset and anchor in line mode. Copy next_args to continue the same revision.", json!({
             "path":{"type":"string"},
             "offset":{"type":"integer","minimum":0,"description":"Start at 0 or copy the UTF-8 byte offset returned in next_args."},
             "limit":{"type":"integer","minimum":4,"maximum":WORK_LINE_READ_BYTES,"description":"UTF-8 byte budget. Up to 4096 for offset or anchor reads."},
@@ -329,8 +330,8 @@ pub(crate) fn tools() -> Vec<Tool> {
             "line_count":{"type":"integer","minimum":1,"maximum":WORK_LINE_READ_COUNT,"description":"Maximum complete lines to return. Defaults to 32 in line mode."},
             "anchor":{"type":"string","minLength":1,"maxLength":WORK_ANCHOR_BYTES,"description":"Exact unique literal to locate, up to 512 UTF-8 bytes. Omit offset."}
         }), json!(["path"])),
-        ("work_write", "Supply path first. Create a new file with content. Append long sections and edit only affected passages. All changes to existing files require the current expected_sha256.", json!({
-            "path":{"type":"string","description":"Relative to work/. Use .md for a report draft."}, "content":{"type":"string"},
+        ("work_write", "Supply path first and exactly one of content, replace_lines, replace or citation_fixes. Existing files require the latest expected_sha256. Prefer replace_lines for draft edits.", json!({
+            "path":{"type":"string","description":"Relative to work/. Use .md for a report draft."}, "content":{"type":"string","description":"Full text or append only. Omit this field entirely for partial edits."},
             "expected_sha256":{"type":"string","description":"Current digest from work_read or the last successful edit."},
             "append":{"type":"boolean","description":"Append content verbatim to the current revision."},
             "replace":{"type":"object","additionalProperties":false,"required":["old","new"],"description":"Copy a literal passage that occurs exactly once. Use work_read with anchor to locate it. Omit content and append.",

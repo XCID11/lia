@@ -15,7 +15,8 @@ use crate::{
     projection::{self, EvidenceProjection, Selection},
     query,
     report::{self, CitationWarning, CitationWarningKind, Citations},
-    report_measurement::RenderedReport,
+    report_measurement::{RenderedReport, ReportPosition},
+    report_timeline::{Timeline, TimelineReview},
     runtime::evidence_excerpt,
     state::{State, StateItemNotFound},
 };
@@ -90,6 +91,7 @@ pub(crate) struct Request {
     pub(crate) warning_offset: Option<usize>,
     pub(crate) expected_sha256: Option<String>,
     pub(crate) fields: Option<Vec<String>>,
+    pub(crate) no_field_checks_reason: Option<String>,
     #[serde(default)]
     pub(crate) restart: bool,
     #[serde(default)]
@@ -207,6 +209,8 @@ pub(crate) struct EvidenceState {
 #[derive(Deserialize, Serialize)]
 pub(crate) struct MechanicalReview {
     pub(crate) evidence: BTreeMap<i64, EvidenceState>,
+    pub(crate) finding_records: BTreeMap<i64, Vec<i64>>,
+    pub(crate) timeline: TimelineReview,
     pub(crate) indexed_sources: Option<Value>,
     pub(crate) missing: Vec<String>,
     pub(crate) checks: Option<Value>,
@@ -293,6 +297,7 @@ impl ReviewScope {
         &self,
         conn: &Connection,
         state: &State,
+        mut timeline: Timeline,
         cancelled: &AtomicBool,
     ) -> Result<(MechanicalReview, Value)> {
         // A compact cross-check for citations outside the visible preview page.
@@ -326,14 +331,14 @@ impl ReviewScope {
             .filter(|(_, value)| value.is_null())
             .map(|(&id, _)| Citation::Finding(id).label())
             .collect::<Vec<_>>();
-        let ids = self.evidence.iter().copied().collect::<Vec<_>>();
+        let record_ids = self.evidence.iter().copied().collect::<Vec<_>>();
         let mut budget = report::CitationBudget::default();
         let mut evidence = BTreeMap::new();
         let mut source_ids = BTreeSet::new();
         let mut known = Vec::new();
         let mut timestamps = BTreeMap::new();
         let mut time_bytes = INDEX_BYTES;
-        for batch in ids.chunks(ingest::CITATION_METADATA_BATCH) {
+        for batch in record_ids.chunks(ingest::CITATION_METADATA_BATCH) {
             let records = query::citation_times(conn, batch)?;
             for &id in batch {
                 let Some(row) = records.get(&id) else {
@@ -341,6 +346,7 @@ impl ReviewScope {
                     continue;
                 };
                 known.push(id);
+                timeline.observe(id, row);
                 if let Some(time) = row["original_timestamp"].as_str()
                     && !time.is_empty()
                     && time.len() <= time_bytes
@@ -390,6 +396,13 @@ impl ReviewScope {
         Ok((
             MechanicalReview {
                 evidence,
+                finding_records: self
+                    .findings
+                    .iter()
+                    .map(|(&id, finding)| (id, ids(&finding["evidence"])))
+                    .filter(|(_, records)| !records.is_empty())
+                    .collect(),
+                timeline: timeline.finish(),
                 indexed_sources: review_source_bounds(conn, &source_ids)?,
                 missing,
                 checks: None,
@@ -568,7 +581,14 @@ pub(crate) fn read(
     for citation in requested.iter().copied() {
         let label = citation.label();
         let mut card = match citation {
-            Citation::Finding(id) => finding_card(&scope.findings[&id], &linked_times),
+            Citation::Finding(id) => {
+                let mut card = finding_card(&scope.findings[&id], &linked_times);
+                if card["body_truncated"] == true {
+                    card["detail_args"] =
+                        json!({"path":request.path, "detail":label, "expected_sha256":draft_sha});
+                }
+                card
+            }
             Citation::Evidence(id) => records.remove(&id).unwrap_or_else(|| {
                 let mut card = json!({"status":"not_found"});
                 if let Some(plan) = checks.get(&id) {
@@ -655,7 +675,25 @@ pub(crate) fn read(
         result["investigation_review"] = investigation_review(state, markdown);
     }
     if request.verify_all {
-        let (mut checked, index) = scope.verify(conn, state, cancelled)?;
+        let timeline = Timeline::scan(markdown, &citations);
+        let (mut checked, index) = scope.verify(conn, state, timeline, cancelled)?;
+        // A saved measurement can expand into many lines. Only suggest edits
+        // against the physical draft, never the generated Markdown coordinates.
+        if !checked.timeline.issues.is_empty() {
+            let lines = report::physical_line_starts(markdown);
+            for issue in &mut checked.timeline.issues {
+                let Some(line) = issue["line"].as_u64().and_then(|n| n.checked_sub(1)) else {
+                    continue;
+                };
+                if let Some(&start) = lines.get(line as usize)
+                    && let Some(ch) = markdown[start..].chars().next()
+                    && let Some(ReportPosition::Draft { line, .. }) =
+                        rendered.position(start..start + ch.len_utf8())
+                {
+                    issue["draft_line"] = json!(line);
+                }
+            }
+        }
         result["citation_index"] = index;
         if !checks.is_empty() {
             checked.checks = Some(read_check_cards(
@@ -2607,6 +2645,7 @@ mod tests {
         let (_, index) = ReviewScope::read(&state, &citations)?.verify(
             &conn,
             &state,
+            Timeline::default(),
             &AtomicBool::new(false),
         )?;
         let entry = &index["entries"][format!("Q{saved_page}")];

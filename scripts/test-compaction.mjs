@@ -32,6 +32,25 @@ test("60% usage shortens older verified records in the request only", () => {
   assert.deepEqual(history, before);
 });
 
+test("write replay puts the omission notice in the receipt, never in draft content", () => {
+  const path = "draft.md", sha256 = "c".repeat(64);
+  const write = { ...call("old"), name: "lia_work_write", arguments: { path, content: "z".repeat(3000) } };
+  const receipt = { ...result("old", { path, sha256 }), toolName: write.name };
+  const history = [user, assistant(write), receipt, ...latest];
+  const before = structuredClone(history);
+  const messages = history.slice();
+  const stats = budgetReplay(messages, model.contextWindow, { tokens: 6000 });
+  assert.equal(stats.reduced_writes, 1);
+  assert.deepEqual(messages[1].content[0].arguments, { path });
+  const replay = JSON.parse(messages[2].content[0].text);
+  assert.match(replay.note, /lia_work_read/);
+  assert.deepEqual(replay.result, JSON.parse(receipt.content[0].text).result);
+  assert.deepEqual(history, before);
+  const failed = [assistant(write), { ...receipt, isError: true }, ...latest];
+  assert.equal(budgetReplay(failed, model.contextWindow, { tokens: 6000 }).reduced_writes, 0);
+  assert.deepEqual(failed[0], before[1]);
+});
+
 test("90% pressure omits plain reasoning, preserving text, operator scope and the latest tool exchange", () => {
   const visible = text("Unresolved observation.");
   const stop = { ...assistant(text("Paused.")), stopReason: "stop" };

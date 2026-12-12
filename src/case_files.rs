@@ -512,19 +512,31 @@ impl CaseFiles {
             WorkEdit::Replace { old, new } => {
                 ensure!(!old.is_empty(), "Replacement old text must be nonempty");
                 let text = std::str::from_utf8(&previous).context("Work files must be UTF-8")?;
-                let start = text.find(old).ok_or_else(|| WorkEditError::new(
-                    "work_replace_not_found",
-                    "Replacement old text was not found. Use restart_args with lia_work_read, then replace_lines.",
-                    recovery_args(),
-                ))?;
-                ensure!(
-                    text.rfind(old) == Some(start),
-                    WorkEditError::new(
+                let restart_at =
+                    |line| work_line_args(path, line, 8, WORK_LINE_READ_BYTES, expected_sha256);
+                let start = text.find(old).ok_or_else(|| {
+                    if let Some(line) = replacement_line_hint(text, old) {
+                        WorkEditError::new(
+                            "work_replace_not_found",
+                            format!("No exact match. Possible passage on line {line}. Use restart_args with lia_work_read, verify the target, then replace_lines."),
+                            restart_at(line),
+                        )
+                    } else {
+                        WorkEditError::new(
+                            "work_replace_not_found",
+                            "No exact match. Use lia_work_read with a shorter unique anchor or page through restart_args, then replace_lines.",
+                            recovery_args(),
+                        )
+                    }
+                })?;
+                if text.rfind(old) != Some(start) {
+                    let line = text[..start].bytes().filter(|&b| b == b'\n').count() + 1;
+                    return Err(WorkEditError::new(
                         "work_replace_ambiguous",
-                        "Replacement old text must match exactly once. Use restart_args with lia_work_read, then replace_lines.",
-                        recovery_args(),
-                    )
-                );
+                        format!("Multiple exact matches starting on line {line}. Use restart_args with lia_work_read, verify the intended occurrence, then replace_lines."),
+                        restart_at(line),
+                    ).into());
+                }
                 ensure!(
                     previous.len() - old.len() + new.len() <= WORK_BYTES,
                     "Edited work file text exceeds the 512 KiB limit"
@@ -743,6 +755,35 @@ fn work_line_args(
         args["expected_sha256"] = json!(digest);
     }
     args
+}
+
+// Shared words can locate a read page after a failed literal replacement.
+// A hint never selects text for a write. Ties fall back to ordinary paging.
+fn replacement_line_hint(text: &str, old: &str) -> Option<usize> {
+    fn words(value: &str) -> impl Iterator<Item = &str> {
+        value
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|w| w.len() >= 3)
+    }
+    let target: BTreeSet<_> = words(old).take(32).collect();
+    if target.len() < 2 {
+        return None;
+    }
+    let mut best = None;
+    let mut high = 1;
+    for (index, line) in text.lines().enumerate() {
+        let shared = words(line)
+            .filter(|word| target.contains(word))
+            .collect::<BTreeSet<_>>()
+            .len();
+        if shared > high {
+            high = shared;
+            best = Some(index + 1);
+        } else if shared == high {
+            best = None;
+        }
+    }
+    best
 }
 
 fn physical_line(line: &str) -> (&str, &'static str) {
