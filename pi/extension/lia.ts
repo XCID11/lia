@@ -389,11 +389,11 @@ const RESULT_FIELDS = [
   "review_state", "snapshot", "next_tool", "next_args", "next_page_scope", "pagination_limit", "next_offset", "next_after_id",
   "next_before", "open_todos_next_offset", "offset", "offset_unit", "citation_warning_next_args",
   "field_check_args", "field_check_guidance", "timeline", "timeline_guidance", "no_field_checks_reason",
-  "preview_next_args", "review_progress", "unpassed_checks", "unresolved_citations", "finding_review", "detail_args",
+  "preview_next_args", "review_progress", "query_scope", "unpassed_checks", "unresolved_citations", "finding_review", "detail_args",
   "publishable", "narrative_assessed_by_core", "missing_citations", "citation_warning_summary", "citation_repair",
   "check_repair", "failed_checks_omitted", "failed_check_guidance", "failed_check_details_limited",
   "direct_citations_omitted", "direct_citation_guidance", "direct_citations", "citation_index", "saved_page", "measurement_basis", "count_guidance",
-  "classification", "status", "kind", "complete", "truncated", "omitted", "bytes",
+  "classification", "status", "kind", "complete", "truncated", "omitted", "bytes", "measurement_insert",
   "records", "count", "total_groups", "matching_records", "grouped_records", "excluded_records",
   "with_utc_timestamp", "without_utc_timestamp", "with_local_timestamp", "without_local_timestamp", "time_bounds", "file_order_warnings",
   "key", "key_sha256", "key_fields", "representative_id", "capture_row",
@@ -407,7 +407,7 @@ function presentFields(source: ObjectValue, fields: readonly string[], budget: n
     const value = source[field];
     if (value === undefined) continue;
     const bytes = Buffer.byteLength(JSON.stringify([field, value]));
-    if (bytes <= Math.min(budget, 4096)) {
+    if (bytes <= Math.min(budget, field === "review_progress" ? 6144 : 4096)) {
       selected[field] = value;
       budget -= bytes;
     }
@@ -422,7 +422,10 @@ function compactResult(value: ObjectValue, bytes: number, durable: boolean): Obj
   }
   const result = object(value.result) ? value.result : undefined;
   if (result) {
-    const summary = presentFields(result, RESULT_FIELDS, 8 * 1024);
+    // Preserve the review advice alongside timeline conflicts and repairs.
+    // Reserve 6 KiB for failed checks and 2 KiB for the presentation envelope.
+    const budget = result.review_state ? MAX_MODEL_RESULT_BYTES - 8 * 1024 - Buffer.byteLength(JSON.stringify(response)) : 8 * 1024;
+    const summary = presentFields(result, RESULT_FIELDS, budget);
     let remaining = 6 * 1024;
     // Core bounds the pending check list separately. Retain actionable
     // failures ahead of preview cards even when the combined page is large.
@@ -902,8 +905,17 @@ function argumentRepair(toolName: string, missing: Set<string>, unknown: Set<str
   if (toolName === "lia_read" && unknown.has("text")) {
     return "Search text with lia_query, then copy a returned E ref to lia_read.id.";
   }
+  if (toolName === "lia_report_review" && unknown.has("field_check_args")) {
+    return "Send path, expected_sha256, add_checks and checks at the top level. Omit the field_check_args wrapper.";
+  }
   if (toolName === "lia_finding") {
-    return "Supply kind, title and body. Link evidence or query_ids as arrays of numeric IDs. Omit type.";
+    const kind = schemaAtField(parameters, "kind")?.description;
+    const explainKind = missing.has("kind") || invalid.some(({ field }) => field === "kind");
+    return [
+      unknown.has("type") ? "Use kind instead of type." : "",
+      explainKind && typeof kind === "string" ? kind : "",
+      "Support is required. Link numeric IDs in evidence or query_ids. Every visible [E#] needs its ID in evidence. Visible [Q#] links automatically.",
+    ].filter(Boolean).join(" ");
   }
   // Use the registered parameter guidance, never the rejected arguments.
   for (const { field } of invalid) {
@@ -1624,6 +1636,15 @@ export default async function lia(pi: ExtensionAPI) {
           && Buffer.byteLength(JSON.stringify(value)) > MAX_MODEL_RESULT_BYTES) {
           const { tail_preview, investigation_review, field_hint, ...required } = value.result;
           value.result = required;
+        }
+        // Keep the citation cards and corrections together if the duplicate
+        // compact lookup index alone would force a lossy summary of this page.
+        if (tool.name === "report_review" && object(value.result) && object(value.result.citation_index)
+          && object(value.result.citation_index.entries) && Buffer.byteLength(JSON.stringify(value)) > MAX_MODEL_RESULT_BYTES) {
+          const index = value.result.citation_index;
+          const omitted = Number(index.omitted ?? 0) + Object.keys(index.entries as ObjectValue).length;
+          const result = { ...value.result, citation_index: { entries: {}, omitted } };
+          if (Buffer.byteLength(JSON.stringify({ ...value, result })) <= MAX_MODEL_RESULT_BYTES) value.result = result;
         }
         const advisory = progress.observe(tool.name, args, value, mutating, id);
         // An early skill read can precede indexing. The first ordinary review

@@ -94,11 +94,15 @@ REPORT_STEPS = (
         "limit": {"value": "Opaque fixture limit value"},
         "timeline": "Opaque fixture timeline value",
     }),
+    ("nested-checks", "lia_report_review", {"path": REPORT_PATH, "field_check_args": {"path": REPORT_PATH}}),
     ("invalid-page-size", "lia_query", {"limit": 1000}),
     ("invalid-refs", "lia_read", {"ids": "E11,E12"}),
     ("invalid-bounds", "lia_group", {"from": "2026-01-01T02:00:00"}),
     ("missing-source", "lia_query", {"sort": "local_timestamp"}),
     ("missing-support", "lia_finding", {"kind": "fact", "title": "Test", "body": "Opaque fixture claim"}),
+    ("invalid-kind", "lia_finding", {"kind": "observation", "title": "Test", "body": "Opaque fixture claim"}),
+    ("missing-links", "lia_finding", {"kind": "hypothesis", "title": "Test", "query_ids": [2],
+                                      "body": "Opaque fixture claim [E1] [E3]"}),
     (DRAFT_CALL, "lia_work_write", {
         "path": REPORT_PATH, "content": INITIAL_DRAFT,
     }),
@@ -396,6 +400,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert patterns[0]["ref"] == "E1", patterns
     counted = read_tool_reply(last, COUNT_CALL)
     assert counted["status"] == "completed" and counted["result"]["query_id"] == 2, counted
+    assert counted["result"]["measurement_insert"]["zero"] == "{{lia:zero Q2}}", counted
     grouped = read_tool_reply(last, GROUP_CALL)["result"]
     assert grouped["query_id"] == 3 and grouped["total_groups"] == grouped["matching_records"] == 1, grouped
     assert grouped["capture_range"] == {
@@ -422,14 +427,18 @@ def run_investigation(args, source, case, original_sha, env, server):
     compact = json.dumps(invalid_query)
     assert len(compact) < 400 and "Opaque fixture" not in compact, invalid_query
     for call, hint in [
-        ("invalid-page-size", "next_after_id"), ("invalid-refs", "JSON array"),
+        ("nested-checks", "top level"), ("invalid-page-size", "next_after_id"), ("invalid-refs", "JSON array"),
         ("invalid-bounds", "local_from"), ("missing-source", "lia_sources"),
-        ("missing-support", "query_ids"),
+        ("missing-support", "query_ids"), ("invalid-kind", "direct observations"),
+        ("missing-links", "[E1] [E3]"),
     ]:
         reply = read_tool_reply(last, call)
         assert reply["status"] == "failed" and reply["code"] == "invalid_arguments", reply
         assert hint in (reply.get("fix") or reply.get("error", "")), reply
         assert "Opaque fixture" not in json.dumps(reply) and "E11,E12" not in json.dumps(reply), reply
+    invalid_kind = read_tool_reply(last, "invalid-kind")
+    assert invalid_kind["invalid"][0]["allowed"] == ["fact", "hypothesis", "finding", "evidence"]
+    assert "evidence" in invalid_kind["fix"] and "query_ids" in invalid_kind["fix"], invalid_kind
     lines = read_tool_reply(last, LINE_READ_CALL)["result"]
     assert lines["lines"][0]["line"] == 1 and lines["lines"][0]["text"] == "# Draft — C:\\logs", lines
     for call in MISSING_REPLACEMENT_CALLS:
@@ -474,6 +483,9 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert metadata["direct_evidence"] == [1], metadata
     audit = metadata["mechanical_review"]
     assert audit["draft_sha256"] == review["result"]["draft_sha256"], metadata
+    assert audit["query_scope"] == review["result"]["query_scope"], audit
+    assert audit["query_scope"]["complete_zero_counts"] == 1, audit
+    assert audit["query_scope"]["queries"]["Q2"]["findings"] == ["F1"], audit
     assert audit["check_count"] == 0 and audit["checks"] == [], audit
     assert audit["no_field_checks_reason"] == review["result"]["no_field_checks_reason"], audit
     assert audit["evidence_state_changes"] == audit["unverified_at_review"] == audit["unverified_at_publication"] == 0, audit

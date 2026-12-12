@@ -230,13 +230,13 @@ pub(crate) fn tools() -> Vec<Tool> {
             "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact source fields or JSON Pointers. Defaults to a short evidence excerpt."},
             "no_field_checks_reason":{"type":"string","minLength":1,"maxLength":512,"description":"For a fresh review only, explain why no field check applies to the cited records (up to 512 UTF-8 bytes). Cannot waive mismatches."},
             "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"Repeat the decode_json pointers used by query/read for each side of an inner-field check. Verify the material value, not just its outer label."},
-            "checks":{"type":"array","maxItems":8,"description":"Check claimed values or compare two cited fields with equals={evidence_id,field}. Use numeric evidence IDs.","items":{
+            "checks":{"type":"array","maxItems":8,"description":"Check the claimed subject, target and outcome on their own records. Use numeric evidence IDs. For a claimed link compare both fields.","items":{
                 "type":"object","additionalProperties":false,"required":["evidence_id","equals"],"properties":{
                     "check_id":{"type":"integer","minimum":1,"description":"Copy from replace_check. Keep the same evidence_id and check the corrected claim."},
                     "evidence_id":{"type":"integer","minimum":1},
                     "field":{"type":"string","description":"Exact field name or JSON Pointer. Supply field or clock."},
                     "clock":{"type":"string","enum":["original_timestamp","local_timestamp","normalized_timestamp","timestamp_basis"],"description":"Select one indexed clock attribute instead of a field."},
-                    "equals":{"description":"Claimed scalar, or another cited record's field for a direct equality check.","anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"},
+                    "equals":{"description":"Claimed scalar or {evidence_id,field} for a different field on the same record or a field on another cited record.","anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"},
                         {"type":"object","additionalProperties":false,"required":["evidence_id","field"],"properties":{
                             "evidence_id":{"type":"integer","minimum":1},"field":{"type":"string","minLength":1}
                         }}
@@ -245,7 +245,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             }},
             "offset":{"type":"integer","minimum":0,"description":"Copy preview_next_args or detail next_args one page at a time. Page sizes vary."},
             "snapshot":{"type":"string","description":"Copy preview_next_args to continue optional citation previews. If lost, send only path to recover progress."},
-            "add_checks":{"type":"boolean","description":"Use field_check_args or replace_check to add or replace up to four checks on the reviewed draft. Omit restart and offset."},
+            "add_checks":{"type":"boolean","description":"Copy keys from field_check_args or replace_check at the top level. Add or replace up to four checks. Omit restart and offset."},
             "resolve_checks":{"type":"array","maxItems":4,"description":"After removing or qualifying the unsupported claim in the rendered report, review the edited draft again. Then send path and resolve_checks to record it as unverified.","items":{
                 "type":"object","additionalProperties":false,"required":["check_id","reason"],"properties":{
                     "check_id":{"type":"integer","minimum":1},
@@ -270,8 +270,9 @@ pub(crate) fn tools() -> Vec<Tool> {
             "fields":selected_fields,
             "decode_json":decode_json
         }), json!([])),
-        ("finding", "Save a supported observation or hypothesis. Link at least one numeric ID in evidence or query_ids. Visible Q citations also link saved queries. Core assigns the Finding ID.", json!({
-            "kind":{"type":"string","enum":["fact","hypothesis","finding","evidence"]},
+        ("finding", "Save a Finding. Link at least one record or saved query. List every visible [E#] as a numeric ID in evidence. Use query_ids for saved queries or cite [Q#] in the body. Core assigns the Finding ID.", json!({
+            "kind":{"type":"string","enum":["fact","hypothesis","finding","evidence"],
+                "description":"Use fact for direct observations, hypothesis for untested explanations, finding for supported interpretations, evidence for supporting details."},
             "title":{"type":"string"}, "body":{"type":"string"},
             "evidence":evidence_ids, "query_ids":query_ids,
         }), json!(["kind","title","body"])),

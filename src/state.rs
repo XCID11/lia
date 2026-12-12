@@ -2809,7 +2809,7 @@ fn merge_citation_ids(before: &[i64], extra: &[i64], label: &str, max: usize) ->
 fn validate_finding_kind(kind: &str) -> Result<()> {
     ensure!(
         matches!(kind, "fact" | "hypothesis" | "finding" | "evidence"),
-        "Finding kind must be fact, hypothesis, finding, or evidence"
+        "Invalid arguments: Finding kind must be fact, hypothesis, finding, or evidence"
     );
     Ok(())
 }
@@ -2817,21 +2817,36 @@ fn validate_finding_kind(kind: &str) -> Result<()> {
 fn validate_finding_support(evidence: &[i64], queries: &[i64]) -> Result<()> {
     ensure!(
         !evidence.is_empty() || !queries.is_empty(),
-        "Invalid arguments: a Finding needs at least one evidence record or saved query. Send numeric IDs in evidence for E refs or query_ids for Q refs."
+        "Invalid arguments: a Finding needs at least one evidence record or saved query. Send numeric IDs in evidence for records or query_ids for saved queries. Keep unsupported questions in lia_todo."
     );
     Ok(())
 }
 
 fn finding_body_citations(body: &str, evidence: &[i64]) -> Result<Citations> {
+    const MAX_MISSING_REFS: usize = 20;
     let citations = Citations::parse_visible(body)?;
-    if let Some(id) = citations
+    let missing = citations
         .ids
         .evidence
         .iter()
-        .find(|id| !evidence.contains(id))
-    {
+        .filter(|id| !evidence.contains(id))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        // Give the caller one repair for a whole batch, without echoing the body.
+        let refs = missing
+            .iter()
+            .take(MAX_MISSING_REFS)
+            .map(|id| format!("[E{id}]"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let more = missing.len().saturating_sub(MAX_MISSING_REFS);
+        if more > 0 {
+            bail!(
+                "Invalid arguments: evidence lacks {refs} and {more} more. Split the Finding or narrow its claims and citations."
+            );
+        }
         bail!(
-            "Finding body cites [E{id}], which is missing from evidence. Update the body or include the record."
+            "Invalid arguments: evidence lacks {refs}. Add the numeric IDs to evidence or correct the body. A saved query cannot replace a cited record."
         );
     }
     Ok(citations)
@@ -3227,6 +3242,51 @@ mod tests {
             "session-2",
         )?;
         assert_ne!(first, separate);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_record_diagnostics_bound_the_list_and_count_omissions() {
+        let body = (1..=23).map(|i| format!("[E{i}] ")).collect::<String>();
+        let error = finding_body_citations(&body, &[])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("[E20] and 3 more"));
+        assert!(!error.contains("[E21]"));
+    }
+
+    #[test]
+    fn finding_errors_list_missing_records_without_saving_or_echoing_the_body() -> Result<()> {
+        let state = in_memory()?;
+        let query = state.save_query("count", Utc::now(), 4, true, &json!({}))?;
+        let body = format!("Private details [E8] [E7] [E9] [E8] [Q{query}]. `[E10]`");
+        let error = state
+            .record_model_finding(
+                "hypothesis",
+                "Test",
+                &body,
+                NodeCitations::records(&[7]),
+                "fixture",
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("Invalid arguments: "));
+        assert!(error.contains("[E8] [E9]"));
+        assert!(!error.contains("[E7]") && !error.contains("[E10]") && !error.contains("Private"));
+        assert_eq!(state.findings(None, 10, 0, None)?["items"], json!([]));
+
+        let id = state.record_model_finding(
+            "hypothesis",
+            "Test",
+            &body,
+            NodeCitations::records(&[7, 8, 9]),
+            "fixture",
+        )?;
+        let finding = state.finding_page_by_id(id)?;
+        assert_eq!(finding["items"][0]["kind"], "hypothesis");
+        assert_eq!(finding["items"][0]["query_ids"], json!([query]));
+        assert_eq!(finding["items"][0]["evidence"], json!([7, 8, 9]));
         Ok(())
     }
 

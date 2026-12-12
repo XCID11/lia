@@ -178,9 +178,9 @@ pub(crate) fn physical_line_starts(markdown: &str) -> Vec<usize> {
     starts
 }
 
-/// Only the opening Field/Value table has unique keys. Data tables elsewhere
-/// may repeat labels, and custom reports need not use a summary table at all.
-pub(crate) fn validate_summary_table(draft: &str) -> Result<()> {
+/// The optional summary table can follow a title. Ignore later tables, raw
+/// logs and examples in quoted or literal text.
+pub(crate) fn summary_table_events(draft: &str) -> Option<pulldown_cmark::OffsetIter<'_>> {
     let mut events = Parser::new_ext(draft, Options::ENABLE_TABLES).into_offset_iter();
     let mut first = events.next().map(|(event, _)| event);
     if let Some(Event::Start(Tag::Heading {
@@ -192,28 +192,47 @@ pub(crate) fn validate_summary_table(draft: &str) -> Result<()> {
         first = events.next().map(|(event, _)| event);
     }
     if !matches!(first, Some(Event::Start(Tag::Table(columns))) if columns.len() == 2) {
-        return Ok(());
+        return None;
     }
 
+    let mut cell = String::new();
+    let mut key = true;
+    while let Some((event, _)) = events.next() {
+        match event {
+            Event::End(TagEnd::TableHead) => return Some(events),
+            Event::Start(Tag::TableCell) => cell.clear(),
+            Event::Text(text) | Event::Code(text) => cell.push_str(&text),
+            Event::End(TagEnd::TableCell) => {
+                let expected = if key { "field" } else { "value" };
+                if !cell.trim().eq_ignore_ascii_case(expected) {
+                    return None;
+                }
+                key = false;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Only the opening Field/Value table has unique keys. Data tables elsewhere
+/// may repeat labels, and custom reports need not use a summary table at all.
+pub(crate) fn validate_summary_table(draft: &str) -> Result<()> {
+    let Some(events) = summary_table_events(draft) else {
+        return Ok(());
+    };
     let mut labels = BTreeMap::new();
     let mut duplicates = Vec::new();
     let mut cell = String::new();
-    let mut header = true;
     let mut key = true;
     for (event, range) in events {
         match event {
             Event::End(TagEnd::Table) => break,
-            Event::End(TagEnd::TableHead) => header = false,
-            Event::Start(Tag::TableHead | Tag::TableRow) => key = true,
+            Event::Start(Tag::TableRow) => key = true,
             Event::Start(Tag::TableCell) => cell.clear(),
-            Event::Text(text) | Event::Code(text) if header || key => cell.push_str(&text),
+            Event::Text(text) | Event::Code(text) if key => cell.push_str(&text),
             Event::End(TagEnd::TableCell) => {
-                if header {
-                    let expected = if key { "field" } else { "value" };
-                    if !cell.trim().eq_ignore_ascii_case(expected) {
-                        return Ok(());
-                    }
-                } else if key {
+                if key {
                     let label = cell
                         .trim_end_matches([':', ' '])
                         .split_whitespace()

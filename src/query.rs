@@ -1092,21 +1092,28 @@ impl Search {
     }
 
     fn unknown_timestamps(&self, conn: &Connection, timeline: bool) -> Result<i64> {
+        let (unknown, _) = self.utc_omission_counts(conn, timeline)?;
+        Ok(unknown)
+    }
+
+    // Count candidates before time and content filters. A missing UTC timestamp
+    // prevents testing a UTC window even if a source-local clock is available.
+    fn utc_omission_counts(&self, conn: &Connection, timeline: bool) -> Result<(i64, i64)> {
         let time_groups = self
             .group_scopes()
             .any(|group| matches!(group.mode, GroupMode::Time { .. }));
         if !timeline && !time_groups && self.from.is_none() && self.to.is_none() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let mut params = Vec::new();
         let source_scope = self.source_predicate(&mut params)?;
         Ok(conn.query_row(
             &format!(
-                "SELECT count(*) FROM {RECORDS_FROM}
+                "SELECT count(*), count(local_timestamp) FROM {RECORDS_FROM}
                  WHERE ({source_scope}) AND normalized_timestamp IS NULL"
             ),
             params_from_iter(params),
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
     }
 
@@ -2040,6 +2047,19 @@ fn records_page_inner(
     } else {
         Value::Null
     };
+    let (unknown_timestamps, local_only) =
+        search.utc_omission_counts(conn, sort == RecordOrder::Utc)?;
+    if sort == RecordOrder::Utc && local_only > 0 {
+        let source = search.source.map_or_else(
+            || "one explicit source ID from lia_sources per query".to_owned(),
+            |id| format!("source={id}"),
+        );
+        result["timeline_guidance"] = json!(format!(
+            "UTC sort excluded records with local time ({local_only} before time and content filters). \
+             For a separate local timeline start a new query with {source} and sort=local_timestamp. \
+             Use local_from/local_to only for known local bounds. Do not infer UTC or reuse UTC bounds or buckets."
+        ));
+    }
     with_completeness(
         conn,
         search,
@@ -2048,7 +2068,7 @@ fn records_page_inner(
             truncated,
             unparsed,
             unavailable: search.unavailable_candidates(conn, sort, None)?,
-            unknown_timestamps: search.unknown_timestamps(conn, sort == RecordOrder::Utc)?,
+            unknown_timestamps,
             unknown_local_timestamps: search
                 .unknown_local_timestamps(conn, sort == RecordOrder::Local)?,
         },
@@ -4538,6 +4558,57 @@ mod tests {
         // The top-level pattern count is a search population, not a hit set.
         let pattern = count_literal_patterns(&conn, &scoped, &["alpha".into()])?;
         assert!(pattern.get("time_bounds").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn utc_sort_suggests_a_separate_local_query_only_for_usable_clocks() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("events.jsonl");
+        fs::write(
+            &source,
+            concat!(
+                "{\"timestamp\":\"2026-01-01T12:15:00\",\"unit\":\"alpha\"}\n",
+                "{\"timestamp\":\"2026-01-01T12:10:00\",\"unit\":\"beta\"}\n",
+                "{\"unit\":\"alpha\"}\n",
+            ),
+        )?;
+        let mut conn = import(&source, Default::default())?;
+        let other = fixture.path().join("undated.log");
+        fs::write(&other, "no recorded clock\n")?;
+        ingest::import(&mut conn, &[other], &Default::default())?;
+
+        let search = Search {
+            source: Some(1),
+            text: Some("alpha".into()),
+            ..Default::default()
+        };
+        let utc = records_page(&conn, &search, 10, 0, true, None)?;
+        assert_eq!(utc["items"], json!([]));
+        assert_eq!(utc["complete"], false);
+        assert_eq!(utc["omitted"]["unknown_timestamps"], 3);
+        let hint = utc["timeline_guidance"].as_str().unwrap();
+        assert!(hint.contains("2 before time and content filters"));
+        assert!(hint.contains("source=1") && hint.contains("sort=local_timestamp"));
+        let local = records_page_projected(&conn, &search, 10, 0, RecordOrder::Local, None, None)?;
+        assert_eq!(local["items"][0]["id"], 1);
+        assert_eq!(local["items"][0]["timestamp"], Value::Null);
+        assert!(local.get("timeline_guidance").is_none());
+
+        let all = records_page(&conn, &Search::default(), 10, 0, true, None)?;
+        assert!(
+            all["timeline_guidance"]
+                .as_str()
+                .unwrap()
+                .contains("one explicit source")
+        );
+        let undated = Search {
+            source: Some(2),
+            ..Default::default()
+        };
+        let page = records_page(&conn, &undated, 10, 0, true, None)?;
+        assert_eq!(page["omitted"]["unknown_timestamps"], 1);
+        assert!(page.get("timeline_guidance").is_none());
         Ok(())
     }
 

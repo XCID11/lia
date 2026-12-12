@@ -2480,6 +2480,20 @@ fn execute(
                 None => query::count_records(conn, &search)?,
             };
             let mut result = with_inventory_coverage(conn, &search, measured)?;
+            // Keep the field diagnostics that informed a zero count with its
+            // saved selector. A missing column can also return no matches.
+            let exact_no_matches = result["records"] == 0 && result["complete"] == true;
+            if exact_no_matches {
+                explain_fields(
+                    conn,
+                    &search,
+                    None,
+                    RecordOrder::Id,
+                    true,
+                    cancelled,
+                    &mut result,
+                );
+            }
             if save {
                 ensure!(
                     !cancelled.load(Ordering::Relaxed),
@@ -2496,20 +2510,27 @@ fn execute(
                     &json!({"selector":selector,"revision":revision,"measurement":result}),
                 ))?
                 .describe(&mut result);
+                if let Some(id) = result["query_id"].as_i64()
+                    && crate::report_measurement::complete_zero(&result)
+                {
+                    result["measurement_insert"] =
+                        json!({"zero":format!("{{{{lia:zero Q{id}}}}}")});
+                }
             }
             if !details {
                 compact_model_coverage(&mut result);
             }
-            let exact_no_matches = result["records"] == 0 && result["complete"] == true;
-            explain_fields(
-                conn,
-                &search,
-                None,
-                RecordOrder::Id,
-                exact_no_matches,
-                cancelled,
-                &mut result,
-            );
+            if !exact_no_matches {
+                explain_fields(
+                    conn,
+                    &search,
+                    None,
+                    RecordOrder::Id,
+                    false,
+                    cancelled,
+                    &mut result,
+                );
+            }
             Ok(result)
         }
         "read" => {

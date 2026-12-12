@@ -1,5 +1,7 @@
 //! Cross-check timestamp columns against the indexed clocks of direct citations.
 //! This covers displayed times only. It cannot validate an event description.
+mod narrative;
+
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDateTime, SubsecRound};
@@ -27,6 +29,7 @@ struct Row {
 pub(crate) struct Timeline {
     rows: Vec<Row>,
     clocks: BTreeMap<i64, Value>,
+    mentions: Vec<narrative::Mention>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -37,23 +40,21 @@ pub(crate) struct TimelineReview {
     pub(crate) unassessed: usize,
     pub(crate) issues: Vec<Value>,
     pub(crate) issues_omitted: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) timestamp_warnings: Vec<Value>,
+    #[serde(default)]
+    pub(crate) timestamp_warnings_omitted: usize,
 }
 
 impl Timeline {
     pub(crate) fn scan(markdown: &str, citations: &Citations) -> Self {
         let mut timeline = Self::default();
-        if citations.ids.evidence.is_empty() || !markdown.contains('|') {
+        if citations.ids.evidence.is_empty() {
             return timeline;
         }
         // Reuse the citation scanner's visibility rules for escaped, linked,
         // and literal examples. Associate by byte span, never by ID proximity.
-        let direct: BTreeMap<_, _> = citations
-            .review_occurrences(markdown)
-            .filter_map(|(label, at)| {
-                let id = label.strip_prefix('E')?.parse::<i64>().ok()?;
-                Some((at.byte_start, (at.line, id)))
-            })
-            .collect();
+        let direct = narrative::references(markdown, citations);
         let mut quoted = 0;
         let mut header = false;
         let mut columns = Vec::new();
@@ -104,6 +105,7 @@ impl Timeline {
                 _ => {}
             }
         }
+        timeline.scan_text(markdown, direct, None);
         timeline
     }
 
@@ -162,20 +164,23 @@ impl Timeline {
         }
         failures.extend(skipped.into_iter().take(MAX_ISSUES - failures.len()));
         let rows = self.rows.len();
-        TimelineReview {
+        let mut review = TimelineReview {
             rows,
             matched: rows - mismatched - unassessed,
             mismatched,
             unassessed,
             issues_omitted: mismatched + unassessed - failures.len(),
             issues: failures,
-        }
+            ..TimelineReview::default()
+        };
+        self.warn_about_timestamps(&mut review);
+        review
     }
 }
 
 // A bare wall time never acquires an offset. Compare instants only when
 // the draft supplies an offset and the index has a normalized timestamp.
-fn parse_time(text: &str) -> Option<(NaiveDateTime, u16, &'static str)> {
+pub(crate) fn parse_time(text: &str) -> Option<(NaiveDateTime, u16, &'static str)> {
     let suffix = text.get(19..)?;
     let digits = suffix.strip_prefix('.').map_or(0, |fraction| {
         fraction.bytes().take_while(u8::is_ascii_digit).count()
@@ -281,5 +286,83 @@ mod tests {
         assert_eq!(result.mismatched, 1);
         assert_eq!(result.issues[0]["citation"], "E1");
         assert_eq!(result.issues_omitted, 3);
+    }
+
+    #[test]
+    fn narrative_warnings_locate_repeated_claims_without_blocking_rows() {
+        let review = check(concat!(
+            "| Timestamp | Evidence |\n| --- | --- |\n| 2025-02-03 04:05:06.7890123 | [E1] |\n\n",
+            "Changed at 04:05:06.7890124 [E1]. Processed at 04:05:06.456 [E2].\n\n",
+            "### Evidence\n\n- [E1] Change, 2025-02-03 04:05:07.\n",
+            "- [E2] Processed at 2025-02-03T03:05:06Z.\n",
+        ));
+        assert_eq!((review.rows, review.matched, review.mismatched), (1, 1, 0));
+        assert_eq!(review.timestamp_warnings.len(), 2);
+        let first = &review.timestamp_warnings[0];
+        assert_eq!(first["citation"], "E1");
+        assert_eq!(first["reported"], "04:05:06.7890124");
+        assert_eq!(first["actual"], "2025-02-03 04:05:06.7890123");
+        assert_eq!(first["line"], 5);
+        assert_eq!(review.timestamp_warnings[1]["line"], 9);
+    }
+
+    #[test]
+    fn finding_warnings_use_only_linked_records_and_finding_coordinates() {
+        let mut timeline = Timeline::default();
+        timeline.scan_findings(&BTreeMap::from([(
+            5,
+            json!({
+                "body":concat!(
+                    "Other references at 08:04:18 [E3] and E7.\n",
+                    "08:01:00 submitted [E7]; acknowledgment at 08:03:00 [E3].\n",
+                    "First at 08:02:00 (id, E7, ordered) then 08:02:01 (E8).\n",
+                    "At 08:03:00 [E8] [E3].\n"
+                ),
+                "evidence":[7,8]
+            }),
+        )]));
+        for id in [3, 7, 8] {
+            timeline.observe(
+                id,
+                &json!({
+                    "original_timestamp":"2025-06-10T08:00:00",
+                    "local_timestamp":"2025-06-10T08:00:00",
+                }),
+            );
+        }
+        let review = timeline.finish();
+        assert_eq!(review.timestamp_warnings.len(), 3);
+        for (i, item) in review.timestamp_warnings.iter().enumerate() {
+            assert_eq!(item["finding"], "F5");
+            assert!(item.get("line").is_none());
+            assert_eq!(item["finding_line"], [2, 3, 3][i]);
+            assert_eq!(item["citation"], ["E7", "E7", "E8"][i]);
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_literal_prose_clocks_do_not_raise_warnings() {
+        let review = check(concat!(
+            "At 03:00:00 [E1] [E2]. From 02:00:00 to 05:00:00 [E1].\n",
+            "At 03:00:00 and 04:00:00 [E1] [E2].\n",
+            "> 03:00:00 [E1].\n\n",
+            "Example `03:00:00` [E1]. <code>04:00:00</code> [E2].\n",
+            "Estimate ~03:00:00 [E1]. The link is [04:00:00](url) [E2].\n",
+            "At 2025-02-03T01:02:03Z [E1]. At 2025-02-03 03:05:06 UTC [E2].\n",
+            "| Time | Evidence |\n| --- | --- |\n| 2025-02-03 04:05:07 | [E1] |\n",
+        ));
+        assert_eq!(review.mismatched, 1);
+        assert!(review.timestamp_warnings.is_empty());
+    }
+
+    #[test]
+    fn advisory_preview_discloses_omissions() {
+        let review = check(&"At 04:05:11 [E1].\n".repeat(100));
+        assert!(review.timestamp_warnings_omitted > 0);
+        assert_eq!(
+            review.timestamp_warnings.len() + review.timestamp_warnings_omitted,
+            100
+        );
+        assert!(serde_json::to_vec(&review).unwrap().len() < 4096);
     }
 }

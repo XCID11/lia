@@ -71,15 +71,23 @@ fn field_diagnostics_follow_count_query_group_and_classification_condition_seman
         (&missing, "field_missing"),
         (&same_type, "no_matching_value"),
     ] {
-        let count = context.execute(
-            "count",
-            &json!({"source":source,"where":condition,"save":false}),
-        )?;
+        let count = context.execute("count", &json!({"source":source,"where":condition}))?;
         assert_eq!(count["records"], 0, "{count}");
         assert_eq!(
             count["field_diagnostics"]["items"][0]["status"], expected,
             "{count}"
         );
+        let id = count["query_id"].as_i64().unwrap();
+        let insert = format!("{{{{lia:zero Q{id}}}}}");
+        let rendered = report_measurement::render(&state, &insert);
+        if expected == "no_matching_value" {
+            assert_eq!(count["measurement_insert"]["zero"], insert);
+            let text = rendered?;
+            assert!(text.contains("No records matched") && text.contains(&condition.to_string()));
+        } else {
+            assert!(count.get("measurement_insert").is_none());
+            assert!(rendered.is_err());
+        }
         let rows = context.execute("query", &json!({"source":source,"where":condition}))?;
         assert_eq!(rows["items"], json!([]));
         assert_eq!(
@@ -1978,6 +1986,133 @@ fn publication_rechecks_both_sources_of_a_field_comparison() -> Result<()> {
         false
     );
     assert_eq!(audit["unverified_at_publication"], 1);
+    Ok(())
+}
+
+#[test]
+fn partial_review_surfaces_shared_records_query_scope_and_stale_clocks() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let input = root.path().join("dispatch.jsonl");
+    let raw = json!({"sender":"west","destination":"east"}).to_string();
+    let events = (1..=3)
+        .map(|id| {
+            json!({
+                "timestamp":format!("2025-01-02T10:00:0{id}"),"category":"dispatch",
+                "label":"east","detail":raw
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&input, events)?;
+    let mut conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    crate::reference::register(&conn)?;
+    ingest::import(&mut conn, &[input], &Default::default())?;
+    let mut context = Context {
+        conn: &conn,
+        state: &State::open(&root.path().join("investigation.sqlite"))?,
+        session: "fixture",
+        cancelled: &AtomicBool::new(false),
+        evidence: &mut EvidencePager::default(),
+        groups: &mut GroupPager::default(),
+        reviews: &mut Reviews::default(),
+        files: &CaseFiles::new(root.path(), None)?,
+        case_id: "fixture",
+    };
+    context.execute("count", &json!({"source":1,"text":"east"}))?;
+    context.execute("count", &json!({"source":1,"text":"north"}))?;
+    context.execute("query", &json!({"source":1,"text":"north","save":true}))?;
+    context.execute(
+        "finding",
+        &json!({"kind":"hypothesis","title":"Origin",
+        "body":"Check the origin at 10:00:09 [E2] against [Q1].","evidence":[1,2]}),
+    )?;
+    context.execute(
+        "finding",
+        &json!({"kind":"fact","title":"Dispatch",
+        "body":"The first and third entries mention a dispatch.","evidence":[1,3]}),
+    )?;
+    let path = "dispatch.md";
+    let body = concat!(
+        "# Dispatch\n\n| Field | Value |\n| --- | --- |\n",
+        "| Investigation time range | 2025-01-02 10:00:01 through 2025-01-02 10:00:10 |\n\n",
+        "Origin pending [F1]. Dispatches [F2]. A saved page [Q3].\n\n",
+        "{{lia:zero Q2}}\n\n",
+        "An entry at 10:00:04 [E3]."
+    );
+    context.execute("work_write", &json!({"path":path,"content":body}))?;
+    let review = context.execute(
+        "report_review",
+        &json!({"path":path,"checks":[
+            {"evidence_id":1,"field":"category","equals":"dispatch"},
+            {"evidence_id":2,"field":"timestamp","equals":"2025-01-02T10:00:02"}
+        ]}),
+    )?;
+    let scope = &review["query_scope"];
+    assert_eq!(scope["complete_zero_counts"], 1);
+    assert_eq!(scope["queries"]["Q1"]["findings"], json!(["F1"]));
+    assert_eq!(scope["queries"]["Q1"]["selector"]["text"], "east");
+    assert_eq!(scope["queries"]["Q1"]["zero_for_selector"], false);
+    assert_eq!(scope["queries"]["Q2"]["zero_for_selector"], true);
+    assert_eq!(scope["queries"]["Q3"]["page_rows"], 0);
+    assert_eq!(scope["queries"]["Q3"]["zero_for_selector"], false);
+    let progress = &review["review_progress"];
+    let coverage = &progress["coverage"];
+    assert!(progress["check_scope_note"].is_string());
+    assert_eq!(coverage["records_with_verified_field_matches"], 2);
+    let fields = &coverage["fields_except_original_time"];
+    assert_eq!(fields["verified_records_checked"], 1);
+    assert_eq!(fields["unchecked_examples"], json!(["E2", "E3"]));
+    assert_eq!(fields["findings_with_gaps"], 2);
+    assert_eq!(fields["selector_examples"], json!(["category"]));
+    assert_eq!(
+        coverage["indexed_sources_at_review"]["period_warning"]["draft_line"],
+        5
+    );
+    let warnings = review["timeline"]["timestamp_warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["citation"] == "E2"
+            && w["finding"] == "F1"
+            && w.get("draft_line").is_none())
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["citation"] == "E3" && w["draft_line"] == 11)
+    );
+    let update = |field: &str| {
+        json!({"path":path,"add_checks":true,"decode_json":["/detail"],
+        "checks":[{"evidence_id":2,"field":"label","equals":{"evidence_id":2,"field":field}}]})
+    };
+    let failed = context.execute("report_review", &update("/detail/sender"))?;
+    assert_eq!(failed["review_state"], "checks_pending");
+    assert_eq!(failed["failed_checks"][0]["actual"], "east");
+    assert_eq!(failed["failed_checks"][0]["compared_actual"], "west");
+    let mut repair = update("/detail/destination");
+    repair["checks"][0]["check_id"] = failed["failed_checks"][0]["check_id"].clone();
+    let checked = context.execute("report_review", &repair)?;
+    assert_eq!(checked["publishable"], true);
+    assert_eq!(checked["query_scope"], *scope);
+    assert_eq!(checked["timeline"], review["timeline"]);
+    let coverage = &checked["review_progress"]["coverage"];
+    assert_eq!(
+        coverage["fields_except_original_time"]["findings_with_gaps"],
+        1
+    );
+    assert_eq!(coverage["matches_at_review"]["cross_record_comparisons"], 0);
+    assert!(context.execute("report_review",&json!({"path":path,"add_checks":true,"checks":[
+        {"evidence_id":1,"field":"category","equals":{"evidence_id":1,"field":"/category"}}
+    ]})).is_err());
+    context.execute("finalize_report", &json!({"path":path,"title":"Dispatch"}))?;
+    let saved: Value = serde_json::from_slice(&fs::read(
+        root.path().join("reports/dispatch.evidence.json"),
+    )?)?;
+    let audit = &saved["mechanical_review"];
+    assert_eq!(audit["coverage"], *coverage);
+    assert_eq!(audit["query_scope"], *scope);
+    assert_eq!(audit["timeline"], checked["timeline"]);
+    assert_eq!(audit["narrative_assessed_by_core"], false);
     Ok(())
 }
 

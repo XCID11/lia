@@ -365,6 +365,7 @@ struct Capture {
     finding_records: BTreeMap<i64, Vec<i64>>,
     timeline: TimelineReview,
     indexed_sources: Option<Value>,
+    query_scope: Option<Value>,
     checked_at: Option<DateTime<Utc>>,
     invalidated: bool,
 }
@@ -382,6 +383,8 @@ pub(crate) struct Receipt<'a> {
     decode_json: Vec<String>,
     unverified_at_review: usize,
     coverage: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query_scope: Option<&'a Value>,
     timeline: &'a TimelineReview,
     #[serde(skip_serializing_if = "Option::is_none")]
     no_field_checks_reason: Option<&'a str>,
@@ -597,6 +600,7 @@ impl Reviews {
             finding_records: BTreeMap::new(),
             timeline: TimelineReview::default(),
             indexed_sources: None,
+            query_scope: None,
             checked_at: None,
             invalidated: false,
         };
@@ -698,6 +702,7 @@ impl Reviews {
             decode_json: decoders.into_iter().collect(),
             unverified_at_review: capture.unverified_at_review(),
             coverage: capture.coverage(&ledger, &matched),
+            query_scope: capture.query_scope.as_ref(),
             timeline: &capture.timeline,
             no_field_checks_reason: capture.field_exception(&matched),
             resolved_unverified_checks: ledger
@@ -758,6 +763,8 @@ impl Capture {
         let revision = self.revision.revision();
         let mut records = BTreeSet::new();
         let mut fields = BTreeSet::new();
+        let mut other_fields = BTreeSet::new();
+        let mut other_records = BTreeSet::new();
         let mut timestamps = 0;
         let mut comparisons = 0;
         for check in &ledger.checks {
@@ -772,12 +779,24 @@ impl Capture {
             }
             if let Some(field) = result["field"].as_str() {
                 fields.insert(field);
+                if original_records.contains(&check.record_id)
+                    && result["matches_original_time"] != true
+                {
+                    other_records.insert(check.record_id);
+                    other_fields.insert(field);
+                }
             }
             if let Some(other) = result["expected"]["evidence_id"].as_i64() {
                 records.insert(other);
                 comparisons += usize::from(other != check.record_id);
                 if let Some(field) = result["expected"]["field"].as_str() {
                     fields.insert(field);
+                    if original_records.contains(&other)
+                        && result["compared_matches_original_time"] != true
+                    {
+                        other_records.insert(other);
+                        other_fields.insert(field);
+                    }
                 }
             }
         }
@@ -792,6 +811,34 @@ impl Capture {
                 "timestamp_checks":timestamps, "cross_record_comparisons":comparisons,
             },
         });
+        // One field check can be shared by many Findings. Show how much
+        // remains unchecked even if every Finding links to that one record.
+        if self.evidence.values().any(EvidenceState::is_verified) {
+            let missing = self
+                .evidence
+                .iter()
+                .filter(|(id, state)| state.is_verified() && !other_records.contains(id));
+            let mut gaps = Vec::new();
+            let mut gap_count = 0;
+            for (finding, ids) in &self.finding_records {
+                let checked = ids.iter().filter(|id| other_records.contains(id)).count();
+                if checked < ids.len() {
+                    gap_count += 1;
+                    if gaps.len() < 5 {
+                        gaps.push(json!({"finding":format!("F{finding}"),"matched":checked,"linked":ids.len(),
+                            "unchecked":ids.iter().filter(|id| !other_records.contains(id)).take(3).map(|id|format!("E{id}")).collect::<Vec<_>>()}));
+                    }
+                }
+            }
+            coverage["fields_except_original_time"] = json!({
+                "verified_records_checked":other_records.len(),
+                "verified_records_unchecked":missing.clone().count(),
+                "unchecked_examples":missing.take(5).map(|(id,_)| format!("E{id}")).collect::<Vec<_>>(),
+                "distinct_selectors":other_fields.len(),
+                "selector_examples":other_fields.iter().filter(|s| s.len() <= 48 && !s.chars().any(char::is_control)).take(4).collect::<Vec<_>>(),
+                "findings_with_gaps":gap_count,"examples":gaps,
+            });
+        }
         if !self.finding_records.is_empty() {
             let uncovered = self
                 .finding_records
@@ -848,6 +895,7 @@ impl Capture {
             self.finding_records = verified.finding_records;
             self.timeline = verified.timeline;
             self.indexed_sources = verified.indexed_sources;
+            self.query_scope = verified.query_scope;
             self.missing_citations = verified.missing;
             self.checked_at = Some(Utc::now());
             verified.checks
@@ -1085,9 +1133,16 @@ impl Capture {
         page["unpassed_checks"] = json!(failed.len());
         page["narrative_assessed_by_core"] = json!(false);
         page["timeline"] = json!(self.timeline);
-        if self.timeline.mismatched > 0 || self.timeline.unassessed > 0 {
+        if let Some(scope) = &self.query_scope {
+            page["query_scope"] = scope.clone();
+        }
+        if self.timeline.mismatched > 0
+            || self.timeline.unassessed > 0
+            || !self.timeline.timestamp_warnings.is_empty()
+            || self.timeline.timestamp_warnings_omitted > 0
+        {
             page["timeline_guidance"] = json!(
-                "Compare unassessed rows manually. For timestamp_mismatch, verify the E record, correct the time or citation and review again. Use draft_line for edits. line refers to rendered Markdown."
+                "Correct timestamp_mismatch rows and inspect unassessed rows. Check advisory timestamp_warnings against the cited event. Update all affected passages via draft_line and stale Findings via lia_edit_node, then review again."
             );
         }
         if let Some(offset) = self.next_offset {
@@ -1124,15 +1179,16 @@ impl Capture {
         if let Some(reason) = self.field_exception(&matched_records) {
             page["no_field_checks_reason"] = json!(reason);
         }
-        let matched = &page["review_progress"]["coverage"]["matches_at_review"];
+        let field_scope = &page["review_progress"]["coverage"]["fields_except_original_time"];
         if ready
-            && matched["records"].as_u64().is_some_and(|n| n > 1)
-            && matched["distinct_field_selectors"] == 1
-            && matched["timestamp_checks"] == 0
-            && matched["cross_record_comparisons"] == 0
+            && !matched_records.is_empty()
+            && (field_scope["verified_records_unchecked"]
+                .as_u64()
+                .is_some_and(|n| n > 0)
+                || (matched_records.len() > 1 && field_scope["distinct_selectors"] == 1))
         {
             page["review_progress"]["check_scope_note"] = json!(
-                "Only one field was matched across records. For claims about timing, identity or outcome, add checks for the actual values or qualify the claim."
+                "See fields_except_original_time. A shared record or type code does not verify a whole Finding. Add checks for decisive subjects, targets and outcomes on their own records or qualify those claims."
             );
         }
         if !failed.is_empty() {
@@ -1145,7 +1201,7 @@ impl Capture {
             page["field_check_args"] =
                 json!({"path":path,"expected_sha256":revision.draft_sha256,"add_checks":true});
             page["field_check_guidance"] = json!(format!(
-                "No fields matched verified originals on this revision. Add checks to field_check_args (up to {MAX_ADD_CHECKS}). Set equals to the value asserted in the draft or another cited field. Check subject, target or result. If no field applies, send path and no_field_checks_reason explaining why."
+                "No fields matched verified originals on this revision. Copy the keys inside field_check_args to the top level and add checks (up to {MAX_ADD_CHECKS}). Set equals to the value asserted in the draft or another field. Check the subject, target or result on each relevant record. If no field applies, send path and no_field_checks_reason explaining why."
             ));
         }
     }
@@ -1344,6 +1400,7 @@ mod tests {
             "unresolved_citations":unresolved,"unpassed_checks":unpassed,"items":items});
         let verified = MechanicalReview {
             indexed_sources: None,
+            query_scope: None,
             finding_records: BTreeMap::new(),
             timeline: TimelineReview::default(),
             evidence: reviewed_records(&page)?.into_iter().collect(),

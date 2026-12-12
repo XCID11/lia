@@ -12,6 +12,7 @@ mod query;
 mod reference;
 mod report;
 mod report_measurement;
+mod report_period;
 mod report_receipt;
 mod report_review;
 mod report_timeline;

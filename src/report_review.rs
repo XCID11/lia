@@ -194,6 +194,7 @@ struct RecordChecks {
 
 struct CheckInput {
     selected: Value,
+    original_time: Option<String>,
     decode_hints: BTreeMap<String, String>,
     verified_original: bool,
 }
@@ -212,6 +213,7 @@ pub(crate) struct MechanicalReview {
     pub(crate) finding_records: BTreeMap<i64, Vec<i64>>,
     pub(crate) timeline: TimelineReview,
     pub(crate) indexed_sources: Option<Value>,
+    pub(crate) query_scope: Option<Value>,
     pub(crate) missing: Vec<String>,
     pub(crate) checks: Option<Value>,
 }
@@ -371,6 +373,20 @@ impl ReviewScope {
                 timestamps.get(&record.record_id).map(String::as_str),
             )?;
         }
+        // Preserve Q/F links on the final add_checks response too. The Q
+        // cards may be many preview pages away from the Finding they support.
+        let mut links = BTreeMap::new();
+        for (finding_id, finding) in &self.findings {
+            for q in ids(&finding["query_ids"]) {
+                links
+                    .entry(q)
+                    .or_insert_with(Vec::new)
+                    .push(format!("F{finding_id}"));
+            }
+        }
+        let mut measures = serde_json::Map::new();
+        let mut zero_counts = 0;
+        let mut measure_bytes = 1280usize;
         for &id in &self.queries {
             let label = Citation::Query(id).label();
             match report::saved_query_evidence(state, id) {
@@ -386,6 +402,30 @@ impl ReviewScope {
                     if basis == "page_rows" {
                         summary["more_matching_records"] =
                             query["measurement"]["truncated"].clone();
+                    }
+                    let zero = crate::report_measurement::zero_for_selector(&query);
+                    zero_counts += usize::from(zero);
+                    let mut item = json!({"complete":query["complete"],"zero_for_selector":zero});
+                    item[basis] = query["result_count"].clone();
+                    if let Some(findings) = links.get(&id) {
+                        item["findings"] = json!(findings.iter().take(6).collect::<Vec<_>>());
+                        if findings.len() > 6 {
+                            item["more_findings"] = json!(findings.len() - 6);
+                        }
+                    }
+                    if summary["selector_json"]
+                        .as_str()
+                        .is_some_and(|s| s.len() <= 240)
+                    {
+                        item["selector"] = query["selector"].clone();
+                    } else {
+                        item["selector_omitted"] = json!(true);
+                    }
+                    if let Some(left) =
+                        measure_bytes.checked_sub(label.len() + 4 + item.to_string().len())
+                    {
+                        measures.insert(label.clone(), item);
+                        measure_bytes = left;
                     }
                     include(label, summary, None)?;
                 }
@@ -404,6 +444,11 @@ impl ReviewScope {
                     .collect(),
                 timeline: timeline.finish(),
                 indexed_sources: review_source_bounds(conn, &source_ids)?,
+                query_scope: (!self.queries.is_empty()).then(|| json!({
+                    "complete_zero_counts":zero_counts, "omitted":self.queries.len()-measures.len(),
+                    "queries":measures,
+                    "guidance":"Check each negative claim against a complete zero count for that exact subject, event and interval. Pages and positive totals cannot establish absence. Inspect omitted Q details with lia_case_state."
+                })),
                 missing,
                 checks: None,
             },
@@ -675,23 +720,38 @@ pub(crate) fn read(
         result["investigation_review"] = investigation_review(state, markdown);
     }
     if request.verify_all {
-        let timeline = Timeline::scan(markdown, &citations);
+        let mut timeline = Timeline::scan(markdown, &citations);
+        timeline.scan_findings(&scope.findings);
         let (mut checked, index) = scope.verify(conn, state, timeline, cancelled)?;
+        if let Some(sources) = &mut checked.indexed_sources
+            && let Some(warning) = crate::report_period::review(markdown, sources)
+        {
+            sources["period_warning"] = warning;
+        }
         // A saved measurement can expand into many lines. Only suggest edits
         // against the physical draft, never the generated Markdown coordinates.
-        if !checked.timeline.issues.is_empty() {
-            let lines = report::physical_line_starts(markdown);
-            for issue in &mut checked.timeline.issues {
-                let Some(line) = issue["line"].as_u64().and_then(|n| n.checked_sub(1)) else {
-                    continue;
-                };
-                if let Some(&start) = lines.get(line as usize)
-                    && let Some(ch) = markdown[start..].chars().next()
-                    && let Some(ReportPosition::Draft { line, .. }) =
-                        rendered.position(start..start + ch.len_utf8())
-                {
-                    issue["draft_line"] = json!(line);
-                }
+        let lines = report::physical_line_starts(markdown);
+        for issue in checked
+            .timeline
+            .issues
+            .iter_mut()
+            .chain(&mut checked.timeline.timestamp_warnings)
+            .chain(
+                checked
+                    .indexed_sources
+                    .as_mut()
+                    .and_then(|sources| sources.get_mut("period_warning")),
+            )
+        {
+            let Some(line) = issue["line"].as_u64().and_then(|n| n.checked_sub(1)) else {
+                continue;
+            };
+            if let Some(&start) = lines.get(line as usize)
+                && let Some(ch) = markdown[start..].chars().next()
+                && let Some(ReportPosition::Draft { line, .. }) =
+                    rendered.position(start..start + ch.len_utf8())
+            {
+                issue["draft_line"] = json!(line);
             }
         }
         result["citation_index"] = index;
@@ -1055,14 +1115,16 @@ fn read_detail(
     )
 }
 
-pub(crate) fn decoder_applies(field: &str, path: &str) -> bool {
-    let escaped;
-    let field = if field.starts_with('/') {
-        field
+fn field_pointer(field: &str) -> std::borrow::Cow<'_, str> {
+    if field.starts_with('/') {
+        field.into()
     } else {
-        escaped = format!("/{}", field.replace('~', "~0").replace('/', "~1"));
-        &escaped
-    };
+        format!("/{}", field.replace('~', "~0").replace('/', "~1")).into()
+    }
+}
+
+pub(crate) fn decoder_applies(field: &str, path: &str) -> bool {
+    let field = field_pointer(field);
     field == path
         || field
             .strip_prefix(path)
@@ -1107,10 +1169,14 @@ fn plan_checks(
             "Select one field or clock for each check"
         );
         match &check.equals {
-            Expected::Field { evidence_id, .. } => {
+            Expected::Field { evidence_id, field } => {
                 ensure!(
-                    check.field.is_some() && *evidence_id != check.evidence_id,
-                    "For a field comparison, specify a field on each of two different records"
+                    check
+                        .field
+                        .as_deref()
+                        .is_some_and(|name| *evidence_id != check.evidence_id
+                            || field_pointer(name) != field_pointer(field)),
+                    "Compare two distinct fields on the same record or fields on two cited records"
                 );
                 ensure!(
                     evidence.contains(evidence_id),
@@ -1301,6 +1367,10 @@ fn record_cards(
                 id,
                 CheckInput {
                     selected,
+                    original_time: card["original_timestamp"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && card["original_timestamp_truncated"] != true)
+                        .map(str::to_owned),
                     decode_hints,
                     verified_original: content_origin == "verified_original",
                 },
@@ -1556,6 +1626,24 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], projections: &BTreeMap
             }
         };
         row["status"] = json!(status);
+        // Source fields may repeat the indexed clock under arbitrary names.
+        // Keep those checks in the journal without inflating evidence coverage.
+        if status == "match" && field.is_some() {
+            let repeats_time = |id| {
+                projections
+                    .get(&id)
+                    .and_then(|p| p.original_time.as_deref())
+                    .is_some_and(|time| actual.and_then(Value::as_str) == Some(time))
+            };
+            if repeats_time(check.evidence_id) {
+                row["matches_original_time"] = json!(true);
+            }
+            if let Expected::Field { evidence_id, .. } = check.equals
+                && repeats_time(evidence_id)
+            {
+                row["compared_matches_original_time"] = json!(true);
+            }
+        }
         if status == "missing_field" || row["reason"] == "missing_field" {
             suggest_decoders(check, projections, &mut row);
         }

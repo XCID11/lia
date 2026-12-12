@@ -53,6 +53,9 @@ pub(crate) fn annotate_saved_measurement(
     let mut hint = Map::new();
     if kind == "count" && measurement["records"].as_u64().is_some() {
         hint.insert("count".into(), json!(format!("{{{{lia:count Q{id}}}}}")));
+        if complete_zero(measurement) {
+            hint.insert("zero".into(), json!(format!("{{{{lia:zero Q{id}}}}}")));
+        }
     }
     if let Some(rows) = measurement.get_mut(rows).and_then(Value::as_array_mut) {
         let examples: Vec<_> = rows
@@ -241,6 +244,45 @@ pub(crate) fn render_with_map<'a>(state: &State, draft: &'a str) -> Result<Rende
     Ok(result)
 }
 
+// A page with no rows, an empty group capture and an incomplete scan
+// cannot support a zero-match assertion, even when their displayed total is 0.
+pub(crate) fn complete_zero(measurement: &Value) -> bool {
+    let diagnostics = &measurement["field_diagnostics"];
+    let fields_known = diagnostics.is_null()
+        || (diagnostics["more_fields"] == false
+            && diagnostics["more_sources"] == false
+            && diagnostics["items"].as_array().is_some_and(|items| {
+                !items.is_empty()
+                    && items.iter().all(|item| {
+                        matches!(
+                            item["status"].as_str(),
+                            Some(
+                                "value_observed"
+                                    | "no_matching_value"
+                                    | "field_present"
+                                    | "type_observed"
+                            )
+                        )
+                    })
+            }));
+    measurement["complete"] == true
+        && measurement["records"] == 0
+        && measurement["patterns"].is_null()
+        && fields_known
+        && measurement["omitted"]
+            .as_object()
+            .is_some_and(|items| items.values().all(|v| v == 0))
+}
+
+pub(crate) fn zero_for_selector(saved: &Value) -> bool {
+    saved["kind"] == "count"
+        && saved["complete"] == true
+        && saved["result_count"] == 0
+        && saved["selector"].is_object()
+        && saved["selector"]["patterns"].is_null()
+        && complete_zero(&saved["measurement"])
+}
+
 fn render_insert(state: &State, directive: &str) -> Result<String> {
     let parts: Vec<_> = directive
         .strip_suffix("}}")
@@ -250,10 +292,12 @@ fn render_insert(state: &State, directive: &str) -> Result<String> {
         .collect();
     let (mode, reference, rows) = match parts.as_slice() {
         ["count", reference] => ("count", *reference, None),
+        ["zero", reference] => ("zero", *reference, None),
         ["table", reference, rows] => ("table", *reference, Some(*rows)),
         _ => bail!(
-            "Use {} or {} with an actual saved query ID",
+            "Use {}, {} or {} with an actual saved query ID",
             "{{lia:count Q3}}",
+            "{{lia:zero Q3}}",
             "{{lia:table Q3 rows=1,2}}"
         ),
     };
@@ -265,6 +309,17 @@ fn render_insert(state: &State, directive: &str) -> Result<String> {
     let saved = saved_query_evidence(state, id)?;
     let measurement = &saved["measurement"];
     let mut result = String::new();
+    if mode == "zero" {
+        ensure!(
+            zero_for_selector(&saved),
+            "[Q{id}] does not establish zero matches. Use a complete saved lia_count with the exact filters, no patterns and no omissions, or describe the limitation."
+        );
+        // Preserve every filter here, including nested operators and decoders.
+        return Ok(format!(
+            "No records matched {} in the saved indexed scope [Q{id}].",
+            inline_literal(&saved["selector"].to_string())
+        ));
+    }
     if mode == "count" {
         ensure!(
             saved["kind"] == "count",
@@ -368,7 +423,10 @@ fn selected_rows(argument: &str, captured: usize) -> Result<Vec<usize>> {
 fn markdown_literal(value: &Value) -> String {
     // JSON escapes line breaks and other control characters. Escape the GFM
     // table separator and choose a code fence longer than any run in the value.
-    let label = value.to_string().replace('|', "\\|");
+    inline_literal(&value.to_string().replace('|', "\\|"))
+}
+
+fn inline_literal(label: &str) -> String {
     let ticks = "`".repeat(
         label
             .split(|character| character != '`')
@@ -587,6 +645,63 @@ pub(crate) fn summarize(saved: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_assertions_require_a_complete_count_and_retain_exact_selectors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = State::open(&dir.path().join("case.sqlite"))?;
+        let selector = json!({"source":2,"text":"x|`[F99]".repeat(28)});
+        let measurement = json!({"complete":true,"records":0,"omitted":{"unknown_timestamps":0}});
+        let save = |kind: &str, count, complete, data: &Value| {
+            state.save_query(
+                kind,
+                chrono::Utc::now(),
+                count,
+                complete,
+                &json!({"selector":selector,"measurement":data}),
+            )
+        };
+        save("count", 0, true, &measurement)?;
+        let report = render(&state, "{{lia:zero Q1}}")?;
+        assert!(report.contains(&selector.to_string()));
+        let refs = crate::report::Citations::parse(&report)?;
+        assert_eq!(refs.ids.queries, BTreeSet::from([1]));
+        assert!(refs.ids.findings.is_empty());
+        for (kind, count, complete, data) in [
+            ("query", 0, true, measurement.clone()),
+            ("group", 0, true, measurement.clone()),
+            (
+                "count",
+                1,
+                true,
+                json!({"records":1,"complete":true,"omitted":{}}),
+            ),
+            ("count", 0, false, measurement),
+            (
+                "count",
+                0,
+                true,
+                json!({"records":0,"complete":true,"patterns":[],"omitted":{}}),
+            ),
+            (
+                "count",
+                0,
+                true,
+                json!({"records":0,"complete":true,"omitted":{"unparsed_candidates":2}}),
+            ),
+            (
+                "count",
+                0,
+                true,
+                json!({"records":0,"complete":true,"field_diagnostics":{"status":"diagnostic_unavailable"},"omitted":{}}),
+            ),
+        ] {
+            let id = save(kind, count, complete, &data)?;
+            let directive = format!("{{{{lia:zero Q{id}}}}}");
+            assert!(render(&state, &directive).is_err(), "{directive}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn inserts_render_saved_counts_and_selected_captured_rows_with_exact_citations() -> Result<()> {
