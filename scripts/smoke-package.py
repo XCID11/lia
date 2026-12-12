@@ -1,6 +1,7 @@
 """Verify an extracted LIA ZIP with synthetic logs and an OpenAI-compatible loopback provider."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -560,16 +561,23 @@ def read_result(payload, call):
     return reply["result"]
 
 
+def session_entries(case):
+    [session] = (case / "pi-sessions").glob("*.jsonl")
+    return list(map(json.loads, session.read_text(encoding="utf-8").splitlines()))
+
+
+def last_settlement(case):
+    return next(item["data"] for item in reversed(session_entries(case))
+                if item.get("customType") == "lia.provider-settled")
+
+
 def published_result(case, call):
     # No follow-up model request carries this receipt. Check the persisted tool result directly.
-    [session] = (case / "pi-sessions").glob("*.jsonl")
-    entries = list(map(json.loads, session.read_text(encoding="utf-8").splitlines()))
+    entries = session_entries(case)
     [saved] = [item["message"] for item in entries if item.get("message", {}).get("toolCallId") == call]
     assert saved["toolName"] == "lia_finalize_report" and not saved["isError"], saved
     reply = json.loads(saved["content"][0]["text"])
     assert reply["status"] == "completed", reply
-    settled = next(item["data"] for item in reversed(entries) if item.get("customType") == "lia.provider-settled")
-    assert settled["status"] == "completed", settled
     return reply["result"]
 
 
@@ -594,6 +602,27 @@ def run_steps(args, env, server, steps, token=TOKEN, *, input_text=None):
     expected = len(steps) if published else len(steps) + 1
     assert len(payloads) == expected, (len(payloads), expected)
     return result, payloads[0], payloads[-1]
+
+
+def resume_with_busy_trace_store(args, case, env, server):
+    # Keep SQLite busy past the former 1.5 s HTTP deadline, within its 5 s lock wait.
+    # Synchronize with the first provider request so process startup time is irrelevant.
+    server.request_received.clear()
+    server.reply_allowed.clear()
+    with ThreadPoolExecutor(max_workers=1) as worker, closing(sqlite3.connect(case / "traces.sqlite")) as db:
+        db.execute("BEGIN IMMEDIATE")
+        resumed = worker.submit(run_steps, [*args, "chat"], env, server, MANUAL_REPORT_STEPS,
+                                input_text=RESUME_PROMPT + "\n")
+        try:
+            if not server.request_received.wait(20):
+                if resumed.done():
+                    resumed.result()
+                raise AssertionError("Pi did not reach the loopback provider while the trace store was busy.")
+            sleep(1.9)
+        finally:
+            db.rollback()
+            server.reply_allowed.set()
+        return resumed.result()
 
 
 def verify_report_template(document):
@@ -643,12 +672,15 @@ def verify_reporting_skill(payload, expected, *, origin, call=REPORTING_CALL):
 
 
 def verify_reporting_trace(args, env, draft_call, expected, *, origin, published=False):
+    settled = last_settlement(Path(args[-1]))
+    assert settled["status"] == "completed" and settled["delivery_errors"] == 0, settled
     runs = json.loads(invoke([*args, "trace", "list"], env).stdout)
     latest = max(runs, key=lambda run: run["id"])
+    assert latest["id"] == settled.get("trace_run_id") and latest["status"] == "completed", (latest, settled)
     lines = invoke([*args, "trace", "export", str(latest["id"])], env).stdout.splitlines()
     events = [event for event in map(json.loads, lines) if event["type"] == "event"]
     reads = [event for event in events if event["kind"] == "skill.read"]
-    assert len(reads) == 1, [event["data"] for event in reads]
+    assert len(reads) == 1, (latest, settled, [event["data"] for event in reads])
     read = reads[0]
     assert read["data"]["name"] == "reporting" and read["data"]["origin"] == origin, read["data"]
     assert read["data"]["sha256"] == sha256(expected).hexdigest(), read["data"]
@@ -657,7 +689,6 @@ def verify_reporting_trace(args, env, draft_call, expected, *, origin, published
     assert first_draft["data"]["provider_call_sha256"] == sha256(draft_call.encode()).hexdigest(), first_draft["data"]
     assert read["sequence"] < first_draft["sequence"], "Draft was written before reading the reporting skill."
     if published:
-        assert latest["status"] == "completed", latest
         publications = [event for event in events if event["kind"] == "tool.status"
                         and event["data"]["tool"] == "finalize_report"]
         [saved] = [event for event in publications if event["data"].get("ends_turn")]
@@ -1029,6 +1060,9 @@ def verify_default_investigation(binary, root, env, server):
         server.output_limited = False
         server.tool_steps = ()
     assert "Saved report #2" in published.stderr and (case / "reports" / "second.md").is_file(), published
+    settled = last_settlement(case)
+    assert settled["status"] == "completed" and settled.get("trace_run_id") is None, settled
+    assert settled["delivery_errors"] == 1 and settled["first_delivery_error"]["event"] == "start", settled
     resumed = server.fixture_requests[before:]
     assert len(resumed) == len(steps) and all(request[2]["model"] == selected for request in resumed)
     last = verify_provider_request(resumed[-1], EXPLICIT_TOKEN)
@@ -1410,9 +1444,7 @@ def main():
                 assert not (explicit_profile / "tmp").exists()
                 assert len(server.fixture_requests) == 1, server.fixture_requests
                 verify_provider_request(server.fixture_requests[0])
-                resumed, first, payload = run_steps(
-                    [*args, "chat"], env, server, MANUAL_REPORT_STEPS, input_text=RESUME_PROMPT + "\n",
-                )
+                resumed, first, payload = resume_with_busy_trace_store(args, case, env, server)
                 assert ANSWER in resumed.stdout, resumed
                 history = list(message_texts(payload, "user"))
                 assert any(PROMPT in message for message in history), history

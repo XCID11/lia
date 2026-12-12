@@ -59,6 +59,9 @@ const MAX_SKILL_PAGE_BYTES = 16 * 1024;
 const MAX_CORE_REPLY_BYTES = 320 * 1024;
 const MAX_TRACE_BODY_BYTES = 128 * 1024;
 const MAX_TRACE_DIRECTION_BYTES = 1024 * 1024;
+// Allow Core's five-second SQLite busy timeout plus local HTTP and commit time.
+// Losing the start acknowledgement would orphan every queued event for the turn.
+const TRACE_TIMEOUT_MS = 7_500;
 const MAX_RESPONSE_RETRIES = 2;
 const TRACE_BODY_LIMIT = Symbol("trace body limit");
 const REPEAT_WINDOW = 32;
@@ -310,11 +313,14 @@ class Core {
     }
   }
 
-  trace(session: string, event: string, data: ObjectValue, runId?: number, body?: string) {
-    return this.request("/api/core/trace", AbortSignal.timeout(1500), { session, run_id: runId, event, data, body }).then((reply) => {
-      if (typeof reply.error === "string") throw new Error("LIA Core did not store this trace event.");
-      return reply;
-    });
+  async trace(session: string, event: string, data: ObjectValue, runId?: number, body?: string) {
+    const reply = await this.request("/api/core/trace", AbortSignal.timeout(TRACE_TIMEOUT_MS),
+      { session, run_id: runId, event, data, body });
+    const id = reply.run_id;
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0 || (runId !== undefined && id !== runId)) {
+      throw new Error("LIA Core did not confirm this trace event.");
+    }
+    return id;
   }
 }
 
@@ -322,12 +328,24 @@ class CaseTrace {
   #tail = Promise.resolve();
   #id: number | undefined;
   #deliveryErrors = 0;
+  #firstDeliveryError?: { event: string; reason: string };
   #bodyBytes = { request: 0, completion: 0 };
 
   constructor(private readonly core: Core, private readonly session: string, private readonly credentials: Credentials, metadata: ObjectValue) {
-    this.#tail = this.core.trace(this.session, "start", metadata).then((reply) => {
-      if (typeof reply.run_id === "number") this.#id = reply.run_id;
-    }).catch(() => {});
+    this.#tail = this.core.trace(this.session, "start", metadata).then((id) => {
+      this.#id = id;
+    }).catch((error) => this.#failed("start", error));
+  }
+
+  #failed(event: string, error: unknown) {
+    this.#deliveryErrors += 1;
+    // Never persist raw errors, headers, or request bodies as diagnostic labels.
+    const reason = error instanceof Error && error.name === "TimeoutError" ? "timeout" : "unconfirmed";
+    this.#firstDeliveryError ??= { event, reason };
+  }
+
+  #delivery() {
+    return { delivery_errors: this.#deliveryErrors, first_delivery_error: this.#firstDeliveryError };
   }
 
   record(event: string, data: ObjectValue, detail?: TraceBody) {
@@ -357,8 +375,8 @@ class CaseTrace {
       if (this.#id === undefined) return;
       try {
         await this.core.trace(this.session, event, data, this.#id, body);
-      } catch {
-        this.#deliveryErrors += 1;
+      } catch (error) {
+        this.#failed(event, error);
       }
     });
     return this.#tail;
@@ -366,16 +384,17 @@ class CaseTrace {
 
   async finish(data: ObjectValue) {
     await this.#tail;
-    if (this.#id === undefined) return;
-    try {
-      await this.core.trace(this.session, "finish", {
-        ...data, captured_body_bytes: this.#bodyBytes.request + this.#bodyBytes.completion, delivery_errors: this.#deliveryErrors,
-        earlier_delivery_failed: this.#deliveryErrors > 0,
-      }, this.#id);
-    } catch {
-      // The Pi transcript still retains the tool and provider checkpoints.
+    if (this.#id !== undefined) {
+      try {
+        await this.core.trace(this.session, "finish", {
+          ...data, ...this.#delivery(), captured_body_bytes: this.#bodyBytes.request + this.#bodyBytes.completion,
+          earlier_delivery_failed: this.#deliveryErrors > 0,
+        }, this.#id);
+      } catch (error) {
+        this.#failed("finish", error);
+      }
     }
-    return this.#id;
+    return { trace_run_id: this.#id, ...this.#delivery() };
   }
 }
 
@@ -1292,8 +1311,8 @@ export default async function lia(pi: ExtensionAPI) {
         process.exitCode = 1;
       }
     }
-    const traceRunId = await previous?.finish(outcome);
-    pi.appendEntry("lia.provider-settled", { ...outcome, trace_run_id: traceRunId });
+    const delivery = await previous?.finish(outcome);
+    pi.appendEntry("lia.provider-settled", { ...outcome, ...delivery });
   }
 
   pi.on("session_start", (_event, ctx) => {
