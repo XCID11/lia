@@ -1,7 +1,7 @@
 import { icon } from "./icons.js";
 import { assetNetwork, renderGraph } from "./graph.js";
 import { filesView } from "./files.js";
-import { createTimeline } from "./timeline.js";
+import { createTimeline, initialClock } from "./timeline.js";
 import { renderActivity, renderActivityDetails, renderTraces } from "./activity.js";
 import { groupsView } from "./groups.js";
 
@@ -483,27 +483,35 @@ function activityFilters() {
 
 // Render a small, inert Markdown subset. Keep offsets in the original line for
 // the citation spans supplied by Core, including in table cells.
-function inlineText(text) {
-  const parts = [];
-  let previous = 0;
-  for (const match of text.matchAll(/\*\*([^*]+)\*\*|\x60([^\x60]+)\x60/gu)) {
-    parts.push(text.slice(previous, match.index),
-      match[1] ? element("strong", "", match[1]) : element("code", "", match[2]));
-    previous = match.index + match[0].length;
-  }
-  parts.push(text.slice(previous));
-  return parts;
-}
-
-function reportLine(line, start, citations, reportId, end = line.length) {
+function reportLine(line, start, refs, reportId, end = line.length) {
   const content = [];
-  for (const citation of citations) {
-    const prefix = { evidence: "E", finding: "F", query: "Q" }[citation.kind];
-    if (!prefix) continue;
-    const label = `[${prefix}${citation.id}]`;
-    if (citation.start < start || citation.start >= end || !line.startsWith(label, citation.start)) continue;
-    content.push(...inlineText(line.slice(start, citation.start)));
-    start = citation.start + label.length;
+  const text = line.slice(start, end);
+  let previous = 0;
+  for (const match of text.matchAll(/\*\*([^*]+)\*\*|\x60([^\x60]+)\x60|\[[EFQ]\d+\]/gu)) {
+    const [label, bold, code] = match;
+    const position = start + match.index;
+    content.push(text.slice(previous, match.index));
+    previous = match.index + label.length;
+    if (bold) {
+      // A bold span may contain citations. Keep their original UTF-16 offsets.
+      content.push(element("strong", "", reportLine(line, position + 2, refs, reportId, position + label.length - 2)));
+      continue;
+    }
+    if (code) {
+      // Escaped delimiters can resemble a code span. Core decides which
+      // references are active even when literal backticks surround one.
+      const linked = refs && Array.from(code.matchAll(/\[[EFQ]\d+\]/gu))
+        .some(part => refs.has(position + 1 + part.index));
+      if (linked) content.push("\x60", ...reportLine(line, position + 1, refs, reportId, position + label.length - 1), "\x60");
+      else content.push(element("code", "", code));
+      continue;
+    }
+    const citation = refs?.get(position);
+    const prefix = { evidence: "E", finding: "F", query: "Q" }[citation?.kind];
+    if (!prefix || label !== `[${prefix}${citation.id}]`) {
+      content.push(label);
+      continue;
+    }
     if (citation.kind === "query") {
       content.push(savedQueryButton(citation.id, "link-button", reportId));
       continue;
@@ -514,18 +522,23 @@ function reportLine(line, start, citations, reportId, end = line.length) {
     target.setAttribute("aria-label", `${label} ${citation.kind === "evidence" ? "Open evidence" : "Open finding"}`);
     content.push(target);
   }
-  content.push(...inlineText(line.slice(start, end)));
+  content.push(text.slice(previous));
   return content;
 }
 
 function reportTableRow(line, refs, reportId, tag) {
   const row = element("tr");
   let start = line.indexOf("|") + 1;
+  let escaped = false;
   for (let i = start; i < line.length; i++) {
-    if (line[i] !== "|" || line[i - 1] === "\\") continue;
-    row.append(element(tag, "", reportLine(line, start, refs, reportId, i)));
-    start = i + 1;
+    if (line[i] === "|" && !escaped) {
+      row.append(element(tag, "", reportLine(line, start, refs, reportId, i)));
+      start = i + 1;
+    }
+    escaped = line[i] === "\\" && !escaped;
   }
+  // A final escaped pipe is cell content, not a closing delimiter.
+  if (line.slice(start).trim()) row.append(element(tag, "", reportLine(line, start, refs, reportId)));
   return row;
 }
 
@@ -533,8 +546,8 @@ function reportView({ id, markdown, citations, title, created_at, evidence_avail
   const article = element("article", "report-content");
   const byLine = new Map();
   for (const citation of list(citations)) {
-    if (!byLine.has(citation.line)) byLine.set(citation.line, []);
-    byLine.get(citation.line).push(citation);
+    if (!byLine.has(citation.line)) byLine.set(citation.line, new Map());
+    byLine.get(citation.line).set(citation.start, citation);
   }
   let code = null;
   let fence = null;
@@ -556,7 +569,7 @@ function reportView({ id, markdown, citations, title, created_at, evidence_avail
       } else code.push(line);
       continue;
     }
-    const refs = byLine.get(lineNumber) ?? [];
+    const refs = byLine.get(lineNumber);
     const tableLine = /^\s*\|.*\|\s*$/.test(line);
     if (!tableLine) rows = null;
     if (rows) {
@@ -596,8 +609,31 @@ function reportView({ id, markdown, citations, title, created_at, evidence_avail
   if (article.firstElementChild?.tagName !== "H2") article.prepend(element("h2", "", title));
   const aside = element("nav", "report-index", link("All reports", "reports"),
     element("p", "hint", String(created_at).replace("T", " ").replace(/\.\d+Z$/, " UTC")));
-  for (const heading of article.querySelectorAll("h3")) {
-    aside.append(button(heading.textContent, () => heading.scrollIntoView({ block: "start" }), "chapter"));
+  // On narrow screens keep every column, including evidence links, in view.
+  for (const table of article.querySelectorAll("table")) {
+    const labels = Array.from(table.tHead.rows[0].cells, cell => cell.textContent.trim());
+    const body = table.tBodies[0];
+    // Keep the original header visible when it contains links or has no matching cells.
+    if (labels.length < 3 || table.tHead.querySelector("button") ||
+        !Array.from(body.rows).some(row => row.cells.length >= labels.length)) continue;
+    table.classList.add("stack-columns");
+    for (const row of body.rows) {
+      for (let i = 0; i < row.cells.length; i++) row.cells[i].dataset.label = labels[i] ?? "";
+    }
+  }
+  const headings = article.querySelectorAll("h3");
+  if (headings.length) {
+    const picker = element("select", "chapter-picker", element("option", "", "Go to section"));
+    picker.setAttribute("aria-label", "Go to section");
+    for (const heading of headings) {
+      aside.append(button(heading.textContent, () => heading.scrollIntoView({ block: "start" }), "chapter"));
+      picker.append(element("option", "", heading.textContent));
+    }
+    picker.addEventListener("change", () => {
+      headings[picker.selectedIndex - 1]?.scrollIntoView({ block: "start" });
+      picker.selectedIndex = 0;
+    });
+    aside.append(picker);
   }
   if (evidence_available) aside.append(button("Evidence details", () => void showReportEvidence(id)));
   return element("div", "report-reader", aside, article);
@@ -707,6 +743,8 @@ function eventChart() {
   if (!bins.length) return element("div", "volume-empty", overviewVolume
     ? "No UTC timestamps to plot. Choose a source and its local clock in Events." : "Loading event counts…");
 
+  const local = overviewVolume.time_basis === "source_local";
+  const clock = local ? "Source-local · #" + overviewVolume.source : "UTC";
   const peak = Math.max(1, ...bins.map(bin => bin.count));
   const unit = 10 ** Math.floor(Math.log10(peak));
   const top = Math.max(2, Math.ceil(peak / unit) * unit);
@@ -720,15 +758,22 @@ function eventChart() {
   }
   const step = Math.max(1, Math.ceil(bins.length / 8));
   const labels = [ "minute", "hour" ].includes(overviewVolume.interval);
-  const lastDay = new Date(Date.parse(bins.at(-1).end) - 1).toISOString().slice(0, 10);
+  // Keep source-local dates independent of the browser's timezone. Subtract
+  // a day only for a bucket ending exactly at the next midnight.
+  const end = bins.at(-1).end;
+  const lastDay = end.slice(11, 19) === "00:00:00"
+    ? new Date(Date.parse(day(end)) - 1).toISOString().slice(0, 10) : day(end);
   const crossYear = bins[0].start.slice(0, 4) !== lastDay.slice(0, 4);
   for (const [index, bin] of bins.entries()) {
     const tick = labels ? bin.start.slice(11, 16)
       : overviewVolume.interval === "year" ? bin.start.slice(0, 4)
       : overviewVolume.interval === "month" || crossYear ? bin.start.slice(0, 7) : day(bin.start).slice(5);
-    const text = format(bin.start) + " – " + format(bin.end) + " UTC (end exclusive) · " + count(bin.count) + " events"
+    const text = format(bin.start) + " – " + format(bin.end) + " " + clock + " (end exclusive) · " + count(bin.count) + " events"
       + (bin.suspicious ? " · " + count(bin.suspicious) + " suspicious" : "");
-    const slot = button("", () => openTimeline({ from: bin.start, to: bin.end }), "volume-slot");
+    const range = local
+      ? { source: overviewVolume.source, time_basis: "source_local", local_from: bin.start, local_to: bin.end }
+      : { from: bin.start, to: bin.end };
+    const slot = button("", () => openTimeline(range), "volume-slot");
     slot.disabled = bin.count === 0;
     slot.setAttribute("aria-label", text);
     const bar = element("span", "volume-bar");
@@ -745,14 +790,14 @@ function eventChart() {
     bars.append(slot);
   }
   chart.append(bars);
-  const prettyDate = date => new Date(date).toLocaleDateString("en-GB", {
+  const prettyDate = date => new Date(day(date)).toLocaleDateString("en-GB", {
     month: "short", day: "numeric", year: "numeric", timeZone: "UTC",
   });
   const period = prettyDate(bins[0].start) + (day(bins[0].start) !== lastDay ? " – " + prettyDate(lastDay) : "");
   const key = element("div", "chart-key", element("span", "", "Events"),
     bins.some(bin => bin.suspicious) ? element("span", "suspicious", "Suspicious") : null);
   const heading = element("div", "volume-header", element("h2", "", "Event volume"), key,
-    element("span", "period", period + " · UTC"));
+    element("span", "period", period + " · " + clock));
   return element("div", "volume", heading, chart);
 }
 
@@ -767,8 +812,11 @@ function volumePanel() {
   if (overviewVolume) {
     const notice = incompleteNotice(overviewVolume, "Partial time coverage");
     if (notice) panel.append(notice);
-    else if (overviewVolume.unknown_timestamps) panel.append(element("p", "query-notice",
-      count(overviewVolume.unknown_timestamps) + " events without a UTC timestamp are excluded from the chart."));
+    else if (overviewVolume.unknown_timestamps) {
+      const clock = overviewVolume.time_basis === "source_local" ? "source-local" : "UTC";
+      panel.append(element("p", "query-notice",
+        count(overviewVolume.unknown_timestamps) + " events without a " + clock + " timestamp are excluded from the chart."));
+    }
     if (overviewVolume.classification_error) panel.append(element("p", "query-notice", overviewVolume.classification_error));
   }
   return panel;
@@ -907,8 +955,15 @@ async function render(background = false) {
       overviewError = null;
       renderedMetadataRevision = revision;
       try {
-        const volume = await readLogs("timeline", { interval: "auto" });
+        const clock = initialClock(logs);
+        const volume = await readLogs("timeline", { interval: "auto", ...clock });
         if (token !== generation) return;
+        if (clock.source) {
+          volume.source = clock.source;
+          // A source-scoped histogram lacks the case-wide inventory warning.
+          volume.inventory_scope = logs.inventory;
+          if (logs.inventory?.unindexed || logs.inventory?.missing || logs.inventory?.stale) volume.complete = false;
+        }
         overviewVolume = volume;
         volumeError = null;
       } catch (error) {
@@ -1116,7 +1171,12 @@ async function showEvidence(id, offset = 0, previousOffsets = [], snapshotToken 
     }
     const statusLabel = pageSnapshot ? "Source status at capture" : "Source status";
     const rows = [
-      ["Record", data.id ?? id], ["Source", data.path], ["Start line", data.start_line],
+      ["Record", data.id ?? id], ["Source", data.path],
+      ["Indexed original time", data.indexed_time?.original_timestamp_omitted
+        ? "Value exceeds display limit" : data.indexed_time?.original_timestamp],
+      ["Indexed local time", data.indexed_time?.local_timestamp],
+      ["Indexed UTC", data.indexed_time?.timestamp],
+      ["Start line", data.start_line],
       ["End line", data.end_line], ["Byte offset", data.byte_offset], ["Byte length", data.byte_length],
       ["Position space", data.offset_space], ["SHA-256", data.sha256], [statusLabel, data.status],
     ];
@@ -1162,7 +1222,10 @@ async function showEvidence(id, offset = 0, previousOffsets = [], snapshotToken 
       controls = element("div", "pager", position, previous, forward);
     }
     drawerContent.replaceChildren(...[
-      meta, notice, controls, messageText(data.raw, data.payload_available, false, "log-full"),
+      meta, notice, controls,
+      !readable && data.status === "missing"
+        ? element("p", "query-notice", "The original file is missing. Only indexed metadata is available for this record.")
+        : messageText(data.raw, data.payload_available, false, "log-full"),
     ].filter(Boolean));
     drawer.scrollTop = 0;
     if (moving) focusTarget?.focus({ preventScroll: true });

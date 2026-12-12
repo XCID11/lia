@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, Months, NaiveDateTime, TimeDelta};
-use duckdb::{Connection, params, params_from_iter};
+use duckdb::{Connection, OptionalExt, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -149,6 +149,30 @@ impl HistogramInterval {
         };
         next.context("Timeline bucket end is outside the supported range")
     }
+}
+
+// Only the initial dashboard view chooses a clock. Explicit timeline queries
+// keep their requested basis, including UTC queries with no matching rows.
+pub(crate) fn overview(conn: &Connection) -> Result<Value> {
+    let transaction = conn.unchecked_transaction()?;
+    let mut data = query::overview(&transaction)?;
+    data["inventory"] = inventory::stats(&transaction)?;
+    if data["sources"] == 1 && data["records"] != 0 && data["records"] == data["unknown_timestamps"]
+    {
+        let sql = format!(
+            "SELECT records.source_id FROM {RECORDS_FROM}
+             WHERE {} AND records.local_timestamp IS NOT NULL LIMIT 1",
+            query::CURRENT_SOURCE,
+        );
+        if let Some(id) = transaction
+            .query_row(&sql, [], |row| row.get::<_, i64>(0))
+            .optional()?
+        {
+            data["local_clock_source"] = json!(id.to_string());
+        }
+    }
+    transaction.commit()?;
+    Ok(data)
 }
 
 pub(crate) fn histogram(
@@ -676,6 +700,40 @@ mod tests {
         let page = records_page(&conn, &state, &unreviewed, 10, 0, RecordOrder::Utc, None)?;
         assert_eq!(page["items"][0]["id"], 5);
         assert_eq!(page["items"][0]["classification"], "unreviewed");
+        Ok(())
+    }
+
+    #[test]
+    fn overview_suggests_only_a_single_active_clock_without_utc() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        reference::register(&conn)?;
+        let add = |conn: &mut Connection, file: &str, content: &str| -> Result<()> {
+            let csv = folder.path().join(file);
+            fs::write(&csv, format!("timestamp,value\n{content}"))?;
+            ingest::import(conn, &[csv], &ingest::ImportOptions::default())?;
+            Ok(())
+        };
+        add(&mut conn, "unavailable.csv", "unknown,x\n")?;
+        assert_eq!(overview(&conn)?["local_clock_source"], Value::Null);
+        conn.execute_batch("UPDATE sources SET archived = TRUE WHERE id = 1")?;
+        add(&mut conn, "local.csv", "2025-05-01T08:00:00,x\nunknown,y\n")?;
+        let local = overview(&conn)?;
+        assert_eq!(local["records"], 2);
+        assert_eq!(local["local_clock_source"], "2");
+        add(&mut conn, "other.csv", "2025-05-01T12:00:00,y\n")?;
+        assert_eq!(overview(&conn)?["local_clock_source"], Value::Null);
+        conn.execute_batch("UPDATE sources SET active = FALSE")?;
+        add(
+            &mut conn,
+            "mixed.csv",
+            "2025-05-01T03:00:00Z,z\n2025-05-01T08:00:00,x\n",
+        )?;
+        let mixed = overview(&conn)?;
+        assert_eq!(mixed["records"], 2);
+        assert_eq!(mixed["unknown_timestamps"], 1);
+        assert_eq!(mixed["local_clock_source"], Value::Null);
         Ok(())
     }
 

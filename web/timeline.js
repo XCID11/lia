@@ -13,6 +13,12 @@ const SOURCE_LOCAL = "source_local";
 const EMPTY_FILTERS = { source: "", q: "", field: "", value_json: "", from: "", to: "",
   time_basis: "utc", classification: null, group: null, within: null };
 
+export function initialClock(overview, scope = {}) {
+  const source = overview?.local_clock_source;
+  if (!source || scope.group || scope.within || (scope.source && String(scope.source) !== source)) return {};
+  return { source, time_basis: SOURCE_LOCAL };
+}
+
 function element(tag, className, ...children) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -126,6 +132,7 @@ function statusDot(status) {
 
 export function createTimeline({ readLogs, showEvidence, incompleteNotice, previewNotice }) {
   let filters = { ...EMPTY_FILTERS };
+  let automaticScope = {};
   let interval = "auto";
   let order = "time";
   let chartBounds = {};
@@ -201,13 +208,14 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     void load();
   });
   const clearGroup = action(["Group", icon("close", 13)], () => {
+    automaticScope = null;
     filters = { ...filters, group: null, within: null };
     syncControls();
     resetPage();
     void load();
   });
   clearGroup.setAttribute("aria-label", "Clear group");
-  const reset = action("Reset", () => { setFilters({}); void load(); }, "link-button");
+  const reset = action("Reset", () => { void refresh(true); }, "link-button");
   const applied = element("span", "timeline-applied");
   scope.append(clearGroup, clearTime, applied, reset);
   const advanced = element("div", "timeline-advanced",
@@ -404,6 +412,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
         anchor = null;
       }
       filters = updated;
+      automaticScope = null;
       feedback.hidden = true;
       syncControls();
       resetPage();
@@ -415,7 +424,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     }
   });
   intervalBox.addEventListener("change", () => { interval = intervalBox.value; anchor = null; void load(false, false); });
-  orderBox.addEventListener("change", () => { order = orderBox.value; resetPage(); void load(); });
+  orderBox.addEventListener("change", () => { automaticScope = null; order = orderBox.value; resetPage(); void load(); });
 
   function commonParams() {
     return { source: filters.source, q: filters.q, group: filters.group,
@@ -453,6 +462,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   }
 
   function bucketRange(index, extend) {
+    automaticScope = null;
     const bins = histogram.buckets;
     if (!extend || anchor == null) anchor = index;
     const first = bins[Math.min(anchor, index)];
@@ -534,7 +544,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
         : `Shown by ${unit}`);
     }
     if (histogram?.unknown_timestamps > 0) {
-      const missing = basis === SOURCE_LOCAL ? "a source-local timestamp" : "a timestamp";
+      const missing = basis === SOURCE_LOCAL ? "a source-local timestamp" : "a UTC timestamp";
       notes.push(`${NUMBERS.format(histogram.unknown_timestamps)} without ${missing}`);
     }
     if (!problem && histogram?.classification_complete === false) notes.push("Classification breakdown unavailable");
@@ -542,7 +552,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     chartSummary.replaceChildren(...[notes.join(" · "),
       bins.length > 1 ? element("span", "timeline-hint", "Shift-click to extend the range") : null,
       histogram?.unknown_timestamps > 0 && order === "time" && !filters.from && !filters.to
-        ? action("View in record order", () => { order = "record"; syncControls(); resetPage(); void load(); }, "link-button") : null,
+        ? action("View in record order", () => { automaticScope = null; order = "record"; syncControls(); resetPage(); void load(); }, "link-button") : null,
     ].filter(Boolean));
   }
 
@@ -699,14 +709,39 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     syncControls();
   }
 
+  async function refresh(reset = false) {
+    sourcesLoaded = false;
+    const scope = reset ? {} : automaticScope;
+    if (scope) {
+      const current = ++revision;
+      const overview = await readLogs("overview").catch(() => null);
+      if (current !== revision) return;
+      automaticScope = scope;
+      // Keep records visible without comparing different sources' wall times.
+      const clock = initialClock(overview, scope);
+      const noUtc = overview?.records > 0 && overview.records === overview.unknown_timestamps;
+      const defaultOrder = noUtc && !clock.source ? "record" : "time";
+      if (reset || defaultOrder !== order || (clock.time_basis ?? "utc") !== filters.time_basis
+          || (clock.source && clock.source !== filters.source)) {
+        order = defaultOrder;
+        setFilters({ ...scope, ...clock });
+      }
+    }
+    return load(true);
+  }
+
   syncControls();
   renderChart();
   renderColumns();
   renderTable();
   return {
     element: root,
-    setFilters,
-    refresh() { sourcesLoaded = false; return load(true); },
+    setFilters(next) {
+      // Explicit time bounds or clock selections always win over dashboard defaults.
+      automaticScope = next.time_basis || next.from || next.to || next.local_from || next.local_to ? null : next;
+      setFilters(next);
+    },
+    refresh,
     deactivate() { revision++; },
   };
 }

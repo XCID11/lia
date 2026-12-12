@@ -146,7 +146,7 @@ pre, code { font-family: var(--mono); }
 }
 .chart-key > .suspicious::before { background: var(--danger); }
 .volume-chart {
-  position: relative; margin: 22px 0 23px 37px; height: clamp(94px, 13vh, 160px);
+  position: relative; margin: 22px 0 23px 50px; height: clamp(94px, 13vh, 160px);
   display: flex; flex-direction: column; justify-content: space-between;
 }
 .chart-grid { position: relative; height: 1px; border-top: 1px dashed var(--border); }
@@ -272,6 +272,7 @@ details { margin-top: 8px; color: var(--muted); font-size: 13px; }
 .chapter { color: var(--muted); font-size: 13px; text-align: left; overflow-wrap: anywhere; }
 .chapter:hover { color: var(--ink); }
 .report-index .quiet-button { margin-top: 10px; }
+.chapter-picker { display: none; }
 .report-content { min-width: 0; color: #30343b; font-size: 16px; line-height: 1.7; overflow-wrap: anywhere; }
 .report-content h2, .report-content h3, .report-content h4 { margin: 1.25em 0 .5em; color: var(--ink); letter-spacing: -.02em; }
 .report-content h2 { font-size: 26px; }
@@ -290,6 +291,17 @@ details { margin-top: 8px; color: var(--muted); font-size: 13px; }
   .report-index { position: static; flex-flow: row wrap; align-items: center; margin-bottom: 25px; }
   .report-index .hint, .report-index .quiet-button { margin: 0; }
   .report-index .chapter { display: none; }
+  .chapter-picker { display: block; order: 1; width: 100%; }
+}
+@media (max-width: 600px) {
+  .report-content table, .report-content td, .report-content td:first-child { min-width: 0; }
+  .report-content .stack-columns, .stack-columns tbody, .stack-columns tr, .stack-columns td { display: block; }
+  .stack-columns thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .stack-columns tr { border-top: 1px solid var(--border); padding: 8px 0; }
+  .stack-columns td { padding: 3px 0; border-bottom: 0; }
+  .stack-columns td::before {
+    content: attr(data-label); display: block; color: var(--muted); font-size: 12px; font-weight: 550;
+  }
 }
 .report-content p + p { margin-top: .65em; }
 .report-content li { margin-bottom: .4em; }
@@ -356,7 +368,7 @@ details { margin-top: 8px; color: var(--muted); font-size: 13px; }
   .volume-header h2 { font-size: 14px; }
   .period { font-size: 11px; margin: 0; }
   .chart-key { margin-left: auto; font-size: 11px; }
-  .volume-chart { margin-left: 30px; margin-top: 18px; height: 90px; }
+  .volume-chart { margin-left: 46px; margin-top: 18px; height: 90px; }
   .chart-label, .chart-grid span { font-size: 10px; }
   .chart-tooltip { max-width: 130px; }
   .panel-header, .tab-header { gap: 12px; min-height: 52px; }

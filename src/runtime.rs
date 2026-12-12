@@ -752,6 +752,18 @@ pub fn web_reader(
             if data["payload_available"] == false {
                 data["raw"] = Value::Null;
             }
+            // The recorded clock remains useful when a case is viewed away
+            // from its originals. Keep it separate from payload verification.
+            if let Some(mut times) = query::citation_times(&conn, &[id])?.remove(&id) {
+                if times["original_timestamp"]
+                    .as_str()
+                    .is_some_and(|text| text.len() > 256)
+                {
+                    times["original_timestamp"] = Value::Null;
+                    times["original_timestamp_omitted"] = json!(true);
+                }
+                data["indexed_time"] = times;
+            }
             return Ok(data);
         }
         let conn = connection
@@ -767,9 +779,7 @@ pub fn web_reader(
                 if let Ok(mut pager) = pager.try_lock() {
                     pager.expire();
                 }
-                let mut data = query::overview(&conn)?;
-                data["inventory"] = inventory::stats(&conn)?;
-                Ok(data)
+                web_timeline::overview(&conn)
             }
             "coverage" => coverage::summary(&conn, &State::open_read_only(&state_path)?),
             "sources" => query::sources(&conn, limit, input.offset),
