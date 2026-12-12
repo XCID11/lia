@@ -88,6 +88,8 @@ Use `--prompt` to provide specific investigation instructions.
 
 Generated reports are saved to `./case/reports/`.
 
+The reporting Skill uses a structured incident investigation report by default, including for preliminary or inconclusive cases. Ask for a shorter report when you need one.
+
 The Markdown file is the main report for reading. The accompanying `.evidence.json` records the cited evidence, verification status, saved aggregation results, and field comparisons performed.
 
 Reports use the following citation formats:

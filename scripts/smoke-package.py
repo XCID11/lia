@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -21,8 +22,8 @@ TOKEN = "lia-fixture-key"
 EXPLICIT_TOKEN = "lia-explicit-fixture-key"
 MODEL = "zip-fixture"
 PROMPT = "Describe the investigation using the test provider."
-RESUME_PROMPT = "Continue the same fixture conversation."
-INVESTIGATION_PROMPT = "Write a report about the indexed synthetic evidence."
+RESUME_PROMPT = "Continue the same fixture conversation and prepare an investigation report."
+INVESTIGATION_PROMPT = "Write a short report about the indexed synthetic evidence."
 DEFAULT_OBJECTIVE = "Investigate the supplied logs according to the system investigation policy."
 INVESTIGATION_ANSWER = "The packaged investigation saved its evidence report."
 REPORT_TITLE = "Packaged evidence report"
@@ -54,6 +55,9 @@ BAD_REVIEW_CALL = "fixture-invalid-citation"
 EDIT_CALL = "fixture-edit-report"
 REVIEW_CALL = "fixture-review-report"
 REPORT_CALL = "fixture-finalize-report"
+REPORTING_SKILL = Path("skills/reporting/SKILL.md")
+REPORTING_CALL = "fixture-reporting-skill"
+LOAD_REPORTING = (REPORTING_CALL, "lia_skill", {"name": "reporting"})
 INVALID_DRAFT_TEXT = "Malformed fixture argument. " * 320
 REPORT_STEPS = (
     ("fixture-index", "lia_index_source", {"id": 1}),
@@ -93,6 +97,7 @@ REPORT_STEPS = (
 )
 DEFAULT_REPORT_PATH = "default-objective.md"
 DEFAULT_STEPS = (
+    LOAD_REPORTING,
     ("fixture-default-index", "lia_index_source", {"id": 1}),
     ("fixture-default-draft", "lia_work_write", {
         "path": DEFAULT_REPORT_PATH, "content": "# Default objective\n\nThe synthetic original is [E1].\n",
@@ -255,16 +260,16 @@ def verify_provider_request(request, token=TOKEN):
     assert authorization == f"Bearer {token}", "Pi did not use the selected profile's fixture credential."
     tools = {tool["function"]["name"]: tool["function"] for tool in payload["tools"]}
     names = tools.keys()
-    assert {"lia_inventory", "lia_work_write", "lia_report_review", "lia_finalize_report"} <= names, names
+    assert {"lia_inventory", "lia_skill", "lia_work_write", "lia_report_review", "lia_finalize_report"} <= names, names
     assert "report_review" not in tools["lia_case_state"]["parameters"]["properties"]
     assert "lia_save_report" not in names, names
     assert all(name.startswith("lia_") for name in names), names
     return payload
 
 
-def user_messages(payload):
+def message_texts(payload, role):
     for message in payload["messages"]:
-        if message["role"] != "user":
+        if message["role"] != role:
             continue
         content = message.get("content", "")
         if isinstance(content, list):
@@ -285,7 +290,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert len(requests) == len(REPORT_STEPS) + 1, requests
     payloads = [verify_provider_request(request, EXPLICIT_TOKEN) for request in requests]
     first, last = payloads[0], payloads[-1]
-    objectives = list(user_messages(first))
+    objectives = list(message_texts(first, "user"))
     assert any(INVESTIGATION_PROMPT in prompt and "lia_finalize_report" in prompt for prompt in objectives), objectives
     indexed = read_result(last, "fixture-index")
     assert indexed["source_id"] == 1 and indexed["records"] == 1, indexed
@@ -460,13 +465,70 @@ def run_steps(args, env, server, steps, token=TOKEN, *, input_text=None):
     return result, payloads[0], payloads[-1]
 
 
+def verify_report_template(document):
+    markdown = document.decode("utf-8").replace("\r\n", "\n")
+    template_section = markdown.partition("\n## Default report template\n")[2]
+    fenced = re.search(r"^```(?:markdown|md)[ \t]*\n(.*?)\n```[ \t]*$", template_section, re.M | re.S)
+    assert fenced, "The bundled reporting skill must include the actual Markdown template."
+    template = fenced[1]
+    assert template.startswith("# "), template
+    assert re.findall(r"^## .+$", template, re.M) == [
+        "## 1. Executive Summary",
+        "## 2. Investigation Scope and Methodology",
+        "## 3. Timeline",
+        "## 4. Findings and Analysis",
+        "## 5. Root Cause and Attack Analysis",
+        "## 6. Impact Assessment",
+        "## 7. Incident Response Status",
+        "## 8. Recommendations and Next Steps",
+        "## 9. Limitations and Open Questions",
+        "## Appendix",
+    ], template
+    appendix = template.split("\n## Appendix\n", 1)[1]
+    assert re.findall(r"^### .+$", appendix, re.M) == [
+        "### A. Evidence",
+        "### B. Indicators",
+    ], appendix
+    header = template.split("\n## 1.", 1)[0].casefold()
+    for label in (
+        "investigation outcome", "report status", "incident status", "affected systems",
+        "investigation time range", "time basis", "report generation date",
+    ):
+        assert label in header, (label, header)
+    timeline = template.split("\n## 3. Timeline\n", 1)[1].split("\n## 4.", 1)[0]
+    row = next(line for line in timeline.splitlines() if line.startswith("|"))
+    assert [cell.strip().casefold() for cell in row.strip("|").split("|")] == [
+        "timestamp", "system or entity", "event", "evidence reference",
+    ], row
+
+
+def verify_reporting_skill(payload, expected, *, origin):
+    skill = read_tool_reply(payload, REPORTING_CALL)
+    assert skill["name"] == "reporting" and skill["origin"] == origin, skill
+    assert skill["sha256"] == sha256(expected).hexdigest() and skill["total_bytes"] == len(expected), skill
+    next_offset = skill["next_offset"]
+    assert skill["offset"] == 0 and (next_offset is None or 0 < next_offset < len(expected)), skill
+    assert skill["markdown"].encode("utf-8") == expected[:next_offset], "Pi returned different reporting instructions."
+
+
+def verify_reporting_prompt(payload, binary):
+    packaged = binary.parent / "pi" / "prompts" / "SYSTEM.md"
+    policy = packaged.read_text(encoding="utf-8").strip()
+    assert any(policy in message.replace("\r\n", "\n") for message in message_texts(payload, "system")), (
+        "Pi did not receive the shipped system prompt."
+    )
+    assert re.search(r"\b(?:Read|Load) the `reporting` [Ss]kill\b", policy), policy
+
+
 def verify_default_investigation(binary, root, source, env, server):
     case = root / "default objective case"
     result, first, last = run_steps(
         [str(binary), "-w", str(case), "investigate", str(source)], env, server, DEFAULT_STEPS, EXPLICIT_TOKEN,
     )
-    objectives = list(user_messages(first))
+    objectives = list(message_texts(first, "user"))
     assert any(f"Investigation objective\n{DEFAULT_OBJECTIVE}" in prompt for prompt in objectives), objectives
+    verify_reporting_prompt(first, binary)
+    verify_reporting_skill(last, (binary.parent / "pi" / REPORTING_SKILL).read_bytes(), origin="bundled")
     assert INVESTIGATION_ANSWER in result.stdout and "Saved report #1" in result.stderr, result
     assert read_result(last, REPORT_CALL)["verified_evidence"] == 1
     assert (case / "reports" / DEFAULT_REPORT_PATH).is_file()
@@ -474,6 +536,22 @@ def verify_default_investigation(binary, root, source, env, server):
     assert proof["direct_evidence"] == [1], proof
     assert proof["evidence"][0]["verified_sha256"] == sha256(source.read_bytes()).hexdigest(), proof
     assert not (case / ".lia-web.json").exists()
+
+
+def verify_custom_reporting(binary, root, env, server):
+    config = root / "local reporting config"
+    path = config / REPORTING_SKILL
+    path.parent.mkdir(parents=True)
+    custom = (
+        b"---\nname: reporting\ndescription: Local reporting fixture\n---\n\n"
+        b"# Local triage report\n\nWrite a short triage note.\n"
+    )
+    path.write_bytes(custom)
+    _, _, last = run_steps(
+        [str(binary), "-w", str(root / "custom reporting case"), "--skill-dir", str(config), "chat"],
+        env, server, (LOAD_REPORTING,), EXPLICIT_TOKEN, input_text="Prepare a short triage report.\n",
+    )
+    verify_reporting_skill(last, custom, origin="user")
 
 
 def verify_append(args, source, raw, evidence, env, server):
@@ -542,7 +620,10 @@ def verify_init(binary, root, env):
     summary = json.loads(invoke(args, env).stdout)
     assert "prompts/SYSTEM.md" in summary["created"], summary
     assert "skills/log-discovery/SKILL.md" in summary["created"], summary
+    assert REPORTING_SKILL.as_posix() in summary["created"], summary
     assert not (destination / "skills" / "evtxecmd").exists()
+    packaged_skill = binary.parent / "pi" / REPORTING_SKILL
+    assert (destination / REPORTING_SKILL).read_text(encoding="utf-8") == packaged_skill.read_text(encoding="utf-8")
     prompt = destination / "prompts" / "SYSTEM.md"
     packaged_prompt = binary.parent / "pi" / "prompts" / "SYSTEM.md"
     assert prompt.read_text(encoding="utf-8") == packaged_prompt.read_text(encoding="utf-8")
@@ -654,6 +735,7 @@ def main():
         env["OPENAI_API_KEY"] = "ambient-fixture-value"
         args = [str(binary), "--workspace", str(case)]
         assert invoke([str(binary), "--version"], env).stdout.startswith("lia ")
+        verify_report_template((binary.parent / "pi" / REPORTING_SKILL).read_bytes())
         verify_init(binary, root, env)
 
         with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
@@ -682,16 +764,21 @@ def main():
                 assert not (explicit_profile / "tmp").exists()
                 assert len(server.fixture_requests) == 1, server.fixture_requests
                 verify_provider_request(server.fixture_requests[0])
-                resumed, _, payload = run_steps([*args, "chat"], env, server, (), input_text=RESUME_PROMPT + "\n")
+                resumed, first, payload = run_steps(
+                    [*args, "chat"], env, server, (LOAD_REPORTING,), input_text=RESUME_PROMPT + "\n",
+                )
                 assert ANSWER in resumed.stdout, resumed
-                history = list(user_messages(payload))
+                history = list(message_texts(payload, "user"))
                 assert any(PROMPT in message for message in history), history
                 assert any(RESUME_PROMPT in message for message in history), history
+                verify_reporting_prompt(first, binary)
+                verify_reporting_skill(payload, (binary.parent / "pi" / REPORTING_SKILL).read_bytes(), origin="bundled")
                 assert len(list((case / "pi-sessions").glob("*.jsonl"))) == 1
                 portable_files = {item.name: item.read_bytes() for item in portable_profile.iterdir() if item.is_file()}
                 override_env = dict(env, LIA_PI_PROFILE=str(explicit_profile))
                 evidence, report, metadata = run_investigation(args, source, case, sha256(raw).hexdigest(), override_env, server)
                 verify_default_investigation(binary, root, source, override_env, server)
+                verify_custom_reporting(binary, root, override_env, server)
                 verify_interrupt(args, case, override_env, server)
                 verify_local_clock(binary, root, override_env, server)
                 assert source.read_bytes() == raw
@@ -708,7 +795,7 @@ def main():
 
         assert len(list((case / "pi-sessions").glob("*.jsonl"))) == 1
         verify_offline_view(args, case, report, metadata, env)
-    print("Extracted ZIP passed init, resumed chat, automatic investigation, evidence, case lock, and offline view.")
+    print("Extracted ZIP passed reporting skill selection, init, resumed chat, automatic investigation, evidence, case lock, and offline view.")
 
 
 if __name__ == "__main__":
