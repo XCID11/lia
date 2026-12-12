@@ -384,7 +384,7 @@ impl Context<'_> {
             );
         } else if request.snapshot.is_some() && !request.checks.is_empty() && !request.add_checks {
             bail!(
-                "To update checks on an existing review, pass add_checks: true with path, snapshot and checks."
+                "To update an existing review, copy field_check_args or replace_check, then supply equals from the draft. The request needs add_checks: true."
             );
         } else if request.add_checks || !request.resolve_checks.is_empty() {
             ensure!(
@@ -397,7 +397,7 @@ impl Context<'_> {
                     "resolve_checks",
                     "expected_sha256"
                 ]),
-                "Update checks with path and snapshot, or add checks to the completed review using the raw expected_sha256 instead."
+                "Finish paging, then add or correct checks with path and snapshot or the raw expected_sha256. Omit restart and offset."
             );
         } else if request.snapshot.is_some() {
             ensure!(
@@ -1431,7 +1431,7 @@ pub(crate) fn tools() -> Vec<Tool> {
     });
     let within = json!({
         "type":"object","additionalProperties":false,"required":["key_sha256","scope","grouping"],
-        "description":"Copy the members of bucket_scope directly into within (scope, grouping and optional canonical_where), and add the selected row's key_sha256.",
+        "description":"Copy scope, grouping and optional canonical_where from bucket_scope. Add the selected row's key_sha256.",
         "properties":{
             "key_sha256":{"type":"string"},"scope":{"type":"object"},"grouping":{"type":"object"},
             "canonical_where":{"type":"object"}
@@ -1467,8 +1467,8 @@ pub(crate) fn tools() -> Vec<Tool> {
         json!({"type":"boolean","description":"Keep up to 40 ranked buckets for paging."});
     group_properties["snapshot"] = json!({"type":"string","description":"Continue the same capture using only snapshot and its next_offset as offset. For an expired saved capture, read its query_id and query_offset in case_state."});
     let details = json!({"type":"boolean","description":"Expand metadata and coverage."});
-    let save = json!({"type":"boolean","description":"Save this measurement and return its query_id for a [Q] citation."});
-    let automatic_save = json!({"type":"boolean","description":"Saves by default and returns a query_id for [Q]. Set false to calculate without saving."});
+    let save = json!({"type":"boolean","description":"Save this page for a Q citation. Cite only a returned query_id."});
+    let automatic_save = json!({"type":"boolean","description":"Save by default. Cite only a returned query_id. Set false for a temporary measurement."});
     group_properties["details"] = details.clone();
     group_properties["save"] = automatic_save.clone();
     let options = json!({
@@ -1520,7 +1520,7 @@ pub(crate) fn tools() -> Vec<Tool> {
     cache_write["max_total_bytes"] = json!({"type":"integer","minimum":0,"maximum":materialize::DEFAULT_MAX_TOTAL_BYTES,
         "description":"Optional lower total case cache allowance."});
     query_properties["offset"] = json!({"type":"integer","minimum":0,"description":"Record position. Use after_id for continuation and omit offset."});
-    query_properties["sort"] = json!({"type":"string","enum":["id","timestamp","local_timestamp"],"description":"Order by ID (default), known UTC timestamp, or one indexed source's offsetless local_timestamp. Missing timestamps are disclosed."});
+    query_properties["sort"] = json!({"type":"string","enum":["id","timestamp","local_timestamp"],"description":"Order by ID (default), known UTC time or one source's offsetless local time. Check unknown_local_timestamps for local omissions."});
     query_properties["after_id"] = json!({"type":"integer","minimum":1,"description":"Use the previous result's next_after_id with the same scope and ordering."});
     query_properties["limit"] = json!({"type":"integer","minimum":1,"maximum":QUERY_MAX_PAGE_SIZE,"description":"Records per page. Defaults to 5."});
     query_properties["details"] = details.clone();
@@ -1528,12 +1528,12 @@ pub(crate) fn tools() -> Vec<Tool> {
     let selected_fields = json!({
         "type":"array","minItems":1,"maxItems":projection::MAX_FIELDS,"uniqueItems":true,
         "items":{"type":"string","minLength":1,"maxLength":256},
-        "description":"Typed fields without raw text. Use literal names or JSON Pointers such as /event/action."
+        "description":"Exact top-level keys or JSON Pointers from source schema, e.g. /event/action. Check missing_fields and omitted_fields separately from explicit nulls."
     });
     let decode_json = json!({
         "type":"array","minItems":1,"maxItems":projection::MAX_DECODE_JSON_PATHS,"uniqueItems":true,
         "items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^/"},
-        "description":"Optional JSON Pointers to string fields to decode before projection. Requires fields, e.g. decode_json [\"/payload\"] and fields [\"/payload/status\"]."
+        "description":"Decode inspected JSON strings at these pointers. Requires fields, e.g. decode_json [\"/payload\"] with fields [\"/payload/status\"]. Check decode_json_status."
     });
     query_properties["fields"] = selected_fields.clone();
     query_properties["decode_json"] = decode_json.clone();
@@ -1546,7 +1546,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         ("inventory", "List discovered files, including files without a record index. Use inventory_id to inspect or index a file.", json!({
             "path":{"type":"string","description":"Case-insensitive literal fragment of the file path. Use this to locate relevant files before paging."},
             "objective":{"type":"string","description":"Optional exact investigation objective for displaying no-finding reviews."},
-            "offset":{"type":"integer","minimum":0}
+            "offset":{"type":"integer","minimum":0,"description":"Continue with next_offset and the same filters."}
         }), json!([])),
         ("inspect_source", "Read all text in a registered tiny source (up to 2 KiB), with its SHA-256. Larger files return metadata.", json!({
             "id":{"type":"integer","minimum":1},
@@ -1567,10 +1567,10 @@ pub(crate) fn tools() -> Vec<Tool> {
         ("source_no_finding", "Record no relevant finding for one objective. Use the exact objective and SHA-256 from a complete inspect_source result in this session, and provide a reason.", json!({
             "id":{"type":"integer","minimum":1},"objective":{"type":"string"},"sha256":{"type":"string"},"note":{"type":"string"}
         }), json!(["id","objective","sha256","note"])),
-        ("sources", "List indexed revisions and import scopes, sample source schema, or summarize indexed source clocks.", json!({
+        ("sources", "List indexed revisions and import scopes, sample parsed fields, or summarize source clocks.", json!({
             "source":{"type":"integer","minimum":1,"description":"Select one indexed source ID."},
             "id":{"type":"integer","minimum":1,"description":"Alias for source. Supply only one of the two."},
-            "schema":{"type":"boolean","description":"Sample fields for source. Without source, list choices with detail_args. Field counts apply to sampled parsed records."},
+            "schema":{"type":"boolean","description":"Get paths and types from a bounded live parser sample. Without source, list choices with detail_args."},
             "timeline":{"type":"boolean","description":"Summarize UTC and local clocks for source. May be combined with schema on its first page. Inversions follow source byte order."},
             "offset":{"type":"integer","minimum":0,"description":"Use next_offset to page the current source list, import scopes or schema fields."}
         }), json!([])),
@@ -1578,7 +1578,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "source":{"type":"integer","description":"Optional indexed source ID filtering findings."},
             "finding_id":{"type":"integer","minimum":1},
             "todo_id":{"type":"integer","minimum":1,"description":"Read one task's description, status, and resolution without other filters."},
-            "query_id":{"type":"integer","minimum":1,"description":"Read one saved search, count or group by Q ID. May be paired with query_offset only."},
+            "query_id":{"type":"integer","minimum":1,"description":"Read the saved Q with optional query_offset. Put any chosen measurement_insert on its own line with blank lines around it."},
             "query_offset":{"type":"integer","minimum":0,"description":"For a saved group, read its next_offset within the saved window."},
             "queries":{"type":"boolean","description":"List saved searches, counts and groups. Use next_before as before to continue that list."},
             "text":{"type":"string","description":"Literal search for findings by title and body."},
@@ -1588,12 +1588,12 @@ pub(crate) fn tools() -> Vec<Tool> {
             "body_offset":{"type":"integer","minimum":0,"description":"For one finding, pass its body_next_offset to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
-        ("report_review", "Review a draft's evidence and claims. Copy next_args for continuation or publication. Use citation_warning_next_args to locate more citation issues. Add the draft's expected value to a field or clock check template.", json!({
+        ("report_review", "Verify a draft's citations and field claims. Start or resume by path. Follow next_tool and next_args.", json!({
             "path":{"type":"string","description":"Relative .md draft path under work/."},
             "restart":{"type":"boolean","description":"Recheck citation pages from the beginning. Omit when adding or resolving checks. Existing check history is preserved."},
             "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact source fields or JSON Pointers. Defaults to a short evidence excerpt."},
-            "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"Pointers to JSON-encoded strings for fields or checks."},
-            "checks":{"type":"array","maxItems":8,"description":"At most four per request when add_checks is true. Use a separate request for each batch.","items":{
+            "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"Decode inspected JSON strings at these pointers before selecting fields or checking decoded paths."},
+            "checks":{"type":"array","maxItems":8,"description":"Copy check templates from available_fields or clock_checks and supply equals from the draft.","items":{
                 "type":"object","additionalProperties":false,"required":["evidence_id","equals"],"properties":{
                     "check_id":{"type":"integer","minimum":1,"description":"Copy one unresolved check ID when correcting that check."},
                     "evidence_id":{"type":"integer","minimum":1},
@@ -1602,9 +1602,9 @@ pub(crate) fn tools() -> Vec<Tool> {
                     "equals":{"description":"Value claimed by the draft.","anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"}]}
                 }
             }},
-            "offset":{"type":"integer","minimum":0,"description":"Copy from next_args. Omit to resume by path."},
-            "snapshot":{"type":"string","description":"Copy from next_args. To add or replace checks, you may use the raw draft's expected_sha256 instead."},
-            "add_checks":{"type":"boolean","description":"After paging, add up to four checks or correct one by check_id. Supply snapshot or expected_sha256."},
+            "offset":{"type":"integer","minimum":0,"description":"Copy from next_args. Resume by path alone."},
+            "snapshot":{"type":"string","description":"Copy from next_args, field_check_args or replace_check."},
+            "add_checks":{"type":"boolean","description":"After the last page, use field_check_args or replace_check. Add up to four checks. Omit restart and offset."},
             "resolve_checks":{"type":"array","maxItems":4,"description":"Keep unresolved evidence in the audit after revising the draft to explain the uncertainty.","items":{
                 "type":"object","additionalProperties":false,"required":["check_id","reason"],"properties":{
                     "check_id":{"type":"integer","minimum":1},
@@ -1614,17 +1614,17 @@ pub(crate) fn tools() -> Vec<Tool> {
             "detail":{"type":"string","description":"Read saved Finding or Q details by citation. Does not advance review."},
             "expected_detail_sha256":{"type":"string","description":"Copy from next_args when continuing citation details."},
             "warning_offset":{"type":"integer","minimum":0,"description":"List citation warnings only. Start at 0 or copy citation_warning_next_args."},
-            "expected_sha256":{"type":"string","description":"Hash of the unexpanded draft. Optional revision check for any review request and required when paging warnings past offset zero."}
+            "expected_sha256":{"type":"string","description":"Raw draft hash. Can replace snapshot for add_checks. Required when paging warnings past offset zero."}
         }), json!(["path"])),
-        ("query", "Search indexed records. Results include an evidence ref, excerpts or selected fields, omissions and next_after_id for continuation.", query_properties, json!([])),
-        ("count", "Count indexed records with lia_query filters and save the measurement as Q by default. For a time-bounded question, set the search bounds explicitly. Check complete and omissions.", count_properties, json!([])),
-        ("group", "Group indexed records with lia_query filters. Choose one grouping or omit it for normalized messages. The total_groups describes the measured scope; capture_range describes up to 40 saved ranks. Replay with bucket_scope plus the row's key_sha256 as within. For lia_classify, put it in selector.within.", group_properties, json!([])),
-        ("read", "Read verified evidence by ID or copied E ref. Set fields for typed values without raw text. Omit fields to page original text with next_offset and snapshot.", json!({
+        ("query", "Search indexed records. Returns evidence refs, excerpts or selected fields, and coverage omissions.", query_properties, json!([])),
+        ("count", "Count indexed records with lia_query filters. Set explicit bounds for time-bounded questions. Check complete and omitted.", count_properties, json!([])),
+        ("group", "Group indexed records with lia_query filters. Choose one grouping or omit it for normalized messages. Compare total_groups with capture_range. Replay a bucket using bucket_scope and the row's key_sha256 as lia_query describes for within.", group_properties, json!([])),
+        ("read", "Read original evidence by ID or copied E ref. Check original_status. Set fields for typed values without raw text.", json!({
             "id":read_id,
             "ids":{"type":"array","minItems":1,"maxItems":8,"items":read_id,
                    "description":"Read a list of refs or IDs; a single result can continue from items[0]."},
             "offset":{"type":"integer","minimum":0,"description":"For one record, use next_offset with its snapshot. Counts Unicode scalar values."},
-            "context":{"type":"integer","minimum":1,"maximum":4,"description":"Adjacent records before and after one record. Omit offset and snapshot with context."},
+            "context":{"type":"integer","minimum":1,"maximum":4,"description":"Nearby records before and after one id. Use id for the center. Omit offset and snapshot."},
             "snapshot":{"type":"string","description":"Copy the token from that record's previous page in this run. For fresh verification, omit it and start at offset 0."},
             "fields":selected_fields,
             "decode_json":decode_json
@@ -1664,7 +1664,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "title":{"type":"string"}, "description":{"type":"string"}, "finding_id":{"type":"integer","minimum":1,"description":"Link a Finding when adding a task, or assert its existing link when editing."},
             "status":{"type":"string","enum":["pending","in_progress","completed","skipped"]}, "reason":{"type":"string"}
         }), json!(["action"])),
-        ("classify", "Preview a selector with an exact count and evidence samples. For a group bucket use selector.within. Review the preview, then set with the same selector, review token and required_evidence_ids as evidence. Or cite every exact member for up to three records. Revise or undo by decision ID.", json!({
+        ("classify", "Preview the matching count, omissions and evidence samples. For a group use selector.within as described by lia_query. Set with the same selector, review and required_evidence_ids as evidence. For up to three exact matches, cite every member to set directly. Revise or undo by decision ID.", json!({
             "action":{"type":"string","enum":["preview","set","revise","undo"]}, "id":{"type":"integer","minimum":1},
             "status":{"type":"string","enum":["suspicious","benign","undetermined"]},
             "reason":{"type":"string"}, "evidence":evidence_ids, "selector":selector,
@@ -1689,10 +1689,10 @@ pub(crate) fn tools() -> Vec<Tool> {
             "line_count":{"type":"integer","minimum":1,"maximum":WORK_LINE_READ_COUNT,"description":"Maximum complete lines to return. Defaults to 32 in line mode."},
             "anchor":{"type":"string","minLength":1,"maxLength":WORK_ANCHOR_BYTES,"description":"Exact unique literal to locate, up to 512 UTF-8 bytes. Omit offset."}
         }), json!(["path"])),
-        ("work_write", "Write, append or edit a work file. Use replace_lines for line edits and citation_fixes for confirmed references. Edits require the current SHA-256.", json!({
-            "path":{"type":"string"}, "content":{"type":"string"},
+        ("work_write", "Write, append or edit a work file. Edits require the current SHA-256.", json!({
+            "path":{"type":"string","description":"Relative to work/. Use .md for a report draft."}, "content":{"type":"string"},
             "expected_sha256":{"type":"string","description":"Current digest from work_read or the last successful edit."},
-            "append":{"type":"boolean"},
+            "append":{"type":"boolean","description":"Append content verbatim to the current revision."},
             "replace":{"type":"object","additionalProperties":false,"required":["old","new"],"description":"Copy a literal passage that occurs exactly once. Use work_read with anchor to locate it. Omit content and append.",
                 "properties":{"old":{"type":"string","minLength":1},"new":{"type":"string"}}},
             "replace_lines":{"type":"array","minItems":1,"maxItems":WORK_LINE_EDITS,"description":"Replace non-overlapping inclusive physical ranges in one revision. Empty content deletes a range.","items":{
@@ -1700,10 +1700,10 @@ pub(crate) fn tools() -> Vec<Tool> {
                     "start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"content":{"type":"string"}
                 }
             }},
-            "citation_fixes":{"type":"array","minItems":1,"maxItems":WORK_SPAN_EDITS,"description":"Confirm citation candidates by draft byte offset and exact existing IDs. Specify each ID separately.","items":{
+            "citation_fixes":{"type":"array","minItems":1,"maxItems":WORK_SPAN_EDITS,"description":"Repair an editable draft citation with the intended existing IDs.","items":{
                 "type":"object","additionalProperties":false,"required":["byte_offset","references"],"properties":{
                     "byte_offset":{"type":"integer","minimum":0,"description":"Copy the editable warning's byte_offset."},
-                    "references":{"type":"array","minItems":1,"maxItems":MAX_CITATION_FIX_REFERENCES,"items":{"type":"string","pattern":"^[EFQ][1-9][0-9]*$"}}
+                    "references":{"type":"array","minItems":1,"maxItems":MAX_CITATION_FIX_REFERENCES,"description":"Explicit IDs such as E12 or Q3 without brackets.","items":{"type":"string","pattern":"^[EFQ][1-9][0-9]*$"}}
                 }
             }}
         }), json!(["path"])),
@@ -1715,7 +1715,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!(["path"])),
         ("materialize", "Cache indexed log text for a selected window of one source. Evidence IDs remain stable. Returns counts and byte totals.", cache_write, json!(["source_id"])),
         ("unmaterialize", "Evict cached log text for a selected window after verifying the original. Returns counts and byte totals.", cache_window, json!(["source_id"])),
-        ("finalize_report", "Publish a saved draft using the review_token from its completed report review.", json!({
+        ("finalize_report", "Publish the reviewed revision. Copy next_args from a publishable report_review and add title.", json!({
             "path":{"type":"string","description":"Relative .md path under work/. Publishes at the same relative path under reports/."},
             "title":{"type":"string"}, "scope":selector,
             "expected_sha256":{"type":"string","description":"Optional additional check against the current draft hash."},
@@ -1851,7 +1851,7 @@ impl TryFrom<ImportParserConfig> for ParserDefinition {
     fn try_from(input: ImportParserConfig) -> Result<Self> {
         ensure!(
             input.timestamp_offset.is_none(),
-            "A model cannot set timestamp_offset. Use an offset present in the source, or ask the operator to register a trusted CLI parser. Otherwise keep timestamps without timezone unknown."
+            "A model cannot set timestamp_offset. Use offsets recorded in the source. Keep UTC unknown for timestamps without a verified offset."
         );
         let rule = match (input.kind, input.pattern, input.delimiter, input.fields) {
             (ImportParserKind::Native, None, None, None) => ParserRule::Native,
@@ -1894,7 +1894,7 @@ fn model_import_options(
         .unwrap_or(false);
     ensure!(
         !previously_assumed,
-        "The registered parser has a fixed timezone from earlier agent settings. Preview new options without timestamp_offset, or ask the operator to confirm an explicit CLI parser before changing this index."
+        "The registered parser has a fixed timezone from earlier agent settings. Preview explicit parser options that omit timestamp_offset and review the clock interpretation before reindexing."
     );
     Ok(None)
 }
@@ -3293,7 +3293,7 @@ fn classify(
     let mut search = selector.unwrap_or_default().unpaged_selector()?;
     ensure!(
         all || !search.is_empty(),
-        "Classify set needs a selector with the reviewed filters. Use the same selector for preview and set. Use all only for an intentional whole-case decision."
+        "Supply a selector with the reviewed filters. Use the same selector for preview and set. Use all only for the entire indexed case."
     );
     let _filter = coverage::prepare_filter(conn, state, &mut search)?;
     let selection = match query::classification_scope(conn, &search, all) {
@@ -5095,7 +5095,7 @@ mod tests {
         assert!(
             missing_selector
                 .to_string()
-                .contains("Classify set needs a selector")
+                .contains("Supply a selector with the reviewed filters")
         );
         assert!(state.classifications()?.is_empty());
         let whole_case = context.execute(

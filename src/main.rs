@@ -448,9 +448,7 @@ async fn launch_pi(
     if let PiMode::Automatic { objective } = mode {
         let objective = objective.as_deref().unwrap_or(DEFAULT_OBJECTIVE);
         command.arg("--print").arg(format!(
-            "Follow the investigation objective below. Read the reporting skill before drafting. Save a Markdown draft with lia_work_write, continue it with lia_report_review, then use lia_finalize_report when the draft is publishable. \
-             Cite records as [E42], findings as [F12], and saved searches or aggregates as [Q3] using their actual IDs. Record an explicit no-findings result when appropriate. \
-             Include remaining scope and limitations.\n\nInvestigation objective\n{objective}"
+            "Investigate the user's objective below. Publish a reviewed report.\n\nInvestigation objective\n{objective}"
         ));
         command.stdin(std::process::Stdio::null());
     }

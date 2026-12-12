@@ -15,7 +15,7 @@ const MAX_DRAFT_PATH_BYTES = 1024;
 const MAX_REVIEW_ARGS_BYTES = 1240;
 const MAX_WATCHED_DRAFTS = 16;
 const OBJECTIVE_MARKER = "\n\nInvestigation objective\n";
-const OBJECTIVE_WRAPPER = "Investigate the user's objective below.";
+const OBJECTIVE_WRAPPERS = ["Investigate the user's objective below.", "Follow the investigation objective below."];
 const MEASUREMENT_LABELS = new Map([
   ["matching_records", "records matching the base selector"],
   ["scope_records", "records searched for patterns"],
@@ -95,7 +95,7 @@ function operatorText(entry: SessionEntry): string | undefined {
 }
 
 function objectiveStart(text: string): number {
-  return text.startsWith(OBJECTIVE_WRAPPER) ? text.indexOf(OBJECTIVE_MARKER) : -1;
+  return OBJECTIVE_WRAPPERS.some((prefix) => text.startsWith(prefix)) ? text.indexOf(OBJECTIVE_MARKER) : -1;
 }
 
 function operatorPrompts(branch: SessionEntry[], redact: Options["redact"]) {

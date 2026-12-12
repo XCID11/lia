@@ -57,7 +57,16 @@ REVIEW_CALL = "fixture-review-report"
 REPORT_CALL = "fixture-finalize-report"
 REPORTING_SKILL = Path("skills/reporting/SKILL.md")
 REPORTING_CALL = "fixture-reporting-skill"
+AUTOMATIC_REPORTING_CALL = "fixture-automatic-reporting-skill"
 LOAD_REPORTING = (REPORTING_CALL, "lia_skill", {"name": "reporting"})
+MANUAL_DRAFT_CALL = "fixture-manual-draft"
+MANUAL_DRAFT_PATH = "manual-draft.md"
+MANUAL_REPORT_STEPS = (
+    LOAD_REPORTING,
+    (MANUAL_DRAFT_CALL, "lia_work_write", {
+        "path": MANUAL_DRAFT_PATH, "content": "# Fixture draft\n\nSynthetic manual report draft.\n",
+    }),
+)
 INVALID_DRAFT_TEXT = "Malformed fixture argument. " * 320
 REPORT_STEPS = (
     ("fixture-index", "lia_index_source", {"id": 1}),
@@ -73,6 +82,7 @@ REPORT_STEPS = (
     (SAVED_GROUP_CALL, "lia_case_state", {"query_id": 3}),
     (FINDING_CALL, "lia_finding", {"kind": "fact", "title": "Fixture count",
                                   "body": "The scoped text search returned zero rows.", "query_ids": [2]}),
+    (AUTOMATIC_REPORTING_CALL, "lia_skill", {"name": "reporting"}),
     (INVALID_DRAFT_CALL, "lia_work_write", {"content": INVALID_DRAFT_TEXT, "evidence": [1]}),
     (INVALID_QUERY_CALL, "lia_query", {
         "sort": "Opaque fixture sort value. " * 320,
@@ -96,10 +106,11 @@ REPORT_STEPS = (
     (REPORT_CALL, "lia_finalize_report", {"path": REPORT_PATH, "title": REPORT_TITLE}),
 )
 DEFAULT_REPORT_PATH = "default-objective.md"
+DEFAULT_DRAFT_CALL = "fixture-default-draft"
 DEFAULT_STEPS = (
     LOAD_REPORTING,
     ("fixture-default-index", "lia_index_source", {"id": 1}),
-    ("fixture-default-draft", "lia_work_write", {
+    (DEFAULT_DRAFT_CALL, "lia_work_write", {
         "path": DEFAULT_REPORT_PATH, "content": "# Default objective\n\nThe synthetic original is [E1].\n",
     }),
     (REVIEW_CALL, "lia_report_review", {"path": DEFAULT_REPORT_PATH}),
@@ -291,7 +302,13 @@ def run_investigation(args, source, case, original_sha, env, server):
     payloads = [verify_provider_request(request, EXPLICIT_TOKEN) for request in requests]
     first, last = payloads[0], payloads[-1]
     objectives = list(message_texts(first, "user"))
-    assert any(INVESTIGATION_PROMPT in prompt and "lia_finalize_report" in prompt for prompt in objectives), objectives
+    assert any(
+        f"Investigation objective\n{INVESTIGATION_PROMPT}" in prompt and "Publish a reviewed report." in prompt
+        for prompt in objectives
+    ), objectives
+    expected_skill = (Path(args[0]).parent / "pi" / REPORTING_SKILL).read_bytes()
+    verify_reporting_skill(last, expected_skill, origin="bundled", call=AUTOMATIC_REPORTING_CALL)
+    verify_reporting_trace(args, env, DRAFT_CALL, expected_skill, origin="bundled")
     indexed = read_result(last, "fixture-index")
     assert indexed["source_id"] == 1 and indexed["records"] == 1, indexed
     evidence = read_result(last, "fixture-read-original")
@@ -502,13 +519,29 @@ def verify_report_template(document):
     ], row
 
 
-def verify_reporting_skill(payload, expected, *, origin):
-    skill = read_tool_reply(payload, REPORTING_CALL)
+def verify_reporting_skill(payload, expected, *, origin, call=REPORTING_CALL):
+    skill = read_tool_reply(payload, call)
     assert skill["name"] == "reporting" and skill["origin"] == origin, skill
     assert skill["sha256"] == sha256(expected).hexdigest() and skill["total_bytes"] == len(expected), skill
     next_offset = skill["next_offset"]
     assert skill["offset"] == 0 and (next_offset is None or 0 < next_offset < len(expected)), skill
     assert skill["markdown"].encode("utf-8") == expected[:next_offset], "Pi returned different reporting instructions."
+
+
+def verify_reporting_trace(args, env, draft_call, expected, *, origin):
+    runs = json.loads(invoke([*args, "trace", "list"], env).stdout)
+    latest = max(runs, key=lambda run: run["id"])
+    lines = invoke([*args, "trace", "export", str(latest["id"])], env).stdout.splitlines()
+    events = [event for event in map(json.loads, lines) if event["type"] == "event"]
+    reads = [event for event in events if event["kind"] == "skill.read"]
+    assert len(reads) == 1, [event["data"] for event in reads]
+    read = reads[0]
+    assert read["data"]["name"] == "reporting" and read["data"]["origin"] == origin, read["data"]
+    assert read["data"]["sha256"] == sha256(expected).hexdigest(), read["data"]
+    first_draft = next(event for event in events if event["kind"] == "tool.status"
+                       and event["data"]["tool"] == "work_write" and event["data"]["status"] == "completed")
+    assert first_draft["data"]["provider_call_sha256"] == sha256(draft_call.encode()).hexdigest(), first_draft["data"]
+    assert read["sequence"] < first_draft["sequence"], "Draft was written before reading the reporting skill."
 
 
 def verify_reporting_prompt(payload, binary):
@@ -517,18 +550,55 @@ def verify_reporting_prompt(payload, binary):
     assert any(policy in message.replace("\r\n", "\n") for message in message_texts(payload, "system")), (
         "Pi did not receive the shipped system prompt."
     )
-    assert re.search(r"\b(?:Read|Load) the `reporting` [Ss]kill\b", policy), policy
+    assert re.search(r"\b(?:Read|Load) (?:the )?`reporting`(?: [Ss]kill)? before drafting\b", policy), policy
+
+
+def verify_objective_checkpoint(binary, env):
+    bundle = binary.parent / "pi"
+    node = bundle / "node" / "bin" / ("node.exe" if os.name == "nt" else "node")
+    module = (bundle / "extension" / "compaction.ts").as_uri()
+    fixture = r"""
+import assert from 'node:assert/strict';
+const { registerCaseCompaction } = await import(process.argv[1]);
+const handlers = new Map();
+registerCaseCompaction({ on: (name, handler) => handlers.set(name, handler) }, {
+  caseId: 'checkpoint-fixture', redact: (text) => text, unresolvedOperations: () => [],
+  readCase: async () => ({ findings: { items: [] }, open_todos: [] }),
+});
+const context = { sessionManager: { getSessionId: () => 'checkpoint-fixture',
+  buildSessionProjection: () => ({ entries: [] }) } };
+const user = (text) => ({ type: 'message', message: { role: 'user', content: text } });
+const wrap = (prefix, objective) => `${prefix} ${'Wrapper padding. '.repeat(50)}\n\nInvestigation objective\n${objective}`;
+const prefixes = ["Investigate the user's objective below.", 'Follow the investigation objective below.'];
+const objective = 'Review the current caf\u00e9 audit objective';
+for (const prefix of prefixes) {
+  const { compaction } = await handlers.get('session_before_compact')({
+    branchEntries: [user(wrap(prefixes[0], 'Earlier unrelated objective')),
+      user(wrap(prefix, objective)), user('A short follow-up')],
+    preparation: { firstKeptEntryId: 'fixture-tail', tokensBefore: 100,
+      messagesToSummarize: [], turnPrefixMessages: [] },
+    signal: new AbortController().signal,
+  }, context);
+  assert.ok(compaction.summary.includes(`Objective:\n- ${objective}`));
+  assert.match(compaction.summary, /Recent operator message: A short follow-up/);
+  assert.doesNotMatch(compaction.summary, /Earlier unrelated objective|Wrapper padding/);
+}
+"""
+    invoke([str(node), "--input-type=module", "--eval", fixture, module], env)
 
 
 def verify_default_investigation(binary, root, source, env, server):
     case = root / "default objective case"
+    args = [str(binary), "-w", str(case)]
     result, first, last = run_steps(
-        [str(binary), "-w", str(case), "investigate", str(source)], env, server, DEFAULT_STEPS, EXPLICIT_TOKEN,
+        [*args, "investigate", str(source)], env, server, DEFAULT_STEPS, EXPLICIT_TOKEN,
     )
     objectives = list(message_texts(first, "user"))
     assert any(f"Investigation objective\n{DEFAULT_OBJECTIVE}" in prompt for prompt in objectives), objectives
     verify_reporting_prompt(first, binary)
-    verify_reporting_skill(last, (binary.parent / "pi" / REPORTING_SKILL).read_bytes(), origin="bundled")
+    expected_skill = (binary.parent / "pi" / REPORTING_SKILL).read_bytes()
+    verify_reporting_skill(last, expected_skill, origin="bundled")
+    verify_reporting_trace(args, env, DEFAULT_DRAFT_CALL, expected_skill, origin="bundled")
     assert INVESTIGATION_ANSWER in result.stdout and "Saved report #1" in result.stderr, result
     assert read_result(last, REPORT_CALL)["verified_evidence"] == 1
     assert (case / "reports" / DEFAULT_REPORT_PATH).is_file()
@@ -547,11 +617,11 @@ def verify_custom_reporting(binary, root, env, server):
         b"# Local triage report\n\nWrite a short triage note.\n"
     )
     path.write_bytes(custom)
-    _, _, last = run_steps(
-        [str(binary), "-w", str(root / "custom reporting case"), "--skill-dir", str(config), "chat"],
-        env, server, (LOAD_REPORTING,), EXPLICIT_TOKEN, input_text="Prepare a short triage report.\n",
-    )
+    args = [str(binary), "-w", str(root / "custom reporting case")]
+    _, _, last = run_steps([*args, "--skill-dir", str(config), "chat"], env, server, MANUAL_REPORT_STEPS,
+                           EXPLICIT_TOKEN, input_text="Prepare a short triage report.\n")
     verify_reporting_skill(last, custom, origin="user")
+    verify_reporting_trace(args, env, MANUAL_DRAFT_CALL, custom, origin="user")
 
 
 def verify_append(args, source, raw, evidence, env, server):
@@ -736,6 +806,7 @@ def main():
         args = [str(binary), "--workspace", str(case)]
         assert invoke([str(binary), "--version"], env).stdout.startswith("lia ")
         verify_report_template((binary.parent / "pi" / REPORTING_SKILL).read_bytes())
+        verify_objective_checkpoint(binary, env)
         verify_init(binary, root, env)
 
         with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
@@ -765,14 +836,17 @@ def main():
                 assert len(server.fixture_requests) == 1, server.fixture_requests
                 verify_provider_request(server.fixture_requests[0])
                 resumed, first, payload = run_steps(
-                    [*args, "chat"], env, server, (LOAD_REPORTING,), input_text=RESUME_PROMPT + "\n",
+                    [*args, "chat"], env, server, MANUAL_REPORT_STEPS, input_text=RESUME_PROMPT + "\n",
                 )
                 assert ANSWER in resumed.stdout, resumed
                 history = list(message_texts(payload, "user"))
                 assert any(PROMPT in message for message in history), history
                 assert any(RESUME_PROMPT in message for message in history), history
                 verify_reporting_prompt(first, binary)
-                verify_reporting_skill(payload, (binary.parent / "pi" / REPORTING_SKILL).read_bytes(), origin="bundled")
+                expected_skill = (binary.parent / "pi" / REPORTING_SKILL).read_bytes()
+                verify_reporting_skill(payload, expected_skill, origin="bundled")
+                assert read_result(payload, MANUAL_DRAFT_CALL)["path"] == MANUAL_DRAFT_PATH
+                verify_reporting_trace(args, env, MANUAL_DRAFT_CALL, expected_skill, origin="bundled")
                 assert len(list((case / "pi-sessions").glob("*.jsonl"))) == 1
                 portable_files = {item.name: item.read_bytes() for item in portable_profile.iterdir() if item.is_file()}
                 override_env = dict(env, LIA_PI_PROFILE=str(explicit_profile))
