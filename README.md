@@ -131,6 +131,20 @@ The dashboard shows the files under investigation, the timeline, grouping result
 The model chooses which logs to examine, tests explanations, and writes the report. Pi Coding Agent runs the conversation, calls the model and tools, and manages context. LIA Core indexes and searches logs, tracks original evidence, stores investigation state, and checks report citations and source integrity. Skills provide investigation guidance and the standard report structure.
 
 ```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    primaryColor: "#ffffff"
+    primaryTextColor: "#242424"
+    primaryBorderColor: "#888888"
+    lineColor: "#777777"
+    fontFamily: "Arial"
+  flowchart:
+    curve: linear
+    nodeSpacing: 24
+    rankSpacing: 36
+---
 flowchart TD
     User["User"] <-->|Request / Response| Pi
     LLM["LLM"] <-->|Reasoning| Pi
