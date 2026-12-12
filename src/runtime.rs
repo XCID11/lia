@@ -223,13 +223,16 @@ impl EvidencePager {
     }
 }
 
-fn verification_time(evidence: &ingest::Evidence) -> Option<DateTime<Utc>> {
-    (evidence.payload_available
+pub(crate) fn verified_payload(evidence: &ingest::Evidence) -> bool {
+    evidence.payload_available
         && matches!(
             evidence.original_status,
             "verified" | "verified_indexed" | "verified_prefix"
-        ))
-    .then(Utc::now)
+        )
+}
+
+fn verification_time(evidence: &ingest::Evidence) -> Option<DateTime<Utc>> {
+    verified_payload(evidence).then(Utc::now)
 }
 
 pub(crate) fn evidence_page(
@@ -749,6 +752,10 @@ pub fn web_reader(
                 objective_sha256,
             });
         match resource {
+            "assets" => {
+                let graph = State::open_read_only(&state_path)?.dashboard_graph()?;
+                crate::web_assets::sample(&conn, &graph, &cancelled)
+            }
             "overview" => {
                 if let Ok(mut pager) = pager.try_lock() {
                     pager.expire();

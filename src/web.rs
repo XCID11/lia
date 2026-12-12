@@ -26,6 +26,7 @@ use crate::{query::RecordOrder, web_timeline::TimeBasis};
 const INDEX: &str = include_str!("../web/index.html");
 const STYLE: &str = include_str!("../web/style.css");
 const SCRIPT: &str = include_str!("../web/app.js");
+const ICON_SCRIPT: &str = include_str!("../web/icons.js");
 const GRAPH_STYLE: &str = include_str!("../web/graph.css");
 const GRAPH_SCRIPT: &str = include_str!("../web/graph.js");
 const FILES_STYLE: &str = include_str!("../web/files.css");
@@ -203,6 +204,10 @@ fn router(state: WebState) -> Router {
         .route(
             "/app.js",
             get(|| async { asset("text/javascript; charset=utf-8", SCRIPT) }),
+        )
+        .route(
+            "/icons.js",
+            get(|| async { asset("text/javascript; charset=utf-8", ICON_SCRIPT) }),
         )
         .route(
             "/graph.css",
@@ -599,6 +604,7 @@ async fn log_data(
     if !matches!(
         resource.as_str(),
         "overview"
+            | "assets"
             | "inventory"
             | "sources"
             | "groups"

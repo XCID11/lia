@@ -890,6 +890,17 @@ def verify_offline_view(args, case, report, metadata, env):
             headers = {"Authorization": f"Lia {address['token']}"}
             opener = build_opener(ProxyHandler({}))
 
+            with opener.open(base, timeout=10) as response:
+                page = response.read().decode()
+                assert 'class="brand"' in page and '>LIA</a>' in page
+                assert 'name="color-scheme" content="light"' in page
+            for asset in ("app.js", "icons.js", "graph.js", "timeline.js", "style.css", "graph.css"):
+                with opener.open(f"{base}/{asset}", timeout=10) as response:
+                    assert response.read(), asset
+            with opener.open(Request(f"{base}/api/logs/assets", headers=headers), timeout=10) as response:
+                sample = json.load(response)
+                assert 0 < sample["examined"] <= sample["limit"]
+                assert all(edge["kind"] == "co_occurrence" and edge["evidence"] for edge in sample["links"])
             with opener.open(Request(f"{base}/api/case/reports?id=1", headers=headers), timeout=10) as response:
                 assert json.load(response)["markdown"] == report
             with opener.open(Request(f"{base}/api/case/report-evidence?id=1", headers=headers), timeout=10) as response:

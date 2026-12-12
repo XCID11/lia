@@ -1,12 +1,13 @@
-import { renderGraph } from "./graph.js";
+import { icon } from "./icons.js";
+import { assetNetwork, renderGraph } from "./graph.js";
 import { filesView } from "./files.js";
 import { createTimeline } from "./timeline.js";
 import { renderActivity, renderActivityDetails } from "./activity.js";
 import { groupsView } from "./groups.js";
 
 const views = {
-  overview: "Overview", timeline: "Timeline", files: "Files", groups: "Groups",
-  findings: "Findings", graph: "Graph", classifications: "Classifications", todos: "Tasks",
+  overview: "Case overview", timeline: "Events", files: "Events", groups: "Events",
+  findings: "Findings", assets: "Assets", classifications: "Events", todos: "Tasks",
   activity: "Activity", reports: "Reports",
 };
 
@@ -45,6 +46,9 @@ let findingId = null;
 let caseItemId = null;
 let pageOffset = 0;
 const pageCursors = [null];
+let assetRoute;
+let overviewGraph;
+let renderedGraphRevision;
 let overviewCounts;
 let overviewVolume;
 let volumeError;
@@ -65,6 +69,9 @@ let filesPane;
 let groupsPane;
 const sourceLabels = new Map();
 let logQueue = Promise.resolve();
+
+for (const target of document.querySelectorAll("[data-icon]")) target.prepend(icon(target.dataset.icon));
+document.querySelector("#explore-events").append(icon("arrow", 16));
 
 function element(tag, className = "", ...children) {
   const node = document.createElement(tag);
@@ -476,14 +483,28 @@ function activityFilters() {
   return element("div", "filter-bar", element("label", "", "Actor ", select));
 }
 
-function reportLine(line, start, citations) {
+// Render a small, inert Markdown subset. Keep offsets in the original line for
+// the citation spans supplied by Core, including in table cells.
+function inlineText(text) {
+  const parts = [];
+  let previous = 0;
+  for (const match of text.matchAll(/\*\*([^*]+)\*\*|\x60([^\x60]+)\x60/gu)) {
+    parts.push(text.slice(previous, match.index),
+      match[1] ? element("strong", "", match[1]) : element("code", "", match[2]));
+    previous = match.index + match[0].length;
+  }
+  parts.push(text.slice(previous));
+  return parts;
+}
+
+function reportLine(line, start, citations, reportId, end = line.length) {
   const content = [];
   for (const citation of citations) {
     const prefix = { evidence: "E", finding: "F", query: "Q" }[citation.kind];
     if (!prefix) continue;
     const label = `[${prefix}${citation.id}]`;
-    if (citation.start < start || !line.startsWith(label, citation.start)) continue;
-    content.push(line.slice(start, citation.start));
+    if (citation.start < start || citation.start >= end || !line.startsWith(label, citation.start)) continue;
+    content.push(...inlineText(line.slice(start, citation.start)));
     start = citation.start + label.length;
     if (citation.kind === "query") {
       content.push(savedQueryButton(citation.id, "link-button"));
@@ -491,15 +512,26 @@ function reportLine(line, start, citations) {
     }
     const target = citation.kind === "evidence"
       ? button(label, () => void showEvidence(citation.id), "link-button")
-      : link(label, "findings/" + citation.id);
+      : button(label, () => void showReportEvidence(reportId, citation.id), "link-button");
     target.setAttribute("aria-label", `${label} ${citation.kind === "evidence" ? "Open evidence" : "Open finding"}`);
     content.push(target);
   }
-  content.push(line.slice(start));
+  content.push(...inlineText(line.slice(start, end)));
   return content;
 }
 
-function reportView(markdown, citations) {
+function reportTableRow(line, refs, reportId, tag) {
+  const row = element("tr");
+  let start = line.indexOf("|") + 1;
+  for (let i = start; i < line.length; i++) {
+    if (line[i] !== "|" || line[i - 1] === "\\") continue;
+    row.append(element(tag, "", reportLine(line, start, refs, reportId, i)));
+    start = i + 1;
+  }
+  return row;
+}
+
+function reportView({ id, markdown, citations, title, created_at, evidence_available }) {
   const article = element("article", "report-content");
   const byLine = new Map();
   for (const citation of list(citations)) {
@@ -509,7 +541,15 @@ function reportView(markdown, citations) {
   let code = null;
   let fence = null;
   let bullets = null;
-  for (const [lineNumber, line] of String(markdown ?? "").split("\n").entries()) {
+  const lines = String(markdown ?? "").split("\n");
+  let rows = null;
+  const metadataStart = evidence_available ? lines.lastIndexOf("## LIA case and evidence references") : -1;
+  for (let lineNumber = 0; lineNumber < lines.length; lineNumber++) {
+    const line = lines[lineNumber];
+    if (lineNumber === metadataStart && !code) {
+      article.append(description("Case and evidence references", lines.slice(lineNumber + 1).join("\n").trim()));
+      break;
+    }
     const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (code) {
       if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) {
@@ -518,30 +558,51 @@ function reportView(markdown, citations) {
       } else code.push(line);
       continue;
     }
+    const refs = byLine.get(lineNumber) ?? [];
+    const tableLine = /^\s*\|.*\|\s*$/.test(line);
+    if (!tableLine) rows = null;
+    if (rows) {
+      rows.append(reportTableRow(line, refs, id, "td"));
+      continue;
+    }
+    if (tableLine && /^\s*\|(?:\s*:?-+:?\s*\|)+\s*$/.test(lines[lineNumber + 1])) {
+      rows = element("tbody");
+      article.append(element("div", "table-wrap", element("table", "",
+        element("thead", "", reportTableRow(line, refs, id, "th")), rows)));
+      lineNumber++;
+      bullets = null;
+      continue;
+    }
     if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
       fence = marker[1];
       code = [];
       bullets = null;
       continue;
     }
-    const refs = byLine.get(lineNumber) ?? [];
     const heading = /^(#{1,6})[ \t]+/.exec(line);
     if (heading) {
-      article.append(element("h" + Math.min(6, heading[1].length + 1), "", reportLine(line, heading[0].length, refs)));
+      article.append(element("h" + Math.min(6, heading[1].length + 1), "", reportLine(line, heading[0].length, refs, id)));
       bullets = null;
     } else if (/^[-*]\s/.test(line)) {
       if (!bullets) {
         bullets = element("ul");
         article.append(bullets);
       }
-      bullets.append(element("li", "", reportLine(line, 2, refs)));
+      bullets.append(element("li", "", reportLine(line, 2, refs, id)));
     } else {
-      if (line.trim()) article.append(element("p", "", reportLine(line, 0, refs)));
+      if (line.trim()) article.append(element("p", "", reportLine(line, 0, refs, id)));
       bullets = null;
     }
   }
   if (code) article.append(element("pre", "", code.join("\n")));
-  return article;
+  if (article.firstElementChild?.tagName !== "H2") article.prepend(element("h2", "", title));
+  const aside = element("nav", "report-index", link("All reports", "reports"),
+    element("p", "hint", String(created_at).replace("T", " ").replace(/\.\d+Z$/, " UTC")));
+  for (const heading of article.querySelectorAll("h3")) {
+    aside.append(button(heading.textContent, () => heading.scrollIntoView({ block: "start" }), "chapter"));
+  }
+  if (evidence_available) aside.append(button("Evidence details", () => void showReportEvidence(id)));
+  return element("div", "report-reader", aside, article);
 }
 
 function reports(items) {
@@ -556,11 +617,7 @@ async function caseView(view, id) {
   const params = { limit: pageSize, before };
   if (view === "reports" && id != null) {
     const report = await fetchJson("/api/case/reports", { id });
-    return panel(report.title, [
-      element("div", "item-tag-row", element("p", "item-meta", report.created_at),
-        report.evidence_available ? button("Evidence details", () => void showReportEvidence(id)) : null),
-      reportView(report.markdown, report.citations),
-    ], "reports");
+    return reportView(report);
   }
   if (view === "todos" && id != null) {
     const [task, history] = await Promise.all([
@@ -588,38 +645,14 @@ async function caseView(view, id) {
   ], null, true);
 }
 
-function overviewMetrics() {
-  const counts = snapshot.counts || {};
-  return element("div", "metrics", [
-    ["Imported records", overviewCounts?.records],
-    ["Source files", overviewCounts?.sources],
-    ["Recorded findings", counts.findings],
-    ["Active classifications", counts.active_classifications],
-  ].map(([name, total]) => element("div", "metric",
-    element("span", "metric-label", name),
-    element("strong", "metric-value", count(total)),
-  )));
-}
-
-function inventoryPanel(stats) {
-  const values = [
-    ["Registered files", stats.files],
-    ["Present at last check", stats.present],
-    ["Indexed", stats.indexed],
-    ["Unindexed", stats.unindexed],
-    ["Read end to end", stats.fully_read],
-  ];
-  if (stats.review_scope) values.push(["Reviewed, no finding", stats.reviewed_no_finding]);
-  const totals = element("dl", "inventory-stats", values.map(([name, total]) =>
-    element("div", "", element("dt", "", name), element("dd", "", count(total)))
-  ));
-  return panel("Files", totals, "files");
+function updateCoverage() {
+  if (activeView === "classifications") content.firstElementChild?.replaceWith(coveragePanel());
 }
 
 async function calculateCoverage() {
   coverageLoading = true;
   coverageError = null;
-  updateOverview();
+  updateCoverage();
   try {
     const result = await readLogs("coverage");
     if (!result.available) {
@@ -632,13 +665,13 @@ async function calculateCoverage() {
     coverageError = error.message;
   } finally {
     coverageLoading = false;
-    if (activeView === "overview") updateOverview();
+    updateCoverage();
   }
 }
 
 function coveragePanel() {
   const control = button(coverageLoading ? "Calculating…" : "Calculate coverage", () => void calculateCoverage());
-  control.disabled = coverageLoading || refreshButton.disabled;
+  control.disabled = coverageLoading;
   let body;
   if (coverage) {
     const progress = element("progress", "coverage-progress");
@@ -663,41 +696,177 @@ function coveragePanel() {
   return panel("Classification coverage", [body, coverageError ? empty(coverageError, true) : null]);
 }
 
-function volumePanel() {
-  if (volumeError) return panel("Event volume", empty(volumeError, true), "timeline");
+function eventChart() {
   const bins = list(overviewVolume?.buckets);
-  const unknown = overviewVolume?.unknown_timestamps;
-  if (!bins.length) return panel("Event volume", element("div", "volume-empty",
-    overviewVolume ? "No indexed records with a timestamp." : "Loading event counts…",
-    unknown ? element("span", "hint", count(unknown) + " records without timestamps") : null), "timeline");
-  const peak = Math.max(1, ...bins.map((bin) => Number(bin.count) || 0));
+  if (volumeError) return empty(volumeError, true);
+  if (!bins.length) return element("div", "volume-empty", overviewVolume
+    ? "No UTC timestamps to plot. Choose a source and its local clock in Events." : "Loading event counts…");
+
+  const peak = Math.max(1, ...bins.map(bin => bin.count));
+  const unit = 10 ** Math.floor(Math.log10(peak));
+  const top = Math.max(2, Math.ceil(peak / unit) * unit);
   const bars = element("div", "volume-bars");
-  for (const bin of bins) {
-    const amount = Number(bin.count) || 0;
-    const node = amount ? button("", () => openTimeline({ from: bin.start, to: bin.end }), "volume-bar")
-      : element("span", "volume-bar");
-    node.style.setProperty("--volume", `${amount ? Math.max(3, 100 * amount / peak) : 0}%`);
-    node.title = `${bin.start} · ${count(amount)} records`;
-    node.setAttribute("aria-label", node.title);
-    bars.append(element("div", "volume-slot", node));
+  const day = date => date.slice(0, 10);
+  const format = date => day(date) + " " + date.slice(11, 16);
+  const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+  const chart = element("div", "volume-chart");
+  for (const tick of [top, top / 2, 0]) {
+    chart.append(element("div", "chart-grid", element("span", "", compact.format(tick))));
   }
-  const since = (value) => String(value ?? "").slice(0, 16).replace("T", " ");
-  return panel("Event volume", element("div", "volume-chart", bars,
-    element("div", "volume-axis", element("span", "", since(bins[0].start)),
-      element("span", "", unknown ? `${count(unknown)} undated · UTC` : "UTC"),
-      element("span", "", since(bins.at(-1).end)))), "timeline");
+  const step = Math.max(1, Math.ceil(bins.length / 8));
+  const labels = [ "minute", "hour" ].includes(overviewVolume.interval);
+  const dateSpan = day(bins[0].start) !== day(bins.at(-1).start);
+  for (const [index, bin] of bins.entries()) {
+    const tick = labels ? bin.start.slice(11, 16)
+      : overviewVolume.interval === "year" ? bin.start.slice(0, 4)
+      : overviewVolume.interval === "month" ? bin.start.slice(0, 7) : day(bin.start).slice(5);
+    const text = format(bin.start) + " UTC · " + count(bin.count) + " events"
+      + (bin.suspicious ? " · " + count(bin.suspicious) + " suspicious" : "");
+    const slot = button("", () => openTimeline({ from: bin.start, to: bin.end }), "volume-slot");
+    slot.disabled = bin.count === 0;
+    slot.setAttribute("aria-label", text);
+    const bar = element("span", "volume-bar");
+    bar.style.height = (bin.count ? Math.max(1, 100 * bin.count / top) : 0) + "%";
+    if (bin.suspicious) {
+      const cap = element("span", "suspicious-bar");
+      cap.style.height = 100 * bin.suspicious / bin.count + "%";
+      bar.append(cap);
+    }
+    const tooltip = element("span", "chart-tooltip", text);
+    tooltip.setAttribute("aria-hidden", "true");
+    slot.append(bar, tooltip);
+    if (index % step === 0) slot.append(element("span", "chart-label" + (index % (step * 2) ? " minor" : ""), tick));
+    bars.append(slot);
+  }
+  chart.append(bars);
+  const prettyDate = date => new Date(date).toLocaleDateString("en-GB", {
+    month: "short", day: "numeric", year: "numeric", timeZone: "UTC",
+  });
+  const period = prettyDate(bins[0].start) + (dateSpan ? " – " + prettyDate(bins.at(-1).start) : "");
+  const key = element("div", "chart-key", element("span", "", "Events"),
+    bins.some(bin => bin.suspicious) ? element("span", "suspicious", "Suspicious") : null);
+  const heading = element("div", "volume-header", element("h2", "", "Event volume"), key,
+    element("span", "period", period + " · UTC"));
+  return element("div", "volume", heading, chart);
+}
+
+function volumePanel() {
+  const files = link([icon("folder", 15), count(overviewCounts?.sources) +
+    (overviewCounts?.sources === 1 ? " source" : " sources"), icon("chevron", 14)], "files");
+  const classified = link([icon("layers", 15), count(snapshot.counts?.active_classifications) +
+    " active rules", icon("chevron", 14)], "classifications");
+  const summary = element("div", "record-stats", element("span", "", "Indexed events"),
+    element("strong", "", count(overviewCounts?.records)), files, classified);
+  const panel = element("section", "panel volume-panel", summary, eventChart());
+  if (overviewVolume) {
+    const notice = incompleteNotice(overviewVolume, "Partial time coverage");
+    if (notice) panel.append(notice);
+    else if (overviewVolume.unknown_timestamps) panel.append(element("p", "query-notice",
+      count(overviewVolume.unknown_timestamps) + " events without a UTC timestamp are excluded from the chart."));
+    if (overviewVolume.classification_error) panel.append(element("p", "query-notice", overviewVolume.classification_error));
+  }
+  return panel;
+}
+
+function summaryRow(item, tasks) {
+  const kind = tasks ? "task" : item.kind;
+  const meta = tasks ? [pill(item.status)] : [
+    element("span", "", label(kind)),
+    item.evidence?.length ? element("span", "", item.evidence.length +
+      (item.evidence.length > 1 ? " records" : " record")) : null,
+    item.query_ids?.length ? element("span", "", item.query_ids.length +
+      (item.query_ids.length > 1 ? " queries" : " query")) : null,
+  ];
+  const target = link([element("span", "finding-ref", (tasks ? "T" : "F") + item.id),
+    element("div", "insight", element("strong", "", item.title), element("div", "summary-meta", meta)),
+    icon("chevron", 16)], (tasks ? "todos/" : "findings/") + item.id);
+  target.className = "summary-row";
+  return target;
+}
+
+let tasksTab = false;
+
+function progressPanel() {
+  const body = element("div", "summary-list");
+  const headings = element("header", "tab-header");
+  const section = element("section", "panel progress-panel", headings, body);
+  const all = link(["View all", icon("arrow", 15)], "findings");
+  const tabs = ["Findings", "Open tasks"].map((name, index) => {
+    const tab = button(name, () => {
+      tasksTab = Boolean(index);
+      display();
+    }, "tab");
+    const total = index ? list(snapshot.open_todos).length : snapshot.counts?.findings;
+    tab.append(element("span", "counter", count(total) +
+      (index && total >= 5 && snapshot.counts?.todos > total ? "+" : "")));
+    return tab;
+  });
+  function display() {
+    for (const [i, tab] of tabs.entries()) tab.setAttribute("aria-pressed", String(tasksTab === Boolean(i)));
+    all.href = tasksTab ? "#todos" : "#findings";
+    const listItems = tasksTab ? list(snapshot.open_todos) : list(overviewGraph?.findings).slice(0, 5);
+    body.replaceChildren(...listItems.map(item => summaryRow(item, tasksTab)));
+    if (!listItems.length) body.append(empty(tasksTab ? "No open tasks." :
+      overviewGraph ? "No findings saved yet." : "Loading findings…"));
+  }
+  headings.append(...tabs, all);
+  display();
+  return section;
 }
 
 function updateOverview() {
-  const open = list(snapshot.open_todos);
-  const history = panel("Recent activity", activity(list(snapshot.activity).slice(0, 4), true), "activity", true);
-  content.replaceChildren(volumePanel(), overviewMetrics(), element("div", "overview-grid",
-    overviewCounts?.inventory ? inventoryPanel(overviewCounts.inventory) : null,
-    coveragePanel(),
-    panel("Open tasks", open.length ? todos(open) : empty("No open tasks."), "todos", true),
-    history));
-  if (overviewError) content.prepend(element("p", "empty error state-message", overviewError));
-  if (stateError) content.prepend(element("p", "empty error state-message", stateError));
+  cleanupGraph?.();
+  cleanupGraph = null;
+  const network = overviewGraph && assetNetwork(overviewGraph);
+  let right;
+  if (network?.nodes.length) {
+    const expand = link(["Explore map", icon("expand", 15)], "assets");
+    right = element("section", "panel map-preview", element("header", "panel-header",
+      element("h2", "", "Asset map"), expand));
+    cleanupGraph = renderGraph(right, network, { preview: true, truncated: graphLimited(overviewGraph) });
+  } else {
+    right = panel("Recent activity", [
+      element("div", "sample-invite", icon("assets", 18),
+        link(["Explore identifiers in verified records", icon("arrow", 16)], "assets/sample")),
+      activity(list(snapshot.activity).slice(0, 4), true),
+    ], "activity", true);
+  }
+  content.replaceChildren(volumePanel(), element("div", "overview-grid", progressPanel(), right));
+  if (overviewError) content.prepend(empty(overviewError, true));
+  if (stateError) content.prepend(empty(stateError, true));
+}
+
+function graphLimited(graph) {
+  return ["entities", "relations"].some(key => snapshot.counts?.[key] > graph[key].length);
+}
+
+function graphRevision() {
+  const { entities, relations, findings, finding_reviews } = snapshot.counts ?? {};
+  const edit = list(snapshot.activity).find(entry => ["edit_node", "edit_relation"].includes(entry.tool));
+  return [entities, relations, findings, finding_reviews, edit?.id, edit?.status].join("/");
+}
+
+async function assets(token) {
+  const target = element("section", "panel graph-panel");
+  content.replaceChildren(empty("Loading assets…"));
+  const saved = await fetchJson("/api/case/graph");
+  if (token !== generation) return;
+  let network = assetNetwork(saved);
+  const sample = assetRoute === "sample" || (!assetRoute && !network.nodes.length);
+  if (sample) {
+    content.replaceChildren(empty("Checking identifiers against original records…"));
+    try {
+      network = assetNetwork(saved, await readLogs("assets"));
+    } catch (error) {
+      if (token === generation) content.replaceChildren(empty(error.message, true), link("Show saved assets", "assets/saved"));
+      return;
+    }
+  }
+  if (token !== generation) return;
+  content.replaceChildren(target);
+  cleanupGraph = renderGraph(target, network, {
+    showEvidence, openTimeline, focusId: assetRoute, truncated: !sample && graphLimited(saved),
+  });
 }
 
 async function render(background = false) {
@@ -710,23 +879,33 @@ async function render(background = false) {
     if (activeView === "overview") {
       if (!background) {
         overviewError = null;
-        updateOverview();
+        if (!content.querySelector(".volume-panel")) content.replaceChildren(empty("Loading case…"));
         await refreshState();
         if (token !== generation) return;
       }
       const revision = metadataRevision();
+      const graphVersion = graphRevision();
+      if (!background || renderedGraphRevision !== graphVersion) {
+        const graph = await fetchJson("/api/case/graph");
+        if (token !== generation) return;
+        overviewGraph = graph;
+        renderedGraphRevision = graphVersion;
+      }
+      if (background && revision === renderedMetadataRevision) return;
       const logs = await readLogs("overview");
       if (token !== generation) return;
       overviewCounts = logs;
       overviewError = null;
       renderedMetadataRevision = revision;
       try {
-        const volume = await readLogs("timeline", { interval: "hour" });
+        const volume = await readLogs("timeline", { interval: "auto" });
         if (token !== generation) return;
         overviewVolume = volume;
         volumeError = null;
       } catch (error) {
-        if (token === generation && !overviewVolume) volumeError = error.message;
+        if (token !== generation) return;
+        overviewVolume = null;
+        volumeError = error.message;
       }
       return;
     }
@@ -746,21 +925,16 @@ async function render(background = false) {
       renderedMetadataRevision = metadataRevision();
       return;
     }
-    if (activeView === "graph") {
-      content.replaceChildren(empty("Loading relationships…"));
-      const graph = await fetchJson("/api/case/graph");
-      if (token !== generation) return;
-      const target = element("div");
-      content.replaceChildren(target);
-      cleanupGraph = renderGraph(target, graph, { showEvidence });
-      return;
-    }
+    if (activeView === "assets") return await assets(token);
     if (["todos", "reports", "activity", "classifications"].includes(activeView)) {
       if (!background) content.replaceChildren(empty("Loading…"));
       const revision = caseListRevision(activeView);
       const section = await caseView(activeView, caseItemId);
       if (token === generation) {
-        content.replaceChildren(section);
+        if (activeView === "classifications") {
+          if (revision !== renderedCaseRevision) coverage = null;
+          content.replaceChildren(coveragePanel(), section);
+        } else content.replaceChildren(section);
         renderedCaseRevision = revision;
       }
       return;
@@ -817,19 +991,26 @@ function openDrawer(title, body) {
   drawer.scrollTop = 0;
 }
 
-async function showReportEvidence(id) {
+async function showReportEvidence(id, finding = null) {
   const token = ++evidenceGeneration;
-  const title = `Report #${id} evidence`;
+  const title = finding ? "F" + finding + " at publication" : "Report #" + id + " evidence";
   openDrawer(title, empty("Loading evidence details…"));
   try {
     const receipt = await fetchJson("/api/case/report-evidence", { id });
     if (token !== evidenceGeneration || !drawer.open) return;
+    if (finding) {
+      const saved = list(receipt?.findings).find(item => String(item.finding_id) === finding);
+      const detail = saved?.body != null ? findings([{ ...saved, id: finding }], finding)
+        : empty("No finding snapshot is available for this report.");
+      openDrawer(title, element("div", "report-finding", detail, link("View current finding", "findings/" + finding)));
+      return;
+    }
     const details = receipt == null ? empty("This report has no evidence receipt.")
       : element("pre", "log-full", JSON.stringify(receipt, null, 2));
     openDrawer(title, details);
   } catch (error) {
     if (token !== evidenceGeneration || !drawer.open) return;
-    const retry = button("Retry", () => void showReportEvidence(id));
+    const retry = button("Retry", () => void showReportEvidence(id, finding));
     drawerContent.replaceChildren(empty(error.message, true), retry);
     retry.focus();
   }
@@ -974,7 +1155,10 @@ function navigate() {
   findingId = /^findings\/([1-9]\d*)$/.exec(route)?.[1] ?? null;
   const item = /^(todos|reports)\/([1-9]\d*)$/.exec(route);
   caseItemId = item?.[2] ?? null;
-  const view = route === "inventory" || route === "sources" ? "files" : route;
+  const assetMatch = /^assets(?:\/(sample|saved|[1-9]\d*))?$/.exec(route);
+  assetRoute = assetMatch?.[1];
+  const view = assetMatch || route === "graph" ? "assets"
+    : route === "inventory" || route === "sources" ? "files" : route;
   activeView = findingId ? "findings" : item?.[1] ?? (Object.hasOwn(views, view) ? view : "overview");
   resetPagination();
   renderedMetadataRevision = undefined;
@@ -984,17 +1168,28 @@ function navigate() {
   const title = views[activeView];
   document.querySelector("#title").textContent = title;
   document.title = title + " · LIA";
-  for (const anchor of document.querySelectorAll("#navigation a")) {
-    if (anchor.hash === "#" + activeView) anchor.setAttribute("aria-current", "page");
+  const eventView = ["timeline", "files", "groups", "classifications"].includes(activeView);
+  const mainTab = eventView ? "timeline" : ["todos", "findings"].includes(activeView) ? "overview" : activeView;
+  document.querySelector("#event-nav").hidden = !eventView;
+  document.querySelector("#explore-events").hidden = activeView !== "overview";
+  window.scrollTo(0, 0);
+  for (const anchor of document.querySelectorAll("#navigation a, #event-nav a, .tools a")) {
+    if (anchor.hash === "#" + (anchor.closest("#event-nav") ? activeView : mainTab)) anchor.setAttribute("aria-current", "page");
     else anchor.removeAttribute("aria-current");
   }
   void render();
 }
 
 window.addEventListener("hashchange", navigate);
-refreshButton.addEventListener("click", () => void render());
+refreshButton.addEventListener("click", async () => {
+  const token = generation;
+  await refreshState();
+  if (token === generation) void render();
+});
 cancelButton.addEventListener("click", () => void cancelOperation());
-stopButton.addEventListener("click", () => void stopView());
+stopButton.addEventListener("click", () => {
+  if (window.confirm("Stop this dashboard server? The saved case will remain available.")) void stopView();
+});
 drawer.addEventListener("close", () => {
   ++evidenceGeneration;
   document.body.classList.remove("drawer-open");
@@ -1016,11 +1211,12 @@ window.setInterval(async () => {
   const findingReviewsChanged = snapshot.counts?.finding_reviews !== renderedFindingReviews;
   const findingsChanged = activeView === "findings"
     && (newFindings || findingReviewsChanged) && (!readingDetails || findingId != null);
-  if (((metadataChanged && !readingDetails) || findingsChanged) && !stateError && !coverageLoading) {
+  const graphChanged = activeView === "overview" && renderedGraphRevision !== graphRevision();
+  if ((((metadataChanged || graphChanged) && !readingDetails) || findingsChanged) && !stateError && !coverageLoading) {
     void render(true);
     return;
   }
-  if (changed && activeView === "overview") updateOverview();
+  if (changed && !readingDetails && activeView === "overview") updateOverview();
   const revision = caseListRevision(activeView);
   const listChanged = revision == null ? changed : revision !== renderedCaseRevision;
   if (["todos", "reports", "activity", "classifications"].includes(activeView)

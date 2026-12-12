@@ -19,6 +19,7 @@ mod skills;
 mod state;
 mod trace;
 mod web;
+mod web_assets;
 mod web_files;
 mod web_timeline;
 #[cfg(test)]

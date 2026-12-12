@@ -2,6 +2,9 @@
   grid-template-columns: minmax(0, 1fr);
 }
 
+.lia-files .filter-bar { align-items: center; padding-inline: 0; }
+.lia-files .filter-bar .hint { margin-left: auto; }
+
 .lia-files [hidden] {
   display: none;
 }
@@ -12,10 +15,11 @@
 
 .lia-files-table {
   table-layout: fixed;
+  min-width: 485px;
 }
 
 .lia-files-table th:not(:first-child) {
-  width: clamp(68px, 11vw, 92px);
+  width: clamp(94px, 11vw, 145px);
 }
 
 .lia-files-table .cell-number {
@@ -60,7 +64,7 @@
 }
 
 .lia-files .detail-pane {
-  padding: 8px;
+  padding: 16px;
 }
 
 .lia-files .detail-pane > header {

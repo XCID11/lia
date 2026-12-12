@@ -1,3 +1,5 @@
+import { icon } from "./icons.js";
+
 const PAGE_SIZE = 40;
 const STATUS = [
   ["unreviewed", "Unreviewed"],
@@ -147,7 +149,10 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   sourceBox.setAttribute("list", "timeline-source-options");
   const sourceOptions = element("datalist", "");
   sourceOptions.id = "timeline-source-options";
-  const textBox = input("search", "Message contains");
+  sourceBox.setAttribute("aria-label", "Source ID");
+  sourceBox.title = "Select a source or type its numeric ID";
+  const textBox = input("search", "Search event text…");
+  textBox.setAttribute("aria-label", "Search event text");
   textBox.maxLength = 512;
   const fieldBox = input("text", "Field or /path");
   fieldBox.title = "Use a field name or a JSON Pointer such as /object/field";
@@ -170,8 +175,9 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     option("auto", "Auto"), option("minute", "Minute"), option("hour", "Hour"),
     option("day", "Day"), option("week", "Week"), option("month", "Month"), option("year", "Year"),
   );
+  intervalBox.setAttribute("aria-label", "Event histogram interval");
   const orderBox = element("select", "", option("time", "Timestamp"), option("record", "Record ID"));
-  const apply = Object.assign(element("button", "primary-button", "Apply"), { type: "submit" });
+  const apply = Object.assign(element("button", "primary-button", "Search"), { type: "submit" });
   const checks = new Map(STATUS.map(([status]) => [status, input("checkbox")]));
   const classifications = element("fieldset", "timeline-classifications",
     element("legend", "timeline-sr", "Classification"),
@@ -183,7 +189,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   const feedback = element("p", "timeline-feedback");
   feedback.hidden = true;
   feedback.role = "alert";
-  const clearTime = action("Clear range", () => {
+  const clearTime = action("", () => {
     filters = { ...filters, from: "", to: "" };
     chartBounds = {};
     anchor = null;
@@ -191,26 +197,43 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     resetPage();
     void load();
   });
-  const clearGroup = action("Clear group", () => {
+  const clearGroup = action(["Group", icon("close", 13)], () => {
     filters = { ...filters, group: null, within: null };
     syncControls();
     resetPage();
     void load();
   });
-  scope.append(clearGroup, clearTime);
+  clearGroup.setAttribute("aria-label", "Clear group");
+  const reset = action("Reset", () => { setFilters({}); void load(); }, "link-button");
+  const applied = element("span", "timeline-applied");
+  scope.append(clearGroup, clearTime, applied, reset);
+  const advanced = element("div", "timeline-advanced",
+    element("div", "timeline-ranges", labelled("Field", fieldBox), labelled("JSON value", valueBox),
+      labelled("Time basis", clockBox), labelled(fromLabel, fromBox), labelled(toLabel, toBox)),
+    classifications,
+  );
+  advanced.id = "timeline-advanced";
+  const showFilters = action([icon("filter", 16), "Filters"], () => expandFilters(advanced.hidden));
+  showFilters.setAttribute("aria-controls", advanced.id);
+  function expandFilters(open) {
+    advanced.hidden = !open;
+    showFilters.setAttribute("aria-expanded", String(open));
+  }
+  expandFilters(false);
   const filterForm = element("form", "timeline-filters",
-    element("div", "timeline-inputs", labelled("Source", sourceBox), labelled("Text", textBox),
-      labelled("Field", fieldBox), labelled("JSON value", valueBox), apply),
-    element("div", "timeline-ranges", labelled("Time basis", clockBox), labelled(fromLabel, fromBox), labelled(toLabel, toBox),
-      classifications, scope),
+    element("div", "timeline-inputs",
+      element("label", "timeline-search", icon("search", 17), textBox), sourceBox, showFilters, apply),
+    advanced, scope,
     sourceOptions, fieldOptions, feedback,
   );
 
   const chart = element("div", "timeline-chart");
   const chartSummary = element("p", "timeline-summary");
   chartSummary.setAttribute("aria-live", "polite");
+  const legend = element("div", "timeline-legend",
+    STATUS.map(([status, name]) => element("span", "", statusDot(status), name)));
   const chartPanel = element("section", "timeline-histogram",
-    element("header", "timeline-toolbar", element("h2", "", "Event volume"), labelled(bucketLabel, intervalBox)),
+    element("header", "timeline-toolbar", element("h2", "", "Event volume"), legend, labelled(bucketLabel, intervalBox)),
     chart, chartSummary);
   chartPanel.setAttribute("aria-label", "Event histogram");
 
@@ -229,7 +252,17 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   };
   const columnForm = element("form", "timeline-column-form", columnBox, action("Add column", addColumn), columnItems);
   columnForm.addEventListener("submit", (event) => { event.preventDefault(); addColumn(); });
-  const columnMenu = element("details", "timeline-columns", element("summary", "", "Columns"), columnForm);
+  const columnMenu = element("details", "timeline-columns",
+    element("summary", "quiet-button", icon("columns", 15), "Columns"), columnForm);
+  columnMenu.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      columnMenu.open = false;
+      columnMenu.querySelector("summary").focus();
+    }
+  });
+  columnMenu.addEventListener("focusout", (event) => {
+    if (event.relatedTarget && !columnMenu.contains(event.relatedTarget)) columnMenu.open = false;
+  });
   const tableArea = element("div", "timeline-results");
   const pageText = element("span", "timeline-page-caption");
   pageText.setAttribute("aria-live", "polite");
@@ -253,7 +286,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     const clock = clockBox.value === SOURCE_LOCAL ? "source-local" : "UTC";
     fromLabel.textContent = `From (${clock})`;
     toLabel.textContent = `To (${clock}, exclusive)`;
-    bucketLabel.textContent = filters.time_basis === SOURCE_LOCAL ? "Source-local bucket" : "UTC bucket";
+    bucketLabel.textContent = filters.time_basis === SOURCE_LOCAL ? "Source-local" : "UTC";
   }
 
   function syncControls() {
@@ -268,9 +301,32 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     intervalBox.value = interval;
     orderBox.value = order;
     clearTime.hidden = !filters.from && !filters.to;
+    if (!clearTime.hidden) {
+      const clock = filters.time_basis === SOURCE_LOCAL ? "source-local" : "UTC";
+      const bounds = [filters.from && "≥ " + timeLabel(filters.from), filters.to && "< " + timeLabel(filters.to)];
+      const range = bounds.filter(Boolean).join(" · ") + " " + clock;
+      clearTime.replaceChildren(element("span", "", range), icon("close", 13));
+      clearTime.setAttribute("aria-label", "Clear range " + range);
+    }
     clearGroup.hidden = !filters.group && !filters.within;
+    renderScope();
     sourceBox.disabled = Boolean(filters.within);
     syncClockControls();
+  }
+
+  function renderScope() {
+    const source = sources.get(String(filters.source));
+    const description = [
+      filters.source && (source || "Source #" + filters.source),
+      filters.q && "Text contains “" + filters.q + "”",
+      filters.field && filters.field + " = " + filters.value_json,
+      filters.time_basis === SOURCE_LOCAL && clearTime.hidden && "Source-local time",
+      filters.classification?.map(statusLabel).join(", "),
+    ].filter(Boolean).join(" · ");
+    applied.textContent = description;
+    applied.title = description;
+    applied.hidden = !description;
+    scope.hidden = clearTime.hidden && clearGroup.hidden && applied.hidden;
   }
 
   function readFilters() {
@@ -335,6 +391,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
       resetPage();
       void load();
     } catch (error) {
+      expandFilters(true);
       feedback.textContent = error.message;
       feedback.hidden = false;
     }
@@ -366,6 +423,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
   function renderOptions() {
     sourceOptions.replaceChildren(...Array.from(sources, ([id, name]) => option(id, `${name} · #${id}`)));
     fieldOptions.replaceChildren(...[...fields].sort().map((name) => option(name, name)));
+    renderScope();
   }
 
   function renderColumns() {
@@ -397,20 +455,40 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     const bins = histogram?.buckets ?? [];
     const problem = histogramError ?? (histogram?.available === false
       ? histogram.classification_error || "The event histogram is unavailable." : null);
+    legend.hidden = Boolean(problem || !bins.length || histogram.classification_complete === false);
     if (problem || !bins.length) {
       chart.replaceChildren(element("p", problem ? "timeline-feedback" : "timeline-empty",
         problem ?? (histogram ? "No matching timestamped records." : "Loading event volume…")));
     } else {
       const peak = bins.reduce((max, bin) => Math.max(max, bin.count), 1);
-      const every = Math.max(1, Math.ceil(bins.length / 7));
       const labelsKnown = histogram.classification_complete !== false;
+      const sameDay = bins[0].start.slice(0, 10) === bins.at(-1).start.slice(0, 10);
+      const showClock = ["minute", "hour"].includes(histogram.interval);
+      const axis = element("div", "timeline-axis");
+      axis.setAttribute("aria-hidden", "true");
+      const ticks = Math.min(bins.length, 6);
+      for (let i = 0; i < ticks; ++i) {
+        const index = Math.floor(i * bins.length / ticks);
+        const start = timeLabel(bins[index].start);
+        const text = sameDay && showClock ? start.slice(11, 16) : showClock ? start.slice(5, 16) : start.slice(0, 10);
+        const tick = element("span", "", text);
+        tick.style.left = 100 * index / bins.length + "%";
+        axis.append(tick);
+      }
+      const scale = element("div", "timeline-scale", NUMBERS.format(peak), element("span", "", "0"));
+      scale.setAttribute("aria-hidden", "true");
       const bars = bins.map((bin, index) => {
-        const details = STATUS.map(([name, label]) => `${label} ${NUMBERS.format(bin[name] ?? 0)}`).join(", ");
-        const text = `${timeLabel(bin.start)} ${clock}, ${NUMBERS.format(bin.count)} records` + (labelsKnown ? `, ${details}` : "");
+        const stamp = timeLabel(bin.start) + " " + clock;
+        const count = NUMBERS.format(bin.count) + " records";
+        const breakdown = labelsKnown ? STATUS.map(([status, label]) =>
+          element("span", "", statusDot(status), label, element("b", "", NUMBERS.format(bin[status] ?? 0)))) : [];
+        const tip = element("span", "timeline-tip", stamp, element("strong", "", count), breakdown);
+        tip.setAttribute("aria-hidden", "true");
+        tip.style.setProperty("--position", 100 * (index + 0.5) / bins.length + "%");
         const hit = action("", (event) => bucketRange(index, event.shiftKey), "timeline-bucket");
         hit.dataset.timelineBucket = String(index);
-        hit.title = text;
-        hit.setAttribute("aria-label", text);
+        const details = labelsKnown ? STATUS.map(([key, name]) => name + " " + (bin[key] ?? 0)) : [];
+        hit.setAttribute("aria-label", [stamp, count, ...details].join(", "));
         hit.setAttribute("aria-pressed", String(Boolean(filters.from || filters.to)
           && (!filters.from || compareTimes(bin.end, filters.from, basis) > 0)
           && (!filters.to || compareTimes(bin.start, filters.to, basis) < 0)));
@@ -424,12 +502,11 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
             height.append(segment);
           }
         } else height.append(element("span", "timeline-segment status-unreviewed"));
-        hit.append(height);
-        const tick = index % every === 0 ? timeLabel(bin.start).slice(5, 16) : "";
-        return element("div", "timeline-bin", hit, element("span", "timeline-tick", tick));
+        hit.append(height, tip);
+        return hit;
       });
-      chart.replaceChildren(element("div", "timeline-plot", bars));
-      if (previousFocus != null) bars[Number(previousFocus)]?.querySelector("button")?.focus({ preventScroll: true });
+      chart.replaceChildren(scale, element("div", "timeline-plot", bars), axis);
+      if (previousFocus != null) bars[Number(previousFocus)]?.focus({ preventScroll: true });
     }
     const notes = [];
     if (bins.length) notes.push(`${timeLabel(histogram.from ?? bins[0].start)} – ${timeLabel(histogram.to ?? bins.at(-1).end)} ${clock}`);
@@ -461,7 +538,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
         ? "No matches in the evaluated records." : "No records match these filters.") : "Loading records…");
       output = element("p", gridError ? "timeline-feedback" : "timeline-empty", message);
     } else {
-      const heads = ["ID", local ? "Timestamp (source-local)" : "Timestamp (UTC)", "Source", "Classification", ...columns, "Message"];
+      const heads = ["Evidence", local ? "Timestamp (source-local)" : "Timestamp (UTC)", "Source", "Classification", ...columns, "Message"];
       const header = element("tr", "", heads.map((name) => Object.assign(element("th", "", name), { scope: "col" })));
       const body = rows.map((record) => {
         const id = safeId(record.id, record.id_text);
@@ -471,7 +548,7 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
         const time = element("td", "timeline-compact timeline-time", timestamp ? timeLabel(timestamp) : "Unknown");
         if (!timestamp && record.original_timestamp) time.title = `Original timestamp ${record.original_timestamp}`;
         else if (!local && record.timestamp_microsecond_only) time.title = "Indexed to microsecond precision";
-        const idControl = id ? action(`#${id}`, () => open(id), "link-button") : "—";
+        const idControl = id ? action([icon("eye", 15), `E${id}`], () => open(id), "timeline-evidence") : "—";
         if (id) idControl.setAttribute("aria-label", `Open evidence record ${id}`);
         const source = element("td", "timeline-source", record.relative_path ?? sourceName(record.path, record.source_id));
         if (record.path) source.title = record.path;
@@ -586,25 +663,27 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
     return queue;
   }
 
+  function setFilters(nextFilters) {
+    filters = { ...EMPTY_FILTERS, ...nextFilters };
+    if (filters.time_basis === SOURCE_LOCAL) {
+      filters.from = nextFilters.local_from ?? "";
+      filters.to = nextFilters.local_to ?? "";
+    }
+    chartBounds = { from: filters.from, to: filters.to };
+    anchor = null;
+    selected = null;
+    feedback.hidden = true;
+    resetPage();
+    syncControls();
+  }
+
   syncControls();
   renderChart();
   renderColumns();
   renderTable();
   return {
     element: root,
-    setFilters(nextFilters) {
-      filters = { ...EMPTY_FILTERS, ...nextFilters };
-      if (filters.time_basis === SOURCE_LOCAL) {
-        filters.from = nextFilters.local_from ?? "";
-        filters.to = nextFilters.local_to ?? "";
-      }
-      chartBounds = { from: filters.from, to: filters.to };
-      anchor = null;
-      selected = null;
-      feedback.hidden = true;
-      resetPage();
-      syncControls();
-    },
+    setFilters,
     refresh() { sourcesLoaded = false; return load(true); },
     deactivate() { revision++; },
   };

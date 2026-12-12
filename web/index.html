@@ -13,59 +13,47 @@
 </head>
 <body>
   <a class="skip-link" href="#main">Skip navigation</a>
-  <div class="shell">
-    <aside class="sidebar">
-      <a class="brand" href="#overview" aria-label="LIA Overview">LIA</a>
-      <nav id="navigation" aria-label="Workspace">
-        <section>
-          <h2>Explore</h2>
-          <a href="#overview">Overview</a>
-          <a href="#timeline">Timeline</a>
-          <a href="#files">Files</a>
-          <a href="#groups">Groups</a>
-        </section>
-        <section>
-          <h2>Investigation</h2>
-          <a href="#findings">Findings</a>
-          <a href="#graph">Graph</a>
-          <a href="#classifications">Classifications</a>
-          <a href="#todos">Tasks</a>
-        </section>
-        <section>
-          <h2>History</h2>
-          <a href="#activity">Activity</a>
-        </section>
-        <section>
-          <h2>Output</h2>
-          <a href="#reports">Reports</a>
-        </section>
-      </nav>
-    </aside>
-    <main id="main" tabindex="-1">
-      <header class="topbar">
-        <div class="case-heading">
-          <span class="case-label">Case</span>
-          <strong id="workspace-name">Workspace</strong>
-          <span id="connection" class="connection idle" role="status"><span class="status-dot" aria-hidden="true"></span><span>Connecting</span></span>
-        </div>
-        <div class="toolbar">
-          <button id="cancel-operation" class="quiet-button cancel-button" type="button" hidden>Cancel operation</button>
-          <button id="refresh" class="quiet-button" type="button">Refresh</button>
-          <button id="stop-view" class="quiet-button" type="button" hidden>Stop server</button>
-        </div>
-      </header>
-      <div class="work-area">
-        <p id="cancel-error" class="empty error state-message" role="alert" hidden></p>
-        <header class="page-header"><h1 id="title">Overview</h1></header>
-        <div id="content"></div>
+  <header class="topbar">
+    <div class="bar-inner">
+      <div class="case-heading">
+        <a class="brand" href="#overview" aria-label="LIA overview">LIA</a>
+        <div class="workspace" data-icon="folder"><strong id="workspace-name">Workspace</strong></div>
       </div>
-    </main>
-  </div>
-
+      <nav id="navigation" aria-label="Workspace">
+        <a href="#overview">Overview</a>
+        <a href="#timeline">Events</a>
+        <a href="#assets">Assets</a>
+        <a href="#reports">Reports</a>
+      </nav>
+      <div class="tools">
+        <span id="connection" class="connection idle" role="status"><span class="status-dot" aria-hidden="true"></span><span>Connecting</span></span>
+        <a href="#activity" data-icon="history" class="icon-button" aria-label="Activity" title="Activity"></a>
+        <button id="refresh" data-icon="refresh" class="icon-button" type="button" aria-label="Refresh" title="Refresh"></button>
+        <button id="stop-view" data-icon="power" class="icon-button" type="button" title="Stop dashboard server" aria-label="Stop dashboard server" hidden></button>
+      </div>
+    </div>
+  </header>
+  <main id="main" tabindex="-1" class="work-area">
+    <p id="cancel-error" class="empty error state-message" role="alert" hidden></p>
+    <header class="page-header">
+      <h1 id="title">Case overview</h1>
+      <div class="actions">
+        <button id="cancel-operation" class="quiet-button cancel-button" type="button" hidden>Cancel operation</button>
+        <a id="explore-events" class="primary-button" href="#timeline">Explore events</a>
+      </div>
+    </header>
+    <nav id="event-nav" aria-label="Event tools" hidden>
+      <a href="#timeline">Timeline</a>
+      <a href="#files">Files</a>
+      <a href="#groups">Groups</a>
+      <a href="#classifications">Classification</a>
+    </nav>
+    <div id="content"></div>
+  </main>
   <dialog id="evidence" class="drawer" aria-labelledby="drawer-title">
     <div class="drawer-header">
       <h2 id="drawer-title">Source evidence</h2>
-      <form method="dialog"><button class="quiet-button" type="submit">Close</button></form>
+      <form method="dialog"><button class="icon-button" data-icon="close" aria-label="Close" type="submit"></button></form>
     </div>
     <div id="evidence-content" class="drawer-content"></div>
   </dialog>

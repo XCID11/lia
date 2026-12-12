@@ -1803,7 +1803,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "title":{"type":"string"}, "body":{"type":"string"},
             "evidence":evidence_ids, "query_ids":query_ids,
         }), json!(["kind","title","body"])),
-        ("entity", "Save an investigation entity with optional supporting evidence.", json!({
+        ("entity", "Save a distinct entity. Use the identifier as title, its type as kind, optional context in body and supporting record IDs in evidence.", json!({
             "kind":{"type":"string"}, "title":{"type":"string"}, "body":{"type":"string"}, "evidence":evidence_ids
         }), json!(["kind","title"])),
         ("relate", "Save a relationship between existing Finding or entity IDs. Observed relationships require evidence.", json!({

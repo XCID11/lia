@@ -136,7 +136,8 @@ export function filesView({ readLogs, openTimeline }) {
   search.setAttribute("aria-label", "Filter paths");
   const submit = element("button", "quiet-button", "Filter");
   submit.type = "submit";
-  const filters = element("form", "filter-bar", element("label", "", search), submit);
+  const inventory = element("span", "hint");
+  const filters = element("form", "filter-bar", element("label", "", search), submit, inventory);
   const notice = element("div", "");
   const body = element("tbody", "");
   const table = element("table", "data-grid lia-files-table",
@@ -179,10 +180,14 @@ export function filesView({ readLogs, openTimeline }) {
     if (event.key === "Escape" && !details.hidden) closeDetail();
   });
   view.addEventListener("lia-refresh", async () => {
+    void loadTotals();
     await loadFiles(offsets, query);
     if (detailRequest) void loadDetail(detailRequest);
   });
-  queueMicrotask(() => void loadFiles(offsets, query));
+  queueMicrotask(() => {
+    void loadFiles(offsets, query);
+    void loadTotals();
+  });
   return view;
 
   function read(resource, params, current) {
@@ -191,6 +196,21 @@ export function filesView({ readLogs, openTimeline }) {
     const response = queue.then(() => current() ? readLogs(resource, params) : null);
     queue = response.catch(() => {});
     return response;
+  }
+
+  async function loadTotals() {
+    try {
+      const result = await read("overview", {}, () => view.isConnected);
+      const stats = result?.inventory;
+      inventory.textContent = stats ? [
+        number(stats.files) + " registered", number(stats.present) + " present",
+        number(stats.indexed) + " indexed", number(stats.unindexed) + " unindexed",
+        number(stats.fully_read) + " read in full",
+        stats.review_scope && number(stats.reviewed_no_finding) + " reviewed without findings",
+      ].filter(Boolean).join(" · ") : "";
+    } catch {
+      inventory.textContent = "File totals unavailable";
+    }
   }
 
   async function loadFiles(nextOffsets, nextQuery) {

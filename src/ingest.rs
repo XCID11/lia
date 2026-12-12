@@ -2699,6 +2699,7 @@ enum EvidenceMode {
     Full,
     CitationMetadata,
     CitationReview,
+    OriginalSample,
 }
 
 pub fn read_evidence_many(
@@ -2746,6 +2747,26 @@ pub(crate) fn read_citation_review(
         record_ids,
         None,
         EvidenceMode::CitationReview,
+        cancelled,
+    )
+}
+
+/// Capture small records directly from the same stream used to verify the
+/// source, including when a materialized copy already exists.
+pub(crate) fn read_original_sample(
+    conn: &Connection,
+    record_ids: &[i64],
+    cancelled: &AtomicBool,
+) -> Result<Vec<Evidence>> {
+    ensure!(
+        (1..=MAX_EVIDENCE_IDS).contains(&record_ids.len()),
+        "Original sample accepts 1–16 record IDs"
+    );
+    read_selected_evidence(
+        conn,
+        record_ids,
+        None,
+        EvidenceMode::OriginalSample,
         cancelled,
     )
 }
@@ -2835,7 +2856,8 @@ fn load_evidence_records(
     let mut statement = conn.prepare(&format!(
         "SELECT r.id, r.source_id, s.path, s.sha256, s.compressed, r.byte_offset,
                 r.byte_length, r.start_line, r.end_line,
-                CASE WHEN ? THEN LEFT(r.raw_message, 1)
+                CASE WHEN ? THEN NULL
+                     WHEN ? THEN LEFT(r.raw_message, 1)
                      WHEN ? AND r.byte_length > {MAX_CITATION_REVIEW_RECORD_BYTES}
                        THEN LEFT(r.raw_message, {cached_preview_chars})
                      WHEN r.id <> ? THEN LEFT(r.raw_message, {cached_preview_chars}) ELSE r.raw_message END,
@@ -2848,6 +2870,7 @@ fn load_evidence_records(
     ))?;
     let mut rows = statement.query(duckdb::params_from_iter(
         [
+            duckdb::types::Value::Boolean(matches!(mode, EvidenceMode::OriginalSample)),
             duckdb::types::Value::Boolean(matches!(mode, EvidenceMode::CitationMetadata)),
             duckdb::types::Value::Boolean(matches!(mode, EvidenceMode::CitationReview)),
         ]
@@ -2867,6 +2890,11 @@ fn load_evidence_records(
         let raw_message: Option<String> = row.get(9)?;
         let current_sha256: String = row.get(3)?;
         let byte_length: i64 = row.get(6)?;
+        ensure!(
+            !matches!(mode, EvidenceMode::OriginalSample)
+                || byte_length <= MAX_CITATION_REVIEW_RECORD_BYTES,
+            "Original sample exceeds record size limit"
+        );
         let evidence = Evidence {
             record_id: row.get(0)?,
             source_id: row.get(1)?,
