@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::report::Citations;
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 pub(crate) const MAX_EVIDENCE: usize = 100;
 pub(crate) const MAX_QUERY_EVIDENCE: usize = 20;
 const MAX_SNAPSHOT_ITEMS: i64 = 100;
@@ -36,6 +36,10 @@ const MAX_AGGREGATE_STORAGE_BYTES: i64 = 32 * 1024 * 1024;
 const MAX_SAVED_AGGREGATES: i64 = 4096;
 
 const SCHEMA: &str = "
+CREATE TABLE classification_memberships (
+    id INTEGER PRIMARY KEY,
+    ranges BLOB NOT NULL CHECK (length(ranges) > 0)
+);
 CREATE TABLE classifications (
     id INTEGER PRIMARY KEY,
     scope TEXT NOT NULL,
@@ -49,6 +53,7 @@ CREATE TABLE classifications (
     revoked_at TEXT,
     revoked_by TEXT,
     replaces_id INTEGER REFERENCES classifications(id),
+    membership_id INTEGER NOT NULL REFERENCES classification_memberships(id),
     CHECK ((revoked_at IS NULL) = (revoked_by IS NULL))
 );
 CREATE INDEX classifications_active ON classifications(id) WHERE revoked_at IS NULL;
@@ -60,6 +65,12 @@ CREATE TABLE nodes (
     title TEXT NOT NULL,
     body TEXT NOT NULL,
     evidence TEXT NOT NULL,
+    query_ids TEXT NOT NULL CHECK (json_valid(query_ids) AND json_type(query_ids) = 'array'),
+    explicit_query_ids TEXT NOT NULL
+        CHECK (json_valid(explicit_query_ids) AND json_type(explicit_query_ids) = 'array'),
+    review_status TEXT NOT NULL CHECK (review_status IN ('reviewed','unreviewed')),
+    provenance TEXT NOT NULL CHECK (provenance IN ('analyst','model')),
+    model_session TEXT CHECK ((provenance = 'model') = (model_session IS NOT NULL)),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE INDEX nodes_category ON nodes(category, id);
@@ -69,6 +80,8 @@ CREATE TABLE relations (
     to_id INTEGER NOT NULL REFERENCES nodes(id),
     kind TEXT NOT NULL CHECK (kind IN ('supports','contradicts','derived_from','related_to')),
     basis TEXT NOT NULL CHECK (basis IN ('observed','inferred')),
+    provenance TEXT NOT NULL CHECK (provenance IN ('analyst','model')),
+    model_session TEXT CHECK ((provenance = 'model') = (model_session IS NOT NULL)),
     note TEXT NOT NULL,
     evidence TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -80,6 +93,8 @@ CREATE TABLE todos (
     description TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','in_progress','completed','skipped')),
     finding_id INTEGER REFERENCES nodes(id),
+    provenance TEXT NOT NULL CHECK (provenance IN ('analyst','model')),
+    model_session TEXT CHECK ((provenance = 'model') = (model_session IS NOT NULL)),
     completion_reason TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
@@ -94,30 +109,17 @@ CREATE TABLE activity (
     result_count INTEGER CHECK (result_count >= 0),
     record_refs TEXT NOT NULL,
     truncated INTEGER NOT NULL CHECK (truncated IN (0,1)),
-    error TEXT
+    error TEXT,
+    actor TEXT NOT NULL CHECK (actor IN ('analyst','model','runtime'))
 );
+CREATE INDEX activity_by_actor ON activity(actor,id);
 CREATE TABLE reports (
     id INTEGER PRIMARY KEY,
     title TEXT NOT NULL,
     markdown TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
-";
 
-const ADD_MEMBERSHIPS_AND_PROVENANCE: &str = "
-CREATE TABLE classification_memberships (
-    id INTEGER PRIMARY KEY,
-    ranges BLOB NOT NULL
-);
-ALTER TABLE classifications ADD COLUMN membership_id INTEGER REFERENCES classification_memberships(id);
-ALTER TABLE nodes ADD COLUMN provenance TEXT NOT NULL DEFAULT 'legacy'
-    CHECK (provenance IN ('analyst','model','legacy'));
-ALTER TABLE nodes ADD COLUMN review_status TEXT NOT NULL DEFAULT 'unreviewed'
-    CHECK (review_status IN ('reviewed','unreviewed'));
-ALTER TABLE nodes ADD COLUMN model_session TEXT;
-";
-
-const ADD_FINDING_REVIEWS: &str = "
 CREATE TABLE finding_reviews (
     id INTEGER PRIMARY KEY,
     finding_id INTEGER NOT NULL REFERENCES nodes(id),
@@ -127,9 +129,7 @@ CREATE TABLE finding_reviews (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 CREATE INDEX finding_reviews_history ON finding_reviews(finding_id, id);
-";
 
-const ADD_CASE_OPERATIONS: &str = "
 CREATE TABLE case_operations (
     operation_id TEXT PRIMARY KEY NOT NULL,
     tool TEXT NOT NULL,
@@ -144,20 +144,7 @@ CREATE TABLE case_operations (
     CHECK ((status IN ('failed','uncertain')) = (error IS NOT NULL)),
     CHECK ((status = 'in_progress') = (finished_at IS NULL))
 );
-";
 
-const ADD_RECORD_PROVENANCE: &str = "
-ALTER TABLE relations ADD COLUMN provenance TEXT NOT NULL DEFAULT 'legacy'
-    CHECK (provenance IN ('analyst','model','legacy'));
-ALTER TABLE relations ADD COLUMN model_session TEXT
-    CHECK ((provenance = 'model') = (model_session IS NOT NULL));
-ALTER TABLE todos ADD COLUMN provenance TEXT NOT NULL DEFAULT 'legacy'
-    CHECK (provenance IN ('analyst','model','legacy'));
-ALTER TABLE todos ADD COLUMN model_session TEXT
-    CHECK ((provenance = 'model') = (model_session IS NOT NULL));
-";
-
-const ADD_SAVED_QUERIES: &str = "
 CREATE TABLE saved_queries (
     id INTEGER PRIMARY KEY,
     kind TEXT NOT NULL CHECK (kind IN ('query','count','group')),
@@ -167,18 +154,14 @@ CREATE TABLE saved_queries (
     payload TEXT NOT NULL CHECK (json_valid(payload)),
     payload_bytes INTEGER NOT NULL CHECK (payload_bytes > 0)
 );
-";
 
-const ADD_SAVED_AGGREGATE_KEYS: &str = "
 CREATE TABLE saved_aggregate_keys (
     kind TEXT NOT NULL CHECK (kind IN ('count','group')),
     fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
     query_id INTEGER NOT NULL REFERENCES saved_queries(id),
     PRIMARY KEY (kind, fingerprint)
 ) WITHOUT ROWID;
-";
 
-const ADD_REPORT_REVIEW_CHECKS: &str = "
 CREATE TABLE report_review_checks (
     draft_path TEXT PRIMARY KEY NOT NULL,
     windows_key TEXT NOT NULL,
@@ -188,34 +171,6 @@ CREATE TABLE report_review_checks (
 CREATE INDEX report_review_checks_windows ON report_review_checks(windows_key);
 ";
 
-const ADD_FINDING_QUERY_EVIDENCE: &str = "
-ALTER TABLE nodes ADD COLUMN query_ids TEXT NOT NULL DEFAULT '[]'
-    CHECK (json_valid(query_ids) AND json_type(query_ids) = 'array');
-";
-
-const ADD_ACTIVITY_ACTORS: &str = "
-ALTER TABLE activity ADD COLUMN actor TEXT NOT NULL DEFAULT 'legacy'
-    CHECK (actor IN ('analyst','model','runtime','legacy'));
-CREATE INDEX activity_by_actor ON activity(actor,id);
-";
-
-// A NULL value keeps pre-v9 query links explicit without rewriting old nodes.
-const ADD_FINDING_EXPLICIT_QUERY_IDS: &str = "
-ALTER TABLE nodes ADD COLUMN explicit_query_ids TEXT
-    CHECK (explicit_query_ids IS NULL
-           OR (json_valid(explicit_query_ids) AND json_type(explicit_query_ids) = 'array'));
-";
-
-// Older automatic and model-requested case_state calls shared the same envelope.
-const LEGACY_ACTIVITY_ACTOR: &str = "CASE
-    WHEN activity.tool <> 'case_state' AND json_valid(activity.arguments) THEN CASE
-      WHEN (json_type(activity.arguments,'$._lia_session')='text'
-            AND length(trim(json_extract(activity.arguments,'$._lia_session'))) > 0)
-        OR (json_type(activity.arguments,'$.input._lia_session')='text'
-            AND length(trim(json_extract(activity.arguments,'$.input._lia_session'))) > 0)
-      THEN 'model' ELSE 'legacy' END
-    ELSE 'legacy' END";
-
 const EFFECTIVE_REVIEW_STATUS: &str = "coalesce((
     SELECT CASE action WHEN 'confirm' THEN 'reviewed' WHEN 'dismiss' THEN 'dismissed'
                        WHEN 'reopen' THEN 'unreviewed' END
@@ -224,23 +179,22 @@ const EFFECTIVE_REVIEW_STATUS: &str = "coalesce((
 
 const REVIEW_COLUMNS: &str = "id,finding_id,action,actor,reason,created_at";
 const CLASSIFICATION_COLUMNS: &str = "id, scope, max_batch_id, record_count, status, reason, evidence, actor, created_at, revoked_at, revoked_by, replaces_id";
-const TODO_COLUMNS: &str =
-    "id,title,description,status,finding_id,completion_reason,created_at,updated_at";
-const RELATION_COLUMNS: &str = "id,from_id,to_id,kind,basis,note,evidence,created_at";
+const TODO_COLUMNS: &str = "id,title,description,status,finding_id,completion_reason,created_at,updated_at,provenance,model_session";
+const RELATION_COLUMNS: &str =
+    "id,from_id,to_id,kind,basis,note,evidence,created_at,provenance,model_session";
 const ACTIVITY_COLUMNS: &str =
-    "id,tool,arguments,started_at,duration_ms,result_count,record_refs,truncated,error";
+    "id,tool,arguments,started_at,duration_ms,result_count,record_refs,truncated,error,actor";
 const ACTIVITY_OPERATIONS_JOIN: &str = "LEFT JOIN (
     SELECT operation_id,activity_id,status,finished_at,result FROM case_operations
 ) o ON o.operation_id=json_extract(activity.arguments,'$.operation_id') AND o.activity_id=activity.id";
-const ACTIVITY_RESULT_ID: &str =
-    "CASE WHEN json_valid(o.result) THEN CASE
+const ACTIVITY_RESULT_ID: &str = "CASE WHEN json_valid(o.result) THEN CASE
      WHEN activity.tool IN ('query','count','group') AND json_type(o.result,'$.query_id')='integer'
           THEN json_extract(o.result,'$.query_id')
-     WHEN activity.tool IN ('finding','entity','relate','todo','classify','save_report','finalize_report')
+     WHEN activity.tool IN ('finding','entity','relate','todo','classify','finalize_report')
           AND json_type(o.result,'$.id')='integer' THEN json_extract(o.result,'$.id') END END";
 const GRAPH_EDITS: &str = "tool IN ('finding_edited','entity_edited','relation_edited')";
 const SOURCE_METADATA_ACTIVITY: &str = "error IS NULL AND (
-    tool IN ('import','index_source','inspect_source','source_no_finding','materialize','unmaterialize','source_visibility')
+    tool IN ('index_source','inspect_source','source_no_finding','materialize','unmaterialize')
     OR CASE WHEN tool='inventory' AND json_valid(arguments) THEN (
         json_type(arguments,'$.paths')='array'
         OR json_type(arguments,'$.input.paths')='array'
@@ -264,7 +218,6 @@ pub struct Classification {
     pub revoked_at: Option<String>,
     pub revoked_by: Option<String>,
     pub replaces_id: Option<i64>,
-    pub membership_frozen: bool,
 }
 
 pub struct Activity<'a> {
@@ -310,7 +263,6 @@ pub(crate) enum ActivityFilter {
     Model,
     Analyst,
     Runtime,
-    Legacy,
     All,
 }
 
@@ -321,7 +273,6 @@ impl ActivityFilter {
             Self::Model => "= 'model'",
             Self::Analyst => "= 'analyst'",
             Self::Runtime => "= 'runtime'",
-            Self::Legacy => "= 'legacy'",
             Self::All => "IS NOT NULL",
         }
     }
@@ -533,64 +484,23 @@ impl State {
             .with_context(|| format!("Open investigation database {}", path.display()))?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", "ON")?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
-        let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Reject incompatible cases before changing the persistent journal mode.
+        let transaction = db.transaction()?;
         let version = schema_version(&transaction)?;
-        match version {
-            0 => transaction.execute_batch(SCHEMA)?,
-            1..=SCHEMA_VERSION => {}
-            _ => bail!("Unsupported investigation schema version {version}"),
-        }
-        if version < 2 {
-            transaction.execute_batch(ADD_MEMBERSHIPS_AND_PROVENANCE)?;
-        }
-        if version < 3 {
-            transaction.execute_batch(ADD_FINDING_REVIEWS)?;
-        }
-        if version < 4 {
-            transaction.execute_batch(ADD_CASE_OPERATIONS)?;
-        }
-        if version < 5 {
-            transaction.execute_batch(ADD_RECORD_PROVENANCE)?;
-            if version == 4 {
-                backfill_model_creators(&transaction)?;
-            }
-        }
-        if version < 6 {
-            transaction.execute_batch(ADD_SAVED_QUERIES)?;
-        }
-        if version < 7 {
-            transaction.execute_batch(ADD_FINDING_QUERY_EVIDENCE)?;
-        }
-        if version < 8 {
-            transaction.execute_batch(ADD_ACTIVITY_ACTORS)?;
-            transaction.execute(
-                &format!(
-                    "UPDATE activity SET actor='model' WHERE ({LEGACY_ACTIVITY_ACTOR})='model'"
-                ),
-                [],
-            )?;
-        }
-        if version < 9 {
-            transaction.execute_batch(ADD_FINDING_EXPLICIT_QUERY_IDS)?;
-        }
-        if version < 10 {
-            transaction.execute_batch(ADD_SAVED_AGGREGATE_KEYS)?;
-            if version >= 6 {
-                index_existing_aggregates(&transaction)?;
-            }
-        }
-        if version < 11 {
-            transaction.execute_batch(ADD_REPORT_REVIEW_CHECKS)?;
+        if version == 0
+            && transaction.pragma_query_value(None, "page_count", |row| row.get::<_, i64>(0))? == 0
+        {
+            transaction.execute_batch(SCHEMA)?;
+            transaction.execute_batch(&format!(
+                "CREATE INDEX activity_source_metadata ON activity(id) WHERE {SOURCE_METADATA_ACTIVITY};
+                 CREATE INDEX activity_graph_edits ON activity(id) WHERE {GRAPH_EDITS}"
+            ))?;
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        } else {
+            require_current_schema(version)?;
         }
-        transaction.execute_batch(&format!(
-            "CREATE INDEX IF NOT EXISTS activity_source_metadata ON activity(id)
-             WHERE {SOURCE_METADATA_ACTIVITY};
-             CREATE INDEX IF NOT EXISTS activity_graph_edits ON activity(id)
-             WHERE {GRAPH_EDITS}"
-        ))?;
         transaction.commit()?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
         Ok(Self {
             db,
             activity_actor: Cell::default(),
@@ -599,9 +509,6 @@ impl State {
 
     pub fn operation(&self, id: &str) -> Result<Option<OperationReceipt>> {
         validate_operation_id(id)?;
-        if schema_version(&self.db)? < 4 {
-            return Ok(None);
-        }
         Ok(operation_row(&self.db, id)?.map(|(receipt, _)| receipt))
     }
 
@@ -679,9 +586,6 @@ impl State {
 
     pub fn saved_queries(&self, limit: usize, before: Option<i64>) -> Result<Value> {
         validate_before_page(limit, before)?;
-        if schema_version(&self.db)? < 6 {
-            return Ok(before_page(Vec::new(), limit));
-        }
         let rows = collect(
             &self.db,
             "SELECT id,kind,captured_at,result_count,complete FROM saved_queries
@@ -700,10 +604,6 @@ impl State {
 
     pub fn saved_query(&self, id: i64) -> Result<Value> {
         ensure!(id > 0, "Saved query ID must be positive");
-        ensure!(
-            schema_version(&self.db)? >= 6,
-            StateItemNotFound::SavedQuery(id)
-        );
         let (kind, date, count, complete, payload): (String, String, i64, bool, String) = self
             .db
             .query_row(
@@ -886,11 +786,7 @@ impl State {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("Open investigation database {}", path.display()))?;
         db.busy_timeout(Duration::from_secs(5))?;
-        let version = schema_version(&db)?;
-        ensure!(
-            (1..=SCHEMA_VERSION).contains(&version),
-            "Unsupported investigation schema version {version}"
-        );
+        require_current_schema(schema_version(&db)?)?;
         Ok(Self {
             db,
             activity_actor: Cell::default(),
@@ -960,18 +856,14 @@ impl State {
     }
 
     pub fn classifications(&self) -> Result<Vec<Classification>> {
-        self.with_read_transaction(|db| {
-            let membership = membership_flag(db)?;
-            collect(
-                db,
-                &format!(
-                    "SELECT {CLASSIFICATION_COLUMNS}, {membership} FROM classifications
-                     WHERE revoked_at IS NULL ORDER BY id"
-                ),
-                [],
-                classification_row,
-            )
-        })
+        collect(
+            &self.db,
+            &format!(
+                "SELECT {CLASSIFICATION_COLUMNS} FROM classifications WHERE revoked_at IS NULL ORDER BY id"
+            ),
+            [],
+            classification_row,
+        )
     }
 
     pub fn classification_page(&self, limit: usize, before: Option<i64>) -> Result<Value> {
@@ -984,28 +876,19 @@ impl State {
         Ok(before_page(values, limit))
     }
 
-    pub fn classification_members(&self, id: i64) -> Result<Option<Vec<(i64, i64)>>> {
-        let (count, membership_id, ranges) = self.with_read_transaction(|db| {
-            let select = if schema_version(db)? == 1 {
-                "SELECT record_count,NULL,NULL FROM classifications WHERE id=?1"
-            } else {
-                "SELECT c.record_count,c.membership_id,m.ranges FROM classifications c
-                 LEFT JOIN classification_memberships m ON m.id=c.membership_id WHERE c.id=?1"
-            };
-            db.query_row(select, [id], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Option<i64>>(1)?,
-                    row.get::<_, Option<Vec<u8>>>(2)?,
-                ))
-            })
-            .with_context(|| format!("Read members of classification {id}"))
-        })?;
-        if membership_id.is_none() {
-            return Ok(None);
-        }
-        let ranges = ranges.context("Classification membership is missing")?;
-        Ok(Some(decode_members(&ranges, count)?))
+    pub fn classification_members(&self, id: i64) -> Result<Vec<(i64, i64)>> {
+        let (count, ranges) = self
+            .db
+            .query_row(
+                "SELECT c.record_count,m.ranges FROM classifications c
+             LEFT JOIN classification_memberships m ON m.id=c.membership_id WHERE c.id=?1",
+                [id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
+            )
+            .with_context(|| format!("Read members of classification {id}"))?;
+        let ranges =
+            ranges.with_context(|| format!("Classification {id} has no frozen membership"))?;
+        decode_members(&ranges, count)
     }
 
     #[cfg(test)]
@@ -1196,7 +1079,7 @@ impl State {
         self.with_write_transaction(|db| {
             let (old_kind, old_title, old_body, old_evidence, old_queries, old_explicit, review):
                 (String, String, String, Vec<i64>, Vec<i64>, Vec<i64>, String) = db.query_row(
-                &format!("SELECT kind,title,body,evidence,query_ids,coalesce(explicit_query_ids,query_ids),
+                &format!("SELECT kind,title,body,evidence,query_ids,explicit_query_ids,
                           {EFFECTIVE_REVIEW_STATUS} FROM nodes WHERE id=?1 AND category=?2"),
                 params![id, category],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, read_json(row, 3)?,
@@ -1305,7 +1188,7 @@ impl State {
         let params = params![position, i64::try_from(limit + 1)?];
         let mut items = match category {
             "entities" => {
-                let columns = node_columns(&self.db)?;
+                let columns = node_columns();
                 collect(
                     &self.db,
                     &format!(
@@ -1319,9 +1202,8 @@ impl State {
             "relations" => collect(
                 &self.db,
                 &format!(
-                    "SELECT {RELATION_COLUMNS}, {} FROM relations
-                 WHERE true {filter} ORDER BY id DESC LIMIT ?2",
-                    creator_columns(&self.db)?
+                    "SELECT {RELATION_COLUMNS} FROM relations
+                 WHERE true {filter} ORDER BY id DESC LIMIT ?2"
                 ),
                 params,
                 relation_row,
@@ -1413,19 +1295,15 @@ impl State {
             |row| row.get(0),
         )?;
         ensure!(exists, "Finding {id} does not exist");
-        let mut items = if schema_version(&db)? >= 3 {
-            collect(
-                &db,
-                &format!(
-                    "SELECT {REVIEW_COLUMNS} FROM finding_reviews WHERE finding_id=?1
+        let mut items = collect(
+            &db,
+            &format!(
+                "SELECT {REVIEW_COLUMNS} FROM finding_reviews WHERE finding_id=?1
                      ORDER BY id DESC LIMIT ?2 OFFSET ?3"
-                ),
-                params![id, i64::try_from(limit + 1)?, i64::try_from(offset)?],
-                review_row,
-            )?
-        } else {
-            Vec::new()
-        };
+            ),
+            params![id, i64::try_from(limit + 1)?, i64::try_from(offset)?],
+            review_row,
+        )?;
         db.commit()?;
         let truncated = items.len() > limit;
         items.truncate(limit);
@@ -1506,7 +1384,6 @@ impl State {
             }
             if let Some(id) = query.finding_id
                 && let Some(item) = items.first_mut()
-                && schema_version(&db)? >= 3
                 && let Some(mut review) = latest_finding_review(&db, id)?
             {
                 let reason = review["reason"]
@@ -1786,11 +1663,10 @@ impl State {
         )?;
         ensure!(exists, StateItemNotFound::Todo(id));
         let cursor = if before.is_some() { "AND id<?3" } else { "" };
-        let actor = activity_actor_column(schema_version(&db)?);
         let rows = collect(
             &db,
             &format!(
-                "SELECT {ACTIVITY_COLUMNS},{actor} FROM activity
+                "SELECT {ACTIVITY_COLUMNS} FROM activity
                       WHERE tool=?1 AND json_extract(arguments,'$.id')=?2 {cursor}
                       ORDER BY id DESC LIMIT ?4"
             ),
@@ -1905,9 +1781,6 @@ impl State {
 
     pub(crate) fn report_review_checks(&self, path: &str) -> Result<Option<Value>> {
         validate_review_journal_path(path)?;
-        if schema_version(&self.db)? < 11 {
-            return Ok(None);
-        }
         let Some(key) = existing_review_journal_path(&self.db, path, cfg!(windows))? else {
             return Ok(None);
         };
@@ -2068,14 +1941,8 @@ impl State {
 }
 
 fn case_counts(db: &Connection) -> Result<Value> {
-    let review_count = if schema_version(db)? >= 3 {
-        "(SELECT count(*) FROM finding_reviews)"
-    } else {
-        "0"
-    };
     Ok(db.query_row(
-        &format!(
-            "SELECT
+        "SELECT
          (SELECT count(*) FROM classifications),
          (SELECT count(*) FROM classifications WHERE revoked_at IS NULL),
          (SELECT count(*) FROM nodes WHERE category='finding'),
@@ -2084,8 +1951,7 @@ fn case_counts(db: &Connection) -> Result<Value> {
          (SELECT count(*) FROM todos),
          (SELECT count(*) FROM activity),
          (SELECT count(*) FROM reports),
-         {review_count}"
-        ),
+         (SELECT count(*) FROM finding_reviews)",
         [],
         |row| {
             Ok(json!({
@@ -2108,10 +1974,7 @@ fn graph_data(db: &Connection) -> Result<Value> {
     let entities = nodes(db, "entity")?;
     let relations = collect(
         db,
-        &format!(
-            "SELECT {RELATION_COLUMNS}, {} FROM relations ORDER BY id DESC LIMIT ?1",
-            creator_columns(db)?
-        ),
+        &format!("SELECT {RELATION_COLUMNS} FROM relations ORDER BY id DESC LIMIT ?1"),
         [MAX_SNAPSHOT_ITEMS],
         relation_row,
     )?;
@@ -2125,50 +1988,6 @@ fn creator_provenance(session: Option<&str>) -> Result<&'static str> {
     } else {
         Ok("analyst")
     }
-}
-
-fn creator_columns(db: &Connection) -> Result<&'static str> {
-    Ok(if schema_version(db)? >= 5 {
-        "provenance,model_session"
-    } else {
-        "'legacy',NULL"
-    })
-}
-
-fn backfill_model_creators(db: &Connection) -> Result<()> {
-    for (tool, table, target, update) in [
-        (
-            "entity",
-            "nodes",
-            "AND nodes.category='entity' AND nodes.provenance<>'model' AND nodes.model_session IS NULL",
-            ",review_status='unreviewed'",
-        ),
-        ("relate", "relations", "", ""),
-        ("todo", "todos", "", ""),
-    ] {
-        // Only a successful creation receipt links the creator to this durable ID.
-        // A To-do status change or edit can return the same ID later.
-        db.execute(
-            &format!("WITH calls AS (
-                SELECT json_extract(o.result,'$.id') AS id,
-                    CASE WHEN json_type(a.arguments,'$.input._lia_session')='text'
-                            AND length(json_extract(a.arguments,'$.input._lia_session')) BETWEEN 1 AND 256
-                         THEN json_extract(a.arguments,'$.input._lia_session') END AS session
-                FROM case_operations o JOIN activity a ON a.id=o.activity_id AND a.tool=o.tool
-                WHERE o.tool=?1 AND o.status='completed'
-                    AND json_type(o.result,'$.id')='integer'
-                    AND json_extract(a.arguments,'$.operation_id')=o.operation_id
-                    AND (?1<>'todo' OR json_extract(a.arguments,'$.input.action')='add')
-            ), origins AS (
-                SELECT id, CASE WHEN count(*)=1 THEN min(session) END AS session FROM calls GROUP BY id
-            )
-            UPDATE {table} SET provenance=CASE WHEN origins.session IS NULL THEN 'legacy' ELSE 'model' END,
-                   model_session=origins.session {update}
-            FROM origins WHERE {table}.id=origins.id {target}"),
-            [tool],
-        )?;
-    }
-    Ok(())
 }
 
 pub fn validate_operation_id(id: &str) -> Result<()> {
@@ -2377,11 +2196,10 @@ fn todo_rows(
         }
     };
     let cursor = if before.is_some() { "AND id<?1" } else { "" };
-    let creator = creator_columns(db)?;
     collect(
         db,
         &format!(
-            "SELECT {TODO_COLUMNS}, {creator} FROM todos WHERE true {cursor} {filter} ORDER BY id DESC LIMIT ?3"
+            "SELECT {TODO_COLUMNS} FROM todos WHERE true {cursor} {filter} ORDER BY id DESC LIMIT ?3"
         ),
         params![before, status, i64::try_from(limit)?],
         todo_row,
@@ -2391,10 +2209,7 @@ fn todo_rows(
 fn todo_by_id(db: &Connection, id: i64) -> Result<Value> {
     ensure!(id > 0, "To-do ID must be positive");
     db.query_row(
-        &format!(
-            "SELECT {TODO_COLUMNS}, {} FROM todos WHERE id=?1",
-            creator_columns(db)?
-        ),
+        &format!("SELECT {TODO_COLUMNS} FROM todos WHERE id=?1"),
         [id],
         todo_row,
     )
@@ -2432,14 +2247,6 @@ fn activity_row(row: &Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
-fn activity_actor_column(version: i64) -> &'static str {
-    if version >= 8 {
-        "activity.actor"
-    } else {
-        LEGACY_ACTIVITY_ACTOR
-    }
-}
-
 fn activity_rows(
     db: &Connection,
     before: Option<i64>,
@@ -2447,26 +2254,11 @@ fn activity_rows(
     compact: bool,
     filter: ActivityFilter,
 ) -> Result<Vec<Value>> {
-    let version = schema_version(db)?;
-    let actor = activity_actor_column(version);
     let actor_filter = filter.predicate();
-    let has_operations = version >= 4;
-    let (operation_columns, operation_join) = if has_operations {
-        (
-            "o.operation_id,o.status,o.finished_at",
-            ACTIVITY_OPERATIONS_JOIN,
-        )
-    } else {
-        ("NULL,NULL,NULL", "")
-    };
-    let result_id = if has_operations && !compact {
-        ACTIVITY_RESULT_ID
-    } else {
-        "NULL"
-    };
+    let result_id = if compact { "NULL" } else { ACTIVITY_RESULT_ID };
     let columns = if compact {
         "id,tool,'null',started_at,duration_ms,result_count,'[]',truncated,
-         CASE WHEN length(error)>384 THEN substr(error,1,384)||'…' ELSE error END"
+         CASE WHEN length(error)>384 THEN substr(error,1,384)||'…' ELSE error END,actor"
     } else {
         ACTIVITY_COLUMNS
     };
@@ -2478,8 +2270,8 @@ fn activity_rows(
     collect(
         db,
         &format!(
-            "SELECT {columns},{actor},{operation_columns},{result_id}
-                  FROM activity {operation_join} WHERE {cursor} AND ({actor}) {actor_filter}
+            "SELECT {columns},o.operation_id,o.status,o.finished_at,{result_id}
+                  FROM activity {ACTIVITY_OPERATIONS_JOIN} WHERE {cursor} AND activity.actor {actor_filter}
                   ORDER BY activity.id DESC LIMIT ?2"
         ),
         params![before, limit],
@@ -2491,7 +2283,7 @@ fn activity_rows(
             }
             if let Some(id) = row.get::<_, Option<i64>>(13)?.filter(|id| *id > 0) {
                 item["result"] = match item["tool"].as_str() {
-                    Some("save_report" | "finalize_report") => json!({"report_id":id}),
+                    Some("finalize_report") => json!({"report_id":id}),
                     Some("query" | "count" | "group") => json!({"query_id":id}),
                     _ => json!({"id":id}),
                 };
@@ -2507,19 +2299,12 @@ fn activity_rows(
 }
 
 fn latest_metadata_activity(db: &Connection) -> Result<Option<i64>> {
-    let (join, completed) = if schema_version(db)? >= 4 {
-        (
-            ACTIVITY_OPERATIONS_JOIN,
-            "AND (o.status IS NULL OR o.status='completed')",
-        )
-    } else {
-        ("", "")
-    };
     Ok(db
         .query_row(
             &format!(
-                "SELECT activity.id FROM activity {join}
-                  WHERE {SOURCE_METADATA_ACTIVITY} {completed} ORDER BY activity.id DESC LIMIT 1"
+                "SELECT activity.id FROM activity {ACTIVITY_OPERATIONS_JOIN}
+                  WHERE {SOURCE_METADATA_ACTIVITY} AND (o.status IS NULL OR o.status='completed')
+                  ORDER BY activity.id DESC LIMIT 1"
             ),
             [],
             |row| row.get(0),
@@ -2594,6 +2379,14 @@ fn schema_version(db: &Connection) -> Result<i64> {
     Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
+fn require_current_schema(version: i64) -> Result<()> {
+    ensure!(
+        version == SCHEMA_VERSION,
+        "Unsupported investigation schema version {version} (expected {SCHEMA_VERSION}). Start a new case in an empty workspace."
+    );
+    Ok(())
+}
+
 fn encode_saved_query(payload: &Value) -> Result<String> {
     let payload = serde_json::to_string(payload)?;
     ensure!(
@@ -2656,47 +2449,6 @@ fn insert_saved_query(
         ],
     )?;
     Ok(db.last_insert_rowid())
-}
-
-fn index_existing_aggregates(db: &Connection) -> Result<()> {
-    // Examine bounded old captures once. Never rewrite their payloads or IDs.
-    let mut read = db.prepare(
-        "SELECT id,kind,result_count,complete,payload FROM saved_queries
-         WHERE kind IN ('count','group') AND payload_bytes<=?1
-           AND length(CAST(payload AS BLOB))<=?1
-         ORDER BY id LIMIT ?2",
-    )?;
-    let mut rows = read.query(params![MAX_AGGREGATE_BYTES, MAX_SAVED_AGGREGATES])?;
-    let mut index = db.prepare(
-        "INSERT INTO saved_aggregate_keys(kind,fingerprint,query_id) VALUES (?1,?2,?3)
-         ON CONFLICT(kind,fingerprint) DO NOTHING",
-    )?;
-    while let Some(row) = rows.next()? {
-        let raw: String = row.get(4)?;
-        let Ok(payload) = serde_json::from_str(&raw) else {
-            continue;
-        };
-        if !has_aggregate_scope(&payload) {
-            continue;
-        }
-        let Ok((_, fingerprint)) = encode_aggregate(payload, row.get(2)?, row.get(3)?) else {
-            continue;
-        };
-        index.execute(params![
-            row.get::<_, String>(1)?,
-            fingerprint.as_slice(),
-            row.get::<_, i64>(0)?,
-        ])?;
-    }
-    Ok(())
-}
-
-fn membership_flag(db: &Connection) -> Result<&'static str> {
-    Ok(if schema_version(db)? == 1 {
-        "0"
-    } else {
-        "membership_id IS NOT NULL"
-    })
 }
 
 fn classification_input(
@@ -2814,7 +2566,6 @@ fn classification_row(row: &Row<'_>) -> rusqlite::Result<Classification> {
         revoked_at: row.get(9)?,
         revoked_by: row.get(10)?,
         replaces_id: row.get(11)?,
-        membership_frozen: row.get(12)?,
     })
 }
 
@@ -2823,7 +2574,6 @@ fn classification_rows(
     before: Option<i64>,
     limit: i64,
 ) -> Result<Vec<Classification>> {
-    let membership = membership_flag(db)?;
     let cursor = if before.is_some() {
         "id < ?1"
     } else {
@@ -2832,7 +2582,7 @@ fn classification_rows(
     collect(
         db,
         &format!(
-            "SELECT {CLASSIFICATION_COLUMNS}, {membership} FROM classifications
+            "SELECT {CLASSIFICATION_COLUMNS} FROM classifications
              WHERE {cursor} ORDER BY id DESC LIMIT ?2"
         ),
         params![before, limit],
@@ -2841,7 +2591,7 @@ fn classification_rows(
 }
 
 fn nodes(db: &Connection, category: &str) -> Result<Vec<Value>> {
-    let columns = node_columns(db)?;
+    let columns = node_columns();
     collect(
         db,
         &format!("SELECT {columns} FROM nodes WHERE category=?1 ORDER BY id DESC LIMIT ?2"),
@@ -2850,18 +2600,10 @@ fn nodes(db: &Connection, category: &str) -> Result<Vec<Value>> {
     )
 }
 
-fn node_columns(db: &Connection) -> Result<String> {
-    let version = schema_version(db)?;
-    let mut columns = match version {
-        1 => "id,kind,title,body,evidence,created_at,'legacy','unreviewed',NULL".to_owned(),
-        2 => "id,kind,title,body,evidence,created_at,provenance,review_status,model_session"
-            .to_owned(),
-        _ => format!(
-            "id,kind,title,body,evidence,created_at,provenance,{EFFECTIVE_REVIEW_STATUS},model_session"
-        ),
-    };
-    columns.push_str(if version >= 7 { ",query_ids" } else { ",'[]'" });
-    Ok(columns)
+fn node_columns() -> String {
+    format!(
+        "id,kind,title,body,evidence,created_at,provenance,{EFFECTIVE_REVIEW_STATUS},model_session,query_ids"
+    )
 }
 
 fn review_row(row: &Row<'_>) -> rusqlite::Result<Value> {
@@ -2950,7 +2692,7 @@ fn finding_page(
         );
     }
     let filter = evidence_ids.map(serde_json::to_string).transpose()?;
-    let columns = node_columns(db)?;
+    let columns = node_columns();
     let id_filter = match (id, before) {
         (Some(_), _) => "AND id=?2",
         (_, Some(_)) => "AND id<?2",
@@ -3189,24 +2931,31 @@ mod tests {
     use super::*;
 
     fn in_memory() -> Result<State> {
-        let db = Connection::open_in_memory()?;
-        db.pragma_update(None, "foreign_keys", "ON")?;
-        db.execute_batch(SCHEMA)?;
-        db.execute_batch(ADD_MEMBERSHIPS_AND_PROVENANCE)?;
-        db.execute_batch(ADD_FINDING_REVIEWS)?;
-        db.execute_batch(ADD_CASE_OPERATIONS)?;
-        db.execute_batch(ADD_RECORD_PROVENANCE)?;
-        db.execute_batch(ADD_SAVED_QUERIES)?;
-        db.execute_batch(ADD_FINDING_QUERY_EVIDENCE)?;
-        db.execute_batch(ADD_ACTIVITY_ACTORS)?;
-        db.execute_batch(ADD_FINDING_EXPLICIT_QUERY_IDS)?;
-        db.execute_batch(ADD_SAVED_AGGREGATE_KEYS)?;
-        db.execute_batch(ADD_REPORT_REVIEW_CHECKS)?;
-        db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        Ok(State {
-            db,
-            activity_actor: Cell::default(),
-        })
+        State::open(Path::new(":memory:"))
+    }
+
+    #[test]
+    fn rejects_incompatible_cases_without_changing_the_database_or_journal_mode() -> Result<()> {
+        for version in [0, 1, SCHEMA_VERSION - 1, SCHEMA_VERSION + 1] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("investigation.sqlite");
+            let db = Connection::open(&path)?;
+            db.execute_batch("CREATE TABLE artifact(id INTEGER); INSERT INTO artifact VALUES(1);")?;
+            db.pragma_update(None, "user_version", version)?;
+            drop(db);
+            let original = std::fs::read(&path)?;
+            for open in [State::open, State::open_read_only] {
+                let error = open(&path)
+                    .err()
+                    .context("Unexpectedly opened incompatible case")?;
+                assert!(error.to_string().contains(&format!(
+                    "Unsupported investigation schema version {version}"
+                )));
+                assert_eq!(std::fs::read(&path)?, original);
+                assert_eq!(std::fs::read_dir(directory.path())?.count(), 1);
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -3215,18 +2964,9 @@ mod tests {
         let path = directory.path().join("investigation.sqlite");
         let state = State::open(&path)?;
         let report = state.record_report("Existing case report", "# Published view")?;
-        state
-            .db
-            .execute_batch("DROP TABLE report_review_checks; PRAGMA user_version=10;")?;
-        drop(state);
-
-        let old = State::open_read_only(&path)?;
-        assert!(old.report_review_checks("daily/review.md")?.is_none());
-        assert_eq!(old.report_markdown(report)?, "# Published view");
-        drop(old);
-
-        let state = State::open(&path)?;
         assert_eq!(schema_version(&state.db)?, SCHEMA_VERSION);
+        assert!(state.report_review_checks("daily/review.md")?.is_none());
+        assert_eq!(state.report_markdown(report)?, "# Published view");
         let draft = "daily/review.md";
         let failed = json!({
             "draft_sha256":"first","checks":[{"id":1,"status":"mismatch","expected":2,"observed":1}],
@@ -3434,47 +3174,25 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_index_upgrade_reuses_exact_old_captures_and_keeps_duplicate_ids() -> Result<()> {
+    fn aggregate_keys_and_capture_times_survive_reopen() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("investigation.sqlite");
         let capture = aggregate_fixture();
         let first_time = Utc::now();
         let later = first_time + chrono::Duration::minutes(5);
-        let old = State::open(&path)?;
-        let first = old.save_query("group", first_time, 1, false, &capture)?;
-        let duplicate = old.save_query("group", later, 1, false, &capture)?;
-        let mut no_revision = capture.clone();
-        no_revision["revision"] = Value::Null;
-        let unknown_scope = old.save_query("group", later, 1, false, &no_revision)?;
-        let query = old.save_query("query", first_time, 1, false, &capture)?;
-        old.db
-            .execute_batch("DROP TABLE report_review_checks; DROP TABLE saved_aggregate_keys; PRAGMA user_version=9;")?;
-        drop(old);
+        let writer = State::open(&path)?;
+        let first = writer.save_aggregate("group", first_time, 1, false, &capture)?;
+        drop(writer);
 
-        let read = State::open_read_only(&path)?;
-        let original = read.saved_queries(10, None)?;
-        drop(read);
-
-        let state = State::open(&path)?;
-        assert_eq!(schema_version(&state.db)?, SCHEMA_VERSION);
-        assert_eq!(state.saved_queries(10, None)?, original);
+        let reader = State::open_read_only(&path)?;
+        let original = reader.saved_queries(10, None)?;
+        let writer = State::open(&path)?;
         assert_eq!(
-            state.save_aggregate("group", later, 1, false, &capture)?,
-            (first, first_time)
+            writer.save_aggregate("group", later, 1, false, &capture)?,
+            first
         );
-        assert_eq!(
-            state.saved_query(duplicate)?["captured_at"],
-            later.to_rfc3339()
-        );
-        assert_eq!(state.saved_query(unknown_scope)?["payload"], no_revision);
-        assert_eq!(state.saved_query(query)?["payload"], capture);
-        let keys: i64 =
-            state
-                .db
-                .query_row("SELECT count(*) FROM saved_aggregate_keys", [], |row| {
-                    row.get(0)
-                })?;
-        assert_eq!(keys, 1);
+        assert_eq!(reader.saved_queries(10, None)?, original);
+        assert_eq!(reader.saved_query(first.0)?["payload"], capture);
         Ok(())
     }
 
@@ -3645,7 +3363,7 @@ mod tests {
     }
 
     #[test]
-    fn pre_v9_finding_links_remain_explicit_after_body_edit() -> Result<()> {
+    fn explicit_finding_links_survive_reopen_and_body_edit() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("investigation.sqlite");
         let state = State::open(&path)?;
@@ -3660,19 +3378,12 @@ mod tests {
             },
             "fixture",
         )?;
-        state.db.execute_batch(
-            "DROP TABLE report_review_checks;
-             DROP TABLE saved_aggregate_keys;
-             ALTER TABLE nodes DROP COLUMN explicit_query_ids;
-             PRAGMA user_version=8;",
-        )?;
         drop(state);
-        let old = State::open_read_only(&path)?;
+        let reader = State::open_read_only(&path)?;
         assert_eq!(
-            old.finding_page_by_id(finding)?["items"][0]["query_ids"],
+            reader.finding_page_by_id(finding)?["items"][0]["query_ids"],
             json!([query])
         );
-        drop(old);
         let state = State::open(&path)?;
         let revised = state.edit_node(
             finding,
@@ -3854,7 +3565,6 @@ mod tests {
         save_decision()?;
         let page = state.classification_page(1, None)?;
         assert_eq!(page["items"][0]["reason"], body);
-        assert_eq!(page["items"][0]["membership_frozen"], true);
         save_decision()?;
         assert_eq!(
             state.classification_page(1, page["next_before"].as_i64())?["items"][0]["id"],
@@ -3884,7 +3594,7 @@ mod tests {
             &json!({"_lia_session":"fixture", "offset":0}),
             None,
         )?;
-        log("import", &json!({"paths":["fixture-missing"]}), Some(&body))?;
+        log("index_source", &json!({"id":9}), Some(&body))?;
         let browser = state.dashboard_snapshot()?;
         assert_eq!(browser["metadata_revision"], discovery_id);
         assert!(browser["open_todos"][0].get("description").is_none());
@@ -4091,7 +3801,7 @@ mod tests {
         )?;
         state.run_operation(
             "fixture.report",
-            "save_report",
+            "finalize_report",
             &json!({"path":"fixture.md"}),
             OperationKind::External,
             || Ok(json!({"id":9,"markdown":"private report Markdown"})),
@@ -4178,54 +3888,6 @@ mod tests {
     }
 
     #[test]
-    fn activity_actor_upgrade_preserves_ambiguous_history_as_legacy() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("investigation.sqlite");
-        let db = Connection::open(&path)?;
-        for schema in [
-            SCHEMA,
-            ADD_MEMBERSHIPS_AND_PROVENANCE,
-            ADD_FINDING_REVIEWS,
-            ADD_CASE_OPERATIONS,
-            ADD_RECORD_PROVENANCE,
-            ADD_SAVED_QUERIES,
-            ADD_FINDING_QUERY_EVIDENCE,
-        ] {
-            db.execute_batch(schema)?;
-        }
-        for (tool, arguments) in [
-            ("query", json!({"_lia_session":"fixture-session"})),
-            ("case_state", json!({"_lia_session":"fixture-session"})),
-            (
-                "finding",
-                json!({"input":{"_lia_session":"fixture-session"}}),
-            ),
-            ("query", json!({})),
-        ] {
-            db.execute(
-                "INSERT INTO activity(tool,arguments,started_at,duration_ms,result_count,record_refs,truncated)
-                 VALUES (?1,?2,'2026-10-10T00:00:00Z',0,0,'[]',0)",
-                params![tool, arguments.to_string()],
-            )?;
-        }
-        db.pragma_update(None, "user_version", 7)?;
-        drop(db);
-
-        let before = State::open_read_only(&path)?.activity_page(5, None)?;
-        let state = State::open(&path)?;
-        let after = state.activity_page(5, None)?;
-        assert_eq!(before, after);
-        let actors = after["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["actor"].as_str().unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(actors, ["legacy", "model", "legacy", "model"]);
-        Ok(())
-    }
-
-    #[test]
     fn failed_work_edit_keeps_copyable_recovery_in_its_receipt() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let db = directory.path().join("investigation.sqlite");
@@ -4279,7 +3941,7 @@ mod tests {
         let error = state
             .run_operation(
                 "report.export",
-                "save_report",
+                "finalize_report",
                 &args,
                 OperationKind::External,
                 || {
@@ -4317,7 +3979,7 @@ mod tests {
         let state = State::open(&db)?;
         let record = state.run_operation(
             "report.export",
-            "save_report",
+            "finalize_report",
             &args,
             OperationKind::External,
             || panic!("uncertain operation was rerun"),
@@ -4533,8 +4195,7 @@ mod tests {
         assert_eq!(active[0].max_batch_id, 2);
         assert_eq!(active[0].count, 6);
         assert_eq!(active[0].replaces_id, Some(original));
-        assert!(active[0].membership_frozen);
-        let members = Some(vec![(2, 6), (10, 10)]);
+        let members = vec![(2, 6), (10, 10)];
         assert_eq!(state.classification_members(original)?, members);
         assert_eq!(state.classification_members(revision)?, members);
         let membership_count: i64 = state.db.query_row(
@@ -4575,9 +4236,7 @@ mod tests {
                 let active = state.classifications()?;
                 assert_eq!(active.len(), 1);
                 assert_eq!(active[0].id, original);
-                let members = state
-                    .classification_members(original)?
-                    .context("Frozen members")?;
+                let members = state.classification_members(original)?;
                 let id = state.record_classification(
                     &request,
                     1,
@@ -4595,7 +4254,7 @@ mod tests {
         assert_eq!(state.classifications()?.len(), 2);
         assert_eq!(
             state.classification_members(saved.result.unwrap()["id"].as_i64().unwrap())?,
-            Some(vec![(1, 2)])
+            vec![(1, 2)]
         );
         Ok(())
     }
@@ -4614,87 +4273,30 @@ mod tests {
     }
 
     #[test]
-    fn legacy_classifications_and_findings_read_before_and_after_upgrade() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("investigation.sqlite");
-        let legacy = Connection::open(&path)?;
-        legacy.execute_batch(SCHEMA)?;
-        legacy.pragma_update(None, "user_version", 1)?;
-        legacy.execute_batch(
-            "INSERT INTO classifications(id,scope,max_batch_id,record_count,status,reason,evidence,actor)
-                VALUES (1,'{}',1,1,'suspicious','old selector','[1]','old analyst');
-             INSERT INTO nodes(category,kind,title,body,evidence)
-                VALUES ('finding','hypothesis','old title','old body','[1]');",
-        )?;
-        drop(legacy);
-        let read = State::open_read_only(&path)?;
-        assert_eq!(read.snapshot()?["findings"][0]["provenance"], "legacy");
-        assert_eq!(
-            read.finding_page_by_id(1)?["items"][0]["query_ids"],
-            json!([])
-        );
-        assert_eq!(
-            read.findings(Some(&[1]), 10, 0, None)?["items"][0]["title"],
-            "old title"
-        );
-        assert_eq!(read.classification_members(1)?, None);
-        assert!(!read.classifications()?[0].membership_frozen);
-        assert_eq!(read.snapshot()?["counts"]["finding_reviews"], 0);
-        assert_eq!(read.finding_reviews(1, 25, 0)?["items"], json!([]));
-        assert_eq!(schema_version(&read.db)?, 1);
-
-        let write = State::open(&path)?;
-        assert_eq!(schema_version(&write.db)?, SCHEMA_VERSION);
-        assert_eq!(
-            read.finding_page_by_id(1)?["items"][0]["query_ids"],
-            json!([])
-        );
-        let revised = write.revise_classification(1, "benign", "revised", &[1], "analyst")?;
-        assert_eq!(write.classification_members(revised)?, None);
-        assert_eq!(
-            read.snapshot()?["findings"][0]["review_status"],
-            "unreviewed"
-        );
-        assert_eq!(read.classification_members(revised)?, None);
-        write.review_finding(1, "confirm", "analyst", "Original citation verified")?;
-        assert_eq!(read.snapshot()?["findings"][0]["review_status"], "reviewed");
-        assert_eq!(read.snapshot()?["findings"][0]["provenance"], "legacy");
-        Ok(())
-    }
-
-    #[test]
-    fn review_schema_upgrade_preserves_existing_model_finding() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("investigation.sqlite");
-        let old = Connection::open(&path)?;
-        old.execute_batch(SCHEMA)?;
-        old.execute_batch(ADD_MEMBERSHIPS_AND_PROVENANCE)?;
-        old.pragma_update(None, "user_version", 2)?;
-        old.execute(
-            "INSERT INTO nodes(category,kind,title,body,evidence,provenance,model_session)
-             VALUES ('finding','hypothesis','Old model title','Original body','[7]','model','earlier')",
-            [],
-        )?;
-        drop(old);
-
-        let reader = State::open_read_only(&path)?;
-        let original = reader.finding_page_by_id(1)?;
-        assert_eq!(original["items"][0]["review_status"], "unreviewed");
-        assert_eq!(reader.finding_reviews(1, 25, 0)?["items"], json!([]));
-        assert_eq!(schema_version(&reader.db)?, 2);
-
-        let state = State::open(&path)?;
-        assert_eq!(schema_version(&state.db)?, SCHEMA_VERSION);
-        state.review_finding(
+    fn classifications_require_existing_frozen_members() -> Result<()> {
+        let state = in_memory()?;
+        state.record_classification(
+            &json!({}),
             1,
-            "dismiss",
+            1,
+            "benign",
+            "Checked the source",
+            &[1],
             "analyst",
-            "Citation did not support the claim",
+            &[(1, 1)],
         )?;
-        let mut expected = original;
-        expected["items"][0]["review_status"] = json!("dismissed");
-        assert_eq!(reader.finding_page_by_id(1)?, expected);
-        assert_eq!(reader.snapshot()?["counts"]["finding_reviews"], 1);
+        assert!(
+            state
+                .db
+                .execute("UPDATE classifications SET membership_id=NULL", [])
+                .is_err()
+        );
+        assert!(
+            state
+                .db
+                .execute("DELETE FROM classification_memberships", [])
+                .is_err()
+        );
         Ok(())
     }
 
@@ -4842,148 +4444,6 @@ mod tests {
         assert_eq!(
             state.todo_page(Some(human_todo), None, 1, None)?["items"][0]["provenance"],
             "analyst"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn creator_migration_uses_completed_creation_receipts_and_keeps_unrelated_analyst_labels()
-    -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("investigation.sqlite");
-        let db = Connection::open(&path)?;
-        db.execute_batch(SCHEMA)?;
-        db.execute_batch(ADD_MEMBERSHIPS_AND_PROVENANCE)?;
-        db.execute_batch(ADD_FINDING_REVIEWS)?;
-        db.execute_batch(ADD_CASE_OPERATIONS)?;
-        db.pragma_update(None, "user_version", 4)?;
-        db.execute_batch("INSERT INTO nodes(id,category,kind,title,body,evidence,provenance,review_status,model_session) VALUES
-              (1,'entity','host','Known analyst','','[]','analyst','reviewed',NULL),
-              (2,'entity','host','Proven model','','[]','analyst','reviewed',NULL),
-              (3,'entity','host','Creation session unavailable','','[]','analyst','reviewed',NULL),
-              (4,'entity','host','Conflicting creation receipts','','[]','analyst','reviewed',NULL),
-              (5,'finding','fact','Reviewed finding','','[1]','model','unreviewed','finding-chat');
-            INSERT INTO finding_reviews(finding_id,action,actor,reason) VALUES (5,'confirm','analyst','Original review');
-            INSERT INTO relations(id,from_id,to_id,kind,basis,note,evidence) VALUES
-              (1,1,2,'related_to','inferred','Proven model','[]'),
-              (2,2,3,'related_to','inferred','Legacy creator','[]');
-            INSERT INTO todos(id,title,description) VALUES (1,'Model created',''),(2,'Only model edit observed','');")?;
-        let completed = |key: &str, tool: &str, row_id: i64, input: Value| -> Result<()> {
-            let arguments = serde_json::to_vec(&input)?;
-            let digest = format!("{:x}", Sha256::digest(&arguments));
-            let audit =
-                operation_audit_arguments(key, input.as_object().unwrap(), arguments.len())?;
-            let at = "2026-10-10T00:00:00Z";
-            db.execute(
-                "INSERT INTO activity(tool,arguments,started_at,duration_ms,result_count,record_refs,truncated)
-                 VALUES (?1,?2,?3,0,1,'[]',0)",
-                params![tool, audit.to_string(), at],
-            )?;
-            db.execute(
-                "INSERT INTO case_operations(operation_id,tool,arguments_sha256,activity_id,status,started_at,finished_at,result)
-                 VALUES (?1,?2,?3,?4,'completed',?5,?5,?6)",
-                params![key, tool, digest, db.last_insert_rowid(), at, json!({"id":row_id}).to_string()],
-            )?;
-            Ok(())
-        };
-        completed(
-            "case.entity.2",
-            "entity",
-            2,
-            json!({"_lia_session":"entity-chat"}),
-        )?;
-        completed(
-            "case.entity.3",
-            "entity",
-            3,
-            json!({"title":"No retained session"}),
-        )?;
-        completed(
-            "case.entity.4a",
-            "entity",
-            4,
-            json!({"_lia_session":"older-chat"}),
-        )?;
-        completed(
-            "case.entity.4b",
-            "entity",
-            4,
-            json!({"_lia_session":"other-chat"}),
-        )?;
-        completed(
-            "case.relate.1",
-            "relate",
-            1,
-            json!({"_lia_session":"relation-chat"}),
-        )?;
-        completed(
-            "case.todo.1a",
-            "todo",
-            1,
-            json!({"action":"add","_lia_session":"author-chat"}),
-        )?;
-        completed(
-            "case.todo.1b",
-            "todo",
-            1,
-            json!({"action":"set","_lia_session":"editor-chat"}),
-        )?;
-        completed(
-            "case.todo.2",
-            "todo",
-            2,
-            json!({"action":"edit","_lia_session":"editor-chat"}),
-        )?;
-        drop(db);
-        let read = State::open_read_only(&path)?;
-        assert_eq!(
-            read.graph_page("relations", Some(1), 1, None)?["items"][0]["provenance"],
-            "legacy"
-        );
-        assert_eq!(
-            read.todo_page(Some(1), None, 1, None)?["items"][0]["provenance"],
-            "legacy"
-        );
-        drop(read);
-
-        let after = State::open(&path)?;
-        assert_eq!(schema_version(&after.db)?, SCHEMA_VERSION);
-        let read_entity = |id| {
-            Ok::<_, anyhow::Error>(
-                after.graph_page("entities", Some(id), 1, None)?["items"][0].clone(),
-            )
-        };
-        let analyst = read_entity(1)?;
-        assert_eq!(analyst["provenance"], "analyst");
-        assert_eq!(analyst["review_status"], "reviewed");
-        let proven = read_entity(2)?;
-        assert_eq!(proven["provenance"], "model");
-        assert_eq!(proven["review_status"], "unreviewed");
-        assert_eq!(proven["model_session"], "entity-chat");
-        for id in [3, 4] {
-            let unknown = read_entity(id)?;
-            assert_eq!(unknown["provenance"], "legacy");
-            assert_eq!(unknown["review_status"], "unreviewed");
-            assert!(unknown["model_session"].is_null());
-        }
-        let finding = after.finding_page_by_id(5)?;
-        assert_eq!(finding["items"][0]["review_status"], "reviewed");
-        assert_eq!(finding["items"][0]["model_session"], "finding-chat");
-        assert_eq!(
-            after.graph_page("relations", Some(1), 1, None)?["items"][0]["model_session"],
-            "relation-chat"
-        );
-        assert_eq!(
-            after.graph_page("relations", Some(2), 1, None)?["items"][0]["provenance"],
-            "legacy"
-        );
-        assert_eq!(
-            after.todo_page(Some(1), None, 1, None)?["items"][0]["model_session"],
-            "author-chat"
-        );
-        assert_eq!(
-            after.todo_page(Some(2), None, 1, None)?["items"][0]["provenance"],
-            "legacy"
         );
         Ok(())
     }

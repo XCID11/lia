@@ -11,12 +11,12 @@ use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior, params};
 use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 pub(crate) mod dashboard;
 
 pub const FILE_NAME: &str = "traces.sqlite";
-const VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
+const EXPORT_VERSION: i64 = 2;
 const MAX_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 const MIN_GZIP_BYTES: usize = 1024;
 
@@ -30,7 +30,6 @@ CREATE TABLE trace_runs (
     status TEXT NOT NULL DEFAULT 'running',
     metadata TEXT NOT NULL,
     last_sequence INTEGER NOT NULL DEFAULT 0,
-    format_version INTEGER NOT NULL DEFAULT 2,
     CHECK ((status = 'running') = (finished_at IS NULL)),
     CHECK ((finished_at IS NULL) = (duration_ms IS NULL)),
     CHECK (duration_ms >= 0),
@@ -48,9 +47,6 @@ CREATE TABLE trace_events (
     PRIMARY KEY (run_id, sequence),
     CHECK (round >= 0)
 ) WITHOUT ROWID;
-";
-
-const BODY_SCHEMA: &str = "
 CREATE TABLE trace_event_bodies (
     run_id INTEGER NOT NULL,
     sequence INTEGER NOT NULL,
@@ -83,8 +79,6 @@ struct RunSummary {
 
 #[derive(Serialize)]
 struct ExportBody {
-    #[serde(rename = "sha256", skip_serializing_if = "Option::is_none")]
-    legacy_sha256: Option<String>,
     byte_count: usize,
     format: String,
     encoding: &'static str,
@@ -113,9 +107,8 @@ impl TraceRun {
         let db = open_writer(path)?;
         let started = Instant::now();
         db.execute(
-            "INSERT INTO trace_runs(session, started_at, metadata, format_version)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![session, timestamp(), metadata, VERSION],
+            "INSERT INTO trace_runs(session, started_at, metadata) VALUES (?1, ?2, ?3)",
+            params![session, timestamp(), metadata],
         )?;
         let id = db.last_insert_rowid();
         Ok(Self { db, id, started })
@@ -218,10 +211,9 @@ impl TraceRun {
 }
 
 pub fn list(path: &Path) -> Result<Value> {
-    if !path.try_exists()? {
+    let Some(db) = open_reader(path)? else {
         return Ok(json!([]));
-    }
-    let db = open_reader(path)?;
+    };
     let mut statement = db.prepare(
         "SELECT id,session,started_at,finished_at,duration_ms,status,metadata,last_sequence
          FROM trace_runs ORDER BY id DESC",
@@ -232,128 +224,30 @@ pub fn list(path: &Path) -> Result<Value> {
     Ok(serde_json::to_value(runs)?)
 }
 
-/// Recover the original scan scope for a legacy checkpoint that retained only
-/// the redacted prompt. Resume events may carry the already altered scope.
-#[cfg(test)]
-pub(crate) fn original_inventory_objective_sha256(
-    path: &Path,
-    run_id: i64,
-    safe_session: &str,
-) -> Result<Option<String>> {
-    if !path.try_exists()? {
-        return Ok(None);
-    }
-    let db = open_reader(path)?;
-    if schema_version(&db)? != VERSION {
-        return Ok(None);
-    }
-    let tx = db.unchecked_transaction()?;
-    let mut origin = run_id;
-    loop {
-        let version: Option<i64> = tx
-            .query_row(
-                "SELECT format_version FROM trace_runs WHERE id=?1 AND session=?2",
-                params![origin, safe_session],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if version != Some(VERSION) {
-            return Ok(None);
-        }
-        let predecessor: Option<Option<i64>> = tx
-            .query_row(
-                "SELECT json_extract(data,'$.previous_trace_id') FROM trace_events
-                 WHERE run_id=?1 AND kind='run.resume' ORDER BY sequence LIMIT 1",
-                [origin],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match predecessor {
-            Some(Some(previous)) if previous > 0 && previous < origin => origin = previous,
-            Some(_) => return Ok(None),
-            None => break,
-        }
-    }
-
-    let body = tx
-        .query_row(
-            "SELECT b.format,b.byte_count,b.encoding,b.bytes FROM trace_events e
-             JOIN trace_event_bodies b ON b.run_id=e.run_id AND b.sequence=e.sequence
-             WHERE e.run_id=?1 AND e.kind='run.context' ORDER BY e.sequence LIMIT 1",
-            [origin],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                ))
-            },
-        )
-        .optional()?;
-    let Some((format, bytes, encoding, stored)) = body else {
-        return Ok(None);
-    };
-    let body = export_body(format, bytes, encoding, stored, None)?;
-    if body.format != "application/json" || body.encoding != "utf-8" {
-        return Ok(None);
-    }
-    let context: Value = serde_json::from_str(&body.content)?;
-    let scope = &context["context"]["inventory"]["review_scope"];
-    Ok(scope["objective_sha256"]
-        .as_str()
-        .filter(|digest| {
-            scope["session"] == safe_session
-                && digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        })
-        .map(str::to_owned))
-}
-
 /// Write a versioned trace and its events as individually parseable JSON lines.
 ///
 /// The connection uses a read transaction so the header and events reflect the
 /// same point in time even if the run is still recording.
 pub fn export(path: &Path, run_id: i64, output: &mut impl Write) -> Result<()> {
-    let db = open_reader(path)?;
+    let db = open_reader(path)?.context("No trace database for this case")?;
     let tx = db.unchecked_transaction()?;
-    let version_column = if schema_version(&tx)? == 1 {
-        "1"
-    } else {
-        "format_version"
-    };
-    let (run, version): (_, i64) = tx
+    let run = tx
         .query_row(
-            &format!(
-                "SELECT id,session,started_at,finished_at,duration_ms,status,metadata,last_sequence,
-                        {version_column} FROM trace_runs WHERE id=?1"
-            ),
+            "SELECT id,session,started_at,finished_at,duration_ms,status,metadata,last_sequence
+             FROM trace_runs WHERE id=?1",
             [run_id],
-            |row| Ok((read_run(row)?, row.get(8)?)),
+            read_run,
         )
         .optional()?
         .with_context(|| format!("Unknown trace run {run_id}"))?;
-    let sql = match version {
-        1 => {
-            "SELECT e.sequence,e.recorded_at,e.elapsed_ms,e.kind,e.round,e.call_id,e.data,
-                    e.body_format,b.byte_count,b.encoding,b.bytes,e.body_sha256
-             FROM trace_events e LEFT JOIN trace_blobs b ON b.sha256=e.body_sha256
-             WHERE e.run_id=?1 ORDER BY e.sequence"
-        }
-        VERSION => {
-            "SELECT e.sequence,e.recorded_at,e.elapsed_ms,e.kind,e.round,e.call_id,e.data,
-                    b.format,b.byte_count,b.encoding,b.bytes,NULL
-             FROM trace_events e LEFT JOIN trace_event_bodies b
-               ON b.run_id=e.run_id AND b.sequence=e.sequence
-             WHERE e.run_id=?1 ORDER BY e.sequence"
-        }
-        _ => bail!("Unsupported trace run version {version}"),
-    };
+    let sql = "SELECT e.sequence,e.recorded_at,e.elapsed_ms,e.kind,e.round,e.call_id,e.data,
+                      b.format,b.byte_count,b.encoding,b.bytes
+               FROM trace_events e LEFT JOIN trace_event_bodies b
+                 ON b.run_id=e.run_id AND b.sequence=e.sequence
+               WHERE e.run_id=?1 ORDER BY e.sequence";
     json_line(
         output,
-        &json!({"type": "lia.trace", "version": version, "run": run}),
+        &json!({"type": "lia.trace", "version": EXPORT_VERSION, "run": run}),
     )?;
     {
         let mut statement = tx.prepare(sql)?;
@@ -365,7 +259,6 @@ pub fn export(path: &Path, run_id: i64, output: &mut impl Write) -> Result<()> {
                     event.get(8)?,
                     event.get(9)?,
                     event.get(10)?,
-                    event.get(11)?,
                 )?),
                 None => None,
             };
@@ -420,7 +313,6 @@ fn export_body(
     byte_count: i64,
     storage_encoding: String,
     stored: Vec<u8>,
-    legacy_sha256: Option<String>,
 ) -> Result<ExportBody> {
     let byte_count = usize::try_from(byte_count)?;
     ensure!(
@@ -443,18 +335,11 @@ fn export_body(
         raw.len() == byte_count,
         "Trace body length does not match its metadata"
     );
-    if let Some(digest) = &legacy_sha256 {
-        ensure!(
-            format!("{:x}", Sha256::digest(&raw)) == *digest,
-            "Legacy trace body hash does not match its metadata"
-        );
-    }
     let (encoding, content) = match String::from_utf8(raw) {
         Ok(text) => ("utf-8", text),
         Err(error) => ("hex", to_hex(error.as_bytes())),
     };
     Ok(ExportBody {
-        legacy_sha256,
         byte_count,
         format,
         encoding,
@@ -496,53 +381,56 @@ fn open_writer(path: &Path) -> Result<Connection> {
         .with_context(|| format!("Open trace store {}", path.display()))?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.pragma_update(None, "foreign_keys", "ON")?;
-    let version = schema_version(&db)?;
-    ensure!(
-        matches!(version, 0 | 1 | VERSION),
-        "Unsupported trace database version {version}"
-    );
-    if version != VERSION {
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let version = schema_version(&tx)?;
-        match version {
-            0 => {
-                let empty: bool = tx.query_row(
-                    "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
-                    [],
-                    |row| row.get(0),
-                )?;
-                ensure!(empty, "Unrecognized trace database");
-                tx.execute_batch(SCHEMA)?;
-            }
-            1 => {
-                // Existing runs retain their original body storage and export shape.
-                tx.execute_batch(
-                    "ALTER TABLE trace_runs ADD COLUMN format_version INTEGER NOT NULL DEFAULT 1",
-                )?;
-            }
-            VERSION => {}
-            _ => bail!("Unsupported trace database version {version}"),
-        }
-        if version != VERSION {
-            tx.execute_batch(BODY_SCHEMA)?;
-            tx.pragma_update(None, "user_version", VERSION)?;
-        }
-        tx.commit()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if schema_version(&tx)? == 0 {
+        let empty: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*')",
+            [],
+            |row| row.get(0),
+        )?;
+        ensure!(empty, "Unrecognized trace database");
+        tx.execute_batch(SCHEMA)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    } else {
+        validate_schema(&tx)?;
     }
+    tx.commit()?;
     db.pragma_update(None, "journal_mode", "WAL")?;
     Ok(db)
 }
 
-fn open_reader(path: &Path) -> Result<Connection> {
+/// A fresh case has no trace file until Pi records the first turn.
+pub(crate) fn validate(path: &Path) -> Result<()> {
+    open_reader(path).map(drop)
+}
+
+fn open_reader(path: &Path) -> Result<Option<Connection>> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(metadata) => ensure!(metadata.is_file(), "Trace store must be a regular file"),
+        Err(e) => return Err(e).with_context(|| format!("Inspect trace store {}", path.display())),
+    }
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("Open trace store {}", path.display()))?;
     db.busy_timeout(Duration::from_secs(5))?;
-    let version = schema_version(&db)?;
+    validate_schema(&db)?;
+    Ok(Some(db))
+}
+
+fn validate_schema(db: &Connection) -> Result<()> {
+    let version = schema_version(db)?;
     ensure!(
-        matches!(version, 1 | VERSION),
-        "Unsupported trace database version {version}"
+        version == SCHEMA_VERSION,
+        "Unsupported trace database version {version} (expected {SCHEMA_VERSION}). Start a new case in an empty workspace."
     );
-    Ok(db)
+    db.prepare("SELECT id, session, started_at, finished_at, duration_ms, status, metadata, last_sequence FROM trace_runs LIMIT 0")
+        .context("Unrecognized trace database")?;
+    db.prepare(
+        "SELECT e.run_id,e.sequence,b.bytes FROM trace_events e
+                LEFT JOIN trace_event_bodies b USING(run_id, sequence) LIMIT 0",
+    )
+    .context("Unrecognized trace event storage")?;
+    Ok(())
 }
 
 fn schema_version(db: &Connection) -> Result<i64> {
@@ -616,66 +504,6 @@ mod tests {
     }
 
     #[test]
-    fn original_objective_proof_follows_resume_history_only_within_the_session() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let path = temp.path().join("traces.sqlite");
-        let original_digest = "a".repeat(64);
-        let masked_digest = "b".repeat(64);
-        let record_scope = |run: &TraceRun, digest: &str| {
-            let body = serde_json::to_vec(&json!({
-                "context": {"inventory": {"review_scope": {
-                    "session": "investigation", "objective_sha256": digest,
-                }}}
-            }))?;
-            run.record_with_body(
-                "run.context",
-                None,
-                None,
-                &Value::Null,
-                &body,
-                "application/json",
-            )
-        };
-
-        let original = TraceRun::start(&path, "investigation", &Value::Null)?;
-        record_scope(&original, &original_digest)?;
-        original.finish("partial")?;
-        let resumed = TraceRun::start(&path, "investigation", &Value::Null)?;
-        record_scope(&resumed, &masked_digest)?;
-        resumed.record(
-            "run.resume",
-            None,
-            None,
-            &json!({"previous_trace_id":original.id()}),
-        )?;
-        resumed.finish("partial")?;
-        assert_eq!(
-            original_inventory_objective_sha256(&path, resumed.id(), "investigation")?,
-            Some(original_digest),
-        );
-        assert_eq!(
-            original_inventory_objective_sha256(&path, resumed.id(), "other")?,
-            None
-        );
-        assert_eq!(
-            original_inventory_objective_sha256(&path, i64::MAX, "investigation")?,
-            None
-        );
-        let invalid_link = TraceRun::start(&path, "other", &Value::Null)?;
-        invalid_link.record(
-            "run.resume",
-            None,
-            None,
-            &json!({"previous_trace_id":original.id()}),
-        )?;
-        assert_eq!(
-            original_inventory_objective_sha256(&path, invalid_link.id(), "other")?,
-            None
-        );
-        Ok(())
-    }
-
-    #[test]
     fn trace_export_preserves_event_order_and_exact_compressed_or_binary_bodies() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("traces.sqlite");
@@ -739,7 +567,6 @@ mod tests {
                 (5, "identity".into())
             ]
         );
-        assert!(run.db.prepare("SELECT * FROM trace_blobs").is_err());
         run.finish_with_data("failed", &json!({"error": "Test timeout"}))?;
         assert!(run.record("context", None, None, &data).is_err());
         assert!(run.finish("completed").is_err());
@@ -798,112 +625,40 @@ mod tests {
         assert_eq!(entries[1]["event_count"], 2);
 
         let incompatible = temp.path().join("unsupported.sqlite");
-        Connection::open(&incompatible)?.pragma_update(None, "user_version", 3)?;
+        Connection::open(&incompatible)?.pragma_update(None, "user_version", 99)?;
         assert!(
             list(&incompatible)
                 .unwrap_err()
                 .to_string()
-                .contains("version 3")
+                .contains("version 99")
         );
         assert!(TraceRun::start(&incompatible, "unsupported", &Value::Null).is_err());
         Ok(())
     }
 
-    const LEGACY_SCHEMA: &str = r#"
-CREATE TABLE trace_runs (
-    id INTEGER PRIMARY KEY,
-    session TEXT NOT NULL,
-    started_at TEXT NOT NULL,
-    finished_at TEXT,
-    duration_ms INTEGER,
-    status TEXT NOT NULL DEFAULT 'running',
-    metadata TEXT NOT NULL,
-    last_sequence INTEGER NOT NULL DEFAULT 0,
-    CHECK ((status = 'running') = (finished_at IS NULL)),
-    CHECK ((finished_at IS NULL) = (duration_ms IS NULL)),
-    CHECK (duration_ms >= 0),
-    CHECK (last_sequence >= 0)
-);
-CREATE TABLE trace_blobs (
-    sha256 TEXT PRIMARY KEY,
-    byte_count INTEGER NOT NULL CHECK (byte_count >= 0),
-    encoding TEXT NOT NULL CHECK (encoding IN ('identity','gzip')),
-    bytes BLOB NOT NULL
-) WITHOUT ROWID;
-CREATE TABLE trace_events (
-    run_id INTEGER NOT NULL REFERENCES trace_runs(id),
-    sequence INTEGER NOT NULL CHECK (sequence > 0),
-    recorded_at TEXT NOT NULL,
-    elapsed_ms INTEGER NOT NULL CHECK (elapsed_ms >= 0),
-    kind TEXT NOT NULL,
-    round INTEGER,
-    call_id TEXT,
-    data TEXT NOT NULL,
-    body_sha256 TEXT REFERENCES trace_blobs(sha256),
-    body_format TEXT,
-    PRIMARY KEY (run_id, sequence),
-    CHECK ((body_sha256 IS NULL) = (body_format IS NULL)),
-    CHECK (round >= 0)
-) WITHOUT ROWID;
-"#;
-
     #[test]
-    fn opens_v1_read_only_then_appends_v2_without_rewriting_a_legacy_payload() -> Result<()> {
+    fn validation_is_read_only_and_rejects_unsupported_trace_formats() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join(FILE_NAME);
+        validate(&path)?;
+        assert!(!path.exists());
         let db = Connection::open(&path)?;
-        db.execute_batch(LEGACY_SCHEMA)?;
         db.pragma_update(None, "user_version", 1)?;
-        let at = "2026-01-01T00:00:00.000000Z";
-        let old_body = "legacy SSE data\r\n\r\n".repeat(32);
-        let digest = format!("{:x}", Sha256::digest(old_body.as_bytes()));
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(old_body.as_bytes())?;
-        let stored = encoder.finish()?;
-        db.execute(
-            "INSERT INTO trace_runs(id,session,started_at,metadata,last_sequence)
-             VALUES (1,'legacy',?1,'{}',1)",
-            [at],
-        )?;
-        db.execute(
-            "INSERT INTO trace_blobs(sha256,byte_count,encoding,bytes) VALUES (?1,?2,'gzip',?3)",
-            params![digest, i64::try_from(old_body.len())?, stored],
-        )?;
-        db.execute(
-            "INSERT INTO trace_events(
-                run_id,sequence,recorded_at,elapsed_ms,kind,round,data,body_sha256,body_format
-             ) VALUES (1,1,?1,0,'model.response',1,'{}',?2,'text/event-stream')",
-            params![at, digest],
-        )?;
-        drop(db);
+        assert!(validate(&path).is_err());
+        assert!(TraceRun::start(&path, "old", &json!({})).is_err());
+        assert_eq!(schema_version(&db)?, 1);
+        db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        assert!(validate(&path).is_err());
 
-        let old_export = lines(&path, 1)?;
-        assert_eq!(old_export[0]["version"], 1);
-        assert_eq!(old_export[1]["body"]["sha256"], digest);
-        assert_eq!(old_export[1]["body"]["content"], old_body);
-        assert_eq!(list(&path)?[0]["session"], "legacy");
-        assert_eq!(schema_version(&open_reader(&path)?)?, 1);
-
-        let run = TraceRun::start(&path, "new", &json!({}))?;
-        run.record_with_body(
-            "model.response",
-            Some(1),
-            None,
-            &json!({}),
-            b"new",
-            "text/plain",
-        )?;
-        run.finish("completed")?;
-        let new_export = lines(&path, run.id())?;
-        assert_eq!(schema_version(&run.db)?, 2);
-        assert_eq!(new_export[0]["version"], 2);
-        assert_eq!(new_export[1]["body"]["content"], "new");
-        assert!(new_export[1]["body"].get("sha256").is_none());
-        assert_eq!(lines(&path, 1)?, old_export);
-        let stored_after: Vec<u8> =
-            run.db
-                .query_row("SELECT bytes FROM trace_blobs", [], |row| row.get(0))?;
-        assert_eq!(stored_after, stored);
+        let previous = temp.path().join("previous.sqlite");
+        let run = TraceRun::start(&previous, "one", &json!({}))?;
+        validate(&previous)?;
+        run.db.pragma_update(None, "user_version", 2)?;
+        assert!(validate(&previous).is_err());
+        assert!(list(&previous).is_err());
+        assert!(lines(&previous, run.id()).is_err());
+        assert!(dashboard::page(&previous, Some(run.id()), None, None, 10).is_err());
+        assert!(TraceRun::start(&previous, "two", &json!({})).is_err());
         Ok(())
     }
 }

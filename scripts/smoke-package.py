@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -154,8 +155,6 @@ class Provider(BaseHTTPRequestHandler):
             delta = {"role": "assistant", "reasoning_content": (
                 'Call lia_work_write with {"path":"from-thought.md","content":"fixture"}.'
             )}
-        elif self.server.output_limited:
-            delta, finish = {"role": "assistant", "content": "Partial investigation."}, "length"
         else:
             calls = {message.get("tool_call_id") for message in payload["messages"]}
             step = next((step for step in self.server.tool_steps if step[0] not in calls), None)
@@ -183,12 +182,14 @@ class Provider(BaseHTTPRequestHandler):
                     "function": {"name": tool, "arguments": json.dumps(args)},
                 }]}
                 finish = "tool_calls"
+            elif self.server.output_limited:
+                delta, finish = {"role": "assistant", "content": "Partial investigation."}, "length"
         try:
             for update, stop in ((delta, None), ({}, finish)):
                 chunk = {
                     "id": "fixture-response",
                     "object": "chat.completion.chunk",
-                    "model": MODEL,
+                    "model": payload["model"],
                     "created": 1,
                     "choices": [{"index": 0, "delta": update, "finish_reason": stop}],
                 }
@@ -216,6 +217,8 @@ def invoke(args, env, *, check=True, input_text=None):
 def verify_archive(archive, root):
     destination = root / "extracted package"
     with ZipFile(archive) as package:
+        assert not any("/pi/node_modules/" in name and name.endswith((".map", ".d.ts", ".d.mts", ".d.cts"))
+                       for name in package.namelist()), "Unexpected development files in the Pi runtime."
         package.extractall(destination)
     apps = [path for path in destination.iterdir() if path.is_dir() and path.name.startswith("lia-")]
     assert len(apps) == 1, "Expected one LIA distribution directory in the ZIP."
@@ -223,6 +226,15 @@ def verify_archive(archive, root):
     suffix = ".exe" if os.name == "nt" else ""
     binary = app / f"lia{suffix}"
     assert binary.is_file()
+    assert (app / "samples" / "REPORT.md").is_file()
+    assert (app / "LICENSE").is_file()
+    notices = (app / "licenses" / "rust-dependencies.txt").read_text(encoding="utf-8")
+    for attribution in ("axum Contributors", "The rusqlite developers", "Stichting DuckDB Foundation",
+                        "NOTICE.txt", "Apache License"):
+        assert attribution in notices, f"Missing third-party notice: {attribution}"
+    assert (app / "licenses" / "rust-library.html").stat().st_size > 0
+    pi_agent = app / "pi" / "node_modules" / "@earendil-works" / "pi-coding-agent"
+    assert not (pi_agent / "docs").exists() and not (pi_agent / "examples").exists()
     assert (app / "pi" / "node" / "bin" / f"node{suffix}").is_file()
     assert (app / "pi" / "node" / "LICENSE").is_file()
     assert (app / "pi" / "PI.LICENSE").is_file()
@@ -678,6 +690,44 @@ def verify_default_investigation(binary, root, source, env, server):
     assert proof["direct_evidence"] == [1], proof
     assert proof["evidence"][0]["verified_sha256"] == sha256(source.read_bytes()).hexdigest(), proof
     assert not (case / ".lia-web.json").exists()
+    if os.name == "posix":
+        assert case.stat().st_mode & 0o077 == 0
+        assert (case / "reports" / DEFAULT_REPORT_PATH).stat().st_mode & 0o077 == 0
+
+    # Switch the configured model on resume while the previous one remains available.
+    # Fail diagnostic writes after schema validation, then publish and hit the output cap.
+    profile = root / "updated profile"
+    profile.mkdir()
+    models = json.loads((Path(env["LIA_PI_PROFILE"]) / "models.json").read_text(encoding="utf-8"))
+    selected = "second-fixture"
+    models["providers"]["fixture"]["models"].append({"id": selected})
+    (profile / "models.json").write_text(json.dumps(models), encoding="utf-8")
+    resumed_env = dict(env, LIA_PI_PROFILE=str(profile))
+    before = len(server.fixture_requests)
+    ambiguous = invoke([*args, "investigate", str(source)], resumed_env, check=False)
+    assert ambiguous.returncode != 0 and "defaultModel" in ambiguous.stderr, ambiguous
+    assert len(server.fixture_requests) == before
+    (profile / "settings.json").write_text(json.dumps({
+        "defaultProvider": "fixture", "defaultModel": selected, "enableAnalytics": False,
+    }), encoding="utf-8")
+    db = sqlite3.connect(case / "traces.sqlite")
+    try:
+        db.execute("CREATE TRIGGER fail_trace BEFORE INSERT ON trace_runs BEGIN SELECT RAISE(FAIL, 'fixture'); END")
+        db.commit()
+    finally:
+        db.close()
+    server.tool_steps = [(f"second-{call}", tool, dict(values, path="second.md") if "path" in values else values)
+                         for call, tool, values in DEFAULT_STEPS if tool != "lia_index_source"]
+    server.output_limited = True
+    try:
+        limited = invoke([*args, "investigate", str(source)], resumed_env, check=False)
+    finally:
+        server.output_limited = False
+        server.tool_steps = ()
+    assert limited.returncode == 2 and "output token limit" in limited.stderr, limited
+    assert (case / "reports" / "second.md").is_file(), limited
+    resumed = server.fixture_requests[before:]
+    assert resumed and all(request[2]["model"] == selected for request in resumed)
 
 
 def verify_custom_reporting(binary, root, env, server):

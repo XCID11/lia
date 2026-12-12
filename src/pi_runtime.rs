@@ -17,6 +17,34 @@ const PI_VERSION: &str = "1.9.0";
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MODEL_KEY_PREFIX: &str = "LIA_PI_KEY_";
 
+/// Exclude the active profile, the bundled profile (even when overridden),
+/// and runtime files from evidence discovery. Do not create a missing profile.
+pub(crate) fn protected_paths(case_root: &Path) -> Result<Vec<PathBuf>> {
+    protected_paths_for(
+        env::current_exe().context("Locate LIA executable")?,
+        env::var_os("LIA_PI_PROFILE"),
+        case_root,
+    )
+}
+
+fn protected_paths_for(
+    executable: PathBuf,
+    explicit: Option<OsString>,
+    case_root: &Path,
+) -> Result<Vec<PathBuf>> {
+    let (runtime, portable) = Bundle::locations(&executable)?;
+    let profile = path_before_creation(&profile_path(explicit, portable.clone())?)?;
+    validate_profile_separation(&profile, case_root)?;
+    let mut paths = vec![profile, runtime.canonicalize()?, executable.canonicalize()?];
+    if let Some(portable) = portable {
+        let portable = path_before_creation(&portable)?;
+        if !paths.contains(&portable) {
+            paths.push(portable);
+        }
+    }
+    Ok(paths)
+}
+
 pub struct Launch {
     bundle: Bundle,
     profile: PathBuf,
@@ -124,7 +152,7 @@ impl Launch {
         &self.sessions
     }
 
-    pub fn command(&self) -> Command {
+    pub fn command(&self, automatic: bool) -> Result<Command> {
         let mut command = Command::new(&self.bundle.node);
         command
             .arg(&self.bundle.cli)
@@ -191,8 +219,64 @@ impl Launch {
         for skill in &self.skill_paths {
             command.arg("--skill").arg(skill);
         }
-        command
+        if automatic {
+            // CLI selection takes priority over a resumed session. Pi's CLI also
+            // accepts fuzzy names, so the extension verifies the resolved pair.
+            let (provider, model) = automatic_model(self.profile_dir())?;
+            command
+                .arg("--provider")
+                .arg(&provider)
+                .arg("--model")
+                .arg(&model)
+                .env("LIA_EXPECTED_PROVIDER", provider)
+                .env("LIA_EXPECTED_MODEL", model);
+        }
+        Ok(command)
     }
+}
+
+fn automatic_model(profile: &Path) -> Result<(String, String)> {
+    const SELECT_MODEL: &str = "Automatic mode needs an unambiguous model. Set both defaultProvider and defaultModel to exact IDs in the dedicated Pi profile's settings.json.";
+    let selection = |provider: Option<&str>, model: Option<&str>| -> Result<(String, String)> {
+        let provider = provider.context(SELECT_MODEL)?;
+        let model = model.context(SELECT_MODEL)?;
+        for id in [provider, model] {
+            ensure!(
+                !id.is_empty()
+                    && id == id.trim()
+                    && !id.starts_with('-')
+                    && !id.chars().any(char::is_control),
+                SELECT_MODEL
+            );
+        }
+        Ok((provider.to_owned(), model.to_owned()))
+    };
+    if let Some(settings) = profile_file(profile, "settings.json")? {
+        ensure!(
+            settings.is_object(),
+            "Expected a JSON object in settings.json"
+        );
+        // Pi has a built-in provider catalog as well as models.json. Only the
+        // live registry can check existence of an explicit selection.
+        if settings.get("defaultProvider").is_some() || settings.get("defaultModel").is_some() {
+            return selection(
+                settings["defaultProvider"].as_str(),
+                settings["defaultModel"].as_str(),
+            );
+        }
+    }
+    let models = profile_file(profile, "models.json")?.context(SELECT_MODEL)?;
+    let providers = models["providers"].as_object().context(SELECT_MODEL)?;
+    ensure!(providers.len() == 1, SELECT_MODEL);
+    let (provider, definition) = providers.iter().next().context(SELECT_MODEL)?;
+    let [model] = definition["models"]
+        .as_array()
+        .context(SELECT_MODEL)?
+        .as_slice()
+    else {
+        bail!(SELECT_MODEL);
+    };
+    selection(Some(provider), model["id"].as_str())
 }
 
 struct Bundle {
@@ -206,20 +290,27 @@ struct Bundle {
 impl Bundle {
     fn locate() -> Result<(Self, Option<PathBuf>)> {
         let executable = env::current_exe().context("Locate LIA executable")?;
+        let (runtime, portable) = Self::locations(&executable)?;
+        let assets = if portable.is_some() {
+            runtime.as_path()
+        } else {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+        };
+        Ok((Self::open(&runtime, assets)?, portable))
+    }
+
+    fn locations(executable: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
         let distribution = executable
             .parent()
             .context("LIA executable has no directory")?;
         let bundle = distribution.join("pi");
         if bundle.is_dir() {
-            return Ok((
-                Self::open(&bundle, &bundle)?,
-                Some(distribution.join("config")),
-            ));
+            return Ok((bundle, Some(distribution.join("config"))));
         }
         let development = Path::new(env!("CARGO_MANIFEST_DIR"));
         let bundle = development.join("pi");
         if bundle.join("node").is_dir() {
-            return Ok((Self::open(&bundle, development)?, None));
+            return Ok((bundle, None));
         }
         bail!(
             "Bundled Pi is missing. Use an extracted LIA release or run scripts/package-lia.sh --prepare for a source build"
@@ -292,6 +383,15 @@ fn home_directory() -> Option<PathBuf> {
         .filter(|path| path.is_absolute())
 }
 
+fn profile_file(profile: &Path, name: &str) -> Result<Option<Value>> {
+    let path = profile.join(name);
+    if metadata_if_present(&path)?.is_none() {
+        return Ok(None);
+    }
+    ensure_regular_file(&path)?;
+    Ok(Some(read_json(&path)?))
+}
+
 fn prepare_profile(profile: &Path, case_root: &Path) -> Result<PathBuf> {
     validate_profile_separation(&path_before_creation(profile)?, case_root)?;
     let profile = private_directory(profile)?;
@@ -303,12 +403,9 @@ fn prepare_profile(profile: &Path, case_root: &Path) -> Result<PathBuf> {
         "models.json",
         "keybindings.json",
     ] {
-        let file = profile.join(name);
-        if metadata_if_present(&file)?.is_none() {
+        let Some(value) = profile_file(&profile, name)? else {
             continue;
-        }
-        ensure_regular_file(&file)?;
-        let value = read_json(&file)?;
+        };
         if name == "settings.json" {
             ensure!(
                 value
@@ -541,6 +638,85 @@ mod tests {
     }
 
     #[test]
+    fn discovery_protects_runtime_and_both_profiles_without_creating_them() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = root.path().canonicalize()?;
+        let executable = directory.join("lia");
+        let runtime = directory.join("pi");
+        let portable = directory.join("config");
+        let explicit = directory.join("custom/profile");
+        let case = directory.join("case");
+        fs::write(&executable, [])?;
+        fs::create_dir(&runtime)?;
+        fs::create_dir(&case)?;
+        let paths = protected_paths_for(
+            executable.clone(),
+            Some(explicit.clone().into_os_string()),
+            &case,
+        )?;
+        for path in [&executable, &runtime, &portable, &explicit] {
+            assert!(paths.contains(path));
+        }
+        let paths = protected_paths_for(executable.clone(), None, &case)?;
+        assert_eq!(paths.len(), 3);
+        assert!(paths.contains(&portable));
+        assert!(
+            protected_paths_for(
+                executable,
+                Some(case.join("profile").into_os_string()),
+                &case
+            )
+            .is_err()
+        );
+        assert!(!explicit.exists() && !portable.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_selection_requires_a_single_model_or_an_exact_settings_pair() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let profile = directory.path();
+        let models = profile.join("models.json");
+        let settings = profile.join("settings.json");
+        let select = || automatic_model(profile);
+        assert!(select().is_err());
+        fs::write(
+            &settings,
+            r#"{"defaultProvider":"catalog","defaultModel":"builtin"}"#,
+        )?;
+        assert_eq!(select()?, ("catalog".into(), "builtin".into()));
+        fs::write(&settings, r#"{"enableAnalytics":false}"#)?;
+        for config in [
+            r#"{}"#,
+            r#"{"providers":{"server":{"models":[]}}}"#,
+            r#"{"providers":{"server":{"models":[{"id":""}]}}}"#,
+            r#"{"providers":{"server":{"models":[{"id":"a"},{"id":"b"}]}}}"#,
+            r#"{"providers":{"one":{"models":[{"id":"a"}]},"two":{"models":[{"id":"b"}]}}}"#,
+        ] {
+            fs::write(&models, config)?;
+            let error = select().unwrap_err().to_string();
+            assert!(error.contains("defaultProvider") && error.contains("defaultModel"));
+        }
+        fs::write(
+            &models,
+            r#"{"providers":{"local":{"models":[{"id":"family/id:tag"}]}}}"#,
+        )?;
+        assert_eq!(select()?, ("local".into(), "family/id:tag".into()));
+        for config in [
+            r#"{"defaultProvider":"local"}"#,
+            r#"{"defaultModel":"id"}"#,
+            r#"{"defaultProvider":"local","defaultModel":null}"#,
+            r#"{"defaultProvider":"local","defaultModel":"--print"}"#,
+            r#"{"defaultProvider":"local","defaultModel":" id "}"#,
+            r#"{"defaultProvider":"local","defaultModel":"id\u0000"}"#,
+        ] {
+            fs::write(&settings, config)?;
+            assert!(select().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn launch_selects_explicit_skills_and_separates_case_storage() -> Result<()> {
         let root = tempfile::tempdir()?;
         let bundle_root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -568,10 +744,20 @@ mod tests {
             "fixture-only",
             Some(&selected),
         )?;
-        let command = launch.command();
+        let command = launch.command(false)?;
         let command = command.as_std();
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(command.get_current_dir(), Some(launch.work_dir()));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| *arg == "--provider" || *arg == "--model")
+        );
+        assert!(
+            !command
+                .get_envs()
+                .any(|(key, _)| key == "LIA_EXPECTED_MODEL" || key == "LIA_EXPECTED_PROVIDER")
+        );
         assert!(args.contains(&custom.canonicalize()?.as_os_str()));
         assert!(!args.contains(&bundle_root.join("skills/reporting/SKILL.md").as_os_str()));
         assert!(
@@ -584,6 +770,33 @@ mod tests {
         assert!(launch.sessions_dir().starts_with(working.canonicalize()?));
         assert!(launch.profile_dir().starts_with(profile.canonicalize()?));
         assert!(args.contains(&bundle_root.join("prompts/SYSTEM.md").as_os_str()));
+        assert!(launch.command(true).is_err());
+        fs::write(
+            profile.join("models.json"),
+            r#"{"providers":{"one":{"models":[{"id":"a"},{"id":"b"}]}}}"#,
+        )?;
+        fs::write(
+            profile.join("settings.json"),
+            r#"{"defaultProvider":"one","defaultModel":"b"}"#,
+        )?;
+        let pinned = launch.command(true)?;
+        let pinned = pinned.as_std();
+        let args: Vec<_> = pinned.get_args().collect();
+        assert!(args.iter().any(|arg| *arg == "--continue"));
+        assert!(
+            args.windows(4)
+                .any(|pair| pair == ["--provider", "one", "--model", "b"])
+        );
+        for (key, expected) in [
+            ("LIA_EXPECTED_PROVIDER", "one"),
+            ("LIA_EXPECTED_MODEL", "b"),
+        ] {
+            assert!(
+                pinned
+                    .get_envs()
+                    .any(|(k, v)| k == key && v.is_some_and(|value| value == expected))
+            );
+        }
         assert!(inherit_env("HOME"));
         assert!(inherit_env("LIA_PI_KEY_POLYSTRATA"));
         #[cfg(windows)]

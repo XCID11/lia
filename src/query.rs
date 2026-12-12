@@ -24,12 +24,7 @@ const FIELD_PREVIEW_BYTES: usize = 8192;
 const DIAGNOSTIC_SOURCES: usize = 4;
 const DIAGNOSTIC_RECORDS: usize = 8;
 const DIAGNOSTIC_FIELDS: usize = 24;
-const KNOWN_UNPARSED: &str = "(records.malformed OR records.parse_failed IS TRUE)";
-pub(crate) const AT_OR_AFTER_TIMESTAMP: &str = "normalized_timestamp IS NOT NULL
-    AND row(normalized_timestamp, coalesce(normalized_submicro_ns, 0)) >= row(?, ?)";
-pub(crate) const BEFORE_TIMESTAMP: &str = "normalized_timestamp IS NOT NULL
-    AND row(normalized_timestamp, coalesce(normalized_submicro_ns, 999)) < row(?, ?)";
-
+const KNOWN_UNPARSED: &str = "(records.malformed OR records.parse_failed)";
 pub(crate) const CURRENT_SOURCE: &str = "sources.active AND NOT sources.archived";
 pub(crate) const RECORDS_FROM: &str = "records JOIN sources ON sources.id = records.source_id";
 pub(crate) const CONTENT_UNAVAILABLE: &str =
@@ -80,7 +75,7 @@ pub(crate) fn referenced_fields(raw: &str) -> String {
 
 fn fields() -> String {
     format!(
-        "CASE WHEN NOT {KNOWN_UNPARSED} THEN coalesce(records.parsed_fields, {}) END",
+        "CASE WHEN NOT {KNOWN_UNPARSED} THEN {} END",
         referenced_fields(&raw())
     )
 }
@@ -108,7 +103,7 @@ pub struct Search {
     pub(crate) classified_ids: Option<ClassifiedIds>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordStatus {
     Benign,
@@ -340,19 +335,11 @@ impl Predicate {
         );
         reference::validate_predicate(&canonical)?;
         params.extend([Param::Text(spec.clone()), Param::Text(spec)]);
-        let cached_present = if self.uses_text() {
-            "records.raw_message IS NOT NULL"
-        } else {
-            "(records.raw_message IS NOT NULL OR records.parsed_fields IS NOT NULL)"
-        };
         let parser = "sources.format, sources.options, coalesce(sources.headers, '')";
-        let known_fields = "NOT (records.malformed OR records.parse_failed IS TRUE
-            OR (records.parse_failed IS NULL AND sources.parse_failures > 0))";
         let evaluate = format!(
-            "CASE WHEN NOT records.truncated THEN CASE WHEN {cached_present}
-                 THEN lia_cached_predicate(coalesce(records.raw_message, ''), records.raw_message IS NOT NULL,
-                     coalesce(records.parsed_fields, ''), records.parsed_fields IS NOT NULL, {known_fields}, {parser}, ?)
-                 ELSE lia_reference_predicate({REFERENCE_ARGS}, {known_fields}, {parser}, ?)
+            "CASE WHEN NOT records.truncated THEN CASE WHEN records.raw_message IS NOT NULL
+                 THEN lia_cached_predicate(records.raw_message, NOT {KNOWN_UNPARSED}, {parser}, ?)
+                 ELSE lia_reference_predicate({REFERENCE_ARGS}, NOT {KNOWN_UNPARSED}, {parser}, ?)
                  END END"
         );
         if require_original {
@@ -368,9 +355,8 @@ impl Predicate {
         if self.uses_text() {
             "(records.raw_message IS NULL AND NOT records.truncated)"
         } else {
-            "(records.raw_message IS NULL AND records.parsed_fields IS NULL AND NOT records.truncated
-              AND NOT records.malformed AND records.parse_failed IS NOT TRUE
-              AND NOT (records.parse_failed IS NULL AND sources.parse_failures > 0))"
+            "(records.raw_message IS NULL AND NOT records.truncated
+              AND NOT records.malformed AND NOT records.parse_failed)"
         }
     }
 }
@@ -559,9 +545,8 @@ fn field_expression(
     // The no-match sentinel becomes NULL after checking for unavailable text.
     format!(
         "CASE WHEN NOT {KNOWN_UNPARSED} AND NOT records.truncated THEN
-            nullif(CASE WHEN records.parsed_fields IS NOT NULL OR records.raw_message IS NOT NULL
-                THEN lia_cached_{operation}_{function}(coalesce(records.parsed_fields, records.raw_message),
-                        records.parsed_fields IS NOT NULL, {parser_args})
+            nullif(CASE WHEN records.raw_message IS NOT NULL
+                THEN lia_cached_{operation}_{function}(records.raw_message, {parser_args})
                 ELSE {referenced}
             END, '') END"
     )
@@ -611,7 +596,7 @@ impl GroupMode {
                     referenced_digest
                 };
                 format!(
-                    "coalesce(records.normalized_sha256, sha256(records.normalized_message),
+                    "coalesce(records.normalized_sha256,
                         CASE WHEN records.raw_message IS NOT NULL
                           THEN sha256(lia_reference_normalize(records.raw_message, sources.options))
                           ELSE {referenced_digest}
@@ -654,12 +639,7 @@ impl GroupMode {
             return None;
         }
         let extra = match self {
-            Self::Normalized => {
-                "AND records.normalized_sha256 IS NULL AND records.normalized_message IS NULL"
-            }
-            Self::Field { .. } | Self::Fields { .. } | Self::FieldPaths { .. } => {
-                "AND records.parsed_fields IS NULL"
-            }
+            Self::Normalized => "AND records.normalized_sha256 IS NULL",
             _ => "",
         };
         let parsed = if self.uses_fields() {
@@ -674,11 +654,9 @@ impl GroupMode {
 
     fn preview_expression(&self, params: &mut Vec<Param>) -> Result<String> {
         Ok(match self {
-            Self::Normalized => format!(
-                "coalesce(left(records.normalized_message, 513),
-                 lia_reference_normalize({}, sources.options))",
-                preview(520)
-            ),
+            Self::Normalized => {
+                format!("lia_reference_normalize({}, sources.options)", preview(520))
+            }
             Self::Exact => preview(513),
             Self::Field { field } => field_result(field, params, "preview", false)?,
             Self::Fields { fields } => tuple_result(fields, params, "preview", false)?,
@@ -752,18 +730,6 @@ impl Search {
             fields.insert("canonical_where".into(), serde_json::to_value(canonical)?);
         }
         Ok(scope)
-    }
-
-    pub(crate) fn from_audit_scope(mut scope: Value) -> Result<Self> {
-        let exact = scope
-            .as_object_mut()
-            .context("Search scope must be an object")?
-            .remove("canonical_where")
-            .map(serde_json::from_value)
-            .transpose()?;
-        let mut search: Self = serde_json::from_value(scope)?;
-        search.restore_canonical_where(exact)?;
-        Ok(search)
     }
 
     fn restore_canonical_where(&mut self, canonical: Option<Predicate<String>>) -> Result<()> {
@@ -848,32 +814,6 @@ impl Search {
             || self.predicate.as_ref().is_some_and(Predicate::uses_fields)
     }
 
-    pub(crate) fn uses_versioned_group_keys(&self) -> bool {
-        self.group_scopes().any(|scope| {
-            matches!(
-                scope.mode,
-                GroupMode::Field { .. }
-                    | GroupMode::Fields { .. }
-                    | GroupMode::FieldPaths { .. }
-                    | GroupMode::Pattern { .. }
-                    | GroupMode::LocalTime { .. }
-            )
-        })
-    }
-
-    pub(crate) fn has_submicrosecond_bounds(&self) -> Result<bool> {
-        let (from, to) = self.date_bounds()?;
-        let (local_from, local_to) = self.local_bounds(false, false)?;
-        Ok(from
-            .into_iter()
-            .chain(to)
-            .any(|value| submicro_ns(value) != 0)
-            || local_from
-                .into_iter()
-                .chain(local_to)
-                .any(|value| value.nanosecond() % 1000 != 0))
-    }
-
     fn date_bounds(&self) -> Result<DateBounds> {
         let from = self
             .from
@@ -886,7 +826,7 @@ impl Search {
             .map(DateTime::parse_from_rfc3339)
             .transpose()?;
         if let (Some(from), Some(to)) = (from, to) {
-            ensure!(from < to, "--from must precede --to");
+            ensure!(from < to, "from must precede to");
         }
         Ok((
             from.map(|value| value.to_utc()),
@@ -994,14 +934,7 @@ impl Search {
         }
         let local_bounds =
             self.local_bounds(order == RecordOrder::Local, order == RecordOrder::Utc)?;
-        let (from, to) = self.date_bounds()?;
-        for (value, predicate) in [(from, AT_OR_AFTER_TIMESTAMP), (to, BEFORE_TIMESTAMP)] {
-            if let Some(value) = value {
-                parts.push(predicate.into());
-                params.extend(timestamp_bound(value));
-            }
-        }
-        append_local_bounds(&mut parts, params, local_bounds);
+        append_time_bounds(&mut parts, params, self.date_bounds()?, local_bounds);
         Ok(parts.join(" AND "))
     }
 
@@ -1023,15 +956,8 @@ impl Search {
     ) -> Result<String> {
         let local_bounds = self.local_bounds(local, !local)?;
         let source = self.source_predicate(params)?;
-        let (from, to) = self.date_bounds()?;
         let mut dates = Vec::new();
-        for (bound, predicate) in [(from, AT_OR_AFTER_TIMESTAMP), (to, BEFORE_TIMESTAMP)] {
-            if let Some(bound) = bound {
-                dates.push(predicate.to_owned());
-                params.extend(timestamp_bound(bound));
-            }
-        }
-        append_local_bounds(&mut dates, params, local_bounds);
+        append_time_bounds(&mut dates, params, self.date_bounds()?, local_bounds);
         let metadata = if dates.is_empty() {
             source
         } else {
@@ -1106,29 +1032,13 @@ impl Search {
         )?)
     }
 
-    fn unparsed_candidates(
-        &self,
-        conn: &Connection,
-        sort: RecordOrder,
-        batch: Option<i64>,
-    ) -> Result<i64> {
+    fn unparsed_candidates(&self, conn: &Connection, sort: RecordOrder) -> Result<i64> {
         let mut params = Vec::new();
         let metadata = self.metadata_for_order(&mut params, sort)?;
-        let batch_filter = if let Some(batch) = batch {
-            params.push(Param::BigInt(batch));
-            " AND records.batch_id <= ?"
-        } else {
-            ""
-        };
-        // A legacy NULL marker predates per-record parse-status indexing. The
-        // source counter can clear an entire clean legacy source. Otherwise,
-        // successful field values remain usable without proving completeness.
         Ok(conn.query_row(
             &format!(
-                "SELECT count(*) FROM {RECORDS_FROM} WHERE ({metadata}) {batch_filter}
-                 AND NOT records.truncated
-                 AND (records.malformed OR records.parse_failed IS TRUE
-                      OR (records.parse_failed IS NULL AND sources.parse_failures > 0))"
+                "SELECT count(*) FROM {RECORDS_FROM} WHERE ({metadata})
+                 AND NOT records.truncated AND {KNOWN_UNPARSED}"
             ),
             params_from_iter(params),
             |row| row.get(0),
@@ -1227,63 +1137,6 @@ impl Search {
             |row| row.get(0),
         )?))
     }
-
-    fn imprecise_timestamp_candidates(
-        &self,
-        conn: &Connection,
-        from: Option<DateTime<Utc>>,
-        to: Option<DateTime<Utc>>,
-    ) -> Result<i64> {
-        let fractional = from
-            .into_iter()
-            .chain(to)
-            .filter(|bound| submicro_ns(*bound) != 0);
-        let ambiguous: Vec<Param> = fractional
-            .map(|value| timestamp_bound(value)[0].clone())
-            .collect();
-        if ambiguous.is_empty() {
-            return Ok(0);
-        }
-
-        // Without the residual, a record in a fractional boundary microsecond
-        // may belong to either side. Count these candidates separately from
-        // undated records. Aligned bounds can still use legacy timestamps exactly.
-        let mut params = Vec::new();
-        let source_scope = self.source_predicate(&mut params)?;
-        let mut dates = Vec::new();
-        if let Some(from) = from {
-            dates.push("normalized_timestamp >= ?");
-            params.push(timestamp_bound(from)[0].clone());
-        }
-        if let Some(to) = to {
-            dates.push(if submicro_ns(to) == 0 {
-                "normalized_timestamp < ?"
-            } else {
-                "normalized_timestamp <= ?"
-            });
-            params.push(timestamp_bound(to)[0].clone());
-        }
-        let placeholders = vec!["?"; ambiguous.len()].join(", ");
-        params.extend(ambiguous);
-        Ok(conn.query_row(
-            &format!(
-                "SELECT count(*) FROM {RECORDS_FROM}
-                 WHERE ({source_scope}) AND {}
-                   AND normalized_submicro_ns IS NULL
-                   AND normalized_timestamp IN ({placeholders})",
-                dates.join(" AND "),
-            ),
-            params_from_iter(params),
-            |row| row.get(0),
-        )?)
-    }
-}
-
-pub(crate) fn timestamp_bound(timestamp: DateTime<Utc>) -> [Param; 2] {
-    [
-        Param::Timestamp(TimeUnit::Microsecond, timestamp.timestamp_micros()),
-        Param::SmallInt(submicro_ns(timestamp)),
-    ]
 }
 
 pub(crate) fn parse_local_bound(value: &str) -> Result<NaiveDateTime> {
@@ -1312,12 +1165,6 @@ pub(crate) fn parse_local_bound(value: &str) -> Result<NaiveDateTime> {
         "Local time does not support leap seconds"
     );
     Ok(timestamp)
-}
-
-fn local_bound(timestamp: NaiveDateTime) -> [Param; 2] {
-    // TIMESTAMP is a zone-free SQL type. This converts calendar components to
-    // DuckDB's integer representation without treating the source as UTC.
-    timestamp_bound(timestamp.and_utc())
 }
 
 struct DiagnosticTarget {
@@ -1480,10 +1327,9 @@ fn diagnostic_sample(
             ORDER BY records.id LIMIT {}
          )
          SELECT records.byte_offset,records.byte_length,records.truncated,
-                ({KNOWN_UNPARSED} OR (records.parse_failed IS NULL AND sources.parse_failures>0)),
-                (records.parsed_fields IS NOT NULL OR records.raw_message IS NOT NULL),
-                CASE WHEN strlen(records.parsed_fields)<={FIELD_SAMPLE_BYTES} THEN records.parsed_fields END,
-                CASE WHEN records.parsed_fields IS NULL AND strlen(records.raw_message)<={FIELD_SAMPLE_BYTES}
+                {KNOWN_UNPARSED},
+                records.raw_message IS NOT NULL,
+                CASE WHEN strlen(records.raw_message)<={FIELD_SAMPLE_BYTES}
                      THEN records.raw_message END
          FROM sampled_ids JOIN records ON records.id=sampled_ids.id
          JOIN sources ON sources.id=records.source_id ORDER BY records.id",
@@ -1520,14 +1366,11 @@ fn diagnostic_sample(
         let truncated = row.get::<_, bool>(2)?;
         let failed = row.get::<_, bool>(3)?;
         let has_cache = row.get::<_, bool>(4)?;
-        let parsed: Option<String> = row.get(5)?;
-        let raw: Option<String> = row.get(6)?;
+        let raw: Option<String> = row.get(5)?;
         let observation = if truncated {
             FieldSample::Limited
         } else if failed {
             FieldSample::ParseFailed
-        } else if let Some(parsed) = parsed {
-            FieldSample::Cached(parsed)
         } else if let Some(raw) = raw {
             parser.as_ref().map_or(FieldSample::ParseFailed, |parser| {
                 reference::field_sample(parser, &raw)
@@ -1561,13 +1404,10 @@ fn diagnostic_sample(
             FieldSample::ParseFailed => sample.parse_failed += 1,
             FieldSample::OriginalUnavailable => sample.unavailable += 1,
             FieldSample::Limited => sample.skipped += 1,
-            FieldSample::Cached(_) | FieldSample::Parsed(_) => {
-                let Ok(observations) = record.observe(fields) else {
-                    sample.parse_failed += 1;
-                    continue;
-                };
+            FieldSample::Parsed(value) => {
                 sample.evaluated += 1;
-                for (data, observed) in sample.fields.iter_mut().zip(observations) {
+                for (data, field) in sample.fields.iter_mut().zip(fields) {
+                    let observed = field.observe(&value);
                     if let Some(observed) = observed {
                         data.present += 1;
                         data.equal += usize::from(observed.equal);
@@ -1710,43 +1550,40 @@ pub(crate) fn field_diagnostics(
     ))
 }
 
-fn append_local_bounds(parts: &mut Vec<String>, params: &mut Vec<Param>, (from, to): LocalBounds) {
-    for (value, exclusive) in [(from, false), (to, true)] {
-        if let Some(value) = value {
-            let [timestamp, remainder] = local_bound(value);
-            let comparison = if exclusive { "<" } else { ">=" };
-            if value.nanosecond() % 1000 == 0 {
-                parts.push(format!("local_timestamp {comparison} ?"));
+/// DuckDB may rewrite two row comparisons into an unsupported struct
+/// BETWEEN. Use scalar comparisons on both clocks, including cache windows.
+pub(crate) fn append_time_bounds(
+    parts: &mut Vec<String>,
+    params: &mut Vec<Param>,
+    (from, to): DateBounds,
+    (local_from, local_to): LocalBounds,
+) {
+    // TIMESTAMP is zone-free. Encode local calendar components as-is.
+    for (column, fraction, lower, upper) in [
+        (
+            "normalized_timestamp",
+            "normalized_submicro_ns",
+            from.map(|t| t.naive_utc()),
+            to.map(|t| t.naive_utc()),
+        ),
+        ("local_timestamp", "local_submicro_ns", local_from, local_to),
+    ] {
+        for (bound, strict, comparison) in [(lower, ">", ">="), (upper, "<", "<")] {
+            let Some(bound) = bound else { continue };
+            let timestamp =
+                Param::Timestamp(TimeUnit::Microsecond, bound.and_utc().timestamp_micros());
+            let remainder = (bound.nanosecond() % 1000) as i16;
+            if remainder == 0 {
+                parts.push(format!("{column} {comparison} ?"));
                 params.push(timestamp);
             } else {
-                let strict = if exclusive { "<" } else { ">" };
-                // DuckDB cannot evaluate the BETWEEN it may derive from two
-                // struct comparisons against a timestamp/fraction pair.
                 parts.push(format!(
-                    "(local_timestamp {strict} ? OR
-                    (local_timestamp = ? AND local_submicro_ns {comparison} ?))"
+                    "({column} {strict} ? OR ({column} = ? AND {fraction} {comparison} ?))"
                 ));
-                params.extend([timestamp.clone(), timestamp, remainder]);
+                params.extend([timestamp.clone(), timestamp, Param::SmallInt(remainder)]);
             }
         }
     }
-}
-
-fn submicro_ns(timestamp: DateTime<Utc>) -> i16 {
-    (timestamp.timestamp_subsec_nanos() % 1000) as i16
-}
-
-pub(crate) fn imprecise_timestamp_window(
-    conn: &Connection,
-    source_id: i64,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> Result<i64> {
-    Search {
-        source: Some(source_id),
-        ..Default::default()
-    }
-    .imprecise_timestamp_candidates(conn, Some(from), Some(to))
 }
 
 fn timestamp_label(micros: &str, remainder: &str) -> String {
@@ -1832,7 +1669,7 @@ impl RecordOrder {
 
     fn sql(self) -> String {
         if let Some((timestamp, remainder)) = self.clock_columns() {
-            format!("{timestamp}, coalesce({remainder}, 0), records.id")
+            format!("{timestamp}, {remainder}, records.id")
         } else {
             "records.id".into()
         }
@@ -1848,7 +1685,7 @@ fn add_record_frontier(
 ) {
     if let (Some((micros, nanos)), Some((column, remainder))) = (timestamp, order.clock_columns()) {
         predicate.push_str(&format!(
-            " AND row({column}, coalesce({remainder}, 0), records.id) > row(?, ?, ?)"
+            " AND row({column}, {remainder}, records.id) > row(?, ?, ?)"
         ));
         params.push(Param::Timestamp(TimeUnit::Microsecond, micros));
         params.push(Param::BigInt(nanos));
@@ -1885,7 +1722,7 @@ fn ordered_text_matches(
             add_record_frontier(&mut filter, &mut params, id, timestamp, sort);
         }
         let mut statement = conn.prepare(&format!(
-            "SELECT records.id, epoch_us({position}), coalesce({fraction}, 0)
+            "SELECT records.id, epoch_us({position}), {fraction}
              FROM {RECORDS_FROM} WHERE {filter} ORDER BY {order} LIMIT {chunk}"
         ))?;
         let candidates = statement
@@ -2038,7 +1875,7 @@ fn records_page_inner(
             Some(
                 conn.query_row(
                     &format!(
-                        "SELECT epoch_us({column}), coalesce({remainder}, 0)
+                        "SELECT epoch_us({column}), {remainder}
                          FROM records WHERE id=? AND {column} IS NOT NULL
                          AND source_id=coalesce(?::BIGINT, source_id)"
                     ),
@@ -2094,9 +1931,10 @@ fn records_page_inner(
         let preview_fields = referenced_fields(&preview(FIELD_PREVIEW_BYTES));
         (
             preview(2049),
-            format!("CASE WHEN NOT {KNOWN_UNPARSED} THEN coalesce(records.parsed_fields,
-                   CASE WHEN records.byte_length <= {FIELD_PREVIEW_BYTES} THEN {preview_fields} END) END"),
-            format!("NOT {KNOWN_UNPARSED} AND records.parsed_fields IS NULL AND records.byte_length > {FIELD_PREVIEW_BYTES}"),
+            format!(
+                "CASE WHEN NOT {KNOWN_UNPARSED} AND records.byte_length <= {FIELD_PREVIEW_BYTES} THEN {preview_fields} END"
+            ),
+            format!("NOT {KNOWN_UNPARSED} AND records.byte_length > {FIELD_PREVIEW_BYTES}"),
         )
     };
     let projected = if let Some(selection) = projection {
@@ -2105,9 +1943,8 @@ fn records_page_inner(
         let parser = "sources.format, sources.options, coalesce(sources.headers, ''), ?";
         format!(
             "CASE WHEN NOT {KNOWN_UNPARSED} AND NOT records.truncated THEN
-               CASE WHEN records.parsed_fields IS NOT NULL OR records.raw_message IS NOT NULL THEN
-                 lia_cached_projection(coalesce(records.parsed_fields, records.raw_message),
-                   records.parsed_fields IS NOT NULL, {parser})
+               CASE WHEN records.raw_message IS NOT NULL THEN
+                 lia_cached_projection(records.raw_message, {parser})
                ELSE lia_reference_projection({REFERENCE_ARGS}, {parser}) END
              END"
         )
@@ -2122,14 +1959,13 @@ fn records_page_inner(
          SELECT records.id, source_id, path, start_line, end_line,
                 {timestamp}, original_timestamp, {raw}, truncated, records.batch_id,
                 LEFT({fields}, 4097), {fields_deferred}, records.parse_failed, records.malformed,
-                normalized_timestamp IS NOT NULL AND normalized_submicro_ns IS NULL, {projected},
-                {local_timestamp}
+                {projected}, {local_timestamp}
          FROM {RECORDS_FROM} SEMI JOIN selected ON selected.id = records.id
          ORDER BY {order}",
     ))?;
     let mut rows = statement
         .query_map(params_from_iter(params), |row| {
-            let parse_failed: Option<bool> = row.get(12)?;
+            let parse_failed: bool = row.get(12)?;
             let malformed: bool = row.get(13)?;
             let truncated = row.get::<_, bool>(8)?;
             let mut item = json!({
@@ -2141,26 +1977,23 @@ fn records_page_inner(
                 "timestamp": row.get::<_, Option<String>>(5)?,
                 "original_timestamp": row.get::<_, Option<String>>(6)?,
                 "batch_id": row.get::<_, i64>(9)?,
-                "parse_failed": if malformed { Some(true) } else { parse_failed },
-                "timestamp_microsecond_only": row.get::<_, bool>(14)?,
+                "parse_failed": malformed || parse_failed,
             });
-            if let Some(local_timestamp) = row.get::<_, Option<String>>(16)? {
+            if let Some(local_timestamp) = row.get::<_, Option<String>>(15)? {
                 item["local_timestamp"] = json!(local_timestamp);
             }
             if projection.is_some() {
-                let data: Option<String> = row.get(15)?;
+                let data: Option<String> = row.get(14)?;
                 let selected = match data {
                     Some(data) => serde_json::from_str(&data).map_err(|err| {
                         duckdb::Error::FromSqlConversionFailure(
-                            15,
+                            14,
                             duckdb::types::Type::Text,
                             Box::new(err),
                         )
                     })?,
                     None if truncated => projection::unavailable("record_truncated"),
-                    None if malformed || parse_failed == Some(true) => {
-                        projection::unavailable("parse_failed")
-                    }
+                    None if malformed || parse_failed => projection::unavailable("parse_failed"),
                     None => projection::unavailable("unavailable"),
                 };
                 projection::attach_projection(&mut item, selected);
@@ -2189,11 +2022,10 @@ fn records_page_inner(
         0
     };
     let unparsed = if search.uses_fields() {
-        search.unparsed_candidates(conn, sort, None)?
+        search.unparsed_candidates(conn, sort)?
     } else {
         0
     };
-    let (from, to) = search.date_bounds()?;
     let mut result = page(&mut rows, limit, offset);
     if projection.is_none() {
         result["preview_coverage"] = preview_coverage(&rows, "raw_available");
@@ -2217,7 +2049,6 @@ fn records_page_inner(
             unknown_timestamps: search.unknown_timestamps(conn, sort == RecordOrder::Utc)?,
             unknown_local_timestamps: search
                 .unknown_local_timestamps(conn, sort == RecordOrder::Local)?,
-            imprecise_timestamps: search.imprecise_timestamp_candidates(conn, from, to)?,
         },
     )
 }
@@ -2322,11 +2153,10 @@ fn count_with_literals(
         0
     };
     let unparsed = if search.uses_fields() {
-        search.unparsed_candidates(conn, RecordOrder::Id, None)?
+        search.unparsed_candidates(conn, RecordOrder::Id)?
     } else {
         0
     };
-    let (from, to) = search.date_bounds()?;
     let mut result = with_completeness(
         conn,
         search,
@@ -2337,7 +2167,6 @@ fn count_with_literals(
             unavailable: search.unavailable_candidates(conn, RecordOrder::Id, None)?,
             unknown_timestamps: search.unknown_timestamps(conn, false)?,
             unknown_local_timestamps: search.unknown_local_timestamps(conn, false)?,
-            imprecise_timestamps: search.imprecise_timestamp_candidates(conn, from, to)?,
         },
     )?;
     if pattern_truncated != 0 || pattern_unavailable != 0 {
@@ -2488,14 +2317,12 @@ fn ranked_groups_with_status_counts(
            FROM {RECORDS_FROM} WHERE {filter}
          ), grouped AS MATERIALIZED (
            SELECT group_key, count(*) AS tally, min(id) AS sample,
-                  min(row(event_time, coalesce(event_fraction, 0)))
+                  min(row(event_time, event_fraction))
                       FILTER (WHERE event_time IS NOT NULL) AS first_seen,
-                  max(row(event_time, coalesce(event_fraction, 0)))
+                  max(row(event_time, event_fraction))
                       FILTER (WHERE event_time IS NOT NULL) AS last_seen,
                   count(DISTINCT source_id) AS source_count,
                   count(*) FILTER (WHERE event_time IS NULL) AS undated,
-                  count(*) FILTER (WHERE event_time IS NOT NULL
-                                   AND event_fraction IS NULL) AS microsecond_only,
                   {unreviewed} AS unreviewed
            FROM members {join} GROUP BY group_key
          ), summary AS (
@@ -2507,16 +2334,16 @@ fn ranked_groups_with_status_counts(
            SELECT * FROM grouped WHERE group_key IS NOT NULL ORDER BY {order} LIMIT {} OFFSET {offset}
          )
          SELECT {output_key}, tally, sample, {first_label}, {last_label}, source_count,
-                undated, microsecond_only, unreviewed, matching_records, grouped_records, total_groups
+                undated, unreviewed, matching_records, grouped_records, total_groups
          FROM summary LEFT JOIN page ON true ORDER BY {order}",
         limit + 1
     ))?;
     // One null page row retains exact accounting when the requested page is empty.
     let mut results = statement.query_map(params_from_iter(params), |row| {
         let counts = GroupCounts {
-            matching_records: row.get(9)?,
-            grouped_records: row.get(10)?,
-            total_groups: row.get(11)?,
+            matching_records: row.get(8)?,
+            grouped_records: row.get(9)?,
+            total_groups: row.get(10)?,
         };
         let group = if let Some(key) = row.get::<_, Option<String>>(0)? {
             let mut group = json!({
@@ -2527,9 +2354,8 @@ fn ranked_groups_with_status_counts(
                 "last_seen": row.get::<_, Option<String>>(4)?,
                 "source_count": row.get::<_, i64>(5)?,
                 "undated_records": row.get::<_, i64>(6)?,
-                "microsecond_only_records": row.get::<_, i64>(7)?,
             });
-            if let Some(unreviewed) = row.get::<_, Option<i64>>(8)? {
+            if let Some(unreviewed) = row.get::<_, Option<i64>>(7)? {
                 group["unreviewed"] = json!(unreviewed);
             }
             Some(group)
@@ -2629,11 +2455,10 @@ pub(crate) fn group_coverage(
         0
     };
     let unparsed = if search.uses_fields() || mode.uses_fields() {
-        search.unparsed_candidates(conn, sort, None)?
+        search.unparsed_candidates(conn, sort)?
     } else {
         0
     };
-    let (from, to) = search.date_bounds()?;
     let mut result = with_completeness(
         conn,
         search,
@@ -2645,7 +2470,6 @@ pub(crate) fn group_coverage(
             unknown_timestamps: search
                 .unknown_timestamps(conn, matches!(mode, GroupMode::Time { .. }))?,
             unknown_local_timestamps: search.unknown_local_timestamps(conn, local)?,
-            imprecise_timestamps: search.imprecise_timestamp_candidates(conn, from, to)?,
         },
     )?;
     result["grouping"] = serde_json::to_value(mode)?;
@@ -2781,7 +2605,6 @@ struct Omissions {
     unavailable: i64,
     unknown_timestamps: i64,
     unknown_local_timestamps: Option<i64>,
-    imprecise_timestamps: i64,
 }
 
 fn with_completeness(
@@ -2805,8 +2628,7 @@ fn with_completeness(
         && omissions.unparsed == 0
         && omissions.unavailable == 0
         && omissions.unknown_timestamps == 0
-        && omissions.unknown_local_timestamps.unwrap_or(0) == 0
-        && omissions.imprecise_timestamps == 0;
+        && omissions.unknown_local_timestamps.unwrap_or(0) == 0;
     response["indexed_scope_complete"] = json!(indexed_scope_complete);
     response["complete"] =
         json!(indexed_scope_complete && (search.id.is_some() || source_scope["complete"] == true));
@@ -2816,7 +2638,6 @@ fn with_completeness(
         "unparsed_candidates": omissions.unparsed,
         "unavailable_records": omissions.unavailable,
         "unknown_timestamps": omissions.unknown_timestamps,
-        "imprecise_timestamps": omissions.imprecise_timestamps,
     });
     if let Some(unknown) = omissions.unknown_local_timestamps {
         response["time_basis"] = json!("source_local");
@@ -2866,7 +2687,7 @@ pub fn sources(conn: &Connection, limit: usize, offset: usize) -> Result<Value> 
     let mut statement = conn.prepare(&format!(
         "SELECT id, path, format, sha256, compressed, byte_size, records, batch_id,
                 filtered, parse_failures, unknown_timestamps, oversized_records, materialized,
-                CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
+                cached_records,
                 active, archived
          FROM sources
          ORDER BY sources.id LIMIT {} OFFSET {offset}",
@@ -2916,8 +2737,7 @@ pub(crate) fn source_clock_stats(conn: &Connection, source: i64) -> Result<Value
         &format!("WITH clocks AS (
             SELECT id, byte_offset,
                    CASE WHEN normalized_timestamp IS NOT NULL THEN
-                       row(normalized_timestamp, coalesce(normalized_submicro_ns, 0),
-                           normalized_submicro_ns IS NULL) END AS utc_clock,
+                       row(normalized_timestamp, normalized_submicro_ns) END AS utc_clock,
                    CASE WHEN local_timestamp IS NOT NULL THEN
                        row(local_timestamp, local_submicro_ns) END AS local_clock
             FROM records WHERE source_id = ?
@@ -2932,12 +2752,8 @@ pub(crate) fn source_clock_stats(conn: &Connection, source: i64) -> Result<Value
                    last(utc_clock ORDER BY byte_offset, id) FILTER (WHERE utc_clock IS NOT NULL) AS utc_last,
                    first(utc_clock ORDER BY byte_offset, id) AS utc_first_record,
                    last(utc_clock ORDER BY byte_offset, id) AS utc_last_record,
-                   count(*) FILTER (WHERE utc_clock[3]) AS utc_microsecond_only,
-                   count(*) FILTER (WHERE utc_clock[1] < previous_utc[1]
-                       OR (utc_clock[1] = previous_utc[1] AND NOT (utc_clock[3] OR previous_utc[3])
-                           AND utc_clock[2] < previous_utc[2])) AS utc_inversions,
-                   count(*) FILTER (WHERE utc_clock[1] = previous_utc[1]
-                       AND (utc_clock[3] OR previous_utc[3])) AS utc_uncertain_pairs,
+                   count(*) FILTER (WHERE utc_clock IS NOT NULL AND previous_utc IS NOT NULL
+                       AND utc_clock < previous_utc) AS utc_inversions,
                    count(local_clock) AS local_known, min(local_clock) AS local_min, max(local_clock) AS local_max,
                    first(local_clock ORDER BY byte_offset, id) FILTER (WHERE local_clock IS NOT NULL) AS local_first,
                    last(local_clock ORDER BY byte_offset, id) FILTER (WHERE local_clock IS NOT NULL) AS local_last,
@@ -2946,7 +2762,7 @@ pub(crate) fn source_clock_stats(conn: &Connection, source: i64) -> Result<Value
                    count(*) FILTER (WHERE local_clock IS NOT NULL AND previous_local IS NOT NULL
                        AND local_clock < previous_local) AS local_inversions
             FROM adjacent
-        ) SELECT records, utc_known, {utc_labels}, utc_microsecond_only, utc_inversions, utc_uncertain_pairs,
+        ) SELECT records, utc_known, {utc_labels}, utc_inversions,
                           local_known, {local_labels}, local_inversions
           FROM measures WHERE EXISTS (SELECT 1 FROM sources WHERE id = ?)"),
         [source, source],
@@ -2962,14 +2778,11 @@ pub(crate) fn source_clock_stats(conn: &Connection, source: i64) -> Result<Value
                     "last_known":row.get::<_, Option<String>>(column + 4)?,
                     "first_record_timestamp":row.get::<_, Option<String>>(column + 5)?,
                     "last_record_timestamp":row.get::<_, Option<String>>(column + 6)?,
+                    "adjacent_inversions":row.get::<_,i64>(column + 7)?,
                 }))
             };
-            let mut utc = read_clock(1)?;
-            utc["microsecond_only"] = json!(row.get::<_, i64>(8)?);
-            utc["adjacent_inversions"] = json!(row.get::<_, i64>(9)?);
-            utc["uncertain_adjacent_pairs"] = json!(row.get::<_, i64>(10)?);
-            let mut local = read_clock(11)?;
-            local["adjacent_inversions"] = json!(row.get::<_, i64>(18)?);
+            let utc = read_clock(1)?;
+            let local = read_clock(9)?;
             Ok(json!({"source_id":source, "records":records, "record_order":"source_byte_offset",
                 "scope_basis":"indexed_source", "utc":utc,"local":local}))
         },
@@ -3031,7 +2844,7 @@ pub fn classification_scope(
 ) -> Result<ClassificationSelection> {
     ensure!(
         !search.is_empty() || allow_all,
-        "specify a filter or explicitly choose --all"
+        "Specify a filter or set all to true"
     );
     if search.uses_content() {
         ensure!(
@@ -3041,15 +2854,10 @@ pub fn classification_scope(
     }
     if search.uses_fields() {
         ensure!(
-            search.unparsed_candidates(conn, RecordOrder::Id, None)? == 0,
+            search.unparsed_candidates(conn, RecordOrder::Id)? == 0,
             "Field-based classification cannot establish membership for unparsed records; narrow the scope or select explicit record IDs"
         );
     }
-    let (from, to) = search.date_bounds()?;
-    ensure!(
-        search.imprecise_timestamp_candidates(conn, from, to)? == 0,
-        "Classification boundary crosses records with only microsecond precision; use a microsecond-aligned bound or explicit record IDs"
-    );
     let max_batch_id = conn.query_row(
         "SELECT coalesce(max(id), 0) FROM import_batches",
         [],
@@ -3066,7 +2874,6 @@ pub fn classification_scope(
             unavailable: 0,
             unknown_timestamps: search.unknown_timestamps(conn, false)?,
             unknown_local_timestamps: search.unknown_local_timestamps(conn, false)?,
-            imprecise_timestamps: 0,
         },
     )?;
     if search.id.is_none() {
@@ -3093,18 +2900,7 @@ pub fn classification_scope(
     })
 }
 
-pub(crate) fn has_unparsed_members(conn: &Connection, search: &Search, batch: i64) -> Result<bool> {
-    Ok(
-        search.uses_fields()
-            && search.unparsed_candidates(conn, RecordOrder::Id, Some(batch))? != 0,
-    )
-}
-
-pub(crate) fn matching_members(
-    conn: &Connection,
-    search: &Search,
-    batch: i64,
-) -> Result<(i64, Membership)> {
+fn matching_members(conn: &Connection, search: &Search, batch: i64) -> Result<(i64, Membership)> {
     let mut params = Vec::new();
     let predicate = search.predicate(&mut params, false, true)?;
     params.insert(0, Param::BigInt(batch));
@@ -3372,6 +3168,13 @@ mod tests {
         ]}}))?;
         assert_eq!(count_records(&conn, &or)?["records"], 3);
 
+        // A cache hit still cannot establish a field predicate on a failed parse.
+        conn.execute(
+            "UPDATE records SET raw_message='parser failure with independent hit' WHERE id=3",
+            [],
+        )?;
+        assert_eq!(count_records(&conn, &or)?["records"], 3);
+        assert_eq!(count_records(&conn, &search)?["records"], 1);
         fs::remove_file(&source)?;
         let missing = records(&conn, &search, 10, 0, false)?;
         assert_eq!(missing["items"], json!([]));
@@ -3448,10 +3251,7 @@ mod tests {
             {"op":"text","text":"interactive key"}
         ]}}))?;
         assert_eq!(count_records(&conn, &search)?["records"], 1);
-        conn.execute(
-            "UPDATE records SET raw_message=?, parsed_fields=? WHERE id=1",
-            duckdb::params![message, serde_json::to_string(&parsed)?],
-        )?;
+        conn.execute("UPDATE records SET raw_message=? WHERE id=1", [message])?;
         assert_eq!(count_records(&conn, &search)?["records"], 1);
         Ok(())
     }
@@ -3505,10 +3305,7 @@ mod tests {
             "op":"field","field":"token","value":serde_json::from_str::<Value>(operand)?
         }}))?;
         assert!(typed.audit_scope()?.get("canonical_where").is_some());
-        conn.execute(
-            "UPDATE records SET raw_message=?, parsed_fields=? WHERE id=1",
-            duckdb::params![matching, matching],
-        )?;
+        conn.execute("UPDATE records SET raw_message=? WHERE id=1", [matching])?;
         assert_eq!(count_records(&conn, &replay)?["records"], 1);
 
         let null: Search = serde_json::from_value(json!({"where":{
@@ -3540,8 +3337,7 @@ mod tests {
     }
 
     #[test]
-    fn pointer_predicates_keep_types_and_literal_keys_across_cache_and_audit_replay() -> Result<()>
-    {
+    fn pointer_predicates_keep_types_and_literal_keys_across_cache_and_audit() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let source = fixture.path().join("paths.jsonl");
         let records_json = [
@@ -3568,8 +3364,6 @@ mod tests {
             audit["canonical_where"],
             json!({"op":"field","path":path,"value":"18446744073709551615"})
         );
-        let replay =
-            Search::from_audit_scope(serde_json::from_str(&serde_json::to_string(&audit)?)?)?;
         let unsafe_int_string = json!({"op":"field","path":path,"value":"18446744073709551615"});
         let explicit_null = json!({"op":"field","path":path,"value":null});
         let literal_slash = json!({"op":"field","field":path,"value":"literal slash"});
@@ -3579,10 +3373,9 @@ mod tests {
         for cached in [false, true] {
             if cached {
                 for (index, raw) in records_json.iter().enumerate() {
-                    let parsed: Value = serde_json::from_str(raw)?;
                     conn.execute(
-                        "UPDATE records SET parsed_fields=? WHERE id=?",
-                        duckdb::params![parsed.to_string(), index as i64 + 1],
+                        "UPDATE records SET raw_message=? WHERE id=?",
+                        duckdb::params![raw, index as i64 + 1],
                     )?;
                 }
             }
@@ -3605,9 +3398,9 @@ mod tests {
                     .collect();
                 assert_eq!(actual, ids, "{condition}, cached={cached}");
             }
-            assert_eq!(count_records(&conn, &replay)?["records"], 1);
+            assert_eq!(count_records(&conn, &scope)?["records"], 1);
             assert_eq!(
-                classification_scope(&conn, &replay, false)?.members,
+                classification_scope(&conn, &scope, false)?.members,
                 vec![(1, 1)]
             );
             let diagnostics =
@@ -3617,7 +3410,7 @@ mod tests {
             assert_eq!(diagnostics["items"][0]["status"], "value_observed");
         }
         fs::remove_file(&source)?;
-        assert_eq!(count_records(&conn, &replay)?["records"], 1);
+        assert_eq!(count_records(&conn, &scope)?["records"], 1);
         for (condition, error) in [
             (
                 json!({"op":"field","field":"literal","path":path,"value":null}),
@@ -3696,11 +3489,7 @@ mod tests {
         assert_eq!(before["items"][0]["key_fields"][0]["field_type"], "DOUBLE");
         assert_eq!(before["items"][0]["key_fields"][1]["field_type"], "NULL");
         assert_eq!(before["items"][1]["key_fields"][0]["field_type"], "VARCHAR");
-        let parsed: Value = serde_json::from_str(floating)?;
-        conn.execute(
-            "UPDATE records SET raw_message=?, parsed_fields=? WHERE id=1",
-            duckdb::params![floating, serde_json::to_string(&parsed)?],
-        )?;
+        conn.execute("UPDATE records SET raw_message=? WHERE id=1", [floating])?;
         let after = groups(&conn, &scope, &mode, 10, 0)?;
         assert_eq!(before, after);
         let select = scope.within_bucket(GroupScope {
@@ -3769,11 +3558,7 @@ mod tests {
             [(1, 2)]
         );
 
-        let parsed: Value = serde_json::from_str(login)?;
-        conn.execute(
-            "UPDATE records SET raw_message=?, parsed_fields=? WHERE id=1",
-            duckdb::params![login, serde_json::to_string(&parsed)?],
-        )?;
+        conn.execute("UPDATE records SET raw_message=? WHERE id=1", [login])?;
         conn.execute("UPDATE records SET raw_message=? WHERE id=2", [login])?;
         assert_eq!(groups(&conn, &scope, &mode, 10, 0)?, result);
 
@@ -3859,13 +3644,6 @@ mod tests {
         let audited = selected.audit_scope()?;
         assert!(audited.get("canonical_where").is_some());
         assert!(audited.get("where").is_none());
-        let stored = serde_json::to_string(&audited)?;
-        let recovered = Search::from_audit_scope(serde_json::from_str(&stored)?)?;
-        assert_eq!(
-            classification_scope(&conn, &recovered, false)?.members,
-            vec![(1, 1)]
-        );
-
         let ordinary: Search =
             serde_json::from_str(r#"{"where":{"op":"field","field":"origin","value":"alpha"}}"#)?;
         let ordinary = groups(
@@ -3995,9 +3773,6 @@ mod tests {
         assert_eq!(cached["cached_now"], 1);
         assert_eq!(groups(&conn, &search, &mode, 5, 0)?, before);
 
-        // Old materialized rows can retain only the decoded raw message.
-        conn.execute("UPDATE records SET parsed_fields = NULL WHERE id = 1", [])?;
-        assert_eq!(groups(&conn, &search, &mode, 5, 0)?, before);
         let selected = Search {
             group: Some(GroupScope {
                 mode,
@@ -4093,15 +3868,13 @@ mod tests {
             grouped["items"][0]["last_seen"],
             "2026-12-10T03:00:00.000000900Z"
         );
-        conn.execute(
-            "UPDATE records SET normalized_submicro_ns = NULL WHERE id = 2",
-            [],
-        )?;
-        let page = records(&conn, &query, 10, 0, true)?;
-        assert_eq!(page["items"], json!([]));
-        assert_eq!(page["omitted"]["imprecise_timestamps"], 1);
-        assert_eq!(page["complete"], false);
-        assert!(classification_scope(&conn, &query, false).is_err());
+        assert!(
+            conn.execute(
+                "UPDATE records SET normalized_submicro_ns = NULL WHERE id = 2",
+                [],
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -4629,10 +4402,9 @@ mod tests {
 
         // An additive import can give an earlier source offset a later ID.
         conn.execute("UPDATE records SET id=20 WHERE id=2", [])?;
-        // A legacy normalized clock can have known microseconds without its fraction.
         conn.execute(
             "UPDATE records SET normalized_timestamp = TIMESTAMP '2026-10-01 04:00:00',
-             normalized_submicro_ns = CASE WHEN id=1 THEN 17 ELSE NULL END WHERE id IN (1,20)",
+             normalized_submicro_ns = CASE WHEN id=1 THEN 17 ELSE 0 END WHERE id IN (1,20)",
             [],
         )?;
         let stats = source_clock_stats(&conn, 1)?;
@@ -4646,8 +4418,7 @@ mod tests {
         );
         assert_eq!(
             stats["utc"],
-            json!({"known":3,"unknown":2,"adjacent_inversions":1,
-            "uncertain_adjacent_pairs":1,"microsecond_only":1,
+            json!({"known":3,"unknown":2,"adjacent_inversions":2,
             "min":"2026-10-01T02:20:00.000000Z","max":"2026-10-01T04:00:00.000000017Z",
             "first_known":"2026-10-01T04:00:00.000000017Z","last_known":"2026-10-01T02:20:00.000000Z",
             "first_record_timestamp":"2026-10-01T04:00:00.000000017Z","last_record_timestamp":null})

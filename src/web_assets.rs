@@ -343,7 +343,6 @@ mod tests {
                 Arc::new(Mutex::default()),
                 case.state_path(),
                 Arc::new(AtomicBool::new(false)),
-                None,
             ))
         };
         let live = reader(&conn)?;

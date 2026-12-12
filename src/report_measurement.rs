@@ -17,85 +17,18 @@ const DIRECTIVE_PREFIX: &str = "{{lia:";
 const MAX_INSERTS: usize = 20;
 const MAX_TABLE_ROWS: usize = 20;
 
-#[derive(Serialize)]
-struct CaptureRange {
-    start_offset: Option<u64>,
-    end_offset: Option<u64>,
-    captured_buckets: Option<u64>,
-    groups_before: Option<u64>,
-    groups_after: Option<u64>,
-}
-
-struct GroupMeasurement {
-    matching_records: Option<u64>,
-    grouped_records: Option<u64>,
-    excluded_records: Option<u64>,
-    total_groups: Option<u64>,
-    capture_range: CaptureRange,
-    more_uncaptured_buckets: Option<bool>,
-}
-
-impl GroupMeasurement {
-    fn read(measurement: &Value) -> Self {
-        let range = &measurement["capture_range"];
-        let start_offset = range["start_offset"]
-            .as_u64()
-            .or_else(|| measurement["start_offset"].as_u64());
-        let captured_buckets = range["captured_buckets"].as_u64().or_else(|| {
-            measurement["items"]
-                .as_array()
-                .map(|rows| rows.len() as u64)
-        });
-        let end_offset = range["end_offset"].as_u64().or_else(|| {
-            start_offset
-                .zip(captured_buckets)
-                .and_then(|(start, count)| start.checked_add(count))
-        });
-        let groups_after = range["groups_after"].as_u64();
-        Self {
-            matching_records: measurement["matching_records"].as_u64(),
-            grouped_records: measurement["grouped_records"].as_u64(),
-            excluded_records: measurement["excluded_records"].as_u64(),
-            total_groups: measurement["total_groups"].as_u64(),
-            capture_range: CaptureRange {
-                start_offset,
-                end_offset,
-                captured_buckets,
-                groups_before: range["groups_before"].as_u64(),
-                groups_after,
-            },
-            more_uncaptured_buckets: groups_after
-                .map(|count| count > 0)
-                .or_else(|| measurement["more_uncaptured_buckets"].as_bool()),
-        }
-    }
-
-    fn has_groups_before(&self) -> Option<bool> {
-        self.capture_range.groups_before.map(|count| count > 0).or({
-            match (
-                self.capture_range.start_offset,
-                self.capture_range.captured_buckets,
-            ) {
-                (Some(0), _) => Some(false),
-                (Some(_), Some(count)) if count > 0 => Some(true),
-                _ => None,
-            }
-        })
-    }
-}
-
 pub(crate) fn group_capture_fields(measurement: &Value) -> Map<String, Value> {
-    let group = GroupMeasurement::read(measurement);
+    let range = &measurement["capture_range"];
     let Value::Object(fields) = json!({
-        "matching_records": group.matching_records,
-        "grouped_records": group.grouped_records,
-        "excluded_records": group.excluded_records,
-        "total_groups": group.total_groups,
-        "start_offset": group.capture_range.start_offset,
-        "captured_buckets": group.capture_range.captured_buckets,
-        "has_groups_before": group.has_groups_before(),
-        "more_uncaptured_buckets": group.more_uncaptured_buckets,
-        "capture_range": group.capture_range,
+        "matching_records": measurement["matching_records"],
+        "grouped_records": measurement["grouped_records"],
+        "excluded_records": measurement["excluded_records"],
+        "total_groups": measurement["total_groups"],
+        "start_offset": range["start_offset"],
+        "captured_buckets": range["captured_buckets"],
+        "has_groups_before": range["groups_before"].as_u64().map(|count| count > 0),
+        "more_uncaptured_buckets": range["groups_after"].as_u64().map(|count| count > 0),
+        "capture_range": range,
     }) else {
         unreachable!("group capture metadata is an object")
     };
@@ -571,34 +504,23 @@ fn scope_preview(kind: &str, complete: bool, measurement: &Value) -> String {
         "Coverage incomplete or unspecified".into()
     }];
     if kind == "group" {
-        let group = GroupMeasurement::read(measurement);
-        let range = &group.capture_range;
-        let matching = count_or_unknown(group.matching_records);
-        let grouped = count_or_unknown(group.grouped_records);
-        let excluded = count_or_unknown(group.excluded_records);
-        let total = count_or_unknown(group.total_groups);
+        let range = &measurement["capture_range"];
+        let matching = count_or_unknown(&measurement["matching_records"]);
+        let grouped = count_or_unknown(&measurement["grouped_records"]);
+        let excluded = count_or_unknown(&measurement["excluded_records"]);
+        let total = count_or_unknown(&measurement["total_groups"]);
         parts.push(format!("Matching indexed records {matching}, grouped records {grouped}, records excluded from grouping {excluded}"));
         parts.push(format!(
             "Total groups in the evaluated indexed scope {total}"
         ));
-        let captured = count_or_unknown(range.captured_buckets);
-        let start = count_or_unknown(range.start_offset);
-        let end = count_or_unknown(range.end_offset);
+        let captured = count_or_unknown(&range["captured_buckets"]);
+        let start = count_or_unknown(&range["start_offset"]);
+        let end = count_or_unknown(&range["end_offset"]);
         parts.push(format!(
             "{captured} groups captured at offset {start}, ending before offset {end} (zero-based)"
         ));
-        let before = match (range.groups_before, group.has_groups_before()) {
-            (Some(count), _) => count.to_string(),
-            (None, Some(true)) => "present, count unknown".to_owned(),
-            (None, Some(false)) => "none before offset zero".to_owned(),
-            (None, None) => "unknown".to_owned(),
-        };
-        let after = match (range.groups_after, group.more_uncaptured_buckets) {
-            (Some(count), _) => count.to_string(),
-            (None, Some(true)) => "present, count unknown".to_owned(),
-            (None, Some(false)) => "none recorded".to_owned(),
-            (None, None) => "unknown".to_owned(),
-        };
+        let before = count_or_unknown(&range["groups_before"]);
+        let after = count_or_unknown(&range["groups_after"]);
         parts.push(format!(
             "Groups outside this saved window, before {before} and after {after}"
         ));
@@ -626,8 +548,10 @@ fn scope_preview(kind: &str, complete: bool, measurement: &Value) -> String {
     format!("{}.", parts.join(". "))
 }
 
-fn count_or_unknown(value: Option<u64>) -> String {
-    value.map_or_else(|| "unknown".to_owned(), |count| count.to_string())
+fn count_or_unknown(value: &Value) -> String {
+    value
+        .as_u64()
+        .map_or_else(|| "unknown".to_owned(), |count| count.to_string())
 }
 
 pub(crate) fn measurement_basis(kind: &str, measurement: &Value) -> &'static str {
@@ -673,7 +597,8 @@ mod tests {
             &json!({"selector":{"source":2,"text":"fixture"},"revision":{},"measurement":{"records":29}}))?;
         state.save_query("group", now, 2, false,
             &json!({"selector":{"source":2,"field":"test","offset":4},"revision":{},"measurement":{
-                "start_offset":4,"more_uncaptured_buckets":true,"omitted":{"unavailable_records":3},"items":[
+                "capture_range":{"start_offset":4,"end_offset":6,"captured_buckets":2,"groups_before":4,"groups_after":1},
+                "omitted":{"unavailable_records":3},"items":[
                     {"key":"a|b \u{0060} [F90]\n{{lia:count Q95}}","count":9},
                     {"key_sha256":"digest","representative_id":31,"count":4},
                 ]}}))?;
@@ -790,52 +715,31 @@ mod tests {
     }
 
     #[test]
-    fn saved_group_insert_distinguishes_captured_rows_and_exact_scope_from_legacy() -> Result<()> {
+    fn saved_group_insert_distinguishes_captured_rows_and_exact_scope() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let state = State::open(&fixture.path().join("fixture.sqlite"))?;
         let now = chrono::Utc::now();
         let rows = json!([{ "key":"ready","count":7 },{ "key":"retry","count":3 }]);
-        let legacy = json!({"items":rows,"start_offset":34,"more_uncaptured_buckets":false});
         let measured = json!({"items":rows,"start_offset":17,"more_uncaptured_buckets":false,
             "matching_records":50,"grouped_records":39,"excluded_records":11,"total_groups":19,
             "capture_range":{"start_offset":17,"end_offset":19,"captured_buckets":2,
                 "groups_before":17,"groups_after":0},
             "omitted":{"unavailable_records":2}});
-        for measurement in [&legacy, &measured] {
-            state.save_query(
-                "group",
-                now,
-                2,
-                false,
-                &json!({
-                    "selector":{"source":2,"field":"status"},"measurement":measurement,
-                }),
-            )?;
-        }
-        let legacy_view = summarize(&state.saved_query(1)?);
-        assert_eq!(legacy_view["result_count"], 2);
-        assert_eq!(legacy_view["matching_records"], Value::Null);
-        assert_eq!(legacy_view["total_groups"], Value::Null);
-        assert_eq!(legacy_view["more_uncaptured_buckets"], false);
-        assert_eq!(legacy_view["has_groups_before"], true);
-        assert_eq!(
-            legacy_view["capture_range"],
-            json!({"start_offset":34,"end_offset":36,
-            "captured_buckets":2,"groups_before":null,"groups_after":null})
-        );
-        let old_report = render(&state, "{{lia:table Q1 rows=2}}")?;
-        assert!(old_report.contains("Total groups in the evaluated indexed scope unknown"));
-        assert!(old_report.contains("offset 34, ending before offset 36"));
-        assert!(old_report.contains("before present, count unknown and after none recorded"));
-
-        let summary = summarize(&state.saved_query(2)?);
+        state.save_query(
+            "group",
+            now,
+            2,
+            false,
+            &json!({"selector":{"source":2,"field":"status"},"measurement":measured}),
+        )?;
+        let summary = summarize(&state.saved_query(1)?);
         assert_eq!(summary["matching_records"], 50);
         assert_eq!(summary["grouped_records"], 39);
         assert_eq!(summary["excluded_records"], 11);
         assert_eq!(summary["total_groups"], 19);
         assert_eq!(summary["capture_range"], measured["capture_range"]);
-        let report = render(&state, "{{lia:table Q2 rows=2,1}}")?;
-        assert!(report.contains("Saved groups, capture rows 2, 1 [Q2]."));
+        let report = render(&state, "{{lia:table Q1 rows=2,1}}")?;
+        assert!(report.contains("Saved groups, capture rows 2, 1 [Q1]."));
         assert!(report.contains(
             "Matching indexed records 50, grouped records 39, records excluded from grouping 11"
         ));
@@ -844,15 +748,15 @@ mod tests {
         assert!(report.contains("before 17 and after 0"));
         assert!(report.contains("unavailable_records 2"));
         let mut displayed = measured.clone();
-        let hint = annotate_saved_measurement(2, "group", &mut displayed).unwrap();
-        assert_eq!(hint["table"], "{{lia:table Q2 rows=1,2}}");
+        let hint = annotate_saved_measurement(1, "group", &mut displayed).unwrap();
+        assert_eq!(hint["table"], "{{lia:table Q1 rows=1,2}}");
         assert_eq!(
             hint["capture_rows"],
             json!({"first":1,"last":2,"max_per_table":MAX_TABLE_ROWS})
         );
         assert_eq!(displayed["items"][1]["capture_row"], 2);
         assert!(
-            state.saved_query(2)?["payload"]["measurement"]["items"][1]
+            state.saved_query(1)?["payload"]["measurement"]["items"][1]
                 .get("capture_row")
                 .is_none()
         );

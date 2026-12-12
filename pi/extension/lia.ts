@@ -58,7 +58,7 @@ const MAX_SKILL_PAGE_BYTES = 16 * 1024;
 // The Core bounds the inner tool result at 256 KiB. Allow the receipt envelope as well.
 const MAX_CORE_REPLY_BYTES = 320 * 1024;
 const MAX_TRACE_BODY_BYTES = 128 * 1024;
-const MAX_TRACE_RUN_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_TRACE_DIRECTION_BYTES = 1024 * 1024;
 const MAX_RESPONSE_RETRIES = 2;
 const TRACE_BODY_LIMIT = Symbol("trace body limit");
 const REPEAT_WINDOW = 32;
@@ -322,7 +322,7 @@ class CaseTrace {
   #tail = Promise.resolve();
   #id: number | undefined;
   #deliveryErrors = 0;
-  #bodyBytes = 0;
+  #bodyBytes = { request: 0, completion: 0 };
 
   constructor(private readonly core: Core, private readonly session: string, private readonly credentials: Credentials, metadata: ObjectValue) {
     this.#tail = this.core.trace(this.session, "start", metadata).then((reply) => {
@@ -333,13 +333,14 @@ class CaseTrace {
   record(event: string, data: ObjectValue, detail?: TraceBody) {
     let body: string | undefined;
     if (detail) {
-      const remaining = MAX_TRACE_RUN_BODY_BYTES - this.#bodyBytes;
+      const direction = event === "provider.request" ? "request" : "completion";
+      const remaining = MAX_TRACE_DIRECTION_BYTES - this.#bodyBytes[direction];
       const limit = Math.min(MAX_TRACE_BODY_BYTES, remaining);
       try {
         const complete = limit > 0 ? encodeTraceBody(detail.full, this.credentials, limit) : undefined;
         const saved = complete ?? (limit > 0 ? encodeTraceBody(detail.preview(), this.credentials, limit) : undefined);
         body = saved?.body;
-        this.#bodyBytes += saved?.bytes ?? 0;
+        this.#bodyBytes[direction] += saved?.bytes ?? 0;
         data.body_format = body === undefined ? undefined : "application/json";
         data.body_bytes = saved?.bytes;
         data.body_redacted = data.body_redacted || saved?.redacted || undefined;
@@ -368,7 +369,7 @@ class CaseTrace {
     if (this.#id === undefined) return;
     try {
       await this.core.trace(this.session, "finish", {
-        ...data, captured_body_bytes: this.#bodyBytes, delivery_errors: this.#deliveryErrors,
+        ...data, captured_body_bytes: this.#bodyBytes.request + this.#bodyBytes.completion, delivery_errors: this.#deliveryErrors,
         earlier_delivery_failed: this.#deliveryErrors > 0,
       }, this.#id);
     } catch {
@@ -385,7 +386,7 @@ const RECEIPT_FIELDS = [
 const RESULT_FIELDS = [
   "id", "ref", "citation", "path", "query_id", "report_id", "finding_id", "todo_id", "inventory_id",
   "record_id", "record_ids", "source_id", "evidence", "query_ids", "sha256", "draft_sha256",
-  "review_state", "review_token", "snapshot", "next_tool", "next_args", "next_page_scope", "pagination_limit", "next_offset", "next_after_id",
+  "review_state", "snapshot", "next_tool", "next_args", "next_page_scope", "pagination_limit", "next_offset", "next_after_id",
   "next_before", "open_todos_next_offset", "offset", "offset_unit", "citation_warning_next_args",
   "preview_next_args", "field_check_args", "review_progress", "unpassed_checks", "unresolved_citations",
   "direct_citations", "citation_index", "saved_page", "measurement_basis", "count_guidance",
@@ -523,12 +524,8 @@ function canonicalDigest(value: unknown): string {
   return sha256(json ?? "undefined");
 }
 
-function reviewCall(tool: string, args: ObjectValue): boolean {
-  return tool === "report_review" || (tool === "case_state" && object(args.report_review));
-}
-
 function continuationObservation(value: unknown): unknown {
-  return object(value) ? { ...value, snapshot: undefined, review_token: undefined } : value;
+  return object(value) ? { ...value, snapshot: undefined } : value;
 }
 
 function evidenceObservation(item: unknown): unknown {
@@ -538,7 +535,7 @@ function evidenceObservation(item: unknown): unknown {
     neighbors: Array.isArray(item.neighbors) ? item.neighbors.map(evidenceObservation) : item.neighbors };
 }
 
-function repeatedObservation(tool: string, args: ObjectValue, reply: ObjectValue): unknown {
+function repeatedObservation(tool: string, reply: ObjectValue): unknown {
   if (reply.status === "failed") {
     const { operation_id: _id, started_at: _start, finished_at: _finish, replayed: _replayed, ...error } = reply;
     return error;
@@ -551,8 +548,8 @@ function repeatedObservation(tool: string, args: ObjectValue, reply: ObjectValue
     return Array.isArray(data.items) ? { ...data, items: data.items.map(evidenceObservation) }
       : evidenceObservation(data);
   }
-  if (reviewCall(tool, args)) {
-    return { ...data, snapshot: undefined, review_token: typeof data.review_token === "string",
+  if (tool === "report_review") {
+    return { ...data, snapshot: undefined,
       next_args: continuationObservation(data.next_args), preview_next_args: continuationObservation(data.preview_next_args) };
   }
   if (tool === "group") {
@@ -611,11 +608,6 @@ function failureCause(tool: string, reply: ObjectValue): string | undefined {
   if (typeof reply.code === "string" && /^(?:work_(?:revision_required|revision_changed|replace_not_found|replace_ambiguous|line_exceeds_limit)|(?:invalid|overlapping)_work_(?:line_ranges?|spans?)|invalid_work_(?:line|offset))$/.test(reply.code)) {
     return reply.code;
   }
-  // Older Core operation receipts returned only the original error text.
-  if (typeof reply.error !== "string") return;
-  if (reply.error.startsWith("Replacement old text was not found.")) return "work_replace_not_found";
-  if (reply.error.startsWith("Replacement old text must match exactly once.")) return "work_replace_ambiguous";
-  if (reply.error.startsWith("Work file changed.")) return "work_revision_changed";
 }
 
 class ProgressObserver {
@@ -642,15 +634,13 @@ class ProgressObserver {
 
   observe(tool: string, args: ObjectValue | undefined, reply: ObjectValue, mutating: boolean, operationId?: string): ObjectValue | undefined {
     const data = object(reply.result) ? reply.result : {};
-    const input = args ?? {};
-    const operation = reviewCall(tool, input) ? "report_review" : tool;
-    const request = operation === "report_review" && object(input.report_review) ? input.report_review : input;
-    const action = observationAction(operation, request);
-    const work = operation === "report_review" || tool === "work_read" || tool === "work_write" || tool === "finalize_report";
+    const request = args ?? {};
+    const action = observationAction(tool, request);
+    const work = tool === "report_review" || tool === "work_read" || tool === "work_write" || tool === "finalize_report";
     const targetPath = request.path ?? data.path;
     const path = work && typeof targetPath === "string" && Buffer.byteLength(targetPath) <= 1024 ? targetPath : undefined;
     const restart = object(reply.restart_args) ? reply.restart_args : {};
-    const observed = work ? fileRevision(operation === "report_review" ? data.draft_sha256 : data.sha256)
+    const observed = work ? fileRevision(tool === "report_review" ? data.draft_sha256 : data.sha256)
       ?? fileRevision(reply.current_sha256) ?? fileRevision(restart.expected_sha256) : undefined;
     if (path && observed) remember(this.#drafts, path, observed);
     const revision = observed ?? (path ? this.#drafts.get(path) : undefined) ?? fileRevision(request.expected_sha256);
@@ -662,9 +652,9 @@ class ProgressObserver {
       }
     }
     if (reply.status !== "failed" && (reply.status !== "completed" || !REPEAT_TOOLS.has(tool))) return;
-    const observation = canonicalDigest(repeatedObservation(tool, input, reply));
+    const observation = canonicalDigest(repeatedObservation(tool, reply));
     const indexRevision = ["query", "group", "count"].includes(tool) ? this.#indexedRevision : undefined;
-    const scope = [operation, action, path, revision, indexRevision];
+    const scope = [tool, action, path, revision, indexRevision];
     const argumentDigest = args && canonicalDigest(request);
     const exact = argumentDigest ? this.#record(this.#calls, canonicalDigest([...scope, argumentDigest]), observation, argumentDigest, operationId) : undefined;
     const cause = failureCause(tool, reply);
@@ -682,12 +672,12 @@ class ProgressObserver {
       occurrences: match.occurrences,
       previous_operation_id: match.previousOperation,
       action, failure_code: cause,
-      next: repeatedNext(tool, input, reply, data, cause),
+      next: repeatedNext(tool, reply, data, cause),
     };
   }
 }
 
-function repeatedNext(tool: string, args: ObjectValue, reply: ObjectValue, data: ObjectValue, cause?: string): string {
+function repeatedNext(tool: string, reply: ObjectValue, data: ObjectValue, cause?: string): string {
   const resultTool = `lia_${tool}`;
   if (reply.status === "failed") {
     if (tool === "work_write" && ["work_replace_not_found", "work_replace_ambiguous", "invalid_work_line_range", "overlapping_work_line_ranges", "invalid_work_span", "overlapping_work_spans"].includes(cause ?? "")) {
@@ -703,7 +693,7 @@ function repeatedNext(tool: string, args: ObjectValue, reply: ObjectValue, data:
     return typeof reply.fix === "string" ? reply.fix.slice(0, 200)
       : "Read the reported error and current state before retrying. Change the arguments only when you can address the cause.";
   }
-  if (reviewCall(tool, args)) {
+  if (tool === "report_review") {
     return "The review result is unchanged. Use the reported draft revision and review state when deciding what needs review.";
   }
   if (object(data.next_args)) return `Use the returned next_args with ${resultTool}.`;
@@ -973,7 +963,28 @@ export default async function lia(pi: ExtensionAPI) {
   pi.on("user_bash", () => ({ result: {
     output: "Shell execution is unavailable in a LIA case.", exitCode: 1, cancelled: false, truncated: false,
   } }));
-  pi.on("session_start", (_event, ctx) => { protectInteractiveCommands(ctx); });
+  const provider = process.env.LIA_EXPECTED_PROVIDER;
+  const model = process.env.LIA_EXPECTED_MODEL;
+  const automatic = provider !== undefined || model !== undefined;
+  pi.on("session_start", (_event, ctx) => {
+    if (automatic) {
+      // Pi catches extension errors and continues. Stop before it sends any
+      // history if the restored session resolved to a different model.
+      let selected = false;
+      try {
+        selected = !!provider && !!model && ctx.model?.provider === provider && ctx.model.id === model
+          && !ctx.modelRegistry.getError() && !!ctx.modelRegistry.find(provider, model);
+      } catch {
+        selected = false;
+      }
+      if (!selected) {
+        console.error("LIA could not confirm the configured provider and model. Check the dedicated Pi profile.");
+        process.exit(1);
+      }
+      console.error("Automatic investigation using %s / %s", credentials.text(provider!), credentials.text(model!));
+    }
+    protectInteractiveCommands(ctx);
+  });
 
   let core: Core;
   let caseId: string;
@@ -997,7 +1008,6 @@ export default async function lia(pi: ExtensionAPI) {
         || names.has(`lia_${tool.name}`)) {
         throw new Error("LIA Core returned incompatible tool declarations.");
       }
-      if (tool.name === "save_report") continue;
       names.add(`lia_${tool.name}`);
       tools.push({
         name: tool.name, description: tool.description, parameters: tool.parameters,
@@ -1091,7 +1101,7 @@ export default async function lia(pi: ExtensionAPI) {
     traceEvent("session.compacted", metadata);
   });
 
-  async function finishTrace(status: TraceOutcome) {
+  async function finishTurn(status: TraceOutcome) {
     const previous = trace;
     trace = undefined;
     const stalled = status === "incomplete" && noVisibleResponse();
@@ -1101,6 +1111,15 @@ export default async function lia(pi: ExtensionAPI) {
       termination_reason: stalled ? "no_visible_response" : undefined,
       response_retry_blocked_by: stalled && possible.size > 0 ? "unsettled_operation" : undefined,
     };
+    if (automatic) {
+      const terminal = status === "incomplete" ? (stalled ? "no_visible_response" : "output_limit") : status;
+      const reply = await core.request("/api/core/outcome", AbortSignal.timeout(5000), { outcome: terminal })
+        .catch(() => undefined);
+      if (reply?.accepted !== true) {
+        console.error("LIA Core did not confirm the investigation outcome.");
+        process.exitCode = 1;
+      }
+    }
     const traceRunId = await previous?.finish(outcome);
     pi.appendEntry("lia.provider-settled", { ...outcome, trace_run_id: traceRunId });
   }
@@ -1133,7 +1152,7 @@ export default async function lia(pi: ExtensionAPI) {
     return { cancel: true };
   });
   pi.on("session_shutdown", async () => {
-    if (trace) await finishTrace("cancelled");
+    if (trace) await finishTurn("cancelled");
   });
   pi.on("before_agent_start", async (event, ctx) => {
     if (ctx.model) {
@@ -1151,7 +1170,7 @@ export default async function lia(pi: ExtensionAPI) {
       options.sections.lia_skills = "Use lia_skill with the exact name to load skills relevant to the current task.\n"
         + JSON.stringify([...skills.values()].map(skillDescription));
     }
-    if (trace) await finishTrace("cancelled");
+    if (trace) await finishTurn("cancelled");
     const session = ctx.sessionManager.getSessionId();
     traceOutcome = "completed";
     activeRequest = undefined;
@@ -1375,7 +1394,7 @@ export default async function lia(pi: ExtensionAPI) {
       const next = possible.size > 0 ? "Check unfinished operations before continuing." : "Send another message to continue.";
       ctx.ui.notify(`The model returned no visible response. Your case is still open. ${next}`, "warning");
     }
-    await finishTrace(outcome);
+    await finishTurn(outcome);
   });
 
   for (const tool of tools) {

@@ -114,6 +114,7 @@ install -m 0644 -- "$root/LICENSE" "$root/README.md" "$app/"
 install -m 0644 -- "$source_pi/package.json" "$source_pi/package-lock.json" "$source_pi/PI.LICENSE" "$app_pi/"
 cp -R -- "$source_pi/extension" "$root/skills" "$root/prompts" "$app_pi/"
 install_pi "$app_pi"
+python3 "$root/scripts/package-assets.py" "$app"
 (cd -- "$staging" && zip -q -r "$staging/$release.zip" "$release")
 mv -- "$staging/$release.zip" "$output"
 printf '%s\n' "$output"

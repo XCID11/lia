@@ -40,7 +40,6 @@ impl Case {
             Arc::new(Mutex::new(runtime::EvidencePager::default())),
             workspace.state_path(),
             Arc::clone(&cancelled),
-            None,
         );
         let api = super::case_api(workspace, conn.try_clone()?, None)?;
         Ok(Self {
@@ -804,5 +803,34 @@ async fn core_and_dashboard_continue_by_id_and_nanosecond_time_order() -> Result
         cursor = core["next_after_id"].as_i64();
     }
     assert!(cursor.is_none());
+    Ok(())
+}
+
+#[test]
+fn discovery_excludes_case_configuration_and_runtime_even_on_resume() -> Result<()> {
+    let case = Case::new()?;
+    let parent = case.directory.path().canonicalize()?;
+    let mut excluded_paths = vec![parent.join("case")];
+    for folder in ["config", "pi", "skills"] {
+        fs::create_dir(parent.join(folder))?;
+        case.write(&format!("{folder}/private.txt"), "not a log")?;
+        excluded_paths.push(parent.join(folder));
+    }
+    excluded_paths.push(case.write("lia", "binary")?.canonicalize()?);
+    let log = case.write("config-extra.log", "event")?.canonicalize()?;
+    let options = ImportOptions {
+        excluded_paths,
+        ..Default::default()
+    };
+    let refresh = |root: &std::path::Path| {
+        inventory::refresh(&case.conn, &[root.to_owned()], &options, &case.cancelled)
+    };
+    assert_eq!(refresh(&parent)?["seen"], 1);
+    assert!(refresh(&parent.join("config/private.txt")).is_err());
+    assert!(refresh(&parent.join("case")).is_err());
+    assert_eq!(refresh(&parent)?["seen"], 1);
+    super::check_input_separation(&case.conn, &options.excluded_paths)?;
+    assert!(super::check_input_separation(&case.conn, &[log]).is_err());
+    assert!(super::check_input_separation(&case.conn, &[parent]).is_err());
     Ok(())
 }

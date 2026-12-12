@@ -568,7 +568,6 @@ export function createTimeline({ readLogs, showEvidence, incompleteNotice, previ
         const timestamp = local ? record.local_timestamp : record.timestamp;
         const time = element("td", "timeline-compact timeline-time", timestamp ? timeLabel(timestamp) : "Unknown");
         if (!timestamp && record.original_timestamp) time.title = `Original timestamp ${record.original_timestamp}`;
-        else if (!local && record.timestamp_microsecond_only) time.title = "Indexed to microsecond precision";
         const idControl = id ? action([icon("eye", 15), `E${id}`], () => open(id), "timeline-evidence") : "—";
         if (id) idControl.setAttribute("aria-label", `Open evidence record ${id}`);
         const source = element("td", "timeline-source", record.relative_path ?? sourceName(record.path, record.source_id));

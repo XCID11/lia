@@ -120,7 +120,6 @@ function scopeItem(scope) {
     element("div", "lia-file-heading", element("strong", "", `Batch #${scope.revision.batch_id}`),
       element("span", "hint", coverage)),
     filters.some(([, value]) => value != null) ? facts(filters) : element("p", "hint", "No selection filters"),
-    scope.provenance === "legacy_source_options" ? element("div", "hint", "Saved import options") : null,
     hash(scope.revision.sha256));
 }
 
@@ -206,8 +205,7 @@ export function filesView({ readLogs, openTimeline }) {
         number(stats.files) + " registered", number(stats.present) + " present",
         number(stats.indexed) + " indexed", number(stats.unindexed) + " unindexed",
         number(stats.fully_read) + " read in full",
-        stats.review_scope && number(stats.reviewed_no_finding) + " reviewed without findings",
-      ].filter(Boolean).join(" · ") : "";
+      ].join(" · ") : "";
     } catch {
       inventory.textContent = "File totals unavailable";
     }
@@ -352,8 +350,6 @@ export function filesView({ readLogs, openTimeline }) {
       ["Filtered records", scopes ? number(scopes.filtered_records) : null],
       [basis, hash(file.sha256)],
       ["Moved to", file.relocated_to_path],
-      ["Review note", file.review_note],
-      ["Earlier review", file.historical_review_note],
     ]);
     const sourceId = scopes?.source_id ?? file.source_id;
     const actions = element("div", "lia-file-actions",

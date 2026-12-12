@@ -110,6 +110,8 @@ try {
         $env:PI_CODING_AGENT_DIR = $SavedPiProfile
     }
 
+    & python (Join-Path $PSScriptRoot 'package-assets.py') $App $Target
+    if ($LASTEXITCODE -ne 0) { throw 'Prepare package assets and third-party notices failed.' }
     $Zip = Join-Path $Staging "$Release.zip"
     [IO.Compression.ZipFile]::CreateFromDirectory($App, $Zip, [IO.Compression.CompressionLevel]::Optimal, $true)
     Move-Item -LiteralPath $Zip -Destination $OutputPath

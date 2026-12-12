@@ -211,10 +211,11 @@ impl EvidenceState {
 }
 
 pub(crate) fn evidence_audit(record: &ingest::Evidence) -> EvidenceState {
-    let authenticated = matches!(
-        record.original_status,
-        "verified" | "verified_indexed" | "verified_prefix"
-    );
+    let authenticated = !record.materialized
+        && matches!(
+            record.original_status,
+            "verified" | "verified_indexed" | "verified_prefix"
+        );
     EvidenceState {
         original_status: record.original_status.to_owned(),
         indexed_sha256: record.indexed_sha256.clone(),
@@ -1005,17 +1006,20 @@ fn record_cards(
         card["end_line"] = json!(record.end_line);
         card["indexed_byte_size"] = json!(record.indexed_byte_size);
         card["verified_byte_size"] = json!(record.verified_byte_size);
-        let Value::Object(audit) = serde_json::to_value(evidence_audit(&record))? else {
+        let state = evidence_audit(&record);
+        let content_origin = if state.is_verified() {
+            "verified_original"
+        } else if state.materialized {
+            "cached_excerpt"
+        } else {
+            "unavailable"
+        };
+        let Value::Object(audit) = serde_json::to_value(state)? else {
             unreachable!("Evidence state serializes as an object");
         };
         card.as_object_mut()
             .context("Invalid evidence review card")?
             .extend(audit);
-        let content_origin = match (record.original_status, record.materialized) {
-            ("verified" | "verified_prefix" | "verified_indexed", false) => "verified_original",
-            (_, true) => "cached_excerpt",
-            _ => "unavailable",
-        };
         card["content_origin"] = json!(content_origin);
         if show_preview {
             card["raw_preview"] = Value::Null;
@@ -1446,7 +1450,11 @@ fn query_card(state: &State, id: i64) -> Result<Value> {
         Err(error) => return Err(error),
     };
     let measurement = &saved["measurement"];
-    let mut card = json!({"kind":saved["kind"],"captured_at":saved["captured_at"],"result_count":saved["result_count"],
+    let basis = crate::report_measurement::measurement_basis(
+        saved["kind"].as_str().unwrap_or_default(),
+        measurement,
+    );
+    let mut card = json!({"kind":saved["kind"],"measurement_basis":basis,"captured_at":saved["captured_at"],"result_count":saved["result_count"],
         "complete":saved["complete"],"omitted":measurement["omitted"],"historical":true,
         "capture_sha256":saved["capture_sha256"]});
     let mut extra = Vec::new();
@@ -1463,7 +1471,6 @@ fn query_card(state: &State, id: i64) -> Result<Value> {
     }
     match saved["kind"].as_str() {
         Some("count") => {
-            card["measurement_basis"] = json!("matched_scope");
             card["records"] = measurement["records"].clone();
             if let Some(patterns) = measurement["patterns"].as_array() {
                 let shown = measurement_preview(patterns)?;
@@ -1475,7 +1482,6 @@ fn query_card(state: &State, id: i64) -> Result<Value> {
             }
         }
         Some("group") => {
-            card["measurement_basis"] = json!("captured_buckets");
             card.as_object_mut()
                 .context("Missing Group review card")?
                 .extend(crate::report_measurement::group_capture_fields(measurement));
@@ -1490,7 +1496,6 @@ fn query_card(state: &State, id: i64) -> Result<Value> {
             }
         }
         Some("query") => {
-            card["measurement_basis"] = json!("returned_page");
             card["page_offset"] = measurement
                 .get("offset")
                 .unwrap_or(&saved["selector"]["offset"])
@@ -1722,7 +1727,6 @@ mod tests {
         std::fs::write(&text, "job=nightly state=ready\n")?;
         let mut conn = Connection::open_in_memory()?;
         ingest::init(&conn)?;
-        crate::inventory::init(&conn)?;
         ingest::import(&mut conn, &[jsonl], &ImportOptions::default())?;
         ingest::import(&mut conn, &[csv], &ImportOptions::default())?;
         let text_options = serde_json::from_value(json!({"parser":{"type":"key_value"}}))?;
@@ -1807,7 +1811,7 @@ mod tests {
         assert_eq!(cards["E99"]["checks"][0]["status"], "record_not_found");
         assert_eq!(cards["E99"]["checks"][0]["reason"], "record_not_found");
         assert_eq!(cards["Q1"]["records"], 1);
-        assert_eq!(cards["Q1"]["measurement_basis"], "matched_scope");
+        assert_eq!(cards["Q1"]["measurement_basis"], "matching_records");
         assert_eq!(cards["Q1"]["selector"], json!({"source":1}));
         assert_eq!(value["draft_sha256"], draft_sha256(&markdown));
         assert_eq!(value["unresolved_citations"], 1);
@@ -2148,7 +2152,9 @@ mod tests {
             &json!({
                 "selector":{"source":6,"field":"action"},
                 "revision":{"max_batch_id":3},
-                "measurement":{"start_offset":10,"more_uncaptured_buckets":true,"items":buckets,
+                "measurement":{"total_groups":40,"items":buckets,
+                "capture_range":{"start_offset":10,"end_offset":39,"captured_buckets":29,
+                "groups_before":10,"groups_after":1},
                 "omitted":{"unavailable_records":2},"inventory_scope":{"complete":false,"stale":1}}
             }),
         )?;
@@ -2164,6 +2170,18 @@ mod tests {
                 "selector":{"text":"x".repeat(4000)},"measurement":{"records":0}
             }),
         )?;
+        let pattern_counts = state.save_query(
+            "count",
+            chrono::Utc::now(),
+            10,
+            true,
+            &json!({"selector":{"source":6},"measurement":{"records":10,
+                "patterns":[{"pattern":"sample","records":1}]}}),
+        )?;
+        assert_eq!(
+            query_card(&state, pattern_counts)?["measurement_basis"],
+            "scope_records"
+        );
         let citations = Citations::scan(&format!("[Q{saved_page}] [Q{large}]"));
         let (_, index) = ReviewScope::read(&state, &citations)?.verify(
             &conn,
@@ -2224,13 +2242,13 @@ mod tests {
                             assert_eq!(item["linked_queries"], json!([saved_group, saved_page]));
                         }
                         b'Q' if citation == format!("Q{saved_group}") => {
-                            assert_eq!(item["measurement_basis"], "captured_buckets");
+                            assert_eq!(item["measurement_basis"], "observed_groups");
                             assert_eq!(item["captured_buckets"], 29);
-                            assert_eq!(item["total_groups"], Value::Null);
+                            assert_eq!(item["total_groups"], 40);
                             assert_eq!(
                                 item["capture_range"],
                                 json!({"start_offset":10,"end_offset":39,
-                                "captured_buckets":29,"groups_before":null,"groups_after":null})
+                                "captured_buckets":29,"groups_before":10,"groups_after":1})
                             );
                             assert_eq!(item["buckets"][0]["count"], 1);
                             assert_eq!(item["buckets"][0]["capture_row"], 1);
@@ -2239,7 +2257,7 @@ mod tests {
                             assert_eq!(item["inventory_scope"]["stale"], 1);
                         }
                         _ => {
-                            assert_eq!(item["measurement_basis"], "returned_page");
+                            assert_eq!(item["measurement_basis"], "page_rows");
                             assert_eq!(item["page_after_id"], 30);
                             assert_eq!(item["page_next_after_id"], 31);
                             assert_eq!(item["more_matching_records"], true);

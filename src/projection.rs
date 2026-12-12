@@ -49,11 +49,6 @@ struct DecodingSpec {
     decode_json: Vec<String>,
 }
 
-pub(crate) enum SelectedValue<'a> {
-    Parsed(&'a Value),
-    Cached(&'a str),
-}
-
 impl Selection {
     pub(crate) fn new(names: Vec<String>) -> Result<Self> {
         Self::with_decode_json(names, Vec::new())
@@ -147,20 +142,7 @@ impl Selection {
         self.project_fields(&fields)
     }
 
-    pub(crate) fn project_fields(&self, fields: &Value) -> Result<Value> {
-        self.select(|name, pointer| {
-            let value = match pointer {
-                Some(path) => value_at(fields, path),
-                None => fields.get(name),
-            };
-            Ok(value.map(SelectedValue::Parsed))
-        })
-    }
-
-    pub(crate) fn select<'a>(
-        &self,
-        mut resolve: impl FnMut(&str, Option<&[String]>) -> Result<Option<SelectedValue<'a>>>,
-    ) -> Result<Value> {
+    pub(crate) fn project_fields(&self, record: &Value) -> Result<Value> {
         let mut fields = Map::new();
         let mut missing = Vec::new();
         let mut omitted = Vec::new();
@@ -171,23 +153,26 @@ impl Selection {
         let mut remaining = MAX_VALUES_BYTES;
         for field in &self.fields {
             let name = &field.name;
+            let native = || match &field.path {
+                Some(path) => value_at(record, path),
+                None => record.get(name),
+            };
             let value = if let Some(index) = field.decoder {
                 let boundary = &self.decoders[index];
                 if decodes[index].is_none() {
-                    let encoded = resolve(&boundary.name, Some(&boundary.path))?;
-                    decodes[index] = Some(decode_json(encoded, &mut decode_budget)?);
+                    let encoded = value_at(record, &boundary.path);
+                    decodes[index] = Some(decode_json(encoded, &mut decode_budget));
                 }
                 match decodes[index].as_ref().expect("decode boundary resolved") {
                     JsonDecode::Parsed(value) => {
                         value_at(value, &field.segments()[boundary.path.len()..])
-                            .map(SelectedValue::Parsed)
                     }
-                    JsonDecode::Native => resolve(name, field.path.as_deref())?,
+                    JsonDecode::Native => native(),
                     JsonDecode::Missing => None,
                     JsonDecode::Invalid | JsonDecode::Limit => continue,
                 }
             } else {
-                resolve(name, field.path.as_deref())?
+                native()
             };
             let Some(value) = value else {
                 missing.push(name);
@@ -195,28 +180,16 @@ impl Selection {
             };
             // A structured value can contain many small fields. Allow the whole
             // object or array to use spare space without displacing small values.
-            let structured = match &value {
-                SelectedValue::Parsed(v) => v.is_array() || v.is_object(),
-                SelectedValue::Cached(text) => text.starts_with(['{', '[']),
-            };
+            let structured = value.is_array() || value.is_object();
             let limit = if structured {
                 remaining
             } else {
                 remaining.min(MAX_VALUE_BYTES)
             };
-            let captured = match value {
-                SelectedValue::Cached(text) if text.len() <= limit => {
-                    Some((serde_json::from_str(text)?, text.len()))
-                }
-                SelectedValue::Parsed(value) => {
-                    let mut budget = JsonBudget(limit);
-                    serde_json::to_writer(&mut budget, value)
-                        .is_ok()
-                        .then(|| (value.clone(), limit - budget.0))
-                }
-                _ => None,
-            };
-            if let Some((value, size)) = captured {
+            let mut budget = JsonBudget(limit);
+            if serde_json::to_writer(&mut budget, value).is_ok() {
+                let size = limit - budget.0;
+                let value = value.clone();
                 if size > MAX_VALUE_BYTES {
                     wide.push((name, value, size));
                     omitted.push(name);
@@ -280,28 +253,17 @@ enum JsonDecode {
     Limit,
 }
 
-fn decode_json(value: Option<SelectedValue<'_>>, remaining: &mut usize) -> Result<JsonDecode> {
-    let limit = (*remaining).min(MAX_DECODE_STRING_BYTES);
-    let stored;
+fn decode_json(value: Option<&Value>, remaining: &mut usize) -> JsonDecode {
     let text = match value {
-        Some(SelectedValue::Parsed(Value::String(text))) => text,
-        Some(SelectedValue::Cached(raw)) if raw.starts_with('"') => {
-            // One decoded UTF-8 byte takes at most six bytes in a JSON
-            // string escape. Bound this intermediate before allocating it.
-            if raw.len() > 6 * limit + 2 {
-                return Ok(JsonDecode::Limit);
-            }
-            stored = serde_json::from_str::<String>(raw)?;
-            &stored
-        }
-        Some(_) => return Ok(JsonDecode::Native),
-        None => return Ok(JsonDecode::Missing),
+        Some(Value::String(text)) => text,
+        Some(_) => return JsonDecode::Native,
+        None => return JsonDecode::Missing,
     };
-    if text.len() > limit {
-        return Ok(JsonDecode::Limit);
+    if text.len() > (*remaining).min(MAX_DECODE_STRING_BYTES) {
+        return JsonDecode::Limit;
     }
     *remaining -= text.len();
-    Ok(serde_json::from_str(text).map_or(JsonDecode::Invalid, JsonDecode::Parsed))
+    serde_json::from_str(text).map_or(JsonDecode::Invalid, JsonDecode::Parsed)
 }
 
 pub(crate) fn value_at<'a>(mut value: &'a Value, path: &[String]) -> Option<&'a Value> {
@@ -446,14 +408,6 @@ mod tests {
         )
     }
 
-    fn project(selection: &Selection, fields: &Value) -> Result<Value> {
-        selection.select(|name, path| {
-            Ok(path
-                .map_or_else(|| fields.get(name), |path| value_at(fields, path))
-                .map(SelectedValue::Parsed))
-        })
-    }
-
     #[test]
     fn explicit_json_decoding_preserves_null_missing_invalid_and_limits() -> Result<()> {
         let fields = json!({
@@ -471,7 +425,7 @@ mod tests {
             ],
             &["/valid", "/invalid", "/oversized", "/typed"],
         )?;
-        let result = project(&Selection::from_spec(&projection.spec()?)?, &fields)?;
+        let result = Selection::from_spec(&projection.spec()?)?.project_fields(&fields)?;
         assert_eq!(
             result["parsed_fields"],
             json!({
@@ -484,7 +438,7 @@ mod tests {
         );
         assert_eq!(result["missing_fields"], json!(["/valid/absent"]));
         assert!(result.get("omitted_fields").is_none());
-        let plain = project(&selection(&["valid", "/valid/a~1b/0"], &[])?, &fields)?;
+        let plain = selection(&["valid", "/valid/a~1b/0"], &[])?.project_fields(&fields)?;
         assert_eq!(plain["parsed_fields"]["valid"], fields["valid"]);
         assert_eq!(plain["missing_fields"], json!(["/valid/a~1b/0"]));
         assert!(plain.get("decode_json_status").is_none());
@@ -506,17 +460,8 @@ mod tests {
         );
         assert_eq!(projected["omitted_fields"], json!(["items", "text"]));
         assert_eq!(projected["missing_fields"], json!(["absent"]));
-        let encoded: BTreeMap<_, _> = fields
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.to_string()))
-            .collect();
-        let cached =
-            selected.select(|name, _| Ok(encoded.get(name).map(|v| SelectedValue::Cached(v))))?;
-        assert_eq!(cached, projected);
         let decoded = selection(&["items"], &["/items"])?
-            .project_fields(&json!({"items":encoded["items"]}))?;
+            .project_fields(&json!({"items":fields["items"].to_string()}))?;
         assert_eq!(decoded["parsed_fields"]["items"], fields["items"]);
         let crowded = selection(&["entry", "id", "last"], &[])?.project_fields(&json!({
             "entry":fields["entry"],"id":fields["id"],"last":"z".repeat(300)}))?;
@@ -534,7 +479,7 @@ mod tests {
             &["/first/flag", "first", "/second/flag", "/third/flag"],
             &["/first", "/second", "/third"],
         )?;
-        let result = project(&projection, &fields)?;
+        let result = projection.project_fields(&fields)?;
         assert_eq!(
             result["parsed_fields"],
             json!({"/first/flag":true,"/second/flag":true})
@@ -616,13 +561,6 @@ mod tests {
             fs::remove_file(path)?;
             expect_result(&query()?["items"][0]);
             expect_result(&read(&conn, &[1], &selected, &cancelled)?[0]);
-
-            // Older cases can have materialized parsed fields alongside raw data.
-            conn.execute(
-                "UPDATE records SET parsed_fields=? WHERE id=1",
-                [json!({"timestamp":at,"payload":payload}).to_string()],
-            )?;
-            expect_result(&query()?["items"][0]);
         }
         Ok(())
     }

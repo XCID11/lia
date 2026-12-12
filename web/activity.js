@@ -3,12 +3,12 @@ const numbers = new Intl.NumberFormat();
 const titles = {
   case_state: "Case state",
   export_records: "Export records",
+  finalize_report: "Publish report",
   index_source: "Index file",
   inspect_source: "Inspect file",
   preview_import: "Preview parser",
-  save_report: "Save report",
+  sample_source: "Sample file",
   source_no_finding: "Review file",
-  source_visibility: "Change file visibility",
   work_read: "Read work file",
   work_write: "Save work file",
 };
@@ -87,9 +87,10 @@ function predicateText(predicate, exact = false, depth = 0) {
     case "regex":
       return text(value.pattern) ? "text matches " + quote(value.pattern) : "";
     case "field": {
-      if (!text(value.field)) return "";
+      const key = text(value.path) ? "path " + preview(value.path, 80) : preview(value.field, 50);
+      if (!key) return "";
       const operand = text(value.value_json) || (exact ? text(value.value) : JSON.stringify(value.value));
-      return operand ? preview(value.field, 50) + " = " + preview(operand, 64) : preview(value.field, 50);
+      return operand ? key + " = " + preview(operand, 64) : key;
     }
     case "and":
     case "or": {
@@ -108,37 +109,49 @@ function predicateText(predicate, exact = false, depth = 0) {
   }
 }
 
-function selector(input, sourceLabel) {
-  const filters = object(input.selector ?? input.scope ?? input);
-  const source = sourceName(filters.source ?? filters.source_id, sourceLabel);
-  const parts = [];
+function criteria(parts, filters, canonical) {
   if (id(filters.id)) parts.push("record #" + filters.id);
   if (text(filters.text)) parts.push("text contains " + quote(filters.text));
-  const predicate = predicateText(filters.canonical_where ?? filters.where, Boolean(filters.canonical_where));
+  const predicate = predicateText(canonical ?? filters.where, Boolean(canonical));
   if (predicate) parts.push(predicate);
   if (text(filters.from)) parts.push("from " + preview(filters.from));
   if (text(filters.to)) parts.push("before " + preview(filters.to));
+  if (text(filters.local_from)) parts.push("from " + preview(filters.local_from) + " (source-local)");
+  if (text(filters.local_to)) parts.push("before " + preview(filters.local_to) + " (source-local)");
   const classes = list(filters.classification).filter((value) => typeof value === "string");
   if (classes.length) parts.push("classification " + classes.join(", "));
-  if (filters.group || filters.within || list(filters.group_filters).length) parts.push("selected group");
+}
+
+function selector(filters, sourceLabel) {
+  const within = object(filters.within);
+  const inherited = object(within.scope);
+  const source = sourceName(filters.source ?? inherited.source, sourceLabel);
+  const parts = [];
+  if (filters.within) {
+    parts.push("selected group");
+    criteria(parts, inherited, within.canonical_where);
+  }
+  criteria(parts, filters);
   return { target: source || "indexed records", criteria: parts.join(" · ") };
 }
 
-function grouping(input) {
-  const group = object(input.grouping ?? input);
+function grouping(group) {
   if (text(group.field)) return preview(group.field);
   const fields = list(group.fields).map((value) => preview(value, 56)).filter(Boolean);
   if (fields.length) return fields.join(", ");
+  const paths = list(group.paths).map((value) => preview(value, 80)).filter(Boolean);
+  if (paths.length) return "path" + (paths.length === 1 ? " " : "s ") + paths.join(", ");
+  if (text(group.local_interval)) return "source-local " + preview(group.local_interval, 16);
   if (text(group.interval)) return "UTC " + preview(group.interval, 16);
   if (text(group.pattern)) return "pattern " + quote(group.pattern);
-  if (group.mode === "exact" || group.exact === true) return "exact message";
+  if (group.exact === true) return "exact message";
   return "normalized message";
 }
 
 function fileTarget(input) {
   const paths = [...list(input.paths), input.path].map((value) => text(value)).filter(Boolean);
   if (paths.length === 0) {
-    const file = id(input.inventory_id ?? input.id);
+    const file = id(input.id);
     return file == null ? "file" : "file #" + file;
   }
   const parts = paths[0].split(/[/\\]/u).filter(Boolean);
@@ -152,11 +165,14 @@ export function describeActivity(entry, { activeOperationId, sourceLabel } = {})
   const input = object(args.input ?? args);
   const result = object(entry.result);
   const operation = object(entry.operation);
-  const hasInputs = Boolean(entry.arguments) && args.omitted !== true;
+  // A compacted audit entry can omit one selector or an entire input.
+  // Do not present the missing criteria as an unrestricted search.
+  const hasInputs = Boolean(entry.arguments) && args.omitted !== true
+    && !args.omitted_fields && !Object.values(input).some(value => value?.omitted === true);
   const returned = count(entry.result_count);
   const total = count(result.total);
   const finding = tool === "finding" ? id(result.id) : null;
-  const report = tool === "save_report" ? id(result.report_id) : null;
+  const report = tool === "finalize_report" ? id(result.report_id) : null;
   const status = operation.status === "uncertain"
     || (operation.status === "in_progress" && operation.id !== activeOperationId)
     ? "outcome_unknown" : operation.status || (entry.error ? "failed" : "");
@@ -195,18 +211,17 @@ export function describeActivity(entry, { activeOperationId, sourceLabel } = {})
         ? quantity(returned, "record") + " in scope" : quantity(returned, "matching indexed record");
       break;
     }
-    case "classify":
-    case "revise_classification":
-    case "undo_classification": {
-      const action = input.action || ({ revise_classification: "revise", undo_classification: "undo" })[tool];
+    case "classify": {
+      const action = input.action;
       const classification = id(input.id) ? " #" + input.id : "";
       const decision = text(input.status);
       if (action === "undo") summary = "Revoke classification" + classification;
       else if (action === "revise") summary = "Revise classification" + classification + (decision ? " to " + decision : "");
-      else {
-        const records = count(result.records) ?? returned;
-        summary = "Classify " + (records == null ? "records" : quantity(records, "record"))
-          + (decision ? " as " + decision : "");
+      else if (hasInputs && (action === "preview" || action === "set")) {
+        const scope = selector(object(input.selector), sourceLabel);
+        summary = (action === "preview" ? "Preview classification" : "Classify") + " · " + scope.target
+          + (scope.criteria ? " where " + scope.criteria : "") + (decision ? " as " + decision : "");
+        if (returned != null) resultLabel = quantity(returned, "record") + " in scope";
       }
       break;
     }
@@ -223,22 +238,20 @@ export function describeActivity(entry, { activeOperationId, sourceLabel } = {})
       else if (text(input.path)) summary = "Filter file inventory by " + quote(input.path);
       if (returned != null) resultLabel = quantity(returned, "file");
       break;
-    case "import":
-      if (hasInputs) summary = "Import " + fileTarget(input);
-      if (returned != null) resultLabel = quantity(returned, "record") + " indexed";
-      break;
     case "index_source":
     case "inspect_source":
+    case "sample_source":
     case "preview_import":
     case "source_no_finding":
       if (hasInputs) summary = title + " · " + fileTarget(input);
       if (tool === "index_source" && returned != null) resultLabel = quantity(returned, "record") + " indexed";
       break;
-    case "save_report":
+    case "finalize_report":
       summary = preview(input.title, 180) || preview(input.path);
       break;
     case "read": {
-      const ids = [...list(input.ids), input.id].map(id).filter(Boolean);
+      const ids = [...list(input.ids), input.id].map(value =>
+        /^E[1-9][0-9]{0,18}$/.test(text(value)) ? value.slice(1) : id(value)).filter(Boolean);
       if (ids.length) summary = "Read " + (ids.length === 1 ? "record #" + ids[0] : quantity(ids.length, "record"));
       if (returned != null) resultLabel = quantity(returned, "record") + " returned";
       break;
@@ -270,7 +283,7 @@ function statusPill(value) {
 }
 
 function actorLabel(value) {
-  if (!["analyst", "model", "runtime", "legacy"].includes(value)) return null;
+  if (!["analyst", "model", "runtime"].includes(value)) return null;
   return node("span", "activity-actor", label(value));
 }
 

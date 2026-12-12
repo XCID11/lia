@@ -7,20 +7,9 @@ use serde_json::{Value, json};
 
 use crate::{
     ingest,
-    inventory::{self, LATEST_SOURCE_BY_PATH, ReviewScope},
+    inventory::{self, LATEST_SOURCE_BY_PATH},
 };
 
-const EMPTY_INVENTORY: &str = "WITH review_key AS (
-    SELECT CAST(? AS VARCHAR) AS session, CAST(? AS VARCHAR) AS objective
-), inventory AS (
-    SELECT NULL::BIGINT AS id, NULL::VARCHAR AS path, NULL::BIGINT AS byte_size,
-        NULL::BOOLEAN AS present, NULL::VARCHAR AS sha256,
-        NULL::VARCHAR AS requested_options, NULL::VARCHAR AS indexed_options,
-        FALSE AS matches_revision, FALSE AS archived, NULL::BIGINT AS relocated_to,
-        NULL::VARCHAR AS relocated_to_path, NULL::VARCHAR AS review_note,
-        NULL::VARCHAR AS historical_review_note, FALSE AS selection_covered, FALSE AS inspected_digest
-    FROM review_key WHERE FALSE
-)";
 const IMPORT_SCOPE_PAGE_SIZE: usize = 20;
 
 #[derive(Debug)]
@@ -52,21 +41,17 @@ pub(crate) fn list(
         text.is_none_or(|text| text.len() <= 512),
         "File search text must not exceed 512 bytes"
     );
-    let roots = inventory::roots_present(conn)?;
-    let multiple_roots = roots
-        && conn.query_row(
-            "SELECT count(*) > 1 FROM (SELECT path FROM inventory_roots LIMIT 2)",
-            [],
-            |row| row.get(0),
-        )?;
+    let multiple_roots: bool = conn.query_row(
+        "SELECT count(*) > 1 FROM (SELECT path FROM inventory_roots LIMIT 2)",
+        [],
+        |row| row.get(0),
+    )?;
     let files = file_rows(
         conn,
         &Selection {
             text,
             ..Default::default()
         },
-        roots,
-        None,
         limit,
         offset,
     )?;
@@ -86,7 +71,6 @@ pub(crate) fn detail(
     limit: usize,
     offset: usize,
     scope_offset: usize,
-    review: Option<&ReviewScope<'_>>,
 ) -> Result<Value> {
     check_page(limit, offset)?;
     let (path, absent) = match (inventory_id, source_id) {
@@ -107,17 +91,10 @@ pub(crate) fn detail(
         path: path.as_deref(),
         ..Default::default()
     };
-    let file = file_rows(
-        conn,
-        &selection,
-        inventory::roots_present(conn)?,
-        review,
-        1,
-        0,
-    )?
-    .into_iter()
-    .next()
-    .ok_or(absent)?;
+    let file = file_rows(conn, &selection, 1, 0)?
+        .into_iter()
+        .next()
+        .ok_or(absent)?;
     let scope_source = source_id.or(file.summary.source_id);
     let scopes = scope_source
         .map(|id| {
@@ -136,8 +113,6 @@ pub(crate) fn detail(
     summary["root_path"] = json!(file.root_path);
     summary["observed_present"] = json!(file.present);
     summary["relocated_to_path"] = json!(file.relocated_to_path);
-    summary["review_note"] = json!(file.review_note);
-    summary["historical_review_note"] = json!(file.historical_review_note);
     summary["requested_options"] = json!(options);
     Ok(json!({"file": summary, "revisions": revisions, "import_scopes": scopes}))
 }
@@ -168,32 +143,22 @@ struct FileRow {
     root_path: Option<String>,
     present: Option<bool>,
     relocated_to_path: Option<String>,
-    review_note: Option<String>,
-    historical_review_note: Option<String>,
     requested_options: Option<String>,
 }
 
 fn file_rows(
     conn: &Connection,
     selection: &Selection<'_>,
-    roots: bool,
-    review: Option<&ReviewScope<'_>>,
     limit: usize,
     offset: usize,
 ) -> Result<Vec<FileRow>> {
-    let inventory = inventory::inventory_rows(conn, review)?;
-    let inventory = inventory.as_deref().unwrap_or(EMPTY_INVENTORY);
+    let inventory = inventory::inventory_rows(None);
     let separator = std::path::MAIN_SEPARATOR as u32;
-    let roots = if roots {
-        format!(
-            "SELECT path, directory, count(*) OVER (PARTITION BY
+    let roots = format!(
+        "SELECT path, directory, count(*) OVER (PARTITION BY
                lower(list_last(string_split(rtrim(path, chr({separator})), chr({separator}))))) > 1
                AS shared_label FROM inventory_roots"
-        )
-    } else {
-        "SELECT NULL::VARCHAR AS path, FALSE AS directory, FALSE AS shared_label WHERE FALSE"
-            .to_owned()
-    };
+    );
     let mut statement = conn.prepare(&format!(
         "{inventory}, last_source AS ({LATEST_SOURCE_BY_PATH}), roots AS ({roots}),
          selection AS (
@@ -204,7 +169,7 @@ fn file_rows(
              SELECT coalesce(i.path,s.path) AS full_path, i.id AS inventory_id,
                     coalesce(i.byte_size,s.byte_size) AS bytes, i.present, i.sha256 AS observed_sha256,
                     i.requested_options, i.indexed_options, i.matches_revision, i.archived AS inventory_archived,
-                    i.relocated_to, i.relocated_to_path, i.review_note, i.historical_review_note,
+                    i.relocated_to, i.relocated_to_path,
                     i.selection_covered, s.id AS source_id, s.sha256 AS indexed_sha256, s.records, s.active, s.archived,
                     i.inspected_digest
              FROM inventory i FULL OUTER JOIN last_source s ON i.path=s.path
@@ -227,8 +192,8 @@ fn file_rows(
          ORDER BY lower(full_path), full_path",
     ))?;
     let mut rows = statement.query(params![
-        review.map(|scope| scope.session),
-        review.map(|scope| scope.objective_sha256),
+        None::<&str>,
+        None::<&str>,
         selection.text,
         selection.inventory_id,
         selection.path,
@@ -250,18 +215,18 @@ fn file_rows(
                 row.get(7)?,
                 row.get(8)?,
                 row.get::<_, Option<i64>>(9)?.is_some(),
-                row.get(13)?,
+                row.get(11)?,
             )?)
-        } else if row.get::<_, bool>(18)? {
+        } else if row.get::<_, bool>(16)? {
             json!("archived")
-        } else if row.get::<_, bool>(17)? {
+        } else if row.get::<_, bool>(15)? {
             json!("indexed")
         } else {
             json!("historical")
         };
         let (sha256, sha256_basis) = match row.get::<_, Option<String>>(4)? {
             Some(hash) => {
-                let basis = if row.get::<_, bool>(19)? {
+                let basis = if row.get::<_, bool>(17)? {
                     "observed"
                 } else {
                     "indexed_revision"
@@ -269,7 +234,7 @@ fn file_rows(
                 (Some(hash), Some(basis))
             }
             None => {
-                let indexed = row.get::<_, Option<String>>(15)?;
+                let indexed = row.get::<_, Option<String>>(13)?;
                 let hash = if present.is_none() || status == "archived" {
                     indexed
                 } else {
@@ -279,14 +244,14 @@ fn file_rows(
                 (hash, basis)
             }
         };
-        let root_path: Option<String> = row.get(20)?;
+        let root_path: Option<String> = row.get(18)?;
         let (relative_path, root_label) = relative_name(
             &path,
             root_path.as_deref(),
-            row.get::<_, Option<bool>>(21)?.unwrap_or(false),
-            row.get::<_, Option<bool>>(22)?.unwrap_or(false),
+            row.get::<_, Option<bool>>(19)?.unwrap_or(false),
+            row.get::<_, Option<bool>>(20)?.unwrap_or(false),
         );
-        let indexed_records: Option<i64> = row.get(16)?;
+        let indexed_records: Option<i64> = row.get(14)?;
         let records = if status == "indexed" || status == "archived" {
             indexed_records
         } else {
@@ -295,7 +260,7 @@ fn file_rows(
         files.push(FileRow {
             summary: FileSummary {
                 inventory_id: row.get(1)?,
-                source_id: row.get(14)?,
+                source_id: row.get(12)?,
                 relative_path,
                 root_label,
                 byte_size: row.get(2)?,
@@ -308,8 +273,6 @@ fn file_rows(
             root_path,
             present,
             relocated_to_path: row.get(10)?,
-            review_note: row.get(11)?,
-            historical_review_note: row.get(12)?,
             requested_options,
         });
     }
@@ -404,7 +367,6 @@ mod tests {
 
         let mut conn = Connection::open_in_memory()?;
         ingest::init(&conn)?;
-        inventory::init(&conn)?;
         let options = ImportOptions::default();
         let roots = [primary.clone(), secondary];
         let cancellation = AtomicBool::new(false);
@@ -442,7 +404,7 @@ mod tests {
         assert_eq!(file["sha256_basis"], "observed");
 
         let inventory_id = file["inventory_id"].as_i64();
-        let info = detail(&conn, inventory_id, None, 1, 0, 0, None)?;
+        let info = detail(&conn, inventory_id, None, 1, 0, 0)?;
         assert_eq!(
             info["file"]["path"],
             indexed.canonicalize()?.to_string_lossy().as_ref()
@@ -452,14 +414,14 @@ mod tests {
         assert_eq!(info["revisions"]["items"][0]["active_source"], true);
         assert_eq!(info["import_scopes"]["source_id"], file["source_id"]);
 
-        let older = detail(&conn, inventory_id, None, 10, 1, 0, None)?;
+        let older = detail(&conn, inventory_id, None, 10, 1, 0)?;
         let older = older["revisions"]["items"].as_array().unwrap();
         assert_eq!(older.len(), 2);
         assert_eq!(older[0]["source_id"], older[1]["source_id"]);
         assert_eq!(older[0]["latest_for_source"], true);
         assert_eq!(older[1]["latest_for_source"], false);
         assert_eq!(older[0]["active_source"], false);
-        let historical = detail(&conn, None, older[0]["source_id"].as_i64(), 1, 0, 0, None)?;
+        let historical = detail(&conn, None, older[0]["source_id"].as_i64(), 1, 0, 0)?;
         assert_eq!(
             historical["import_scopes"]["source_id"],
             older[0]["source_id"]
@@ -479,7 +441,7 @@ mod tests {
     }
 
     #[test]
-    fn source_only_case_keeps_imported_files_without_inventing_roots() -> Result<()> {
+    fn indexed_files_without_registered_roots_keep_their_source_ids() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let source = fixture.path().join("direct.log");
         fs::write(&source, "imported directly\n")?;
@@ -495,11 +457,11 @@ mod tests {
         assert_eq!(row["sha256_basis"], "indexed_revision");
         assert!(row["root_label"].is_null());
         assert!(row["inventory_id"].is_null());
-        let info = detail(&conn, None, row["source_id"].as_i64(), 1, 0, 0, None)?;
+        let info = detail(&conn, None, row["source_id"].as_i64(), 1, 0, 0)?;
         assert!(info["file"]["observed_present"].is_null());
         assert_eq!(info["import_scopes"]["source_id"], row["source_id"]);
         assert!(
-            detail(&conn, Some(99), None, 1, 0, 0, None)
+            detail(&conn, Some(99), None, 1, 0, 0)
                 .unwrap_err()
                 .is::<FileNotFound>()
         );

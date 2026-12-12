@@ -1024,13 +1024,17 @@ fn persist(directory: &Dir, destination: &str, bytes: &[u8], replace: bool) -> R
     getrandom::fill(&mut random)
         .map_err(|error| anyhow!("Generate temporary case file name: {error}"))?;
     let temporary = format!("{STAGING_PREFIX}{}", u128::from_ne_bytes(random));
-    let mut file = directory.open_with(
-        &temporary,
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .follow(FollowSymlinks::No),
-    )?;
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = directory.open_with(&temporary, &options)?;
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;

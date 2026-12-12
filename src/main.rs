@@ -132,7 +132,8 @@ async fn main() -> ExitCode {
             eprintln!("Error: {error:?}");
             match error.downcast_ref::<InvestigationExit>() {
                 Some(
-                    InvestigationExit::Incomplete
+                    InvestigationExit::MissingOutcome
+                    | InvestigationExit::Incomplete
                     | InvestigationExit::OutputLimit
                     | InvestigationExit::NoVisibleResponse,
                 ) => ExitCode::from(2),
@@ -145,6 +146,7 @@ async fn main() -> ExitCode {
 
 #[derive(Debug)]
 enum InvestigationExit {
+    MissingOutcome,
     Incomplete,
     OutputLimit,
     NoVisibleResponse,
@@ -154,6 +156,7 @@ enum InvestigationExit {
 impl std::fmt::Display for InvestigationExit {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
+            Self::MissingOutcome => "Pi exited without confirming the investigation outcome. Check the saved case before resuming.",
             Self::Incomplete => {
                 "Pi finished without saving a new report. Committed investigation state is available in the case."
             }
@@ -219,8 +222,42 @@ async fn run() -> Result<()> {
         Workspace::acquire(&workspace, true)?
             .context("The case is already open. Use lia view to inspect the active Core.")?,
     );
-    let conn = workspace.connect(false, &memory, threads)?;
     let state_path = workspace.state_path();
+    let resuming = state_path.try_exists()?;
+    if resuming {
+        State::open_read_only(&state_path)?;
+    }
+    trace::validate(&workspace.root.join(trace::FILE_NAME))?;
+    let mut excluded_paths = pi_runtime::protected_paths(&workspace.root)?;
+    excluded_paths.push(workspace.root.clone());
+    if let Some(path) = skill_dir.as_ref() {
+        excluded_paths.push(path.canonicalize().context("Resolve skill directory")?);
+    }
+    let conn = workspace.connect(false, &memory, threads)?;
+    if let Some(path) = input.report_dir.as_ref() {
+        let reports = path.canonicalize().context("Resolve report directory")?;
+        ensure!(
+            reports.is_dir(),
+            "Report output must be an existing directory."
+        );
+        ensure!(
+            !inventory::protected_path(&conn, &reports, true)?
+                && !input
+                    .paths
+                    .iter()
+                    .filter_map(|path| path.canonicalize().ok())
+                    .any(|root| reports.starts_with(root)),
+            "The report directory is inside the log inputs. Choose a separate output directory."
+        );
+        excluded_paths.push(reports);
+    }
+    check_input_separation(&conn, &excluded_paths)?;
+    if automatic && resuming {
+        eprintln!(
+            "Resuming case {}. New inputs extend the existing investigation.",
+            terminal_text(&workspace.root.display().to_string())
+        );
+    }
     let state = State::open(&state_path)?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_signal = shutdown.clone();
@@ -236,7 +273,7 @@ async fn run() -> Result<()> {
 
     if !input.paths.is_empty() {
         let options = ImportOptions {
-            excluded_directory: Some(workspace.root.clone()),
+            excluded_paths,
             ..Default::default()
         };
         let discovered = audited(&state, "inventory", &json!({"paths": input.paths}), || {
@@ -316,6 +353,29 @@ async fn run() -> Result<()> {
     result
 }
 
+// Recheck saved paths on resume. A newly selected profile or report directory
+// must not expose files registered under an earlier configuration.
+fn check_input_separation(conn: &duckdb::Connection, protected: &[PathBuf]) -> Result<()> {
+    let mut check = conn.prepare(
+        "SELECT EXISTS (SELECT 1 FROM (SELECT path FROM inventory_files UNION ALL SELECT path FROM sources)
+         WHERE path = ? OR starts_with(path, ?))"
+    )?;
+    for path in protected {
+        let name = path.to_str().context("Protected path is not UTF-8")?;
+        let prefix = if name.ends_with(std::path::MAIN_SEPARATOR) {
+            name.to_owned()
+        } else {
+            format!("{name}{}", std::path::MAIN_SEPARATOR)
+        };
+        let overlap: bool = check.query_row([name, &prefix], |row| row.get(0))?;
+        ensure!(
+            !overlap,
+            "Saved inputs overlap a protected LIA location. Choose a different configuration or a new workspace."
+        );
+    }
+    Ok(())
+}
+
 fn case_api(
     workspace: Arc<Workspace>,
     conn: duckdb::Connection,
@@ -347,15 +407,10 @@ fn case_api(
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Core database lock poisoned"))?;
             let (conn, state, evidence, groups, reviews, files) = &mut *worker;
-            let objective = inventory::objective_sha256(&format!("pi session {}", request.session));
-            let scope = inventory::ReviewScope {
-                session: &request.session,
-                objective_sha256: &objective,
-            };
             let mut context = core_tools::Context {
                 conn,
                 state,
-                scope: &scope,
+                session: &request.session,
                 cancelled,
                 evidence,
                 groups,
@@ -458,7 +513,7 @@ async fn launch_pi(
         return Ok(PiExit::Cancelled);
     }
     eprintln!("Pi profile {}", launch.profile_dir().display());
-    let mut command = launch.command();
+    let mut command = launch.command(matches!(mode, PiMode::Automatic { .. }))?;
     if let PiMode::Automatic { objective } = mode {
         let objective = objective.as_deref().unwrap_or(DEFAULT_OBJECTIVE);
         command.arg("--print").arg(format!(
@@ -486,7 +541,8 @@ async fn launch_pi(
         return Ok(PiExit::Cancelled);
     }
     if matches!(mode, PiMode::Automatic { .. }) {
-        match api.pi_outcome()? {
+        match api.pi_outcome() {
+            None if status.success() => return Err(InvestigationExit::MissingOutcome.into()),
             Some(core::PiOutcome::Cancelled) => return Ok(PiExit::Cancelled),
             Some(core::PiOutcome::OutputLimit) => return Ok(PiExit::OutputLimit),
             Some(core::PiOutcome::NoVisibleResponse) => return Ok(PiExit::NoVisibleResponse),
@@ -597,7 +653,6 @@ impl Dashboard {
             Arc::new(Mutex::new(runtime::EvidencePager::default())),
             state_path,
             cancelled.clone(),
-            None,
         );
         let status = workspace.root.join(".lia-web-status");
         let task = tokio::spawn(async move {

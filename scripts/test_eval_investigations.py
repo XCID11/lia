@@ -39,6 +39,20 @@ class EvaluationTests(unittest.TestCase):
         details["direct_queries"] = []
         self.assertEqual(score(), "missing")
 
+    def test_review_requires_verified_publication_and_rendered_revision(self):
+        check = dict(record_id=1, status="match", checked_current_revision=True,
+                     checked_current_original_at_publication=True, content_origin="verified_original",
+                     checked_draft_sha256="before-whitespace-edit")
+        audit = {"draft_sha256": "after-whitespace-edit", "checks": [
+            check, dict(check, checked_current_revision=False),
+            dict(check, checked_current_original_at_publication=False),
+            dict(check, content_origin="cached_excerpt"),
+        ]}
+        score = runner["mechanical_review_score"](audit, {1})
+        self.assertEqual(score["matched_current_draft"], 1)
+        self.assertEqual(score["historical_or_stale_checks"], 1)
+        self.assertEqual(score["unverified_checks"], 2)
+
     def test_verdict_alone_cannot_pass_incorrect_persisted_state(self):
         report = {"verdict_correct": True, "missing_evidence": [], "citation_verification_rate": 1,
                   "saved_count_claims": {}}

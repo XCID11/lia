@@ -384,7 +384,7 @@ pub(crate) struct Citations {
 #[derive(Clone, Copy)]
 enum ParseMode {
     Draft,
-    Visible { include_queries: bool },
+    Visible,
 }
 
 impl Citations {
@@ -401,13 +401,7 @@ impl Citations {
     }
 
     pub(crate) fn parse_visible(markdown: &str) -> Result<Self> {
-        Self::parse_body(
-            markdown,
-            ParseMode::Visible {
-                include_queries: true,
-            },
-        )
-        .validate_syntax()
+        Self::parse_body(markdown, ParseMode::Visible).validate_syntax()
     }
 
     fn validate_syntax(mut self) -> Result<Self> {
@@ -450,13 +444,11 @@ impl Citations {
                 ) => hidden -= 1,
                 Event::Start(Tag::BlockQuote(_)) => quoted += 1,
                 Event::End(TagEnd::BlockQuote(_)) => quoted -= 1,
-                Event::InlineHtml(html) if matches!(mode, ParseMode::Draft) => {
-                    match inline_literal_tag(&html) {
-                        Some(false) => inline_literal += 1,
-                        Some(true) => inline_literal = inline_literal.saturating_sub(1),
-                        None => {}
-                    }
-                }
+                Event::InlineHtml(html) => match inline_literal_tag(&html) {
+                    Some(false) => inline_literal += 1,
+                    Some(true) => inline_literal = inline_literal.saturating_sub(1),
+                    None => {}
+                },
                 _ => {}
             }
         }
@@ -509,15 +501,6 @@ impl Citations {
 
     fn scan_text(&mut self, markdown: &str, range: Range<usize>, mode: ParseMode, unquoted: bool) {
         for candidate in MARKER.captures_iter(&markdown[range.clone()]) {
-            if matches!(
-                mode,
-                ParseMode::Visible {
-                    include_queries: false
-                }
-            ) && &candidate[1] == "Q"
-            {
-                continue;
-            }
             let matched = candidate.get(0).unwrap();
             let start = range.start + matched.start();
             if escaped(markdown, start) {
@@ -676,7 +659,7 @@ pub(crate) fn evidence_metadata(markdown: &str) -> Option<serde_json::Value> {
     let (_, ending) = markdown.rsplit_once(FOOTER_PREFIX)?;
     let details =
         serde_json::from_str::<serde_json::Value>(ending.strip_suffix(FOOTER_SUFFIX)?).ok()?;
-    if matches!(details["version"].as_u64(), Some(2..=4)) && details["evidence"].is_array() {
+    if details["version"] == FOOTER_VERSION && details["evidence"].is_array() {
         Some(details)
     } else {
         None
@@ -729,32 +712,38 @@ pub(crate) fn report_evidence(state: &State, markdown: &str) -> Result<Option<Va
     let Some(mut metadata) = evidence_metadata(markdown) else {
         return Ok(None);
     };
-    if metadata.get(QUERY_REFERENCES) == Some(&Value::Bool(true)) {
-        let references = metadata["queries"]
-            .as_array_mut()
-            .context("Report is missing its saved query references")?;
+    if metadata[QUERY_REFERENCES] != true {
         ensure!(
-            (1..=MAX_REPORT_SAVED_QUERIES).contains(&references.len()),
-            "Report exceeds the saved query reference limit"
+            metadata["queries"].is_null()
+                || metadata["queries"].as_array().is_some_and(Vec::is_empty),
+            "Missing saved query references for this report"
         );
-        for reference in references {
-            let id = reference["query_id"]
-                .as_i64()
-                .filter(|&id| id > 0)
-                .context("Report has an invalid saved query reference")?;
-            let captured = saved_query_evidence(state, id)?;
-            ensure!(
-                reference["capture_sha256"] == captured["capture_sha256"],
-                "Saved query [Q{id}] differs from its report citation"
-            );
-            *reference = captured;
-        }
-        metadata
-            .as_object_mut()
-            .expect("evidence metadata is an object")
-            .remove(QUERY_REFERENCES);
-        encode_evidence(&metadata)?;
+        return Ok(Some(metadata));
     }
+    let references = metadata["queries"]
+        .as_array_mut()
+        .context("Report is missing its saved query references")?;
+    ensure!(
+        (1..=MAX_REPORT_SAVED_QUERIES).contains(&references.len()),
+        "Report exceeds the saved query reference limit"
+    );
+    for reference in references {
+        let id = reference["query_id"]
+            .as_i64()
+            .filter(|&id| id > 0)
+            .context("Report has an invalid saved query reference")?;
+        let captured = saved_query_evidence(state, id)?;
+        ensure!(
+            reference["capture_sha256"] == captured["capture_sha256"],
+            "Saved query [Q{id}] differs from its report citation"
+        );
+        *reference = captured;
+    }
+    metadata
+        .as_object_mut()
+        .expect("evidence metadata is an object")
+        .remove(QUERY_REFERENCES);
+    encode_evidence(&metadata)?;
     Ok(Some(metadata))
 }
 
@@ -762,7 +751,7 @@ pub(crate) fn published_markdown(markdown: &str) -> Cow<'_, str> {
     let Some(details) = evidence_metadata(markdown) else {
         return Cow::Borrowed(markdown);
     };
-    if details["version"] != FOOTER_VERSION || !details["evidence_file"].is_string() {
+    if !details["evidence_file"].is_string() {
         return Cow::Borrowed(markdown);
     }
     let (body, _) = markdown
@@ -793,16 +782,10 @@ pub(crate) fn view_links(markdown: &str) -> Vec<ReportLink> {
     let Ok(footer) = serde_json::from_str::<Footer>(metadata) else {
         return Vec::new();
     };
-    if !matches!(footer.version, 2..=FOOTER_VERSION) {
+    if footer.version != FOOTER_VERSION {
         return Vec::new();
     }
-    let Ok(citations) = Citations::parse_body(
-        body,
-        ParseMode::Visible {
-            include_queries: footer.version >= 3,
-        },
-    )
-    .validate_syntax() else {
+    let Ok(citations) = Citations::parse_visible(body) else {
         return Vec::new();
     };
     if citations.ids != footer.citations {
@@ -988,9 +971,9 @@ mod tests {
             .context("Range must be fixed before publication")?;
         assert!(strict.to_string().contains("individual IDs"));
         assert_eq!(strict.downcast_ref::<InvalidCitation>().unwrap().line, 5);
-        let legacy = Citations::parse_visible(body.replace("[E00]", "literal").as_str())?;
-        assert!(legacy.warnings().is_empty());
-        assert_eq!(legacy.ids.queries, BTreeSet::from([3]));
+        let visible = Citations::parse_visible(body.replace("[E00]", "literal").as_str())?;
+        assert!(visible.warnings().is_empty());
+        assert_eq!(visible.ids.queries, BTreeSet::from([3]));
         assert_eq!(
             parse_reference("E9223372036854775807"),
             Some(('E', i64::MAX))
@@ -1031,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_citations_ignore_literal_examples_and_keep_legacy_links() -> Result<()> {
+    fn draft_and_published_citations_ignore_literal_examples() -> Result<()> {
         let body = concat!(
             "Evidence [E1] and saved search [Q3].\n\n",
             "Examples `E42`, `(Q3)`, [F10](https://example.invalid/E42), ",
@@ -1051,29 +1034,36 @@ mod tests {
         assert!(citations.ids.findings.is_empty());
         assert!(citations.warnings().is_empty());
 
-        let older_body = "Published text uses E42 and (Q3) alongside [F1].";
-        let citation = Citations::parse_visible(older_body)?;
-        assert_eq!(citation.ids.findings, BTreeSet::from([1]));
-        assert!(citation.warnings().is_empty());
-        let footer = json!({"version":4,"citations":citation.ids});
-        let previous_report = format!("{older_body}{FOOTER_PREFIX}{footer}{FOOTER_SUFFIX}");
-        assert_eq!(view_links(&previous_report).len(), 1);
-        assert!(Citations::parse(older_body).is_err());
+        let footer = json!({"version":FOOTER_VERSION,"citations":citations.ids});
+        let published = format!("{body}{FOOTER_PREFIX}{footer}{FOOTER_SUFFIX}");
+        assert_eq!(view_links(&published).len(), 2);
         Ok(())
     }
 
     #[test]
-    fn old_report_download_keeps_its_existing_evidence_snapshot() -> Result<()> {
+    fn saved_queries_require_the_publication_digest() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let state = State::open(&fixture.path().join("investigation.sqlite"))?;
-        let snapshot = json!({
-            "version":4,"evidence_file":"legacy.evidence.json",
-            "evidence":[],"queries":[{"query_id":99,"result_count":42}],
-            "citations":{"evidence":[],"findings":[],"queries":[99]}
+        let id = state.save_query(
+            "count",
+            chrono::Utc::now(),
+            42,
+            true,
+            &json!({"selector":{},"measurement":{"records":42}}),
+        )?;
+        let mut snapshot = json!({
+            "version":FOOTER_VERSION, "evidence_file":"audit.evidence.json",
+            "evidence":[],"queries":[saved_query_evidence(&state,id)?],
+            "citations":{"evidence":[],"findings":[],"queries":[id]}
         });
-        let markdown = format!("Old saved count [Q99].{FOOTER_PREFIX}{snapshot}{FOOTER_SUFFIX}");
-        assert_eq!(report_evidence(&state, &markdown)?, Some(snapshot));
-        assert_eq!(view_links(&markdown)[0].id, "99");
+        let report =
+            |metadata: &Value| format!("Count [Q{id}].{FOOTER_PREFIX}{metadata}{FOOTER_SUFFIX}");
+        let exported = snapshot.clone();
+        assert!(report_evidence(&state, &report(&snapshot)).is_err());
+        retain_query_references(&mut snapshot);
+        assert_eq!(report_evidence(&state, &report(&snapshot))?, Some(exported));
+        snapshot["queries"][0]["capture_sha256"] = json!("incorrect");
+        assert!(report_evidence(&state, &report(&snapshot)).is_err());
         Ok(())
     }
 
@@ -1108,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_query_citations_work_with_legacy_report_links_intact() -> Result<()> {
+    fn only_current_report_footers_enable_evidence_links() -> Result<()> {
         let body =
             "# Evidence\n\nThe scoped count is recorded in [Q3] and the example in [E1]. `[Q7]`.";
         let citations = Citations::parse(body)?;
@@ -1121,11 +1111,12 @@ mod tests {
         assert_eq!(links[1]["kind"], "evidence");
         assert!(view_links(&report.replace("[Q3]", "[Q4]")).is_empty());
 
-        let legacy = json!({"version":2,"citations":{"evidence":[1],"findings":[]}});
-        let legacy_report = format!("{body}{FOOTER_PREFIX}{legacy}{FOOTER_SUFFIX}");
-        let links = serde_json::to_value(view_links(&legacy_report))?;
-        assert_eq!(links.as_array().unwrap().len(), 1);
-        assert_eq!(links[0]["kind"], "evidence");
+        for version in [2, 3, FOOTER_VERSION + 1] {
+            let unsupported = json!({"version":version, "citations":citations.ids, "evidence":[]});
+            let previous = format!("{body}{FOOTER_PREFIX}{unsupported}{FOOTER_SUFFIX}");
+            assert!(view_links(&previous).is_empty());
+            assert!(evidence_metadata(&previous).is_none());
+        }
         assert!(Citations::parse("Invalid [Q0]").is_err());
         Ok(())
     }

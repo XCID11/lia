@@ -10,8 +10,6 @@ const MAX_EVIDENCE = 12;
 const MAX_WATCHED_DRAFTS = 8;
 const OBJECTIVE_OPEN = "<lia-investigation-objective>\n";
 const OBJECTIVE_CLOSE = "\n</lia-investigation-objective>";
-const LEGACY_OBJECTIVE_MARKER = "\n\nInvestigation objective\n";
-const LEGACY_OBJECTIVE_PREFIXES = ["Investigate the user's objective below.", "Follow the investigation objective below."];
 const MEASUREMENT_LABELS = new Map([
   ["matching_records", "records matching the base selector"],
   ["scope_records", "records searched for patterns"],
@@ -88,11 +86,6 @@ function automaticObjective(text: string): string | undefined {
     const end = text.lastIndexOf(OBJECTIVE_CLOSE);
     if (end >= OBJECTIVE_OPEN.length) return text.slice(OBJECTIVE_OPEN.length, end);
   }
-  // Older cases have a prose preamble. The current protocol never relies on it.
-  if (LEGACY_OBJECTIVE_PREFIXES.some((prefix) => text.startsWith(prefix))) {
-    const index = text.indexOf(LEGACY_OBJECTIVE_MARKER);
-    if (index >= 0) return text.slice(index + LEGACY_OBJECTIVE_MARKER.length);
-  }
 }
 
 export function operatorMessages(branch: readonly SessionEntry[]): OperatorMessage[] {
@@ -166,11 +159,11 @@ function workNotes(branch: SessionEntry[], operator: OperatorMessage[], redact: 
     if (message.role !== "toolResult") continue;
     const tool = message.toolName;
     const args = calls.get(message.toolCallId);
-    const review = tool === "lia_report_review" || (tool === "lia_case_state" && object(args?.report_review));
-    if (!review && !["lia_work_write", "lia_work_read", "lia_finalize_report", "lia_save_report"].includes(tool)) continue;
+    const review = tool === "lia_report_review";
+    if (!review && !["lia_work_write", "lia_work_read", "lia_finalize_report"].includes(tool)) continue;
     const data = successfulToolResult(message);
     if (!data) continue;
-    if (tool === "lia_finalize_report" || tool === "lia_save_report") {
+    if (tool === "lia_finalize_report") {
       const report = id(data.id);
       if (report) published = `Last published report: ${report}${data.path ? ` at ${line(data.path, 180, redact)}` : ""}`;
       if (typeof args?.path === "string") drafts.delete(args.path);

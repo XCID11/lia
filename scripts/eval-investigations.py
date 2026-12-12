@@ -441,7 +441,7 @@ def read_report(case_dir, report_id):
     body, details = split_evidence_footer(markdown)
     name = details.get("evidence_file")
     if details.get("version") != 4 or not isinstance(name, str):
-        return markdown, details
+        raise ValueError("Expected a current LIA report and evidence reference.")
     # The database keeps the full report snapshot. The companion carries the
     # captured query bodies which may be represented by hashes in that snapshot.
     references = {key: details.get(key) for key in ("version", "citations", "evidence_file")}
@@ -513,7 +513,7 @@ def count_claim_score(claim, details, verified_sources):
     expected = {equality_term(selector, name, value)
                 for selector, key in (("field", "equals"), ("path", "pointer_equals"))
                 for name, value in claim.get(key, {}).items()}
-    allowed = {"source", "from", "to", "where", "field_match"}
+    allowed = {"source", "from", "to", "where"}
     matches = []
     mismatches = {}
     for query in details.get("queries") or []:
@@ -522,10 +522,6 @@ def count_claim_score(claim, details, verified_sources):
             continue
         selector = query.get("selector") or {}
         terms = equality_terms(selector["where"]) if selector.get("where") is not None else set()
-        field_match = selector.get("field_match")
-        if terms is not None and isinstance(field_match, dict):
-            matched = equality_terms({**field_match, "op": "field"})
-            terms = terms | matched if matched is not None else None
         omitted = query.get("omitted")
         records = query.get("result_count")
         reasons = []
@@ -551,11 +547,10 @@ def count_claim_score(claim, details, verified_sources):
 def mechanical_review_score(audit, verified_records):
     if not isinstance(audit, dict) or not isinstance(checks := audit.get("checks"), list) or not audit.get("draft_sha256"):
         return {"status": "missing", "check_count": None, "matched_current_draft": None, "unverified_checks": None}
-    current = [check for check in checks if check.get(
-        "checked_current_original_at_publication", check.get("checked_current_revision", check.get("checked_current_draft"))
-    ) is True and check.get("checked_draft_sha256") == audit["draft_sha256"]]
+    current = [check for check in checks if check.get("checked_current_revision") is True]
     matches = sum(
-        check.get("status") == "match"
+        check.get("checked_current_original_at_publication") is True
+        and check.get("status") == "match"
         and type(check.get("record_id")) is int and check["record_id"] in verified_records
         and check.get("content_origin") == "verified_original"
         for check in current
@@ -564,13 +559,10 @@ def mechanical_review_score(audit, verified_records):
             "historical_or_stale_checks": len(checks) - len(current), "unverified_checks": len(current) - matches}
 
 
-def report_score(report, inputs, manifest, details=None):
+def report_score(report, inputs, manifest, details):
     score = {"verdict": None, "verdict_correct": False, "verified_citations": 0, "citations": 0,
              "expected_evidence_matches": 0, "expected_evidence_total": len(manifest["citations"]),
              "missing_evidence": manifest["citations"], "cited_finding_ids": []}
-    if details is None:
-        _, details = split_evidence_footer(report)
-    details = details or {}
     matches = RESULT.findall(report)
     if len(matches) == 1:
         try:

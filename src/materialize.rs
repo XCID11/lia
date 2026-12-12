@@ -1,10 +1,7 @@
-use crate::{
-    ingest,
-    query::{AT_OR_AFTER_TIMESTAMP, BEFORE_TIMESTAMP, imprecise_timestamp_window, timestamp_bound},
-};
+use crate::{ingest, query};
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
-use duckdb::{Connection, OptionalExt, Rows, params};
+use duckdb::{Connection, OptionalExt, Rows, params, params_from_iter, types::Value as Param};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -31,7 +28,7 @@ struct Source {
 fn source(conn: &Connection, source_id: i64) -> Result<Source> {
     conn.query_row(
         "SELECT path, options, sha256, records,
-                CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
+                cached_records,
                 materialized, byte_size, compressed, file_identity, format
          FROM sources WHERE id = ?",
         [source_id],
@@ -54,6 +51,18 @@ fn source(conn: &Connection, source_id: i64) -> Result<Source> {
     .with_context(|| format!("Unknown source {source_id}"))
 }
 
+fn window(source_id: i64, from: DateTime<Utc>, to: DateTime<Utc>) -> (String, Vec<Param>) {
+    let mut parts = vec!["source_id = ?".to_owned()];
+    let mut params = vec![Param::BigInt(source_id)];
+    query::append_time_bounds(
+        &mut parts,
+        &mut params,
+        (Some(from), Some(to)),
+        (None, None),
+    );
+    (parts.join(" AND "), params)
+}
+
 pub fn materialize(
     conn: &mut Connection,
     source_id: i64,
@@ -69,28 +78,19 @@ pub fn materialize(
     let source = source(&tx, source_id)?;
     let options: ingest::ImportOptions =
         serde_json::from_str(&source.options).context("Read stored import options")?;
-    ensure!(
-        imprecise_timestamp_window(&tx, source_id, from, to)? == 0,
-        "Materialization boundary crosses records with only microsecond precision"
-    );
-    let [lower, lower_ns] = timestamp_bound(from);
-    let [upper, upper_ns] = timestamp_bound(to);
+    let (window, bounds) = window(source_id, from, to);
     let (matched, missing, indexed_bytes, latest_missing_batch) = tx.query_row(
         &format!(
             "SELECT count(*), count(*) FILTER (WHERE raw_message IS NULL),
                 coalesce(sum(least(byte_length, ?)) FILTER (WHERE raw_message IS NULL), 0)::UBIGINT,
                 max(batch_id) FILTER (WHERE raw_message IS NULL)
          FROM records
-         WHERE source_id = ? AND {AT_OR_AFTER_TIMESTAMP} AND {BEFORE_TIMESTAMP}"
+         WHERE {window}"
         ),
-        params![
-            i64::try_from(options.max_record_bytes)?,
-            source_id,
-            &lower,
-            &lower_ns,
-            &upper,
-            &upper_ns
-        ],
+        params_from_iter(
+            std::iter::once(Param::BigInt(i64::try_from(options.max_record_bytes)?))
+                .chain(bounds.iter().cloned()),
+        ),
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -177,11 +177,11 @@ pub fn materialize(
         let index = tx.try_clone()?;
         let mut statement = index.prepare(&format!(
             "SELECT byte_offset, byte_length FROM records
-             WHERE source_id = ? AND {AT_OR_AFTER_TIMESTAMP} AND {BEFORE_TIMESTAMP}
+             WHERE {window}
                AND raw_message IS NULL
              ORDER BY byte_offset",
         ))?;
-        let mut targets = statement.query(params![source_id, lower, lower_ns, upper, upper_ns])?;
+        let mut targets = statement.query(params_from_iter(&bounds))?;
         let mut next = next_range(&mut targets)?;
         let mut appender =
             tx.appender_to_catalog_and_db("lia_materialize_stage", "temp", "main")?;
@@ -271,23 +271,15 @@ pub fn unmaterialize(
     let file_bytes_before = database_file_bytes(conn);
     let tx = conn.transaction()?;
     let source = source(&tx, source_id)?;
-    ensure!(
-        imprecise_timestamp_window(&tx, source_id, from, to)? == 0,
-        "Eviction boundary crosses records with only microsecond precision"
-    );
-    let [lower, lower_ns] = timestamp_bound(from);
-    let [upper, upper_ns] = timestamp_bound(to);
+    let (window, bounds) = window(source_id, from, to);
     let (matched, cached, removed_bytes) = tx.query_row(
         &format!(
             "SELECT count(*), count(raw_message),
-                coalesce(sum(strlen(raw_message)
-                             + coalesce(strlen(parsed_fields), 0)
-                             + coalesce(strlen(normalized_message), 0))
-                         FILTER (WHERE raw_message IS NOT NULL), 0)::UBIGINT
+                coalesce(sum(strlen(raw_message)), 0)::UBIGINT
          FROM records
-         WHERE source_id = ? AND {AT_OR_AFTER_TIMESTAMP} AND {BEFORE_TIMESTAMP}"
+         WHERE {window}"
         ),
-        params![source_id, &lower, &lower_ns, &upper, &upper_ns],
+        params_from_iter(&bounds),
         |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -304,10 +296,12 @@ pub fn unmaterialize(
     if cached > 0 {
         check_cancelled(cancelled)?;
         let removed = tx.execute(
-            &format!("UPDATE records SET raw_message = NULL, parsed_fields = NULL, normalized_message = NULL
-             WHERE source_id = ? AND {AT_OR_AFTER_TIMESTAMP} AND {BEFORE_TIMESTAMP}
-               AND raw_message IS NOT NULL"),
-            params![source_id, &lower, &lower_ns, &upper, &upper_ns],
+            &format!(
+                "UPDATE records SET raw_message = NULL
+             WHERE {window}
+               AND raw_message IS NOT NULL"
+            ),
+            params_from_iter(&bounds),
         )?;
         ensure!(
             i64::try_from(removed)? == cached,
@@ -382,13 +376,13 @@ impl Budget {
     fn check(&self, bytes: u64, description: &str) -> Result<()> {
         ensure!(
             bytes <= self.max_bytes,
-            "{description} ({bytes} bytes) exceed --max-bytes ({} bytes)",
+            "{description} ({bytes} bytes) exceed max_bytes ({} bytes)",
             self.max_bytes
         );
         ensure!(
             self.total_before <= self.max_total_bytes
                 && bytes <= self.max_total_bytes - self.total_before,
-            "{description} ({bytes} bytes) would exceed --max-total-bytes ({} bytes) with {} bytes already cached",
+            "{description} ({bytes} bytes) would exceed max_total_bytes ({} bytes) with {} bytes already cached",
             self.max_total_bytes,
             self.total_before
         );
@@ -398,9 +392,7 @@ impl Budget {
 
 fn workspace_cached_payload_bytes(conn: &Connection) -> Result<u64> {
     Ok(conn.query_row(
-        "SELECT coalesce(sum(coalesce(strlen(raw_message), 0)
-                            + coalesce(strlen(parsed_fields), 0)
-                            + coalesce(strlen(normalized_message), 0)), 0)::UBIGINT
+        "SELECT coalesce(sum(strlen(raw_message)), 0)::UBIGINT
          FROM records WHERE raw_message IS NOT NULL",
         [],
         |row| row.get(0),
@@ -689,14 +681,14 @@ mod tests {
         let midnight = "2025-03-02T00:00:00Z".parse()?;
         let end = "2025-03-03T00:00:00Z".parse()?;
         let rejected = materialize(&mut db, 1, start, midnight, 8, 1024, &cancelled);
-        assert!(format!("{:#}", rejected.unwrap_err()).contains("--max-bytes"));
+        assert!(format!("{:#}", rejected.unwrap_err()).contains("max_bytes"));
         assert_eq!(workspace_cached_payload_bytes(&db)?, 0);
 
         let promoted = materialize(&mut db, 1, start, midnight, 1024, 1024, &cancelled)?;
         assert_eq!(promoted["cached_payload_bytes"], day_one.len());
         assert_eq!(promoted["workspace_cached_payload_bytes"], day_one.len());
         let rejected = materialize(&mut db, 1, midnight, end, 1024, 40, &cancelled);
-        assert!(format!("{:#}", rejected.unwrap_err()).contains("--max-total-bytes"));
+        assert!(format!("{:#}", rejected.unwrap_err()).contains("max_total_bytes"));
         assert_eq!(workspace_cached_payload_bytes(&db)?, day_one.len() as u64);
 
         let evicted = unmaterialize(&mut db, 1, start, midnight, &cancelled)?;

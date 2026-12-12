@@ -56,7 +56,7 @@ function incomplete(result) {
   const inventory = result.inventory_scope ?? {};
   const exclusions = [[omitted.truncated_candidates, "truncated"], [omitted.unparsed_candidates, "unparsed"],
     [omitted.unavailable_records, "unavailable"], [omitted.unknown_timestamps, "undated"],
-    [omitted.imprecise_timestamps, "imprecisely dated"], [result.source_scope?.filtered_records, "filtered"]]
+    [result.source_scope?.filtered_records, "filtered"]]
     .filter(([count]) => count > 0).map(([count, label]) => `${number(count)} ${label} records`);
   const inputs = [[inventory.unindexed, "unindexed"], [inventory.stale, "stale"], [inventory.missing, "missing"],
     [inventory.unavailable, "unavailable"]].filter(([count]) => count > 0)

@@ -1,5 +1,5 @@
 use crate::{
-    inventory::{inventory_present, move_observed_path, observe_indexed_revision},
+    inventory::{move_observed_path, observe_indexed_revision},
     reference::{file_identity, metadata_identity, modified_unix_ns},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -32,7 +32,6 @@ const SCHEMA_NODES_PER_RECORD: usize = 256;
 const SCHEMA_VALUES_PER_FIELD: usize = 3;
 const SCHEMA_VALUE_BYTES: usize = 96;
 const NATIVE_TIMESTAMP_FIELDS: [&str; 5] = ["timestamp", "time", "ts", "@timestamp", "TimeCreated"];
-const LOCAL_CLOCK_BACKFILL_ROWS: usize = 16_384;
 const MAX_IMPORT_SCOPE_PAGE: usize = 20;
 const MAX_IMPORT_SCOPE_OFFSET: usize = 1_000_000;
 const MAX_IMPORT_SCOPE_FILTER_BYTES: usize = 512;
@@ -132,7 +131,7 @@ pub struct ImportOptions {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub group_index: bool,
     #[serde(skip)]
-    pub excluded_directory: Option<PathBuf>,
+    pub excluded_paths: Vec<PathBuf>,
     #[serde(skip)]
     pub replace_scope: bool,
 }
@@ -149,7 +148,7 @@ impl Default for ImportOptions {
             parser: None,
             max_record_bytes: 1024 * 1024,
             group_index: false,
-            excluded_directory: None,
+            excluded_paths: Vec::new(),
             replace_scope: false,
         }
     }
@@ -221,11 +220,6 @@ fn remember_selection(conn: &Connection, source: i64, selector: &str, batch: i64
         params![source, selector, batch],
     )?;
     Ok(())
-}
-
-fn remember_previous_selection(conn: &Connection, source: &IndexedSource) -> Result<()> {
-    let options = serde_json::from_str(&source.options).context("Reading stored import options")?;
-    remember_selection(conn, source.id, &selection_key(&options), source.batch_id)
 }
 
 #[derive(Serialize)]
@@ -310,20 +304,9 @@ pub(crate) fn source_import_scope_details(
             &row.get::<_, String>(0)?,
             &revision,
             revision_coverage,
-            "scope_proof",
         )?);
     }
     let has_more = scopes.len() == limit && rows.next()?.is_some();
-    if scopes.is_empty() && offset == 0 {
-        // Cases that predate selector proofs still have their latest stored
-        // import options. Report that selector with its distinct provenance.
-        scopes.push(import_scope_item(
-            &options,
-            &indexed_revision,
-            "indexed_revision",
-            "legacy_source_options",
-        )?);
-    }
     Ok(json!({
         "source_id": source_id,
         "path": path,
@@ -344,7 +327,6 @@ fn import_scope_item(
     options: &str,
     revision: &ImportScopeRevision,
     revision_coverage: &'static str,
-    provenance: &'static str,
 ) -> Result<Value> {
     let options: ImportOptions =
         serde_json::from_str(options).context("Reading stored import selector")?;
@@ -359,7 +341,7 @@ fn import_scope_item(
         "regex_truncated": regex != options.regex.as_deref(),
         "revision": revision,
         "revision_coverage": revision_coverage,
-        "provenance": provenance,
+        "provenance": "scope_proof",
     }))
 }
 
@@ -426,15 +408,41 @@ pub struct Evidence {
     pub original_status: &'static str,
 }
 
+const LOG_SCHEMA_VERSION: i32 = 2;
+const UNSUPPORTED_SCHEMA: &str = "Unsupported LIA log database format. Start a new case.";
+
+/// Both readers and writers check the same marker. Only an empty catalog
+/// can be initialized, so an unversioned index is never upgraded in place.
+pub fn validate_schema(conn: &Connection) -> Result<()> {
+    let supported: bool = conn
+        .query_row(
+            "SELECT count(*) = 1 AND min(version) = ? FROM lia_log_schema",
+            [LOG_SCHEMA_VERSION],
+            |row| row.get(0),
+        )
+        .context(UNSUPPORTED_SCHEMA)?;
+    ensure!(supported, UNSUPPORTED_SCHEMA);
+    Ok(())
+}
+
 pub fn init(conn: &Connection) -> Result<()> {
+    let populated: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables
+          WHERE table_catalog = current_database() AND table_schema = 'main')",
+        [],
+        |row| row.get(0),
+    )?;
+    if populated {
+        return validate_schema(conn);
+    }
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS import_batches (
+        "CREATE TABLE import_batches (
             id BIGINT PRIMARY KEY, committed_at TIMESTAMPTZ NOT NULL DEFAULT current_timestamp,
             records BIGINT NOT NULL, filtered BIGINT NOT NULL, parse_failures BIGINT NOT NULL,
             unknown_timestamps BIGINT NOT NULL, oversized_records BIGINT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS sources (
+        CREATE TABLE sources (
             id BIGINT PRIMARY KEY, path VARCHAR NOT NULL, sha256 VARCHAR NOT NULL,
             format VARCHAR NOT NULL, compressed BOOLEAN NOT NULL, byte_size BIGINT NOT NULL,
             batch_id BIGINT NOT NULL, options VARCHAR NOT NULL, records BIGINT NOT NULL,
@@ -443,277 +451,36 @@ pub fn init(conn: &Connection) -> Result<()> {
             materialized BOOLEAN NOT NULL DEFAULT FALSE, modified_unix_ns BIGINT, headers VARCHAR,
             cached_records BIGINT NOT NULL DEFAULT 0,
             active BOOLEAN NOT NULL DEFAULT TRUE, archived BOOLEAN NOT NULL DEFAULT FALSE,
-            indexed_lines BIGINT, file_identity VARCHAR, location_order BIGINT
+            indexed_lines BIGINT NOT NULL, file_identity VARCHAR, location_order BIGINT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS records (
+        CREATE TABLE records (
             id BIGINT NOT NULL, source_id BIGINT NOT NULL, byte_offset BIGINT NOT NULL,
             byte_length BIGINT NOT NULL, start_line BIGINT NOT NULL, end_line BIGINT NOT NULL,
             original_timestamp VARCHAR, normalized_timestamp TIMESTAMP, normalized_submicro_ns SMALLINT,
             local_timestamp TIMESTAMP, local_submicro_ns SMALLINT,
-            raw_message VARCHAR, parsed_fields VARCHAR,
-            batch_id BIGINT NOT NULL, normalized_message VARCHAR,
+            raw_message VARCHAR, batch_id BIGINT NOT NULL,
             truncated BOOLEAN NOT NULL, malformed BOOLEAN NOT NULL DEFAULT FALSE,
-            normalized_sha256 VARCHAR, parse_failed BOOLEAN
+            normalized_sha256 VARCHAR, parse_failed BOOLEAN NOT NULL,
+            CHECK ((normalized_timestamp IS NULL) = (normalized_submicro_ns IS NULL)),
+            CHECK ((local_timestamp IS NULL) = (local_submicro_ns IS NULL)),
+            CHECK (normalized_submicro_ns BETWEEN 0 AND 999),
+            CHECK (local_submicro_ns BETWEEN 0 AND 999)
         );
-        CREATE TABLE IF NOT EXISTS source_import_scopes (
+        CREATE TABLE source_import_scopes (
             source_id BIGINT NOT NULL, selector VARCHAR NOT NULL, revision_batch BIGINT NOT NULL,
             PRIMARY KEY (source_id, selector)
         );
-        CREATE TABLE IF NOT EXISTS log_index_migrations (name VARCHAR PRIMARY KEY);",
-    )?;
-    tx.commit()?;
-    if !has_column(conn, "records", "normalized_sha256")? {
-        migrate_materialized_payloads(conn)?;
-    }
-    if !has_table(conn, "source_revisions")? {
-        migrate_source_lifecycle(conn)?;
-    }
-    if !has_column(conn, "records", "parse_failed")? {
-        conn.execute(
-            "ALTER TABLE records ADD COLUMN IF NOT EXISTS parse_failed BOOLEAN",
-            [],
-        )?;
-    }
-    if !has_column(conn, "sources", "file_identity")? {
-        conn.execute(
-            "ALTER TABLE sources ADD COLUMN IF NOT EXISTS file_identity VARCHAR",
-            [],
-        )?;
-    }
-    if !has_column(conn, "sources", "location_order")? {
-        conn.execute(
-            "ALTER TABLE sources ADD COLUMN IF NOT EXISTS location_order BIGINT",
-            [],
-        )?;
-    }
-    if !has_column(conn, "records", "normalized_submicro_ns")? {
-        conn.execute(
-            "ALTER TABLE records ADD COLUMN IF NOT EXISTS normalized_submicro_ns SMALLINT",
-            [],
-        )?;
-    }
-    if !log_index_migrated(conn, "timestamp_precision")? {
-        migrate_timestamp_precision(conn)?;
-    }
-    for (column, data_type) in [
-        ("local_timestamp", "TIMESTAMP"),
-        ("local_submicro_ns", "SMALLINT"),
-    ] {
-        if !has_column(conn, "records", column)? {
-            conn.execute(
-                &format!("ALTER TABLE records ADD COLUMN IF NOT EXISTS {column} {data_type}"),
-                [],
-            )?;
-        }
-    }
-    if !log_index_migrated(conn, "local_clock")? {
-        migrate_local_clock(conn)?;
-    }
-    Ok(())
-}
-
-fn migrate_materialized_payloads(conn: &Connection) -> Result<()> {
-    // DuckDB commits storage changes for one ALTER at a time. Keep every step
-    // repeatable and add the schema marker after the other changes succeed.
-    for statement in [
-        "ALTER TABLE sources ADD COLUMN IF NOT EXISTS materialized BOOLEAN DEFAULT TRUE",
-        "ALTER TABLE sources ADD COLUMN IF NOT EXISTS modified_unix_ns BIGINT",
-        "ALTER TABLE sources ADD COLUMN IF NOT EXISTS headers VARCHAR",
-        "ALTER TABLE sources ADD COLUMN IF NOT EXISTS cached_records BIGINT",
-        "ALTER TABLE records ALTER COLUMN raw_message DROP NOT NULL",
-        "ALTER TABLE records ALTER COLUMN parsed_fields DROP NOT NULL",
-        "ALTER TABLE records ALTER COLUMN normalized_message DROP NOT NULL",
-        "ALTER TABLE records ADD COLUMN IF NOT EXISTS malformed BOOLEAN DEFAULT FALSE",
-        "ALTER TABLE records ADD COLUMN IF NOT EXISTS normalized_sha256 VARCHAR",
-    ] {
-        conn.execute(statement, [])?;
-    }
-    Ok(())
-}
-
-pub fn needs_migration(conn: &Connection) -> Result<bool> {
-    ensure!(
-        has_table(conn, "records")?,
-        "Workspace log database has no records table"
-    );
-    Ok(!has_column(conn, "records", "normalized_sha256")?
-        || !has_table(conn, "source_revisions")?
-        || !has_table(conn, "source_import_scopes")?
-        || !has_column(conn, "records", "parse_failed")?
-        || !has_column(conn, "sources", "file_identity")?
-        || !has_column(conn, "sources", "location_order")?
-        || !has_column(conn, "records", "normalized_submicro_ns")?
-        || !has_column(conn, "records", "local_timestamp")?
-        || !has_column(conn, "records", "local_submicro_ns")?
-        || !log_index_migrated(conn, "timestamp_precision")?
-        || !log_index_migrated(conn, "local_clock")?)
-}
-
-fn log_index_migrated(conn: &Connection, name: &str) -> Result<bool> {
-    Ok(has_table(conn, "log_index_migrations")?
-        && conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM log_index_migrations WHERE name = ?)",
-            [name],
-            |row| row.get(0),
-        )?)
-}
-
-fn migrate_timestamp_precision(conn: &Connection) -> Result<()> {
-    // The column addition is committed separately. Stage recoverable fractions
-    // and mark the migration complete together so a retry remains safe.
-    let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(
-        "CREATE TEMP TABLE lia_timestamp_stage (id BIGINT NOT NULL, fraction SMALLINT NOT NULL)",
-    )?;
-    {
-        let reader = conn.try_clone()?;
-        let formats = {
-            let mut statement = reader.prepare("SELECT id, options FROM sources")?;
-            let mut rows = statement.query([])?;
-            let mut formats = BTreeMap::new();
-            while let Some(row) = rows.next()? {
-                if let Ok(options) =
-                    serde_json::from_str::<ImportOptions>(&row.get::<_, String>(1)?)
-                {
-                    let (format, offset) = options.parser.map_or((None, None), |parser| {
-                        (parser.timestamp_format, parser.timestamp_offset)
-                    });
-                    if let Ok(offset) = offset.as_deref().map(timestamp_offset).transpose() {
-                        formats.insert(row.get::<_, i64>(0)?, (format, offset));
-                    }
-                }
-            }
-            formats
-        };
-        let mut statement = reader.prepare(
-            "SELECT id, source_id, original_timestamp, epoch_us(normalized_timestamp) FROM records
-             WHERE original_timestamp IS NOT NULL AND normalized_timestamp IS NOT NULL
-               AND normalized_submicro_ns IS NULL",
-        )?;
-        let mut rows = statement.query([])?;
-        let mut appender = tx.appender_to_catalog_and_db("lia_timestamp_stage", "temp", "main")?;
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let source_id: i64 = row.get(1)?;
-            let text: String = row.get(2)?;
-            let micros: i64 = row.get(3)?;
-            if let Some(timestamp) = formats
-                .get(&source_id)
-                .and_then(|(format, offset)| normalize_timestamp(&text, format.as_deref(), *offset))
-                .map(|(timestamp, _)| timestamp)
-                .filter(|timestamp| timestamp.timestamp_micros() == micros)
-            {
-                appender.append_row(params![id, submicro_ns(timestamp)])?;
-            }
-        }
-        appender.flush()?;
-    }
-    tx.execute_batch(
-        "UPDATE records SET normalized_submicro_ns = stage.fraction
-         FROM lia_timestamp_stage stage WHERE records.id = stage.id;
-         DROP TABLE lia_timestamp_stage;
-         INSERT INTO log_index_migrations VALUES ('timestamp_precision');",
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
-fn migrate_local_clock(conn: &Connection) -> Result<()> {
-    let reader = conn.try_clone()?;
-    let mut after_id = 0;
-    let mut statement = reader.prepare(&format!(
-        "WITH page AS MATERIALIZED (
-            SELECT id, source_id, original_timestamp FROM records
-            WHERE id > ? AND original_timestamp IS NOT NULL AND local_timestamp IS NULL
-            ORDER BY id LIMIT {LOCAL_CLOCK_BACKFILL_ROWS}
-         )
-         SELECT page.id, page.original_timestamp,
-                json_extract_string(try_cast(s.options AS JSON), '$.parser.timestamp_format')
-         FROM page LEFT JOIN sources s ON s.id = page.source_id ORDER BY page.id"
-    ))?;
-    loop {
-        // Commit one bounded page at a time. A retry only stages the local
-        // clocks that are still missing, and the marker is written last.
-        let previous_id = after_id;
-        let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(
-            "CREATE TEMP TABLE lia_local_clock_stage (
-            id BIGINT NOT NULL, clock TIMESTAMP NOT NULL, fraction SMALLINT NOT NULL
-        )",
-        )?;
-        {
-            let mut rows = statement.query([after_id])?;
-            let mut appender =
-                tx.appender_to_catalog_and_db("lia_local_clock_stage", "temp", "main")?;
-            while let Some(row) = rows.next()? {
-                after_id = row.get(0)?;
-                let text: String = row.get(1)?;
-                let format: Option<String> = row.get(2)?;
-                if let Some(local) = resolve_timestamp(&text, format.as_deref(), None).local {
-                    let (clock, remainder) = local_clock_storage(local);
-                    appender.append_row(params![after_id, clock, remainder])?;
-                }
-            }
-            appender.flush()?;
-        }
-        if after_id == previous_id {
-            tx.rollback()?;
-            break;
-        }
-        tx.execute(
-            "UPDATE records AS r SET local_timestamp = s.clock, local_submicro_ns = s.fraction
-             FROM lia_local_clock_stage s WHERE r.id = s.id AND r.id > ? AND r.id <= ?",
-            params![previous_id, after_id],
-        )?;
-        tx.execute_batch("DROP TABLE lia_local_clock_stage")?;
-        tx.commit()?;
-    }
-    conn.execute(
-        "INSERT INTO log_index_migrations VALUES ('local_clock')",
-        [],
-    )?;
-    Ok(())
-}
-
-fn has_table(conn: &Connection, table: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.tables
-          WHERE table_catalog = current_database() AND table_schema = 'main' AND table_name = ?)",
-        [table],
-        |row| row.get(0),
-    )?)
-}
-
-fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.columns
-          WHERE table_catalog = current_database() AND table_schema = 'main'
-            AND table_name = ? AND column_name = ?)",
-        [table, column],
-        |row| row.get(0),
-    )?)
-}
-
-fn migrate_source_lifecycle(conn: &Connection) -> Result<()> {
-    for statement in [
-        "ALTER TABLE sources ADD COLUMN IF NOT EXISTS active BOOLEAN DEFAULT TRUE",
-        "ALTER TABLE sources ADD COLUMN IF NOT EXISTS archived BOOLEAN DEFAULT FALSE",
-        "ALTER TABLE sources ADD COLUMN IF NOT EXISTS indexed_lines BIGINT",
-    ] {
-        conn.execute(statement, [])?;
-    }
-    let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(
-        "CREATE TABLE source_revisions (
+        CREATE TABLE source_revisions (
             source_id BIGINT NOT NULL, batch_id BIGINT NOT NULL, sha256 VARCHAR NOT NULL,
             byte_size BIGINT NOT NULL, modified_unix_ns BIGINT, records BIGINT NOT NULL,
             PRIMARY KEY (source_id, batch_id)
         );
-        UPDATE sources SET active = FALSE WHERE id NOT IN (
-            SELECT max(id) FROM sources GROUP BY path
-        );
-        INSERT INTO source_revisions
-            SELECT id, batch_id, sha256, byte_size, modified_unix_ns, records FROM sources;",
+        CREATE TABLE lia_log_schema (version INTEGER PRIMARY KEY);",
+    )?;
+    crate::inventory::init(&tx)?;
+    tx.execute(
+        "INSERT INTO lia_log_schema VALUES (?)",
+        [LOG_SCHEMA_VERSION],
     )?;
     tx.commit()?;
     Ok(())
@@ -734,7 +501,7 @@ pub fn restore_source(conn: &Connection, id: i64) -> Result<()> {
     let changed = conn.execute(
         "UPDATE sources s SET active = TRUE, archived = FALSE WHERE id = ?
            AND NOT EXISTS (SELECT 1 FROM sources newer WHERE newer.path = s.path
-               AND coalesce(newer.location_order, newer.id) > coalesce(s.location_order, s.id))",
+               AND newer.location_order > s.location_order)",
         [id],
     )?;
     if changed == 0 {
@@ -1411,7 +1178,6 @@ fn import_selected(
     let option_key = serde_json::to_string(options)?;
     let selector = selection_key(options);
     let tx = conn.transaction()?;
-    let update_inventory = inventory_present(&tx)?;
     let batch_id = tx.query_row(
         "SELECT coalesce(max(id), 0) + 1 FROM import_batches",
         [],
@@ -1490,12 +1256,9 @@ fn import_selected(
                         prior.id
                     ],
                 )?;
-                if update_inventory {
-                    relocation.move_inventory(&tx, origin, path_str)?;
-                }
+                relocation.move_inventory(&tx, origin, path_str)?;
                 summary.relocated_sources += 1;
                 if compatible && selection_covered(&tx, prior, options, &selector)? {
-                    remember_previous_selection(&tx, prior)?;
                     remember_selection(&tx, prior.id, &selector, prior.batch_id)?;
                     tx.execute(
                         "UPDATE sources SET options=? WHERE id=?",
@@ -1511,16 +1274,14 @@ fn import_selected(
                             cancelled,
                         )?;
                     }
-                    if update_inventory {
-                        observe_indexed_revision(
-                            &tx,
-                            path_str,
-                            i64::try_from(fingerprint.byte_size)?,
-                            fingerprint.modified_ns,
-                            &fingerprint.sha256,
-                            fingerprint.file_identity.as_deref(),
-                        )?;
-                    }
+                    observe_indexed_revision(
+                        &tx,
+                        path_str,
+                        i64::try_from(fingerprint.byte_size)?,
+                        fingerprint.modified_ns,
+                        &fingerprint.sha256,
+                        fingerprint.file_identity.as_deref(),
+                    )?;
                     if prior.archived {
                         summary.archived_sources.push(prior.id);
                     }
@@ -1563,8 +1324,7 @@ fn import_selected(
                 None => selected_identities.insert(selected_native_identities(&paths, cancelled)?),
             };
             original_elsewhere = identities.contains(prefix)
-                || (update_inventory
-                    && registered_original_elsewhere(&tx, path_str, prefix, cancelled)?);
+                || registered_original_elsewhere(&tx, path_str, prefix, cancelled)?;
         }
         let mut preflight = None;
         let mut exact_extension = exact_relocation.as_ref();
@@ -1595,7 +1355,6 @@ fn import_selected(
                     )?;
                         summary.refreshed_sources += 1;
                     }
-                    remember_previous_selection(&tx, previous)?;
                     remember_selection(&tx, previous.id, &selector, previous.batch_id)?;
                     tx.execute(
                         "UPDATE sources SET options=? WHERE id=?",
@@ -1614,16 +1373,14 @@ fn import_selected(
                             cancelled,
                         )?;
                     }
-                    if update_inventory {
-                        observe_indexed_revision(
-                            &tx,
-                            path_str,
-                            i64::try_from(fingerprint.byte_size)?,
-                            fingerprint.modified_ns,
-                            &fingerprint.sha256,
-                            fingerprint.file_identity.as_deref(),
-                        )?;
-                    }
+                    observe_indexed_revision(
+                        &tx,
+                        path_str,
+                        i64::try_from(fingerprint.byte_size)?,
+                        fingerprint.modified_ns,
+                        &fingerprint.sha256,
+                        fingerprint.file_identity.as_deref(),
+                    )?;
                     summary.skipped_sources += 1;
                     continue;
                 }
@@ -1790,12 +1547,9 @@ fn import_selected(
                     &fingerprint,
                     location_order,
                 )?;
-                if update_inventory {
-                    relocation.move_inventory(&tx, origin, path_str)?;
-                }
+                relocation.move_inventory(&tx, origin, path_str)?;
                 summary.relocated_sources += 1;
             }
-            remember_previous_selection(&tx, prior)?;
             let filtered = if extended {
                 counts.filtered + overlapping - prior.records
             } else {
@@ -1811,7 +1565,6 @@ fn import_selected(
                     parse_failures = ? + CASE WHEN ? THEN 0 ELSE parse_failures END,
                     unknown_timestamps = ? + CASE WHEN ? THEN 0 ELSE unknown_timestamps END,
                     oversized_records = ? + CASE WHEN ? THEN 0 ELSE oversized_records END,
-                    cached_records = CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
                     materialized = materialized AND ? = 0,
                     active = CASE WHEN ? THEN NOT archived ELSE active END,
                     location_order = coalesce(?, location_order)
@@ -1893,16 +1646,14 @@ fn import_selected(
             [target_id],
         )?;
         remember_selection(&tx, target_id, &selector, batch_id)?;
-        if update_inventory {
-            observe_indexed_revision(
-                &tx,
-                path_str,
-                byte_size,
-                fingerprint.modified_ns,
-                &fingerprint.sha256,
-                fingerprint.file_identity.as_deref(),
-            )?;
-        }
+        observe_indexed_revision(
+            &tx,
+            path_str,
+            byte_size,
+            fingerprint.modified_ns,
+            &fingerprint.sha256,
+            fingerprint.file_identity.as_deref(),
+        )?;
         summary.sources += 1;
         summary.records += counts.records;
         summary.filtered += counts.filtered;
@@ -2088,7 +1839,7 @@ struct IndexedSource {
     options: String,
     active: bool,
     archived: bool,
-    indexed_lines: Option<i64>,
+    indexed_lines: i64,
 }
 
 impl IndexedSource {
@@ -2096,7 +1847,7 @@ impl IndexedSource {
         let id = row.get("id")?;
         Ok(Self {
             id,
-            location_order: row.get::<_, Option<i64>>("location_order")?.unwrap_or(id),
+            location_order: row.get("location_order")?,
             batch_id: row.get("batch_id")?,
             records: row.get("records")?,
             filtered: row.get("filtered")?,
@@ -2117,7 +1868,7 @@ impl IndexedSource {
 fn latest_source(conn: &Connection, path: &str) -> Result<Option<IndexedSource>> {
     Ok(conn
         .query_row(
-            "SELECT * FROM sources WHERE path = ? ORDER BY coalesce(location_order, id) DESC LIMIT 1",
+            "SELECT * FROM sources WHERE path = ? ORDER BY location_order DESC LIMIT 1",
             [path],
             IndexedSource::from_row,
         )
@@ -2179,9 +1930,6 @@ fn registered_original_elsewhere(
     prefix: &str,
     cancelled: &AtomicBool,
 ) -> Result<bool> {
-    if !has_column(conn, "inventory_files", "file_identity")? {
-        return Ok(false);
-    }
     let mut statement = conn.prepare(
         "SELECT path FROM inventory_files WHERE present AND path <> ? AND starts_with(file_identity, ?)",
     )?;
@@ -2243,8 +1991,8 @@ impl SourceRelocation {
             "UPDATE sources AS history SET path=?1, modified_unix_ns=?2, file_identity=?3,
                    location_order=?4 + (ranked.arrival - 1)
              FROM (
-                 SELECT id, row_number() OVER (ORDER BY coalesce(location_order, id), id) AS arrival
-                 FROM sources WHERE path=?5 AND NOT active AND coalesce(location_order, id)<?6
+                 SELECT id, row_number() OVER (ORDER BY location_order, id) AS arrival
+                 FROM sources WHERE path=?5 AND NOT active AND location_order<?6
                      AND starts_with(file_identity, ?7) AND byte_size=?8 AND sha256=?9
              ) ranked WHERE history.id=ranked.id",
             params![
@@ -2272,7 +2020,7 @@ impl SourceRelocation {
     ) -> Result<()> {
         if matches!(origin, RelocationOrigin::Missing) {
             let newer_at_origin: bool = conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM sources WHERE path=? AND coalesce(location_order, id)>?)",
+                "SELECT EXISTS (SELECT 1 FROM sources WHERE path=? AND location_order>?)",
                 params![self.old_path, self.source.location_order],
                 |row| row.get(0),
             )?;
@@ -2291,7 +2039,7 @@ fn relocation_candidate(conn: &Connection, file: &File) -> Result<Option<SourceR
     };
     let mut statement = conn.prepare(
         "SELECT * FROM sources WHERE starts_with(file_identity, ?)
-         QUALIFY row_number() OVER (PARTITION BY path ORDER BY coalesce(location_order, id) DESC) = 1",
+         QUALIFY row_number() OVER (PARTITION BY path ORDER BY location_order DESC) = 1",
     )?;
     let mut paths = statement.query([prefix])?;
     let mut candidate = None;
@@ -2443,25 +2191,18 @@ fn verified_append_boundary(
     }
 
     let mut remaining = prior.byte_size;
-    let mut newlines = prior.indexed_lines.unwrap_or(0);
     let mut last = 0;
     while remaining > 0 {
         check_cancelled(cancelled)?;
         let length = remaining.min(buffer.len() as u64) as usize;
         hash.read_exact(&mut buffer[..length])?;
-        if prior.indexed_lines.is_none() {
-            newlines += buffer[..length]
-                .iter()
-                .filter(|&&byte| byte == b'\n')
-                .count() as i64;
-        }
         remaining -= length as u64;
         last = buffer[length - 1];
     }
     if last != b'\n' || format!("{:x}", hash.hasher.clone().finalize()) != prior.sha256 {
         return Ok(None);
     }
-    Ok(Some((format, newlines + 1)))
+    Ok(Some((format, prior.indexed_lines + 1)))
 }
 
 struct ParsedSource {
@@ -2862,8 +2603,7 @@ fn load_evidence_records(
                        THEN LEFT(r.raw_message, {cached_preview_chars})
                      WHEN r.id <> ? THEN LEFT(r.raw_message, {cached_preview_chars}) ELSE r.raw_message END,
                 r.truncated,
-                s.byte_size, s.options, coalesce(rev.sha256, s.sha256),
-                coalesce(rev.byte_size, s.byte_size), r.batch_id, s.file_identity
+                s.byte_size, s.options, rev.sha256, rev.byte_size, r.batch_id, s.file_identity
          FROM records r JOIN sources s ON s.id = r.source_id
          LEFT JOIN source_revisions rev ON rev.source_id = r.source_id AND rev.batch_id = r.batch_id
          WHERE r.id IN ({parameters})",
@@ -2901,7 +2641,9 @@ fn load_evidence_records(
             path: row.get(2)?,
             sha256: current_sha256.clone(),
             current_sha256,
-            indexed_sha256: row.get(13)?,
+            indexed_sha256: row
+                .get::<_, Option<String>>(13)?
+                .context("Missing indexed source revision for evidence")?,
             indexed_byte_size: row.get(14)?,
             verified_byte_size: None,
             offset_space: if compressed {
@@ -2919,11 +2661,9 @@ fn load_evidence_records(
             truncated: row.get(10)?,
             original_status: "unavailable",
         };
-        let mut span = if evidence.materialized {
-            None
-        } else {
-            EvidenceSpan::from_record(&evidence, &row.get::<_, String>(12)?).ok()
-        };
+        // The cache is a fallback only. Authenticate and capture from one
+        // stream so a valid file digest cannot vouch for different cached bytes.
+        let mut span = EvidenceSpan::from_record(&evidence, &row.get::<_, String>(12)?).ok();
         let metadata_only = matches!(mode, EvidenceMode::CitationMetadata)
             || (matches!(mode, EvidenceMode::CitationReview)
                 && byte_length > MAX_CITATION_REVIEW_RECORD_BYTES);
@@ -2939,7 +2679,10 @@ fn load_evidence_records(
             span.captured_bytes = capture_limit;
             span.truncated = true;
         }
-        let bytes = span.map_or(evidence.raw_message.len(), |span| 3 * span.captured_bytes);
+        let bytes = evidence
+            .raw_message
+            .len()
+            .max(span.map_or(0, |span| 3 * span.captured_bytes));
         let occurrences = record_ids
             .iter()
             .filter(|&&id| id == evidence.record_id)
@@ -3026,20 +2769,19 @@ fn verify_evidence_source(
             evidence.original_status = "changed";
             continue;
         }
-        if evidence_fits(evidence, size) {
-            if let Some(message) = messages.remove(&evidence.record_id) {
-                evidence.raw_message = message;
-                evidence.payload_available = true;
-            }
-            if evidence.payload_available {
-                evidence.sha256.clone_from(&sha256);
-                evidence.verified_byte_size = Some(size);
-                evidence.original_status = match (prefix, current) {
-                    (true, _) => "verified_prefix",
-                    (false, true) => "verified",
-                    (false, false) => "verified_indexed",
-                };
-            }
+        if evidence_fits(evidence, size)
+            && let Some(message) = messages.remove(&evidence.record_id)
+        {
+            evidence.raw_message = message;
+            evidence.payload_available = true;
+            evidence.materialized = false;
+            evidence.sha256.clone_from(&sha256);
+            evidence.verified_byte_size = Some(size);
+            evidence.original_status = match (prefix, current) {
+                (true, _) => "verified_prefix",
+                (false, true) => "verified",
+                (false, false) => "verified_indexed",
+            };
         }
     }
 }
@@ -3328,18 +3070,24 @@ pub(crate) fn discover_canonical_paths(
     options: &ImportOptions,
     cancelled: &AtomicBool,
 ) -> Result<Vec<PathBuf>> {
-    let excluded = options
-        .excluded_directory
-        .as_deref()
-        .map(|path| path.canonicalize().unwrap_or_else(|_| path.into()));
+    let protected = |path: &Path| {
+        options
+            .excluded_paths
+            .iter()
+            .any(|excluded| path.starts_with(excluded))
+    };
+    for root in roots {
+        ensure!(
+            !protected(root),
+            "Input {} is inside a protected LIA path. Choose a separate log location.",
+            root.display()
+        );
+    }
     let mut stack = roots.to_vec();
     let mut files = BTreeSet::new();
     while let Some(path) = stack.pop() {
         check_cancelled(cancelled)?;
-        if excluded
-            .as_ref()
-            .is_some_and(|excluded| path.starts_with(excluded))
-        {
+        if protected(&path) {
             continue;
         }
         let metadata = fs::symlink_metadata(&path)?;
@@ -4531,15 +4279,6 @@ pub(crate) fn timestamp_offset(value: &str) -> Result<FixedOffset> {
     FixedOffset::east_opt(seconds).context("Invalid timestamp_offset")
 }
 
-fn normalize_timestamp(
-    timestamp: &str,
-    format: Option<&str>,
-    offset: Option<FixedOffset>,
-) -> Option<(DateTime<Utc>, TimestampBasis)> {
-    let clock = resolve_timestamp(timestamp, format, offset);
-    Some((clock.normalized?, clock.basis))
-}
-
 fn resolve_timestamp(
     timestamp: &str,
     format: Option<&str>,
@@ -4788,10 +4527,16 @@ mod tests {
         );
         let (timestamp, group, has_payload) = conn.query_row(
             "SELECT epoch(normalized_timestamp)::BIGINT, normalized_sha256,
-                    raw_message IS NOT NULL OR parsed_fields IS NOT NULL OR normalized_message IS NOT NULL
+                    raw_message IS NOT NULL
              FROM records",
             [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
         )?;
         let time: DateTime<Utc> = "2026-01-02T02:00:00Z".parse()?;
         assert_eq!(timestamp, time.timestamp());
@@ -4944,7 +4689,6 @@ mod tests {
         let path = dir.path().join("events.log");
         fs::write(&path, "a:one\nb=two\nc:three\nd:four\ne:five\n")?;
         let conn = database()?;
-        crate::inventory::init(&conn)?;
         let cancelled = AtomicBool::new(false);
         crate::inventory::refresh(&conn, &[path], &ImportOptions::default(), &cancelled)?;
         let index = |options| {
@@ -5016,6 +4760,32 @@ mod tests {
     }
 
     #[test]
+    fn cache_does_not_authenticate_a_missing_span_or_revision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sample.log");
+        fs::write(&path, "original event\n")?;
+        let mut conn = database()?;
+        import(&mut conn, &[path], &ImportOptions::default())?;
+        // The file digest still matches, but the indexed span is inconsistent.
+        conn.execute(
+            "UPDATE records SET raw_message='cached event', truncated=TRUE",
+            [],
+        )?;
+        let read = read_evidence(&conn, 1)?;
+        assert!(read.materialized && read.payload_available);
+        assert_eq!(read.original_status, "unavailable");
+        assert_eq!(read.verified_byte_size, None);
+        conn.execute("DELETE FROM source_revisions", [])?;
+        assert!(
+            read_evidence(&conn, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("Missing indexed source revision")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn batch_evidence_preserves_order_and_withholds_changed_live_payloads() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("events.log");
@@ -5044,9 +4814,21 @@ mod tests {
             read.iter()
                 .map(|item| item.raw_message.as_str())
                 .collect::<Vec<_>>(),
-            ["third", "first", "separate", "cached second", "third"]
+            ["third", "first", "separate", "second", "third"]
         );
-        assert!(read.iter().all(|item| item.original_status == "verified"));
+        assert!(
+            read.iter()
+                .all(|item| item.original_status == "verified" && !item.materialized)
+        );
+        let review = read_citation_review(&conn, &[2], &cancelled)?;
+        assert_eq!(review[0].raw_message, "second");
+        let metadata = read_citation_metadata(&conn, &[2], &cancelled)?;
+        assert_eq!(metadata[0].raw_message, "s");
+        for item in [&review[0], &metadata[0]] {
+            assert_eq!(item.original_status, "verified");
+            assert!(!item.materialized);
+            assert_eq!(item.verified_byte_size, read[3].verified_byte_size);
+        }
         assert!(read_evidence_many(&conn, &[1; 17], &cancelled).is_err());
         assert!(read_evidence_many(&conn, &[1, 999], &cancelled).is_err());
 
@@ -5059,6 +4841,13 @@ mod tests {
         assert!(changed[0].raw_message.is_empty());
         assert_eq!(changed[1].raw_message, "cached second");
         assert!(changed[1].materialized);
+        let review = read_citation_review(&conn, &[2], &cancelled)?;
+        let metadata = read_citation_metadata(&conn, &[2], &cancelled)?;
+        for item in [&review[0], &metadata[0]] {
+            assert_eq!(item.original_status, "changed");
+            assert!(item.materialized);
+            assert!(item.verified_byte_size.is_none());
+        }
         assert!(!changed[2].payload_available);
         Ok(())
     }
@@ -5119,66 +4908,44 @@ mod tests {
     }
 
     #[test]
-    fn migration_retains_legacy_payloads_and_initializes_cache_counts() -> Result<()> {
+    fn accepts_current_schema_and_rejects_unsupported_indexes_without_modifying_them() -> Result<()>
+    {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch(
-            "CREATE TABLE sources (
-                 id BIGINT, path VARCHAR, batch_id BIGINT, sha256 VARCHAR,
-                 byte_size BIGINT, records BIGINT NOT NULL, options VARCHAR NOT NULL
-             );
-             INSERT INTO sources VALUES (1, 'events.log', 1, 'old', 9, 1, '{}');
-             INSERT INTO sources VALUES (2, 'events.log', 2, 'new', 11, 1, '{}');
-             CREATE TABLE records (
-                 id BIGINT, source_id BIGINT, original_timestamp VARCHAR, normalized_timestamp TIMESTAMP,
-                 raw_message VARCHAR NOT NULL, parsed_fields VARCHAR NOT NULL,
-                 normalized_message VARCHAR NOT NULL
-             );
-             INSERT INTO records VALUES
-                 (1, 2, '1969-12-31T23:59:59.999999999Z',
-                  TIMESTAMP '1969-12-31 23:59:59.999999', 'event 12', '{}', 'event <n>');",
+        conn.execute_batch("CREATE TABLE records(id BIGINT); INSERT INTO records VALUES (42)")?;
+        assert!(validate_schema(&conn).is_err());
+        assert!(
+            init(&conn)
+                .unwrap_err()
+                .to_string()
+                .contains(UNSUPPORTED_SCHEMA)
+        );
+        assert_eq!(
+            conn.query_row("SELECT id FROM records", [], |r| r.get::<_, i64>(0))?,
+            42
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM information_schema.tables WHERE table_schema='main'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+
+        let current = database()?;
+        init(&current)?;
+        validate_schema(&current)?;
+        current.execute(
+            "UPDATE lia_log_schema SET version = ?",
+            [LOG_SCHEMA_VERSION + 1],
         )?;
-        assert!(needs_migration(&conn)?);
-        conn.execute(
-            "ALTER TABLE sources ADD COLUMN materialized BOOLEAN DEFAULT TRUE",
-            [],
-        )?;
-        conn.execute(
-            "ALTER TABLE records ALTER COLUMN raw_message DROP NOT NULL",
-            [],
-        )?;
-        assert!(needs_migration(&conn)?);
-        init(&conn)?;
-        init(&conn)?;
-        assert!(!needs_migration(&conn)?);
-        let (count, marked_cached, raw, normalized) = conn.query_row(
-            "SELECT CASE WHEN materialized THEN records ELSE coalesce(cached_records, 0) END,
-                    materialized, raw_message, normalized_message
-             FROM records CROSS JOIN sources WHERE sources.active",
-            [],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, bool>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            },
-        )?;
-        assert_eq!(count, 1);
-        assert!(marked_cached);
-        assert_eq!(raw, "event 12");
-        assert_eq!(normalized, "event <n>");
-        let residual: i16 =
-            conn.query_row("SELECT normalized_submicro_ns FROM records", [], |row| {
-                row.get(0)
-            })?;
-        assert_eq!(residual, 999);
-        let (active, revisions) = conn.query_row(
-            "SELECT (SELECT count(*) FROM sources WHERE active), (SELECT count(*) FROM source_revisions)",
-            [],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )?;
-        assert_eq!((active, revisions), (1, 2));
+        assert!(validate_schema(&current).is_err());
+        assert!(init(&current).is_err());
+        assert_eq!(
+            current.query_row("SELECT version FROM lia_log_schema", [], |r| r
+                .get::<_, i32>(0))?,
+            LOG_SCHEMA_VERSION + 1
+        );
         Ok(())
     }
 
@@ -5255,7 +5022,10 @@ mod tests {
         );
         assert!(timestamp_offset("+14:60").is_err());
         assert!(timestamp_offset("Asia/Tokyo").is_err());
-        assert_eq!(normalize_timestamp("2024-01-02T03:04:05", None, None), None);
+        assert_eq!(
+            resolve_timestamp("2024-01-02T03:04:05", None, None).normalized,
+            None
+        );
         Ok(())
     }
 
@@ -5496,9 +5266,9 @@ mod tests {
     }
 
     #[test]
-    fn migration_recovers_wall_clocks_offline_without_changing_indexed_instants() -> Result<()> {
+    fn indexed_wall_clocks_keep_fractional_precision_offline() -> Result<()> {
         let folder = tempfile::tempdir()?;
-        let path = folder.path().join("legacy.csv");
+        let path = folder.path().join("clocks.csv");
         let bare = "2026/01/02 03:04:05.987654321";
         let explicit = "2026-01-02T03:04:05.987654321-04:00";
         fs::write(
@@ -5511,30 +5281,7 @@ mod tests {
         }}))?;
         let mut conn = database()?;
         import(&mut conn, std::slice::from_ref(&path), &options)?;
-        type IndexedInstant = (i64, String, Option<i64>, Option<i16>);
-        let original_instants = |conn: &Connection| -> Result<Vec<IndexedInstant>> {
-            let mut statement = conn.prepare(
-                "SELECT id, original_timestamp, epoch_us(normalized_timestamp), normalized_submicro_ns
-                 FROM records ORDER BY id"
-            )?;
-            Ok(statement
-                .query_map([], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })?
-                .collect::<duckdb::Result<Vec<_>>>()?)
-        };
-        let before = original_instants(&conn)?;
-        conn.execute("ALTER TABLE records DROP COLUMN local_timestamp", [])?;
-        conn.execute("ALTER TABLE records DROP COLUMN local_submicro_ns", [])?;
-        conn.execute(
-            "DELETE FROM log_index_migrations WHERE name='local_clock'",
-            [],
-        )?;
         fs::remove_file(path)?;
-        assert!(needs_migration(&conn)?);
-        init(&conn)?;
-        assert!(!needs_migration(&conn)?);
-        assert_eq!(original_instants(&conn)?, before);
         let local_stamp: NaiveDateTime = "2026-01-02T03:04:05.987654321".parse()?;
         let recovered: i64 = conn.query_row(
             "SELECT count(*) FROM records WHERE epoch_us(local_timestamp)=? AND local_submicro_ns=321",
@@ -5548,8 +5295,6 @@ mod tests {
             |row| row.get(0),
         )?;
         assert!(invalid);
-        init(&conn)?;
-        assert_eq!(original_instants(&conn)?, before);
         assert!(resolve_timestamp("0", Some("%s"), None).local.is_none());
         let local_only = resolve_timestamp(
             "2026-01-02T03:04:05.987654321",
@@ -5673,7 +5418,7 @@ mod tests {
     #[test]
     fn indexed_payloads_keep_stored_framing_when_native_detection_changes() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("legacy.log");
+        let path = dir.path().join("forced.log");
         let content = "TimeCreated,Message\n2026-01-02T03:04:05Z,\"first\nsecond\"\n";
         fs::write(&path, content)?;
         assert_eq!(detect_format(content.as_bytes()), LogFormat::Csv);
@@ -5706,11 +5451,11 @@ mod tests {
             ]
         );
         let mut conn = database()?;
-        let legacy = ImportOptions {
+        let forced = ImportOptions {
             format: Some(LogFormat::Text),
             ..Default::default()
         };
-        import(&mut conn, std::slice::from_ref(&path), &legacy)?;
+        import(&mut conn, std::slice::from_ref(&path), &forced)?;
         conn.execute("UPDATE sources SET options=?", [options_json])?;
         let grouped = ImportOptions {
             group_index: true,
@@ -5724,16 +5469,17 @@ mod tests {
     #[test]
     fn a_configured_local_offset_does_not_replace_an_invalid_embedded_offset() -> Result<()> {
         assert_eq!(
-            normalize_timestamp(
+            resolve_timestamp(
                 "2026-01-02 03:04:05 +24:00",
                 Some("%Y-%m-%d %H:%M:%S %z"),
                 Some(timestamp_offset("+09:00")?)
-            ),
+            )
+            .normalized,
             None
         );
-        let (absolute, basis) = normalize_timestamp("0", Some("%s"), None).unwrap();
-        assert_eq!(absolute.timestamp(), 0);
-        assert_eq!(basis, TimestampBasis::Source);
+        let clock = resolve_timestamp("0", Some("%s"), None);
+        assert_eq!(clock.normalized.unwrap().timestamp(), 0);
+        assert_eq!(clock.basis, TimestampBasis::Source);
         Ok(())
     }
 
@@ -5743,7 +5489,6 @@ mod tests {
         let path = dir.path().join("runtime.log");
         fs::write(&path, "2024-01-02T03:04:05Z synthetic event\n")?;
         let mut conn = database()?;
-        crate::inventory::init(&conn)?;
         let options = ImportOptions::default();
         let cancelled = AtomicBool::new(false);
         let files = std::slice::from_ref(&path);
@@ -5764,52 +5509,6 @@ mod tests {
             import_inventory_entry(&mut conn, 1, &path, &options, false, &cancelled)?;
         assert_eq!(resumed.skipped_sources, 1);
         assert_eq!(same.source_id, receipt.source_id);
-        Ok(())
-    }
-
-    #[test]
-    fn migration_recovers_custom_timestamp_precision_without_guessing() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("custom.log");
-        fs::write(
-            &path,
-            concat!(
-                "2024/01/02 03:04:05.000001234 +0900|first\n",
-                "2024/01/02 03:04:05.000001000 +0900|second\n",
-                "2024/01/02 03:04:05.000001345 +0900|third\n"
-            ),
-        )?;
-        let mut conn = database()?;
-        let options = ImportOptions {
-            parser: Some(ParserDefinition {
-                rule: ParserRule::Delimited {
-                    delimiter: '|',
-                    fields: vec!["time".to_owned(), "message".to_owned()],
-                },
-                timestamp_field: Some("time".to_owned()),
-                timestamp_format: Some("%Y/%m/%d %H:%M:%S%.f %z".to_owned()),
-                timestamp_offset: None,
-                timestamp_offset_provenance: None,
-                record_start: None,
-            }),
-            ..Default::default()
-        };
-        let imported = import(&mut conn, &[path], &options)?;
-        assert_eq!(imported.unknown_timestamps, 0);
-        conn.execute_batch(
-            "UPDATE records SET normalized_submicro_ns = NULL;
-             UPDATE records SET original_timestamp = '2024/01/02 03:04:05.000002345 +0900' WHERE id = 3;
-             DELETE FROM log_index_migrations WHERE name = 'timestamp_precision';",
-        )?;
-        assert!(needs_migration(&conn)?);
-        init(&conn)?;
-        assert!(!needs_migration(&conn)?);
-        let mut statement =
-            conn.prepare("SELECT normalized_submicro_ns FROM records ORDER BY id")?;
-        let values = statement
-            .query_map([], |row| row.get::<_, Option<i16>>(0))?
-            .collect::<duckdb::Result<Vec<_>>>()?;
-        assert_eq!(values, [Some(234), Some(0), None]);
         Ok(())
     }
 
@@ -5846,7 +5545,7 @@ mod tests {
             assert_eq!(resolved.source_id, evidence.source_id);
             assert_eq!(resolved.sha256, evidence.sha256);
             assert_eq!(resolved.original_status, "verified");
-            assert!(resolved.materialized);
+            assert!(!resolved.materialized);
 
             let changed_format = dir.path().join("relocated.jsonl");
             fs::rename(&new_path, &changed_format)?;
@@ -5986,7 +5685,7 @@ mod tests {
             );
             let first = read_evidence(&conn, 1)?;
             let second = read_evidence(&conn, 2)?;
-            assert!(first.materialized);
+            assert!(!first.materialized);
             assert_eq!(first.indexed_sha256, original.sha256);
             assert_eq!(first.original_status, "verified");
             assert_eq!(
@@ -6129,7 +5828,6 @@ mod tests {
         };
         let cancelled = AtomicBool::new(false);
         let mut conn = database()?;
-        crate::inventory::init(&conn)?;
         crate::inventory::refresh(&conn, files, &first, &cancelled)?;
         assert_eq!(import(&mut conn, files, &first)?.records, 2);
         let earlier = read_evidence(&conn, 2)?;
@@ -6185,7 +5883,7 @@ mod tests {
             &cancelled,
         )?;
         assert_eq!(cached["cached_now"], 1);
-        assert!(read_evidence(&conn, 3)?.materialized);
+        assert!(!read_evidence(&conn, 3)?.materialized);
 
         let whole = import(&mut conn, files, &ImportOptions::default())?;
         assert_eq!(
@@ -6319,7 +6017,7 @@ mod tests {
     }
 
     #[test]
-    fn import_scope_details_bound_long_filters_and_mark_legacy_options() -> Result<()> {
+    fn import_scope_details_bound_long_filters() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("app.log");
         let contains = format!("{}€", "z".repeat(MAX_IMPORT_SCOPE_FILTER_BYTES - 1));
@@ -6330,14 +6028,12 @@ mod tests {
             ..ImportOptions::default()
         };
         import(&mut conn, &[path], &options)?;
-        conn.execute("DROP TABLE source_import_scopes", [])?;
-        init(&conn)?;
 
         let details = source_import_scope_details(&conn, 1, 1, 0)?;
         assert_eq!(details["all_records_selected"], true);
         assert_eq!(details["truncated"], false);
         let scope = &details["import_scopes"][0];
-        assert_eq!(scope["provenance"], "legacy_source_options");
+        assert_eq!(scope["provenance"], "scope_proof");
         assert_eq!(scope["revision"], details["indexed_revision"]);
         assert_eq!(
             scope["contains"],
@@ -6424,7 +6120,6 @@ mod tests {
         let options = ImportOptions::default();
         let cancelled = AtomicBool::new(false);
         let mut conn = database()?;
-        crate::inventory::init(&conn)?;
         fs::write(&current, "original event\n")?;
         let original_identity = file_identity(&File::open(&current)?)?;
         crate::inventory::refresh(&conn, &[dir.path().to_owned()], &options, &cancelled)?;
@@ -6462,7 +6157,6 @@ mod tests {
         let options = ImportOptions::default();
         let cancelled = AtomicBool::new(false);
         let mut conn = database()?;
-        crate::inventory::init(&conn)?;
         fs::write(&current, "first original\n")?;
         if file_identity(&File::open(&current)?)?.is_none() {
             return Ok(());
@@ -6689,7 +6383,6 @@ mod tests {
         let options = ImportOptions::default();
         let cancelled = AtomicBool::new(false);
         let mut conn = database()?;
-        crate::inventory::init(&conn)?;
         fs::write(&origin, "older original\n")?;
         fs::write(&destination, "former destination\n")?;
         if file_identity(&File::open(&origin)?)?.is_none()
@@ -6699,12 +6392,6 @@ mod tests {
         }
         crate::inventory::refresh(&conn, &inputs, &options, &cancelled)?;
         import(&mut conn, &inputs, &options)?;
-        // A catalog created before location ordering used source IDs as its order.
-        conn.execute_batch("ALTER TABLE sources DROP COLUMN location_order")?;
-        assert!(needs_migration(&conn)?);
-        init(&conn)?;
-        assert!(!needs_migration(&conn)?);
-
         archive_source(&conn, 1)?;
         fs::rename(&destination, &held)?;
         fs::rename(&origin, &destination)?;

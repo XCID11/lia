@@ -316,10 +316,27 @@ pub struct Workspace {
 impl Workspace {
     pub fn acquire(path: &Path, create: bool) -> Result<Option<Self>> {
         if create {
-            fs::create_dir_all(path)
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(path)
                 .with_context(|| format!("Create workspace {}", path.display()))?;
         }
         let root = Self::existing_root(path)?;
+        #[cfg(unix)]
+        if create {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::metadata(&root)?.permissions().mode() & 0o077 != 0 {
+                eprintln!(
+                    "Warning: this workspace allows group or other access. Use a private directory for case data and traces."
+                );
+            }
+        }
         for artifact in [
             ".lia.lock",
             "logs.duckdb",
@@ -373,14 +390,11 @@ impl Workspace {
             Connection::open_with_flags(&db, config)
                 .with_context(|| format!("Open {}", db.display()))
         };
-        let mut connection = open(access)?;
-        if read_only && ingest::needs_migration(&connection)? {
-            drop(connection);
-            ingest::init(&open(AccessMode::ReadWrite)?)?;
-            connection = open(AccessMode::ReadOnly)?;
-        } else if !read_only {
+        let connection = open(access)?;
+        if read_only {
+            ingest::validate_schema(&connection)?;
+        } else {
             ingest::init(&connection)?;
-            inventory::init(&connection)?;
         }
         reference::register(&connection)?;
         Ok(connection)
@@ -705,7 +719,6 @@ pub fn web_reader(
     pager: Arc<Mutex<EvidencePager>>,
     state_path: PathBuf,
     cancelled: Arc<AtomicBool>,
-    review: Option<(String, String)>,
 ) -> web::LogReader {
     let connection = Mutex::new(connection);
     let evidence = Mutex::new(evidence_connection);
@@ -745,12 +758,6 @@ pub fn web_reader(
             .lock()
             .map_err(|_| anyhow!("log reader lock poisoned"))?;
         let limit = input.limit.clamp(1, 100);
-        let scope = review
-            .as_ref()
-            .map(|(session, objective_sha256)| inventory::ReviewScope {
-                session,
-                objective_sha256,
-            });
         match resource {
             "assets" => {
                 let graph = State::open_read_only(&state_path)?.dashboard_graph()?;
@@ -761,19 +768,9 @@ pub fn web_reader(
                     pager.expire();
                 }
                 let mut data = query::overview(&conn)?;
-                data["inventory"] = match &scope {
-                    Some(scope) => inventory::scoped_stats(&conn, scope)?,
-                    None => inventory::stats(&conn)?,
-                };
+                data["inventory"] = inventory::stats(&conn)?;
                 Ok(data)
             }
-            "inventory" => inventory::search(
-                &conn,
-                limit,
-                input.offset,
-                input.q.as_deref(),
-                scope.as_ref(),
-            ),
             "coverage" => coverage::summary(&conn, &State::open_read_only(&state_path)?),
             "sources" => query::sources(&conn, limit, input.offset),
             "files" => web_files::list(&conn, limit, input.offset, input.q.as_deref()),
@@ -784,7 +781,6 @@ pub fn web_reader(
                 limit,
                 input.offset,
                 input.scope_offset,
-                scope.as_ref(),
             ),
             "records" | "groups" | "timeline" => {
                 let search = dashboard_search(input).map_err(web::InvalidLogFilters::from)?;

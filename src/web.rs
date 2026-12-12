@@ -252,6 +252,7 @@ fn router(state: WebState) -> Router {
         .route("/api/dashboard/stop", post(stop_view))
         .route("/api/core/info", get(core_info))
         .route("/api/core/tool", post(core_call))
+        .route("/api/core/outcome", post(core_outcome))
         .route("/api/core/trace", post(core_trace))
         .route("/api/core/operations/{id}", get(core_lookup))
         .route("/api/core/operations/{id}/cancel", post(core_cancel))
@@ -356,6 +357,18 @@ async fn core_call(
     match core.call(request).await {
         Ok(value) => Json(value).into_response(),
         Err(err) => data_response(Ok(Err(err))),
+    }
+}
+
+async fn core_outcome(
+    State(state): State<WebState>,
+    Json(outcome): Json<crate::core::PiOutcome>,
+) -> Response {
+    match state.core {
+        Some(core) if core.settle(outcome) => {
+            Json(serde_json::json!({"accepted": true})).into_response()
+        }
+        _ => error(StatusCode::CONFLICT, "No pending investigation outcome."),
     }
 }
 
@@ -619,7 +632,6 @@ async fn log_data(
         resource.as_str(),
         "overview"
             | "assets"
-            | "inventory"
             | "sources"
             | "groups"
             | "records"

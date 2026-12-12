@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -56,18 +56,19 @@ pub struct Api {
     interrupt: Box<Interrupt>,
     lane: Mutex<Lane>,
     released: Notify,
+    outcome: OnceLock<PiOutcome>,
     traces: Mutex<Traces>,
 }
 
 struct Traces {
     path: PathBuf,
     active: BTreeMap<i64, ActiveTrace>,
-    latest_outcome: Option<PiOutcome>,
     expected_report: Option<(PathBuf, Option<i64>)>,
     secrets: Vec<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum PiOutcome {
     Completed,
     OutputLimit,
@@ -79,11 +80,14 @@ pub(crate) enum PiOutcome {
 struct ActiveTrace {
     session: String,
     run: crate::trace::TraceRun,
-    body_bytes: usize,
+    request_bytes: usize,
+    completion_bytes: usize,
 }
 
 const MAX_TRACE_EVENT_BODY: usize = 128 * 1024;
-const MAX_TRACE_RUN_BODIES: usize = 2 * 1024 * 1024;
+// Reserve half of the 2 MiB run budget for each direction so repeated large
+// prompts cannot crowd out later model responses.
+const MAX_TRACE_DIRECTION_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 struct Lane {
@@ -141,10 +145,10 @@ impl Api {
             interrupt: Box::new(interrupt),
             lane: Mutex::new(Lane::default()),
             released: Notify::new(),
+            outcome: OnceLock::new(),
             traces: Mutex::new(Traces {
                 path: trace_path,
                 active: BTreeMap::new(),
-                latest_outcome: None,
                 expected_report: None,
                 secrets,
             }),
@@ -388,10 +392,10 @@ impl Api {
                     ActiveTrace {
                         session: request.session,
                         run,
-                        body_bytes: 0,
+                        request_bytes: 0,
+                        completion_bytes: 0,
                     },
                 );
-                traces.latest_outcome = None;
                 Ok(json!({"run_id": id}))
             }
             (event, Some(id))
@@ -409,7 +413,6 @@ impl Api {
                 let Traces {
                     active,
                     expected_report,
-                    latest_outcome,
                     ..
                 } = &mut *traces;
                 let trace = active
@@ -420,14 +423,11 @@ impl Api {
                     let status = request.data["status"]
                         .as_str()
                         .context("Invalid Pi terminal trace status")?;
-                    let outcome = match (status, request.data["termination_reason"].as_str()) {
-                        ("completed", _) => PiOutcome::Completed,
-                        ("incomplete", Some("no_visible_response")) => PiOutcome::NoVisibleResponse,
-                        ("incomplete", _) => PiOutcome::OutputLimit,
-                        ("failed", _) => PiOutcome::Failed,
-                        ("cancelled", _) => PiOutcome::Cancelled,
-                        _ => anyhow::bail!("Invalid Pi terminal trace status"),
-                    };
+                    ensure!(
+                        matches!(status, "completed" | "incomplete" | "failed" | "cancelled"),
+                        "Invalid Pi terminal trace status"
+                    );
+                    let completed = status == "completed";
                     let mut saved_status = status.to_owned();
                     if let Some((state_path, previous_report)) = expected_report {
                         let latest = crate::state::State::open_read_only(state_path)
@@ -445,22 +445,27 @@ impl Api {
                                 } else {
                                     json!("unavailable")
                                 };
-                                if matches!(outcome, PiOutcome::Completed) {
+                                if completed {
                                     saved_status = "incomplete".to_owned();
                                 }
                             }
                         }
                         request.data["status"] = json!(saved_status);
                     }
-                    *latest_outcome = Some(outcome);
-                    trace.run.finish_with_data(&saved_status, &request.data)?;
+                    let result = trace.run.finish_with_data(&saved_status, &request.data);
                     active.remove(&id);
+                    result?;
                 } else {
                     let round = request.data["request"]
                         .as_u64()
                         .and_then(|ordinal| usize::try_from(ordinal).ok());
                     if let Some(bytes) = body {
-                        if trace.body_bytes + bytes.len() <= MAX_TRACE_RUN_BODIES {
+                        let used = if event == "provider.request" {
+                            &mut trace.request_bytes
+                        } else {
+                            &mut trace.completion_bytes
+                        };
+                        if *used + bytes.len() <= MAX_TRACE_DIRECTION_BYTES {
                             request.data["captured_body_bytes"] = json!(bytes.len());
                             trace.run.record_with_body(
                                 event,
@@ -470,7 +475,7 @@ impl Api {
                                 &bytes,
                                 "application/json",
                             )?;
-                            trace.body_bytes += bytes.len();
+                            *used += bytes.len();
                             return Ok(json!({"run_id": id}));
                         }
                         request.data["body_omitted_reason"] = json!("run_byte_limit");
@@ -484,12 +489,14 @@ impl Api {
         }
     }
 
-    pub(crate) fn pi_outcome(&self) -> Result<Option<PiOutcome>> {
-        Ok(self
-            .traces
-            .lock()
-            .map_err(|_| anyhow!("Core trace lock poisoned"))?
-            .latest_outcome)
+    // Automatic mode runs a single turn. Diagnostic storage is best-effort
+    // and must never determine whether the CLI reports success.
+    pub(crate) fn settle(&self, outcome: PiOutcome) -> bool {
+        self.outcome.set(outcome).is_ok()
+    }
+
+    pub(crate) fn pi_outcome(&self) -> Option<PiOutcome> {
+        self.outcome.get().copied()
     }
 
     pub async fn close(&self) {
@@ -886,6 +893,59 @@ mod tests {
         assert!(output.contains("Synthetic prompt") && output.contains("[REDACTED]"));
         assert!(output.contains("event_byte_limit"));
         assert!(!output.contains(api.token()) && !output.contains("ignored-secret"));
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_request_budget_preserves_completions_and_does_not_settle_pi() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(crate::trace::FILE_NAME);
+        let api = Api::new(
+            "fixture".to_owned(),
+            path.clone(),
+            json!([]),
+            |_, _| Ok(Value::Null),
+            |_| Ok(None),
+            || {},
+        )?;
+        let record = |id: Option<i64>, event: &str, data: Value, body: Option<String>| {
+            api.trace(TraceRequest {
+                session: "budget".into(),
+                run_id: id,
+                event: event.into(),
+                data,
+                body,
+            })
+        };
+        let id = record(None, "start", json!({}), None)?["run_id"]
+            .as_i64()
+            .unwrap();
+        let prompt = json!({"text":"x".repeat(MAX_TRACE_EVENT_BODY - 32)}).to_string();
+        for _ in 0..=MAX_TRACE_DIRECTION_BYTES / MAX_TRACE_EVENT_BODY {
+            record(
+                Some(id),
+                "provider.request",
+                json!({}),
+                Some(prompt.clone()),
+            )?;
+        }
+        let completion = json!({"completion":{"content":[{"type":"text","text":"last answer"}]}});
+        record(
+            Some(id),
+            "provider.completion",
+            json!({}),
+            Some(completion.to_string()),
+        )?;
+        record(Some(id), "finish", json!({"status":"completed"}), None)?;
+        let mut output = Vec::new();
+        crate::trace::export(&path, id, &mut output)?;
+        assert!(String::from_utf8(output)?.contains("run_byte_limit"));
+        let page = crate::trace::dashboard::page(&path, Some(id), None, None, 10)?;
+        assert_eq!(page["items"][0]["text"], "last answer");
+        assert_eq!(api.pi_outcome(), None);
+        assert!(api.settle(PiOutcome::OutputLimit));
+        assert!(!api.settle(PiOutcome::Completed));
+        assert_eq!(api.pi_outcome(), Some(PiOutcome::OutputLimit));
         Ok(())
     }
 }

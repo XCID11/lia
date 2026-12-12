@@ -173,21 +173,17 @@ fn histogram_in_snapshot(
 ) -> Result<Value> {
     let mut search = search.clone();
     let local_bounds = search.local_bounds(basis.is_local(), !basis.is_local())?;
-    let (ranges, classification_error) = statuses_for_view(conn, state, &search)?;
+    let (ranges, classification_error) = match statuses_for_view(state, &search) {
+        Ok(result) => result,
+        Err(error) if error.is::<coverage::Unavailable>() => {
+            return Ok(json!({"available":false,"classification_complete":false,
+                "classification_error":error.to_string(),"complete":false,"buckets":[],
+                "interval":requested.name(),"interval_step":1,"from":null,"to":null,"unknown_timestamps":null,
+                "time_basis":basis}));
+        }
+        Err(error) => return Err(error),
+    };
     let classification_complete = classification_error.is_none();
-    if !classification_complete
-        && search.classification.as_ref().is_some_and(|statuses| {
-            !statuses.is_empty()
-                && !RecordStatus::ALL
-                    .iter()
-                    .all(|status| statuses.contains(status))
-        })
-    {
-        return Ok(json!({"available":false,"classification_complete":false,
-            "classification_error":classification_error,"complete":false,"buckets":[],
-            "interval":requested.name(),"interval_step":1,"from":null,"to":null,"unknown_timestamps":null,
-            "time_basis":basis}));
-    }
 
     let _filter = coverage::prepare_filter_from_ranges(conn, &mut search, &ranges)?;
     let (interval, step) = requested.choose(indexed_bounds(conn, &search, basis)?);
@@ -432,14 +428,8 @@ pub(crate) fn records_page(
     after_id: Option<i64>,
 ) -> Result<Value> {
     let mut search = search.clone();
-    let (ranges, classification_error) = statuses_for_view(conn, state, &search)?;
-    let _filter = filter_for_view(
-        conn,
-        state,
-        &mut search,
-        &ranges,
-        classification_error.is_none(),
-    )?;
+    let (ranges, classification_error) = statuses_for_view(state, &search)?;
+    let _filter = coverage::prepare_filter_from_ranges(conn, &mut search, &ranges)?;
     let mut page =
         query::records_page_projected(conn, &search, limit, offset, order, after_id, None)?;
     annotate_records(&mut page, &ranges, classification_error.as_deref())?;
@@ -455,9 +445,9 @@ pub(crate) fn groups_page(
     offset: usize,
 ) -> Result<Value> {
     let mut search = search.clone();
-    let (ranges, classification_error) = statuses_for_view(conn, state, &search)?;
+    let (ranges, classification_error) = statuses_for_view(state, &search)?;
     let known = classification_error.is_none();
-    let _filter = filter_for_view(conn, state, &mut search, &ranges, known)?;
+    let _filter = coverage::prepare_filter_from_ranges(conn, &mut search, &ranges)?;
     let stage = TimelineStatuses::new(conn, &ranges)?;
     let review_counts = if !known {
         query::GroupReviewCounts::Unavailable
@@ -475,30 +465,13 @@ pub(crate) fn groups_page(
     Ok(page)
 }
 
-fn filter_for_view<'a>(
-    conn: &'a Connection,
-    state: &State,
-    search: &mut Search,
-    ranges: &[StatusRange],
-    known: bool,
-) -> Result<coverage::FilterTables<'a>> {
-    if known {
-        coverage::prepare_filter_from_ranges(conn, search, ranges)
-    } else {
-        // Some old exact-source decisions can be replayed for an explicit filter.
-        // Their badges still require a proven frozen status snapshot.
-        coverage::prepare_filter(conn, state, search)
-    }
-}
-
-pub(crate) fn statuses_for_view(
-    conn: &Connection,
-    state: &State,
-    search: &Search,
-) -> Result<(Vec<StatusRange>, Option<String>)> {
-    match coverage::effective_status_ranges(conn, state, search) {
+fn statuses_for_view(state: &State, search: &Search) -> Result<(Vec<StatusRange>, Option<String>)> {
+    match coverage::effective_status_ranges(state) {
         Ok(ranges) => Ok((ranges, None)),
-        Err(error) if error.is::<coverage::Unavailable>() => {
+        // A badge may be omitted, but a requested status filter must remain exact.
+        Err(error)
+            if error.is::<coverage::Unavailable>() && !coverage::needs_status_ranges(search) =>
+        {
             Ok((Vec::new(), Some(error.to_string())))
         }
         Err(error) => Err(error),
@@ -691,7 +664,7 @@ mod tests {
 
         let mut records = json!({"items":[{"id":2,"parsed_fields":{"code":9007199254740993_u64}},
             {"id":9007199254740993_i64}],"next_after_id":9007199254740993_i64});
-        let (ranges, error) = statuses_for_view(&conn, &state, &dataset)?;
+        let (ranges, error) = statuses_for_view(&state, &dataset)?;
         annotate_records(&mut records, &ranges, error.as_deref())?;
         assert_eq!(records["items"][0]["classification"], "suspicious");
         assert_eq!(
@@ -843,61 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_classification_degrades_colours_and_fails_closed_when_filtered() -> Result<()> {
-        let folder = tempfile::tempdir()?;
-        let original = folder.path().join("events.jsonl");
-        fs::write(
-            &original,
-            "{\"timestamp\":\"2026-11-10T00:15:00Z\",\"action\":\"auth\"}\n",
-        )?;
-        let mut conn = Connection::open_in_memory()?;
-        ingest::init(&conn)?;
-        ingest::import_with_cancel(
-            &mut conn,
-            std::slice::from_ref(&original),
-            &ingest::ImportOptions::default(),
-            &AtomicBool::new(false),
-        )?;
-        let state_path = folder.path().join("case.sqlite");
-        let state = State::open(&state_path)?;
-        state.record_classification(
-            &json!({"text":"auth"}),
-            1,
-            1,
-            "benign",
-            "Legacy fixture",
-            &[1],
-            "fixture",
-            &[(1, 1)],
-        )?;
-        rusqlite::Connection::open(state_path)?
-            .execute("UPDATE classifications SET membership_id = NULL", [])?;
-        fs::remove_file(original)?;
-        let search = Search::default();
-        let plain = histogram(
-            &conn,
-            &state,
-            &search,
-            HistogramInterval::Minute,
-            TimeBasis::Utc,
-        )?;
-        assert_eq!(plain["available"], true);
-        assert_eq!(plain["classification_complete"], false);
-        assert_eq!(plain["buckets"][0]["count"], 1);
-        assert!(plain["buckets"][0]["unreviewed"].is_null());
-        let filter = Search {
-            classification: Some(vec![RecordStatus::Unreviewed]),
-            ..search
-        };
-        let unavailable = histogram(
-            &conn,
-            &state,
-            &filter,
-            HistogramInterval::Hour,
-            TimeBasis::Utc,
-        )?;
-        assert_eq!(unavailable["available"], false);
-        assert_eq!(unavailable["buckets"], json!([]));
+    fn minute_histogram_widens_for_multi_year_data() -> Result<()> {
         let short = normalize_bound("2026-01-01T00:00:00Z")?;
         let long = normalize_bound("2028-01-01T00:00:00Z")?;
         assert_eq!(

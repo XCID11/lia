@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use duckdb::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use crate::{
     inventory,
     query::{
-        CONTENT_UNAVAILABLE, CURRENT_SOURCE, ClassifiedIds, ClassifiedRanges, Membership,
-        RECORDS_FROM, RecordStatus, Search, has_unparsed_members, matching_members, source_scope,
+        CURRENT_SOURCE, ClassifiedIds, ClassifiedRanges, Membership, RECORDS_FROM, RecordStatus,
+        Search, source_scope,
     },
     state::State,
 };
@@ -32,7 +32,7 @@ pub fn summary(conn: &Connection, state: &State) -> Result<Value> {
 }
 
 fn indexed_summary(conn: &Connection, state: &State) -> Result<Value> {
-    let (rules, legacy, mut boundaries) = match boundaries(conn, state, None, false) {
+    let (rules, mut boundaries) = match boundaries(state) {
         Ok(result) => result,
         Err(error) => return Ok(error.downcast::<Unavailable>()?.response()),
     };
@@ -43,8 +43,6 @@ fn indexed_summary(conn: &Connection, state: &State) -> Result<Value> {
         "available": true,
         "scope": "current_sources",
         "active_classifications": rules,
-        "legacy_classifications": legacy,
-        "membership_frozen": legacy == 0,
         "records": records,
         "reviewed": reviewed,
         "benign": benign,
@@ -54,19 +52,9 @@ fn indexed_summary(conn: &Connection, state: &State) -> Result<Value> {
     }))
 }
 
-fn boundaries(
-    conn: &Connection,
-    state: &State,
-    requested: Option<&Search>,
-    frozen_only: bool,
-) -> Result<(usize, usize, Vec<Boundary>)> {
+fn boundaries(state: &State) -> Result<(usize, Vec<Boundary>)> {
     let active = state.classifications()?;
-    let unavailable = |reason| Unavailable {
-        rules: active.len(),
-        reason,
-    };
     let mut boundaries = Vec::new();
-    let mut legacy_classifications = 0;
     for (priority, rule) in active.iter().enumerate() {
         let status = match rule.status.as_str() {
             "benign" => 0,
@@ -74,108 +62,30 @@ fn boundaries(
             "undetermined" => 2,
             status => bail!("Unknown classification status {status:?}"),
         };
-        let members = match state.classification_members(rule.id)? {
-            Some(members) => members,
-            None => {
-                legacy_classifications += 1;
-                let mut scope = rule.scope.clone();
-                if let Some(scope) = scope.as_object_mut() {
-                    scope.remove("selection_coverage");
-                }
-                let selector = Search::from_audit_scope(scope)
-                    .with_context(|| format!("Read legacy classification {}", rule.id))?;
-                let requested_source = requested.and_then(|scope| scope.source);
-                let requested_id = requested.and_then(|scope| scope.id);
-                let historical = requested_source.is_some() || requested_id.is_some();
-                if historical || selector.source.is_some() || selector.id.is_some() {
-                    let contributes: bool = conn.query_row(
-                        &format!(
-                            "SELECT EXISTS (SELECT 1 FROM {RECORDS_FROM}
-                                 WHERE (?4 OR ({CURRENT_SOURCE})) AND records.batch_id <= ?1
-                                   AND (?2 IS NULL OR source_id=?2)
-                                   AND (?3 IS NULL OR records.id=?3)
-                                   AND (?5 IS NULL OR source_id=?5)
-                                   AND (?6 IS NULL OR records.id=?6))"
-                        ),
-                        params![
-                            rule.max_batch_id,
-                            selector.source,
-                            selector.id,
-                            historical,
-                            requested_source,
-                            requested_id
-                        ],
-                        |row| row.get(0),
-                    )?;
-                    if !contributes {
-                        continue;
-                    }
-                }
-                if frozen_only {
-                    return Err(unavailable(
-                        "Some classifications lack frozen membership. Recreate those decisions to show classification colours for these records.",
-                    ).into());
-                }
-                if selector.uses_versioned_group_keys() || selector.has_submicrosecond_bounds()? {
-                    return Err(unavailable(
-                        "A legacy classification uses earlier group keys or fractional timestamp bounds. Replace it with a frozen classification.",
-                    ).into());
-                }
-                if selector.classification.is_some() {
-                    return Err(unavailable(
-                        "A legacy classification depends on an earlier classification state. Replace it with a frozen classification.",
-                    ).into());
-                }
-                if requested.is_some() && selector.source.is_none() && selector.id.is_none() {
-                    return Err(unavailable(
-                        "A legacy classification did not save the source membership for its original decision. Replace it with a frozen classification to filter by state.",
-                    ).into());
-                }
-                if has_unparsed_members(conn, &selector, rule.max_batch_id)? {
-                    return Err(unavailable(
-                        "A legacy classification cannot be replayed completely because some candidate records lack confirmed parsed fields.",
-                    ).into());
-                }
-                match matching_members(conn, &selector, rule.max_batch_id) {
-                    Ok((count, members)) if count == rule.count => members,
-                    Ok(_) => {
-                        return Err(unavailable(
-                            "A legacy classification no longer matches its saved count. Replace it with a frozen classification.",
-                        ).into());
-                    }
-                    Err(error) if error.to_string().contains(CONTENT_UNAVAILABLE) => {
-                        return Err(unavailable(
-                            "A legacy classification requires an original log that is missing or changed.",
-                        ).into());
-                    }
-                    Err(error) => return Err(error),
-                }
+        let members = state.classification_members(rule.id)?;
+        ensure!(
+            boundaries.len() / 2 + members.len() <= MAX_RANGES,
+            Unavailable {
+                rules: active.len()
             }
-        };
-        if boundaries.len() / 2 + members.len() > MAX_RANGES {
-            return Err(unavailable(
-                "Too many disjoint classification ranges to evaluate aggregate coverage.",
-            )
-            .into());
-        }
+        );
         for (start, end) in members {
             // Exclusive u64 ends also represent a potential last i64 record ID.
             boundaries.push((start as u64, true, priority, status));
             boundaries.push((end as u64 + 1, false, priority, status));
         }
     }
-    Ok((active.len(), legacy_classifications, boundaries))
+    Ok((active.len(), boundaries))
 }
 
 #[derive(Debug)]
 pub(crate) struct Unavailable {
     rules: usize,
-    reason: &'static str,
 }
 
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.reason)
+        f.write_str("Too many disjoint classification ranges to evaluate aggregate coverage.")
     }
 }
 
@@ -184,8 +94,17 @@ impl std::error::Error for Unavailable {}
 impl Unavailable {
     fn response(self) -> Value {
         json!({"available":false,"scope":"current_sources",
-               "active_classifications":self.rules,"reason":self.reason})
+               "active_classifications":self.rules,"reason":self.to_string()})
     }
+}
+
+pub(crate) fn needs_status_ranges(search: &Search) -> bool {
+    search.classification.as_ref().is_some_and(|statuses| {
+        !statuses.is_empty()
+            && !RecordStatus::ALL
+                .iter()
+                .all(|status| statuses.contains(status))
+    })
 }
 
 pub(crate) fn prepare_filter<'a>(
@@ -193,46 +112,19 @@ pub(crate) fn prepare_filter<'a>(
     state: &State,
     search: &mut Search,
 ) -> Result<FilterTables<'a>> {
-    let Some(statuses) = &search.classification else {
-        return Ok(FilterTables(None));
+    let ranges = if needs_status_ranges(search) {
+        effective_status_ranges(state)?
+    } else {
+        Vec::new()
     };
-    ensure!(
-        statuses.len() <= RecordStatus::ALL.len(),
-        "Choose up to four classification statuses"
-    );
-    let negate = statuses.contains(&RecordStatus::Unreviewed);
-    let mut ranges = Membership::new();
-    if !statuses.is_empty()
-        && !RecordStatus::ALL
-            .iter()
-            .all(|status| statuses.contains(status))
-    {
-        let (_, _, mut boundaries) = boundaries(conn, state, Some(search), false)?;
-        for_each_effective(&mut boundaries, |start, stop, status| {
-            if statuses.contains(&RecordStatus::ALL[status]) != negate {
-                let (first, last) = (start as i64, (stop - 1) as i64);
-                if let Some((_, previous)) = ranges.last_mut()
-                    && previous.checked_add(1) == Some(first)
-                {
-                    *previous = last;
-                } else {
-                    ranges.push((first, last));
-                }
-            }
-        });
-    }
-    stage_filter(conn, search, negate, ranges)
+    prepare_filter_from_ranges(conn, search, &ranges)
 }
 
 pub(crate) type StatusRange = (i64, i64, RecordStatus);
 
 /// Resolve newest applicable decisions without reopening original payloads.
-pub(crate) fn effective_status_ranges(
-    conn: &Connection,
-    state: &State,
-    search: &Search,
-) -> Result<Vec<StatusRange>> {
-    let (_, _, mut boundaries) = boundaries(conn, state, Some(search), true)?;
+pub(crate) fn effective_status_ranges(state: &State) -> Result<Vec<StatusRange>> {
+    let (_, mut boundaries) = boundaries(state)?;
     let mut ranges: Vec<StatusRange> = Vec::new();
     for_each_effective(&mut boundaries, |start, stop, status| {
         let start = start as i64;
@@ -275,15 +167,6 @@ pub(crate) fn prepare_filter_from_ranges<'a>(
             }
         }
     }
-    stage_filter(conn, search, negate, ranges)
-}
-
-fn stage_filter<'a>(
-    conn: &'a Connection,
-    search: &mut Search,
-    negate: bool,
-    ranges: Membership,
-) -> Result<FilterTables<'a>> {
     let (ranges, tables) = if ranges.len() <= INLINE_RANGES {
         (ClassifiedRanges::Inline(ranges), FilterTables(None))
     } else {
@@ -404,7 +287,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_scope_replay_requires_only_originals_in_current_coverage() -> Result<()> {
+    fn frozen_coverage_survives_missing_originals_and_excludes_retired_records() -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let source = workspace.path().join("sample.log");
         std::fs::write(&source, "sample event\n")?;
@@ -419,7 +302,7 @@ mod tests {
         )?;
         let state_path = workspace.path().join("investigation.sqlite");
         let state = State::open(&state_path)?;
-        let id = state.record_classification(
+        state.record_classification(
             &json!({"source":1,"text":"sample"}),
             1,
             1,
@@ -439,20 +322,7 @@ mod tests {
         assert_eq!(coverage["scope_basis"], "indexed_records");
         assert_eq!(coverage["inventory_scope"]["missing"], 1);
         std::fs::rename(&original, &source)?;
-        rusqlite::Connection::open(&state_path)?.execute(
-            "UPDATE classifications SET membership_id = NULL WHERE id = ?1",
-            [id],
-        )?;
-        assert_eq!(summary(&logs, &state)?["reviewed"], 1);
-        std::fs::remove_file(&source)?;
-        let coverage = summary(&logs, &state)?;
-        assert_eq!(coverage["available"], false);
-        assert!(
-            coverage["reason"]
-                .as_str()
-                .unwrap()
-                .contains("missing or changed")
-        );
+        assert_eq!(summary(&logs, &state)?["complete"], true);
         crate::ingest::archive_source(&logs, 1)?;
         let current = workspace.path().join("current.log");
         std::fs::write(&current, "another event in a current source\n")?;
@@ -465,6 +335,36 @@ mod tests {
         let coverage = summary(&logs, &state)?;
         assert_eq!(coverage["available"], true);
         assert_eq!(coverage["unreviewed"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_membership_cannot_replay_a_selector_or_become_unreviewed() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let path = workspace.path().join("investigation.sqlite");
+        let state = State::open(&path)?;
+        state.record_classification(
+            &json!({"id":1}),
+            1,
+            1,
+            "benign",
+            "Verified record",
+            &[1],
+            "analyst",
+            &[(1, 1)],
+        )?;
+        let db = rusqlite::Connection::open(&path)?;
+        db.pragma_update(None, "foreign_keys", "OFF")?;
+        db.execute("DELETE FROM classification_memberships", [])?;
+        let error = effective_status_ranges(&state).unwrap_err();
+        assert!(error.to_string().contains("no frozen membership"));
+        let logs = Connection::open_in_memory()?;
+        let mut selection = Search {
+            classification: Some(vec![RecordStatus::Unreviewed]),
+            ..Search::default()
+        };
+        assert!(prepare_filter(&logs, &state, &mut selection).is_err());
+        assert!(indexed_summary(&logs, &state).is_err());
         Ok(())
     }
 
@@ -484,26 +384,23 @@ mod tests {
 
     #[test]
     fn computes_effective_counts_across_overlapping_rules_and_later_batches() -> Result<()> {
-        let logs = Connection::open_in_memory()?;
-        logs.execute_batch(
-            "CREATE TABLE sources (id BIGINT, active BOOLEAN, archived BOOLEAN, path VARCHAR,
-                   byte_size BIGINT, modified_unix_ns BIGINT, file_identity VARCHAR,
-                   sha256 VARCHAR, options VARCHAR, filtered BIGINT, compressed BOOLEAN,
-                   location_order BIGINT);
-             INSERT INTO sources (id, active, archived, path, filtered) VALUES
-                 (1, true, false, '/sample/current.log', 0),
-                 (2, false, true, '/sample/archived.log', 0);
-             CREATE TABLE records (id BIGINT, batch_id BIGINT, source_id BIGINT, raw_message VARCHAR,
-                   byte_offset BIGINT, byte_length BIGINT);
-             INSERT INTO records VALUES
-                (1, 1, 1, 'login failed', 0, 12),
-                (2, 1, 1, 'login failed for test account', 13, 29),
-                (3, 1, 1, 'login accepted', 43, 14),
-                (4, 2, 1, NULL, 0, 12),
-                (5, 3, 2, NULL, 0, 12),
-                (6, 4, 1, NULL, 12, 12);",
-        )?;
         let workspace = tempfile::tempdir()?;
+        let source = workspace.path().join("sample.log");
+        let mut logs = Connection::open_in_memory()?;
+        crate::ingest::init(&logs)?;
+        crate::reference::register(&logs)?;
+        let mut text =
+            String::from("login failed\nlogin failed for test account\nlogin accepted\n");
+        for append in ["", "login failed\n", "login failed\n"] {
+            text.push_str(append);
+            std::fs::write(&source, &text)?;
+            crate::ingest::import_with_cancel(
+                &mut logs,
+                std::slice::from_ref(&source),
+                &crate::ingest::ImportOptions::default(),
+                &std::sync::atomic::AtomicBool::new(false),
+            )?;
+        }
         let state = State::open(&workspace.path().join("investigation.sqlite"))?;
         assert_eq!(summary(&logs, &state)?["unreviewed"], 5);
 
@@ -544,7 +441,7 @@ mod tests {
         assert_eq!(coverage["undetermined"], 1);
         assert_eq!(coverage["unreviewed"], 2);
 
-        logs.execute("UPDATE records SET raw_message = NULL", [])?;
+        std::fs::remove_file(&source)?;
         state.undo_classification(exception, "reviewer")?;
         let coverage = summary(&logs, &state)?;
         assert_eq!(coverage["reviewed"], 3);

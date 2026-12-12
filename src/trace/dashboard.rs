@@ -1,9 +1,9 @@
 //! A read-only projection of Pi history. Never serve a trace export to the browser.
-use super::{VERSION, export_body, open_reader, schema_version};
+use super::{export_body, open_reader};
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Value, json};
-use std::{io::ErrorKind, path::Path};
+use std::path::Path;
 
 pub(crate) fn page(
     path: &Path,
@@ -12,14 +12,9 @@ pub(crate) fn page(
     after: Option<i64>,
     limit: usize,
 ) -> Result<Value> {
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Ok(json!({"items": [], "truncated": false}));
-        }
-        Ok(meta) if meta.is_file() => {}
-        _ => bail!("Trace store unavailable"),
-    }
-    let db = open_reader(path)?;
+    let Some(db) = open_reader(path)? else {
+        return Ok(json!({"items": [], "truncated": false}));
+    };
     let tx = db.unchecked_transaction()?;
     let response = match run {
         None => runs(&tx, before, limit)?,
@@ -61,46 +56,29 @@ fn metadata(row: &Row<'_>, index: usize) -> rusqlite::Result<Value> {
 }
 
 fn events(db: &Connection, run: i64, after: i64, limit: usize) -> Result<Value> {
-    let column = if schema_version(db)? == 1 {
-        "1"
-    } else {
-        "format_version"
-    };
-    let Some((info, version)) = db
+    let Some(info) = db
         .query_row(
-            &format!("SELECT {RUN_COLUMNS},{column} FROM trace_runs WHERE id=?1"),
+            &format!("SELECT {RUN_COLUMNS} FROM trace_runs WHERE id=?1"),
             [run],
-            |row| Ok((summary(row)?, row.get::<_, i64>(5)?)),
+            summary,
         )
         .optional()?
     else {
         return Ok(json!({"items": [], "truncated": false}));
     };
     // Read only bounded completion bodies, never input messages or prompt history.
-    let (join, format, digest) = match version {
-        1 => (
-            "trace_blobs b ON b.sha256=e.body_sha256",
-            "e.body_format",
-            "e.body_sha256",
-        ),
-        VERSION => (
-            "trace_event_bodies b ON b.run_id=e.run_id AND b.sequence=e.sequence",
-            "b.format",
-            "NULL",
-        ),
-        _ => bail!("Unsupported trace run format"),
-    };
-    let mut query = db.prepare(&format!(
+    let mut query = db.prepare(
         "SELECT e.sequence,e.recorded_at,e.kind,e.round,
                 CASE WHEN length(CAST(e.data AS BLOB))<=32768 THEN e.data END,
-                b.byte_count,b.encoding,b.bytes,{digest}
-         FROM trace_events e LEFT JOIN {join}
-           AND e.kind='provider.completion' AND {format}='application/json'
+                b.byte_count,b.encoding,b.bytes
+         FROM trace_events e LEFT JOIN trace_event_bodies b
+           ON b.run_id=e.run_id AND b.sequence=e.sequence
+           AND e.kind='provider.completion' AND b.format='application/json'
            AND b.byte_count BETWEEN 0 AND 131072 AND length(b.bytes)<=131072
          WHERE e.run_id=?1 AND e.sequence>?2
            AND e.kind IN ('provider.completion','tool.status','skill.read','session.compacted','run.finished')
          ORDER BY e.sequence LIMIT ?3"
-    ))?;
+    )?;
     let mut rows = query.query(params![run, after, limit + 1])?;
     let mut items: Vec<Value> = Vec::new();
     while let Some(row) = rows.next()? {
@@ -154,7 +132,6 @@ fn completion(row: &Row<'_>) -> Result<Vec<Value>> {
         row.get(5)?,
         row.get(6)?,
         row.get(7)?,
-        row.get(8)?,
     )?;
     let mut value: Value = serde_json::from_str(&body.content)?;
     match value.pointer_mut("/completion/content").map(Value::take) {

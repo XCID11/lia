@@ -26,12 +26,12 @@ use duckdb::{
 };
 use flate2::bufread::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, value::RawValue};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
     ingest::{ImportOptions, LogFormat, ParserRule, ReferenceParser, decode_message},
-    projection::{self, SelectedValue, Selection},
+    projection::{self, Selection},
     query::Predicate,
 };
 
@@ -702,7 +702,6 @@ pub(crate) struct FieldSampleSource<'a> {
 }
 
 pub(crate) enum FieldSample {
-    Cached(String),
     Parsed(Value),
     ParseFailed,
     OriginalUnavailable,
@@ -1224,10 +1223,8 @@ impl CompiledExpr {
 
     fn evaluate(&self, row: &mut PredicateRow<'_>) -> Option<bool> {
         match self {
-            Self::Text(needle) => row
-                .text
-                .map(|text| needle.matches_text(text, &mut row.folded)),
-            Self::Regex(regex) => row.text.map(|text| regex.is_match(text)),
+            Self::Text(needle) => Some(needle.matches_text(row.text, &mut row.folded)),
+            Self::Regex(regex) => Some(regex.is_match(row.text)),
             Self::Field { target, expected } => row.field_matches(target, expected),
             Self::And(terms) => Self::combine(terms, row, false),
             Self::Or(terms) => Self::combine(terms, row, true),
@@ -1313,59 +1310,33 @@ impl<'a> PredicateArguments<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum FieldSource<'a> {
-    Unknown,
-    FromRecord(&'a ReferenceParser),
-    Cached(&'a str),
-}
-
-enum PredicateFields<'a> {
-    Parsed(Value),
-    Cached(CachedFields<'a>),
-}
-
 struct PredicateRow<'a> {
-    text: Option<&'a str>,
-    fields: FieldSource<'a>,
+    text: &'a str,
+    parser: Option<&'a ReferenceParser>,
     folded: Option<String>,
-    parsed: OnceCell<Option<PredicateFields<'a>>>,
+    parsed: OnceCell<Value>,
 }
 
 impl<'a> PredicateRow<'a> {
-    fn new(text: Option<&'a str>, fields: FieldSource<'a>) -> Self {
+    fn new(text: &'a str, parser: Option<&'a ReferenceParser>) -> Self {
         Self {
             text,
-            fields,
+            parser,
             folded: None,
             parsed: OnceCell::new(),
         }
     }
 
     fn field_matches(&self, target: &FieldTarget, expected: &str) -> Option<bool> {
-        let fields = self.parsed.get_or_init(|| match self.fields {
-            FieldSource::Unknown => None,
-            FieldSource::FromRecord(parser) => self
-                .text
-                .map(|text| PredicateFields::Parsed(parser.fields_value(text, false))),
-            FieldSource::Cached(json) => CachedFields::parse(json, true).ok().map(|fields| {
-                fields.map_or(
-                    PredicateFields::Parsed(Value::Null),
-                    PredicateFields::Cached,
-                )
-            }),
-        });
-        match fields.as_ref()? {
-            PredicateFields::Cached(values) => target
-                .cached(values)
-                .ok()
-                .map(|value| value == Some(expected)),
-            PredicateFields::Parsed(values) => Some(
-                target
-                    .parsed(values)
-                    .is_some_and(|value| exact_json_eq(value, expected)),
-            ),
-        }
+        let parser = self.parser?;
+        let fields = self
+            .parsed
+            .get_or_init(|| parser.fields_value(self.text, false));
+        Some(
+            target
+                .parsed(fields)
+                .is_some_and(|value| exact_json_eq(value, expected)),
+        )
     }
 }
 
@@ -1428,15 +1399,15 @@ impl VArrowScalar for ReferencePredicate {
                 }
                 let predicate = predicates.at(row, state).map_err(io::Error::other)?;
                 let fields = if predicate.uses_fields && known_fields.value(row) {
-                    FieldSource::FromRecord(parsers.at(row).map_err(io::Error::other)?)
+                    Some(parsers.at(row).map_err(io::Error::other)?)
                 } else {
-                    FieldSource::Unknown
+                    None
                 };
                 reader.with_bytes(range.offset, range.captured, generation, |bytes| {
                     let message = decode_message(bytes, false);
                     predicate
                         .expr
-                        .evaluate(&mut PredicateRow::new(Some(&message), fields))
+                        .evaluate(&mut PredicateRow::new(&message, fields))
                 })
             },
             |value| {
@@ -1454,30 +1425,16 @@ impl VArrowScalar for CachedPredicate {
     type State = Arc<PredicateState>;
 
     fn signatures() -> Vec<ArrowFunctionSignature> {
-        vec![ArrowFunctionSignature::exact(
-            vec![
-                DataType::Utf8,
-                DataType::Boolean,
-                DataType::Utf8,
-                DataType::Boolean,
-                DataType::Boolean,
-                DataType::Utf8,
-                DataType::Utf8,
-                DataType::Utf8,
-                DataType::Utf8,
-            ],
-            DataType::Boolean,
-        )]
+        let mut parameters = vec![DataType::Utf8, DataType::Boolean];
+        parameters.extend([const { DataType::Utf8 }; 4]);
+        vec![ArrowFunctionSignature::exact(parameters, DataType::Boolean)]
     }
 
     fn invoke(state: &Self::State, input: RecordBatch) -> ScalarResult {
         let text = column::<StringArray>(&input, 0)?;
-        let text_present = column::<BooleanArray>(&input, 1)?;
-        let parsed = column::<StringArray>(&input, 2)?;
-        let parsed_present = column::<BooleanArray>(&input, 3)?;
-        let known_fields = column::<BooleanArray>(&input, 4)?;
-        let mut parsers = ParserArguments::new(&input, 5)?;
-        let mut predicates = PredicateArguments::new(&input, 8)?;
+        let known_fields = column::<BooleanArray>(&input, 1)?;
+        let mut parsers = ParserArguments::new(&input, 2)?;
+        let mut predicates = PredicateArguments::new(&input, 5)?;
         let generation = read_generation();
         let mut result = BooleanBuilder::new();
         for row in 0..input.num_rows() {
@@ -1487,19 +1444,16 @@ impl VArrowScalar for CachedPredicate {
                 continue;
             }
             let predicate = predicates.at(row, state)?;
-            let raw = text_present.value(row).then(|| text.value(row));
-            let fields = if predicate.uses_fields && known_fields.value(row) {
-                if parsed_present.value(row) {
-                    FieldSource::Cached(parsed.value(row))
-                } else if raw.is_some() {
-                    FieldSource::FromRecord(parsers.at(row)?)
-                } else {
-                    FieldSource::Unknown
-                }
+            let parser = if predicate.uses_fields && known_fields.value(row) {
+                Some(parsers.at(row)?)
             } else {
-                FieldSource::Unknown
+                None
             };
-            result.append_option(predicate.expr.evaluate(&mut PredicateRow::new(raw, fields)));
+            result.append_option(
+                predicate
+                    .expr
+                    .evaluate(&mut PredicateRow::new(text.value(row), parser)),
+            );
         }
         Ok(Arc::new(result.finish()))
     }
@@ -1817,43 +1771,6 @@ fn encode_field<const PREVIEW: bool>(value: Option<&Value>) -> serde_json::Resul
     field_key(value)
 }
 
-fn encode_cached_field<const PREVIEW: bool>(json: &str, field: &str) -> serde_json::Result<String> {
-    if !json.trim_start().starts_with('{') {
-        return Ok(String::new());
-    }
-    // Materialization stores the parser's serialized fields. Borrow the
-    // selected member verbatim: parsing a float a second time can change it.
-    let fields: HashMap<String, &RawValue> = serde_json::from_str(json)?;
-    let Some(value) = fields.get(field).map(|value| value.get()) else {
-        return Ok(String::new());
-    };
-    if !PREVIEW {
-        let mut digest = field_hasher();
-        digest.update(value.as_bytes());
-        return Ok(format!("{:x}", digest.finalize()));
-    }
-    serde_json::to_string(&cached_field_preview(value)?)
-}
-
-fn cached_field_preview(value: &str) -> serde_json::Result<FieldPreview> {
-    let kind = match value.as_bytes()[0] {
-        b'n' => "NULL",
-        b't' | b'f' => "BOOLEAN",
-        b'"' => {
-            return Ok(FieldPreview::new(
-                &serde_json::from_str::<String>(value)?,
-                "VARCHAR",
-            ));
-        }
-        b'[' => "ARRAY",
-        b'{' => "OBJECT",
-        _ if value.contains(['.', 'e', 'E']) => "DOUBLE",
-        b'-' => "BIGINT",
-        _ => "UBIGINT",
-    };
-    Ok(FieldPreview::new(value, kind))
-}
-
 pub(crate) fn validate_group_fields(fields: &[String]) -> Result<()> {
     ensure!((2..=4).contains(&fields.len()), "Group by 2–4 fields");
     validate_group_field_names(fields)
@@ -1979,16 +1896,6 @@ impl FieldTarget {
             None => value.get(&self.name),
         }
     }
-
-    fn cached<'a>(&self, fields: &CachedFields<'a>) -> serde_json::Result<Option<&'a str>> {
-        match (&self.path, fields) {
-            (Some(path), _) => fields.at_path(path),
-            (None, CachedFields::Object(members)) => {
-                Ok(members.get(&self.name).map(|value| value.get()))
-            }
-            (None, CachedFields::Array(_)) => Ok(None),
-        }
-    }
 }
 
 pub(crate) struct DiagnosticField {
@@ -2040,99 +1947,16 @@ fn diagnostic_value_type(value: &Value) -> &'static str {
     }
 }
 
-impl FieldSample {
-    pub(crate) fn observe(
-        &self,
-        fields: &[&DiagnosticField],
-    ) -> serde_json::Result<Vec<Option<FieldObservation>>> {
-        match self {
-            Self::Cached(raw) => {
-                let cached = CachedFields::parse(raw, true)?;
-                fields
-                    .iter()
-                    .map(|field| {
-                        let value = cached
-                            .as_ref()
-                            .map(|values| field.target.cached(values))
-                            .transpose()?
-                            .flatten();
-                        Ok(value.map(|value| FieldObservation {
-                            kind: diagnostic_json_type(value),
-                            equal: field.expected.as_deref() == Some(value),
-                        }))
-                    })
-                    .collect()
-            }
-            Self::Parsed(fields_value) => Ok(fields
-                .iter()
-                .map(|field| {
-                    let value = field.target.parsed(fields_value);
-                    value.map(|value| {
-                        let equal = field
-                            .expected
-                            .as_deref()
-                            .is_some_and(|expected| exact_json_eq(value, expected));
-                        FieldObservation {
-                            kind: diagnostic_value_type(value),
-                            equal,
-                        }
-                    })
-                })
-                .collect()),
-            _ => unreachable!("Only parsed sample records can be observed"),
-        }
-    }
-}
-
-struct TupleField {
-    name: String,
-    segments: Vec<String>,
-}
-
-impl TupleField {
-    fn in_value<'a>(&self, value: &'a Value, paths: bool) -> Option<TupleValue<'a>> {
-        if !paths {
-            return value.get(&self.name).map(TupleValue::Parsed);
-        }
-        projection::value_at(value, &self.segments).map(TupleValue::Parsed)
-    }
-
-    fn in_cached<'a>(
-        &self,
-        fields: &CachedFields<'a>,
-    ) -> serde_json::Result<Option<TupleValue<'a>>> {
-        Ok(fields.at_path(&self.segments)?.map(TupleValue::Canonical))
-    }
-}
-
-enum CachedFields<'a> {
-    Object(HashMap<String, &'a RawValue>),
-    Array(Vec<&'a RawValue>),
-}
-
-impl<'a> CachedFields<'a> {
-    fn parse(raw: &'a str, arrays: bool) -> serde_json::Result<Option<Self>> {
-        Ok(match raw.trim_start().as_bytes().first() {
-            Some(b'{') => Some(Self::Object(serde_json::from_str(raw)?)),
-            Some(b'[') if arrays => Some(Self::Array(serde_json::from_str(raw)?)),
-            _ => None,
+impl DiagnosticField {
+    pub(crate) fn observe(&self, fields: &Value) -> Option<FieldObservation> {
+        let value = self.target.parsed(fields)?;
+        Some(FieldObservation {
+            kind: diagnostic_value_type(value),
+            equal: self
+                .expected
+                .as_deref()
+                .is_some_and(|expected| exact_json_eq(value, expected)),
         })
-    }
-
-    fn get(&self, segment: &str) -> Option<&'a RawValue> {
-        match self {
-            Self::Object(fields) => fields.get(segment).copied(),
-            Self::Array(items) => items.get(array_index(segment)?).copied(),
-        }
-    }
-
-    fn at_path(&self, path: &[String]) -> serde_json::Result<Option<&'a str>> {
-        let mut value = self.get(&path[0]);
-        for segment in &path[1..] {
-            let Some(raw) = value else { return Ok(None) };
-            value = Self::parse(raw.get(), true)?.and_then(|members| members.get(segment));
-        }
-        Ok(value.map(RawValue::get))
     }
 }
 
@@ -2143,26 +1967,18 @@ pub(crate) struct TupleFieldPreview {
     pub(crate) value: FieldPreview,
 }
 
-enum TupleValue<'a> {
-    Parsed(&'a Value),
-    Canonical(&'a str),
-}
-
 fn encode_tuple<'a, const PREVIEW: bool>(
-    fields: &[TupleField],
+    fields: &[FieldTarget],
     paths: bool,
-    get: impl Fn(&TupleField) -> serde_json::Result<Option<TupleValue<'a>>>,
+    get: impl Fn(&FieldTarget) -> Option<&'a Value>,
 ) -> serde_json::Result<String> {
     if PREVIEW {
         let mut preview = Vec::with_capacity(fields.len());
         for field in fields {
-            let Some(value) = get(field)? else {
+            let Some(value) = get(field) else {
                 return Ok(String::new());
             };
-            let value = match value {
-                TupleValue::Parsed(value) => field_preview(value)?,
-                TupleValue::Canonical(value) => cached_field_preview(value)?,
-            };
+            let value = field_preview(value)?;
             preview.push(TupleFieldPreview {
                 field: field.name.clone(),
                 value,
@@ -2178,7 +1994,7 @@ fn encode_tuple<'a, const PREVIEW: bool>(
     });
     digest.update(b"[");
     for (index, field) in fields.iter().enumerate() {
-        let Some(value) = get(field)? else {
+        let Some(value) = get(field) else {
             return Ok(String::new());
         };
         if index > 0 {
@@ -2187,10 +2003,7 @@ fn encode_tuple<'a, const PREVIEW: bool>(
         digest.update(b"[");
         serde_json::to_writer(&mut digest, &field.name)?;
         digest.update(b",");
-        match value {
-            TupleValue::Parsed(value) => serde_json::to_writer(&mut digest, value)?,
-            TupleValue::Canonical(value) => digest.update(value.as_bytes()),
-        }
+        serde_json::to_writer(&mut digest, value)?;
         digest.update(b"]");
     }
     digest.update(b"]");
@@ -2198,18 +2011,13 @@ fn encode_tuple<'a, const PREVIEW: bool>(
 }
 
 pub(crate) fn field_path_key(path: &str, value: &Value) -> Result<String> {
-    let field = TupleField {
-        name: path.to_owned(),
-        segments: parse_pointer(path)?,
-    };
-    Ok(encode_tuple::<false>(&[field], true, |_| {
-        Ok(Some(TupleValue::Parsed(value)))
-    })?)
+    let field = FieldTarget::new(None, Some(path))?;
+    Ok(encode_tuple::<false>(&[field], true, |_| Some(value))?)
 }
 
 struct FieldArguments<'a> {
     names: &'a StringArray,
-    tuple: Option<(&'a str, Vec<TupleField>)>,
+    tuple: Option<(&'a str, Vec<FieldTarget>)>,
 }
 
 impl<'a> FieldArguments<'a> {
@@ -2220,7 +2028,7 @@ impl<'a> FieldArguments<'a> {
         })
     }
 
-    fn tuple_at(&mut self, row: usize, paths: bool) -> Result<&[TupleField]> {
+    fn tuple_at(&mut self, row: usize, paths: bool) -> Result<&[FieldTarget]> {
         let source = self.names.value(row);
         if self
             .tuple
@@ -2236,12 +2044,12 @@ impl<'a> FieldArguments<'a> {
             let fields = names
                 .into_iter()
                 .map(|name| {
-                    let segments = if paths {
-                        parse_pointer(&name)?
+                    let path = if paths {
+                        Some(parse_pointer(&name)?)
                     } else {
-                        vec![name.clone()]
+                        None
                     };
-                    Ok(TupleField { name, segments })
+                    Ok(FieldTarget { name, path })
                 })
                 .collect::<Result<Vec<_>>>()?;
             self.tuple = Some((source, fields));
@@ -2281,9 +2089,7 @@ impl<const PREVIEW: bool, const TUPLE: bool, const PATHS: bool> VArrowScalar
                     let message = decode_message(bytes, range.truncated);
                     let fields = parser.fields_value(&message, range.truncated);
                     if let Some(tuple) = tuple {
-                        encode_tuple::<PREVIEW>(tuple, PATHS, |field| {
-                            Ok(field.in_value(&fields, PATHS))
-                        })
+                        encode_tuple::<PREVIEW>(tuple, PATHS, |field| field.parsed(&fields))
                     } else {
                         encode_field::<PREVIEW>(fields.get(name))
                     }
@@ -2301,41 +2107,28 @@ impl<const PREVIEW: bool, const TUPLE: bool, const PATHS: bool> VArrowScalar
     type State = ();
 
     fn signatures() -> Vec<ArrowFunctionSignature> {
-        let mut parameters = vec![DataType::Utf8, DataType::Boolean];
-        parameters.extend([const { DataType::Utf8 }; 4]);
-        vec![ArrowFunctionSignature::exact(parameters, DataType::Utf8)]
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8; 5],
+            DataType::Utf8,
+        )]
     }
 
     fn invoke(_: &(), input: RecordBatch) -> ScalarResult {
         let payload = column::<StringArray>(&input, 0)?;
-        let parsed = column::<BooleanArray>(&input, 1)?;
-        let mut parsers = ParserArguments::new(&input, 2)?;
-        let mut selection = FieldArguments::new(&input, 5)?;
+        let mut parsers = ParserArguments::new(&input, 1)?;
+        let mut selection = FieldArguments::new(&input, 4)?;
         strings(input.num_rows(), |row| {
             if input.columns().iter().any(|column| column.is_null(row)) {
                 return Ok(None);
             }
             let name = selection.names.value(row);
-            let bytes = payload.value(row);
+            let fields = parsers.at(row)?.fields_value(payload.value(row), false);
             if TUPLE {
                 let tuple = selection.tuple_at(row, PATHS)?;
-                if parsed.value(row) {
-                    let Some(fields) = CachedFields::parse(bytes, PATHS)? else {
-                        return Ok(Some(String::new()));
-                    };
-                    return Ok(Some(encode_tuple::<PREVIEW>(tuple, PATHS, |field| {
-                        field.in_cached(&fields)
-                    })?));
-                }
-                let fields = parsers.at(row)?.fields_value(bytes, false);
                 return Ok(Some(encode_tuple::<PREVIEW>(tuple, PATHS, |field| {
-                    Ok(field.in_value(&fields, PATHS))
+                    field.parsed(&fields)
                 })?));
             }
-            if parsed.value(row) {
-                return Ok(Some(encode_cached_field::<PREVIEW>(bytes, name)?));
-            }
-            let fields = parsers.at(row)?.fields_value(bytes, false);
             Ok(Some(encode_field::<PREVIEW>(fields.get(name))?))
         })
     }
@@ -2406,40 +2199,23 @@ impl VArrowScalar for CachedProjection {
     type State = ();
 
     fn signatures() -> Vec<ArrowFunctionSignature> {
-        let mut parameters = vec![DataType::Utf8, DataType::Boolean];
-        parameters.extend([const { DataType::Utf8 }; 4]);
-        vec![ArrowFunctionSignature::exact(parameters, DataType::Utf8)]
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8; 5],
+            DataType::Utf8,
+        )]
     }
 
     fn invoke(_: &(), input: RecordBatch) -> ScalarResult {
         let payload = column::<StringArray>(&input, 0)?;
-        let parsed = column::<BooleanArray>(&input, 1)?;
-        let mut parsers = ParserArguments::new(&input, 2)?;
-        let mut selection = ProjectionArguments::new(&input, 5)?;
+        let mut parsers = ParserArguments::new(&input, 1)?;
+        let mut selection = ProjectionArguments::new(&input, 4)?;
         strings(input.num_rows(), |row| {
             if input.columns().iter().any(|column| column.is_null(row)) {
                 return Ok(None);
             }
             let selection = selection.at(row)?;
             let bytes = payload.value(row);
-            let result = if parsed.value(row) {
-                let data = CachedFields::parse(bytes, true)?;
-                selection.select(|name, pointer| {
-                    let Some(fields) = &data else {
-                        return Ok(None);
-                    };
-                    let value = match (fields, pointer) {
-                        (_, Some(path)) => fields.at_path(path)?,
-                        (CachedFields::Object(fields), None) => {
-                            fields.get(name).map(|raw| raw.get())
-                        }
-                        (CachedFields::Array(_), None) => None,
-                    };
-                    Ok(value.map(SelectedValue::Cached))
-                })?
-            } else {
-                selection.project_record(parsers.at(row)?, bytes)?
-            };
+            let result = selection.project_record(parsers.at(row)?, bytes)?;
             Ok(Some(result.to_string()))
         })
     }

@@ -25,6 +25,21 @@ rustc-ice-*.txt
 
 # Local investigation workspaces
 /.lia/
+/case/
+/config/
+/logs/
+.env
+.env.*
+.lia-web-status
+.lia-web.json
+.lia-case-id
+.lia.lock
+pi-sessions/
+logs.duckdb*
+traces.sqlite*
+investigation.sqlite*
+trace-*.jsonl
+__pycache__/
 
 # Generated bundled Pi runtime for source builds
 /pi/node/

@@ -343,10 +343,6 @@ function incompleteNotice(data, title = "Incomplete results") {
     reasons.push(count(unknownTime) + (unknownTime === 1
       ? ` record had no ${clock} timestamp.` : ` records had no ${clock} timestamp.`));
   }
-  if (omitted.imprecise_timestamps > 0) {
-    reasons.push(count(omitted.imprecise_timestamps) + (omitted.imprecise_timestamps === 1
-      ? " record had insufficient timestamp precision." : " records had insufficient timestamp precision."));
-  }
   const filtered = data.source_scope?.filtered_records;
   if (filtered > 0) {
     reasons.push(count(filtered) + (filtered === 1 ? " record was" : " records were")
@@ -474,7 +470,7 @@ function activity(items, compact = false) {
 function activityFilters() {
   const select = element("select", "", [
     ["investigation", "Investigation activity"], ["model", "Model"], ["analyst", "Analyst"],
-    ["runtime", "Runtime"], ["legacy", "Legacy"], ["all", "All actors"],
+    ["runtime", "Runtime"], ["all", "All actors"],
   ].map(([value, text]) => Object.assign(element("option", "", text), { value })));
   select.value = activityActor;
   select.addEventListener("change", () => {
@@ -1040,7 +1036,7 @@ function savedQueryView(data) {
   const items = list(measurement.items);
   const patterns = data.kind === "count" && Array.isArray(measurement.patterns);
   const range = measurement.capture_range ?? {};
-  const offset = range.start_offset ?? measurement.start_offset;
+  const offset = range.start_offset;
   const meta = [["Captured", blank(data.captured_at)]];
   let rows;
   if (data.kind === "count") {
@@ -1054,11 +1050,9 @@ function savedQueryView(data) {
       if (value != null) meta.push([name, count(value)]);
     }
   } else if (data.kind === "group") {
-    const before = offset === 0 ? "0" : offset > 0 && items.length ? "Present" : "—";
-    const after = measurement.more_uncaptured_buckets == null ? "—" : measurement.more_uncaptured_buckets ? "Present" : "0";
     meta.push(["Captured groups", count(data.result_count)], ["Total groups", count(measurement.total_groups)],
-      ["Groups before", range.groups_before == null ? before : count(range.groups_before)],
-      ["Groups after", range.groups_after == null ? after : count(range.groups_after)],
+      ["Groups before", range.groups_before == null ? "—" : count(range.groups_before)],
+      ["Groups after", range.groups_after == null ? "—" : count(range.groups_after)],
       ["Matching records", count(measurement.matching_records)], ["Grouped records", count(measurement.grouped_records)],
       ["Excluded records", count(measurement.excluded_records)]);
   } else if (data.kind === "query") {
@@ -1093,7 +1087,7 @@ async function showSavedQuery(id, reportId = null) {
   const title = reportId == null ? `Saved query Q${id}` : `Q${id} at publication`;
   openDrawer(title, empty("Loading saved query…"));
   try {
-    // The report endpoint checks publication hashes and resolves older embedded captures.
+    // Use the hash-verified capture referenced by this publication.
     const data = reportId == null ? await fetchJson("/api/case/saved-queries", { id })
       : list((await fetchJson("/api/case/report-evidence", { id: reportId }))?.queries)
         .find(item => String(item.query_id) === String(id));
@@ -1202,8 +1196,7 @@ function navigate() {
   caseItemId = item?.[2] ?? null;
   const assetMatch = /^assets(?:\/(sample|saved|[1-9]\d*))?$/.exec(route);
   assetRoute = assetMatch?.[1];
-  const view = assetMatch || route === "graph" ? "assets"
-    : route === "inventory" || route === "sources" ? "files" : route;
+  const view = assetMatch ? "assets" : route;
   activeView = findingId ? "findings" : item?.[1] ?? (Object.hasOwn(views, view) ? view : "overview");
   resetPagination();
   renderedMetadataRevision = undefined;
