@@ -8,6 +8,7 @@ use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
 use duckdb::{AccessMode, Config, Connection, OptionalExt};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -44,6 +45,7 @@ pub fn evidence_excerpt(text: &str, offset: usize, limit: usize) -> Result<(&str
 }
 
 const EVIDENCE_SNAPSHOT_TTL: Duration = Duration::from_secs(300);
+const MAX_EVIDENCE_SNAPSHOTS: usize = 8;
 const EVIDENCE_POSITION_STEP: usize = 1024;
 static EVIDENCE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -140,17 +142,27 @@ impl EvidenceSnapshot {
 
 #[derive(Default)]
 pub(crate) struct EvidencePager {
-    snapshot: Option<EvidenceSnapshot>,
+    snapshots: VecDeque<EvidenceSnapshot>,
 }
 
 impl EvidencePager {
     pub(crate) fn expire(&mut self) {
-        if self
-            .snapshot
-            .as_ref()
-            .is_some_and(|capture| Instant::now() >= capture.expires_at)
-        {
-            self.snapshot = None;
+        let now = Instant::now();
+        self.snapshots.retain(|capture| now < capture.expires_at);
+    }
+
+    fn remember(&mut self, capture: EvidenceSnapshot) {
+        // Interleaved reads share one maximum record's worth of verified text.
+        // Continuing a page never extends the original verification lifetime.
+        self.snapshots.push_back(capture);
+        let mut bytes: usize = self
+            .snapshots
+            .iter()
+            .map(|s| s.evidence.raw_message.len())
+            .sum();
+        while self.snapshots.len() > MAX_EVIDENCE_SNAPSHOTS || bytes > ingest::MAX_RECORD_BYTES {
+            let oldest = self.snapshots.pop_front().expect("nonempty evidence cache");
+            bytes -= oldest.evidence.raw_message.len();
         }
     }
 
@@ -170,9 +182,9 @@ impl EvidencePager {
         self.expire();
         if let Some(token) = token {
             let snapshot = self
-                .snapshot
-                .as_ref()
-                .filter(|capture| capture.token == token && capture.evidence.record_id == id)
+                .snapshots
+                .iter()
+                .find(|capture| capture.token == token && capture.evidence.record_id == id)
                 .ok_or(EvidencePageError::SnapshotExpired)?;
             return snapshot.page(offset, limit);
         }
@@ -192,7 +204,9 @@ impl EvidencePager {
                 return Err(EvidencePageError::InvalidOffset.into());
             }
         }
-        self.snapshot = None;
+        // A fresh verification supersedes a previous capture of this record only.
+        self.snapshots
+            .retain(|capture| capture.evidence.record_id != id);
         let mut evidence = ingest::read_evidence_with_cancel(conn, id, cancelled)?;
         let verified_at = verification_time(&evidence);
         let mut page = evidence_page_at(&evidence, offset, limit, verified_at)?;
@@ -203,7 +217,7 @@ impl EvidencePager {
             evidence.raw_message.shrink_to_fit();
             let snapshot = EvidenceSnapshot::new(evidence, verified_at);
             page["snapshot"] = json!(snapshot.token);
-            self.snapshot = Some(snapshot);
+            self.remember(snapshot);
         }
         Ok(page)
     }
@@ -844,6 +858,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn evidence_tokens_survive_interleaved_reads_and_expire_individually() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let source = folder.path().join("records.log");
+        fs::write(&source, "ab€first\ncd€second\n")?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        let cancelled = AtomicBool::new(false);
+        ingest::import(
+            &mut conn,
+            std::slice::from_ref(&source),
+            &Default::default(),
+        )?;
+        let mut pager = EvidencePager::default();
+        let first = pager.page(&conn, 1, 0, 3, None, &cancelled)?;
+        let second = pager.page(&conn, 2, 0, 3, None, &cancelled)?;
+        let a = first["snapshot"].as_str().context("first token")?;
+        let b = second["snapshot"].as_str().context("second token")?;
+        assert_ne!(a, b);
+        let expired = |error: anyhow::Error| {
+            assert!(matches!(
+                error.downcast_ref::<EvidencePageError>(),
+                Some(EvidencePageError::SnapshotExpired)
+            ));
+        };
+        expired(pager.page(&conn, 1, 3, 8, Some(b), &cancelled).unwrap_err());
+        let continuation = pager.page(&conn, 1, 3, 8, Some(a), &cancelled)?;
+        assert_eq!(continuation["raw_message"], "first");
+        assert_eq!(continuation["verified_at"], first["verified_at"]);
+        pager.snapshots.front_mut().unwrap().expires_at = Instant::now();
+        expired(pager.page(&conn, 1, 3, 8, Some(a), &cancelled).unwrap_err());
+        assert_eq!(
+            pager.page(&conn, 2, 3, 8, Some(b), &cancelled)?["raw_message"],
+            "second"
+        );
+        fs::remove_file(&source)?;
+        let fresh = pager.page(&conn, 2, 0, 3, None, &cancelled)?;
+        assert_eq!(fresh["original_status"], "missing");
+        expired(pager.page(&conn, 2, 3, 8, Some(b), &cancelled).unwrap_err());
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_cache_evicts_oldest_by_count_and_total_bytes() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let source = folder.path().join("records.log");
+        fs::write(&source, "abc\n".repeat(MAX_EVIDENCE_SNAPSHOTS + 1))?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        ingest::import(&mut conn, &[source], &Default::default())?;
+        let mut pager = EvidencePager::default();
+        for id in 1..=MAX_EVIDENCE_SNAPSHOTS + 1 {
+            pager.page(&conn, id as i64, 0, 1, None, &AtomicBool::new(false))?;
+        }
+        assert_eq!(pager.snapshots.len(), MAX_EVIDENCE_SNAPSHOTS);
+        assert_eq!(pager.snapshots.front().unwrap().evidence.record_id, 2);
+        let mut large = ingest::read_evidence_with_cancel(&conn, 1, &AtomicBool::new(false))?;
+        large.raw_message = "€".repeat(ingest::MAX_RECORD_BYTES / 3);
+        pager.remember(EvidenceSnapshot::new(large, Utc::now()));
+        assert_eq!(pager.snapshots.len(), 1);
+        assert_eq!(pager.snapshots[0].evidence.record_id, 1);
+        Ok(())
+    }
+
+    #[test]
     fn evidence_pages_keep_one_verified_capture_and_expire_its_token() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let source = folder.path().join("evidence.log");
@@ -893,7 +971,7 @@ mod tests {
             invalid.downcast_ref::<EvidencePageError>(),
             Some(EvidencePageError::InvalidOffset)
         ));
-        pager.snapshot.as_mut().unwrap().expires_at = Instant::now();
+        pager.snapshots.front_mut().unwrap().expires_at = Instant::now();
         let expired = pager
             .page(&conn, 1, 0, 16, Some(token), &cancelled)
             .unwrap_err();

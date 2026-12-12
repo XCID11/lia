@@ -1,7 +1,13 @@
-use std::{borrow::Cow, collections::BTreeSet, fmt, ops::Range, sync::LazyLock};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    ops::Range,
+    sync::LazyLock,
+};
 
 use anyhow::{Context, Result, ensure};
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -136,6 +142,77 @@ pub(crate) fn physical_line_starts(markdown: &str) -> Vec<usize> {
             .then_some(index + 1)
     }));
     starts
+}
+
+/// Only the opening Field/Value table has unique keys. Data tables elsewhere
+/// may repeat labels, and custom reports need not use a summary table at all.
+pub(crate) fn validate_summary_table(draft: &str) -> Result<()> {
+    let mut events = Parser::new_ext(draft, Options::ENABLE_TABLES).into_offset_iter();
+    let mut first = events.next().map(|(event, _)| event);
+    if let Some(Event::Start(Tag::Heading {
+        level: HeadingLevel::H1,
+        ..
+    })) = first
+    {
+        events.find(|(event, _)| matches!(event, Event::End(TagEnd::Heading(_))));
+        first = events.next().map(|(event, _)| event);
+    }
+    if !matches!(first, Some(Event::Start(Tag::Table(columns))) if columns.len() == 2) {
+        return Ok(());
+    }
+
+    let mut labels = BTreeMap::new();
+    let mut duplicates = Vec::new();
+    let mut cell = String::new();
+    let mut header = true;
+    let mut key = true;
+    for (event, range) in events {
+        match event {
+            Event::End(TagEnd::Table) => break,
+            Event::End(TagEnd::TableHead) => header = false,
+            Event::Start(Tag::TableHead | Tag::TableRow) => key = true,
+            Event::Start(Tag::TableCell) => cell.clear(),
+            Event::Text(text) | Event::Code(text) if header || key => cell.push_str(&text),
+            Event::End(TagEnd::TableCell) => {
+                if header {
+                    let expected = if key { "field" } else { "value" };
+                    if !cell.trim().eq_ignore_ascii_case(expected) {
+                        return Ok(());
+                    }
+                } else if key {
+                    let label = cell
+                        .trim_end_matches([':', ' '])
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase();
+                    if !label.is_empty()
+                        && let Some(previous) = labels.insert(label, range.start)
+                    {
+                        duplicates.push((previous, range.start));
+                        if duplicates.len() == 4 {
+                            break;
+                        }
+                    }
+                }
+                key = false;
+            }
+            _ => {}
+        }
+    }
+    if !duplicates.is_empty() {
+        let starts = physical_line_starts(draft);
+        let line = |offset| starts.partition_point(|&start| start <= offset);
+        let pairs = duplicates
+            .into_iter()
+            .map(|(a, b)| format!("{} and {}", line(a), line(b)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        anyhow::bail!(
+            "Duplicate summary fields on draft lines {pairs}. Keep one row per field, restore any displaced fields and review again."
+        );
+    }
+    Ok(())
 }
 
 #[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -763,6 +840,42 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn summary_checks_visible_labels_and_reports_both_draft_lines() -> Result<()> {
+        let draft = concat!(
+            "# **Investigation**\r\n\r\n",
+            "**Field** | VALUE\r\n",
+            ":---|---:\r\n",
+            "**Report status:** | Preliminary\r\n",
+            "Incident status | Unknown\r\n",
+            "REPORT   `Status` | Final\r\n",
+            "*Incident status* | Closed\r\n"
+        );
+        let error = validate_summary_table(draft).unwrap_err().to_string();
+        assert!(error.contains("lines 5 and 7, 6 and 8"), "{error}");
+        assert!(!error.contains("Preliminary"));
+        assert!(validate_summary_table("|Field|Value|\n|---|---|\n|État|A|\n|état|B|").is_err());
+        validate_summary_table(include_str!("../samples/REPORT.md"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn summary_checks_leave_custom_tables_and_literal_examples_alone() -> Result<()> {
+        let repeated = "|Field|Value|\n|---|---|\n|Key|A|\n|Key|B|";
+        for draft in [
+            format!("# Details\n\n## Events\n\n{repeated}"),
+            format!("```md\n{repeated}\n```"),
+            format!("> {}", repeated.replace('\n', "\n> ")),
+            repeated.replace("Field", "Time"),
+            repeated.replace("Value", "Observation"),
+            "|Field|Value|Source|\n|-|-|-|\n|Key|A|1|\n|Key|B|2|".into(),
+            format!("|Field|Value|\n|---|---|\n|Field A|OK|\n\n{repeated}"),
+        ] {
+            validate_summary_table(&draft)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn draft_citation_errors_report_line_and_correction() -> Result<()> {

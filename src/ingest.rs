@@ -107,6 +107,7 @@ pub struct OperatorClock {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ParserRule {
     Native,
+    WebAccess,
     Regex {
         pattern: String,
     },
@@ -389,6 +390,8 @@ pub struct ImportSummary {
     pub reference_records: i64,
     pub filtered: i64,
     pub parse_failures: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parse_recovery: Option<Value>,
     pub unknown_timestamps: i64,
     timestamp_status_counts: TimestampStatusCounts,
     pub oversized_records: i64,
@@ -842,6 +845,7 @@ fn parser_sample(
     let mut samples = Vec::new();
     let mut ended = false;
     let mut partial_frame = header_at_cutoff;
+    let mut web_access = preview && format == LogFormat::Text && options.parser.is_none();
     let mut schema = FieldSchema::new(preview);
     let mut clock_fields = BTreeSet::new();
     let mut clock_bases = [0; 4];
@@ -895,6 +899,7 @@ fn parser_sample(
                 frame.truncated || frame.malformed,
             );
             let failed = parsed.failed || matches!(message, Cow::Owned(_));
+            web_access = web_access && !failed && crate::access_log::recognizes(&message);
             let matches = parser.matches(&message, parsed.normalized_timestamp);
             let timestamp_status = parsed.timestamp_status();
             timestamp_status_counts.observe(timestamp_status);
@@ -971,6 +976,7 @@ fn parser_sample(
         "scope_basis":"parser_sample", "path":path, "byte_size":sample.file_size, "format":format,
         "parser_rule": match options.parser.as_ref().map(|parser| &parser.rule) {
             Some(ParserRule::Regex { .. }) => "regex",
+            Some(ParserRule::WebAccess) => "web_access",
             Some(ParserRule::Delimited { .. }) => "delimited",
             Some(ParserRule::KeyValue) => "key_value",
             Some(ParserRule::Native) | None => "native",
@@ -1001,6 +1007,10 @@ fn parser_sample(
         result["timestamp_validation"] = json!(timestamp_validation);
         result["field_schema"] = Value::Object(fields);
         result["samples"] = json!(samples);
+        // A prefix is enough to suggest a parser, never to switch the active index.
+        if web_access && records > 0 {
+            result["suggested_parser"] = json!({"type":"web_access"});
+        }
     } else {
         result
             .as_object_mut()
@@ -1417,6 +1427,9 @@ fn import_selected(
             row.get::<_, i64>(0)
         })?;
     let mut summary = ImportSummary::default();
+    let mut new_failures = 0i64;
+    let mut failed_ids = Vec::new();
+    let mut raw_text = false;
     let mut selected_identities = None;
 
     for path in &paths {
@@ -1728,6 +1741,13 @@ fn import_selected(
                         normalized_sha256,
                         parsed.failed,
                     ])?;
+                    // The scan also counts excluded and overlapping rows. Only
+                    // offer references assigned in this batch, in source order.
+                    if parsed.failed {
+                        new_failures += 1;
+                        failed_ids.truncate(1);
+                        failed_ids.push(next_record_id);
+                    }
                     next_record_id += 1;
                     Ok(())
                 })
@@ -1743,6 +1763,7 @@ fn import_selected(
         };
         counts.records -= overlapping;
         let format = source.frames.format;
+        raw_text |= counts.records > 0 && format == LogFormat::Text && parser.rule.is_none();
         let indexed_lines = source.frames.line - 1;
         let headers = source
             .headers
@@ -1893,6 +1914,25 @@ fn import_selected(
         summary.oversized_records += counts.oversized_records;
     }
     summary.reference_records = summary.records;
+    if summary.parse_failures > 0 {
+        let mut recovery = json!({
+            "newly_indexed_failures": new_failures,
+            "guidance": "parse_failures includes filtered and overlapping records scanned this batch. Inspect available examples with lia_read. For fixable gaps, preview revised options, preserve filters and reindex the same inventory_id. Recheck coverage and use the new references."
+        });
+        if !failed_ids.is_empty() {
+            let ids = failed_ids
+                .iter()
+                .map(|id| format!("E{id}"))
+                .collect::<Vec<_>>();
+            recovery["read_args"] = json!({"ids":ids});
+        }
+        summary.parse_recovery = Some(recovery);
+    } else if raw_text {
+        summary.parse_recovery = Some(json!({
+            "raw_text": true,
+            "guidance": "Plain text indexing extracts no structured fields. For field-based analysis, sample different parts of the file and preview a parser before reindexing."
+        }));
+    }
     check_cancelled(cancelled)?;
     if summary.sources > 0 {
         tx.execute(
@@ -3962,6 +4002,7 @@ fn delimited_row(message: &str, delimiter: u8) -> Option<csv::StringRecord> {
 }
 
 enum CompiledRule {
+    WebAccess,
     Regex(Regex),
     Delimited(u8, Vec<String>),
     KeyValue(Regex),
@@ -4186,6 +4227,16 @@ impl TimestampValidation {
     }
 }
 
+fn named_fields(regex: &Regex, captures: regex::Captures<'_>) -> Value {
+    Value::Object(
+        regex
+            .capture_names()
+            .flatten()
+            .filter_map(|name| Some((name.into(), captures.name(name)?.as_str().into())))
+            .collect(),
+    )
+}
+
 impl Parser {
     fn new(options: &ImportOptions) -> Result<Self> {
         ensure!(
@@ -4196,6 +4247,7 @@ impl Parser {
             ensure!(since < until, "since must precede until");
         }
         let rule = match options.parser.as_ref().map(|parser| &parser.rule) {
+            Some(ParserRule::WebAccess) => Some(CompiledRule::WebAccess),
             Some(ParserRule::Regex { pattern }) => {
                 let regex = Regex::new(pattern).context("Invalid parser regular expression")?;
                 ensure!(
@@ -4267,17 +4319,11 @@ impl Parser {
             None
         } else if let Some(rule) = &self.rule {
             match rule {
-                CompiledRule::Regex(regex) => regex.captures(message).map(|captures| {
-                    Value::Object(
-                        regex
-                            .capture_names()
-                            .flatten()
-                            .filter_map(|name| {
-                                Some((name.into(), captures.name(name)?.as_str().into()))
-                            })
-                            .collect(),
-                    )
-                }),
+                CompiledRule::WebAccess => crate::access_log::captures(message)
+                    .map(|captures| named_fields(&crate::access_log::LINE, captures)),
+                CompiledRule::Regex(regex) => regex
+                    .captures(message)
+                    .map(|captures| named_fields(regex, captures)),
                 CompiledRule::Delimited(delimiter, names) => columns(message, *delimiter, names),
                 CompiledRule::KeyValue(regex) => {
                     let fields =
@@ -4852,11 +4898,68 @@ mod tests {
         let summary = import(&mut conn, &[path], &ImportOptions::default())?;
         assert_eq!(summary.records, 3);
         assert_eq!(summary.parse_failures, 2);
+        assert_eq!(
+            summary.parse_recovery.unwrap()["read_args"]["ids"],
+            json!(["E2", "E3"])
+        );
         let failures = conn
             .prepare("SELECT parse_failed FROM records ORDER BY id")?
             .query_map([], |row| row.get::<_, bool>(0))?
             .collect::<duckdb::Result<Vec<_>>>()?;
         assert_eq!(failures, [false, true, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_recovery_samples_only_new_ids_across_filtered_and_repaired_indexes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.log");
+        fs::write(&path, "a:one\nb=two\nc:three\nd:four\ne:five\n")?;
+        let conn = database()?;
+        crate::inventory::init(&conn)?;
+        let cancelled = AtomicBool::new(false);
+        crate::inventory::refresh(&conn, &[path], &ImportOptions::default(), &cancelled)?;
+        let index = |options| {
+            crate::inventory::index_with_options(&conn, 1, Some(options), false, &cancelled)
+        };
+        let options = |pattern: &str, contains| ImportOptions {
+            format: Some(LogFormat::Text),
+            contains,
+            parser: Some(ParserDefinition {
+                rule: ParserRule::Regex {
+                    pattern: pattern.into(),
+                },
+                timestamp_field: None,
+                timestamp_format: None,
+                timestamp_offset: None,
+                timestamp_offset_provenance: None,
+                record_start: None,
+            }),
+            ..Default::default()
+        };
+        let raw = index(ImportOptions::default())?;
+        assert_eq!(raw["parse_recovery"]["raw_text"], true);
+        let pattern = "^(?P<key>.)=(?P<value>.+)$";
+        let filtered = index(options(pattern, Some("a:".into())))?;
+        assert_eq!(filtered["parse_failures"], 4);
+        assert_eq!(filtered["parse_recovery"]["newly_indexed_failures"], 1);
+        assert_eq!(
+            filtered["parse_recovery"]["read_args"]["ids"],
+            json!(["E6"])
+        );
+        let expanded = index(options(pattern, None))?;
+        assert_eq!(expanded["overlapping_records"], 1);
+        assert_eq!(expanded["parse_recovery"]["newly_indexed_failures"], 3);
+        assert_eq!(
+            expanded["parse_recovery"]["read_args"]["ids"],
+            json!(["E8", "E10"])
+        );
+        let repaired = index(options("^(?P<key>.)[=:](?P<value>.+)$", None))?;
+        assert_eq!(repaired["parse_failures"], 0);
+        assert!(repaired.get("parse_recovery").is_none());
+        assert_ne!(expanded["source_id"], repaired["source_id"]);
+        assert_eq!(read_evidence(&conn, 8)?.raw_message, "c:three");
+        assert_eq!(read_evidence(&conn, 10)?.raw_message, "e:five");
         Ok(())
     }
 

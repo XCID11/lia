@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use crate::{
     report_review::{
         EvidenceState, MAX_ADD_CHECKS, MECHANICAL_AUDIT_KEY, MechanicalReview, Request,
-        ResolveCheck, WARNING_AUDIT_KEY, WarningAudit, warning_args, warning_summary,
+        ResolveCheck, WARNING_AUDIT_KEY, WarningAudit, decoder_applies, warning_args,
+        warning_summary,
     },
     state::State,
 };
@@ -88,6 +89,8 @@ struct CheckAttempt {
     rendered_sha256: Option<String>,
     #[serde(default)]
     evidence: Option<EvidenceState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compared_evidence: Option<EvidenceState>,
     checked_at: DateTime<Utc>,
     decode_json: Vec<String>,
     result: Value,
@@ -105,10 +108,12 @@ struct CheckResolution {
     after_attempt: usize,
 }
 
+type Originals = BTreeMap<i64, EvidenceState>;
+
 impl CheckAttempt {
     fn new(
         revision: ReviewRevision<'_>,
-        evidence: Option<&EvidenceState>,
+        originals: &Originals,
         decoders: &[String],
         result: Value,
     ) -> Self {
@@ -116,19 +121,28 @@ impl CheckAttempt {
             draft_sha256: revision.draft_sha256.to_owned(),
             scope_sha256: Some(revision.scope_sha256.to_owned()),
             rendered_sha256: Some(revision.rendered_sha256.to_owned()),
-            evidence: evidence.cloned(),
+            evidence: original(originals, &result["record_id"]).cloned(),
+            compared_evidence: original(originals, &result["expected"]["evidence_id"]).cloned(),
             checked_at: Utc::now(),
             decode_json: decoders.to_owned(),
             result,
         }
     }
 
-    fn applies(&self, revision: ReviewRevision<'_>, evidence: Option<&EvidenceState>) -> bool {
+    fn applies(&self, revision: ReviewRevision<'_>, originals: Option<&Originals>) -> bool {
         self.draft_sha256 == revision.draft_sha256
             && self.scope_sha256.as_deref() == Some(revision.scope_sha256)
             && self.rendered_sha256.as_deref() == Some(revision.rendered_sha256)
-            && self.evidence.as_ref() == evidence
+            && originals.is_none_or(|records| {
+                self.evidence.as_ref() == original(records, &self.result["record_id"])
+                    && self.compared_evidence.as_ref()
+                        == original(records, &self.result["expected"]["evidence_id"])
+            })
     }
+}
+
+fn original<'a>(records: &'a Originals, id: &Value) -> Option<&'a EvidenceState> {
+    records.get(&id.as_i64()?)
 }
 
 impl CheckHistory {
@@ -155,7 +169,7 @@ impl CheckHistory {
         self.current().result["status"] != "match" && self.resolution(revision).is_none()
     }
 
-    fn pending(&self, revision: ReviewRevision<'_>, evidence: Option<&EvidenceState>) -> bool {
+    fn pending(&self, revision: ReviewRevision<'_>, evidence: Option<&Originals>) -> bool {
         let attempt = self.current();
         self.replaceable(revision)
             && (attempt.applies(revision, evidence)
@@ -163,12 +177,7 @@ impl CheckHistory {
                     && attempt.draft_sha256 == revision.draft_sha256))
     }
 
-    fn check(
-        &self,
-        revision: ReviewRevision<'_>,
-        evidence: Option<&EvidenceState>,
-        audit: bool,
-    ) -> Value {
+    fn check(&self, revision: ReviewRevision<'_>, evidence: &Originals, audit: bool) -> Value {
         let attempt = self.current();
         let mut item = attempt.result.clone();
         item["check_id"] = json!(self.check_id);
@@ -176,7 +185,7 @@ impl CheckHistory {
         item["checked_scope_sha256"] = json!(attempt.scope_sha256);
         item["checked_rendered_sha256"] = json!(attempt.rendered_sha256);
         item["checked_current_draft"] = json!(attempt.draft_sha256 == revision.draft_sha256);
-        item["checked_current_revision"] = json!(attempt.applies(revision, evidence));
+        item["checked_current_revision"] = json!(attempt.applies(revision, Some(evidence)));
         if let Some(resolution) = self.resolution(revision) {
             item["observed_status"] = item["status"].clone();
             item["status"] = json!("resolved_unverified");
@@ -220,17 +229,9 @@ impl CheckLedger {
             .with_context(|| format!("Unknown report check {id}"))
     }
 
-    fn failed(
-        &self,
-        revision: ReviewRevision<'_>,
-        evidence: Option<&BTreeMap<i64, EvidenceState>>,
-    ) -> Vec<Value> {
+    fn failed(&self, revision: ReviewRevision<'_>, evidence: Option<&Originals>) -> Vec<Value> {
         self.checks.iter().filter(|check| {
-            let original = match evidence {
-                Some(evidence) => evidence.get(&check.record_id),
-                None => check.current().evidence.as_ref(),
-            };
-            check.pending(revision, original)
+            check.pending(revision, evidence)
         }).map(|check| {
             let result = &check.current().result;
             let mut failed = json!({"check_id":check.check_id,"record_id":check.record_id,
@@ -241,11 +242,11 @@ impl CheckLedger {
                     failed[name] = value.clone();
                 }
             }
-            for name in ["actual", "actual_json", "expected_type", "actual_type", "next_action"] {
+            for name in ["actual", "actual_json", "compared_actual", "compared_actual_json", "failed_side", "expected_type", "actual_type", "next_action"] {
                 if let Some(actual) = result.get(name) {
                     if actual.to_string().len() <= MAX_FAILED_VALUE_BYTES {
                         failed[name] = actual.clone();
-                    } else if matches!(name, "actual" | "actual_json") {
+                    } else if matches!(name, "actual" | "actual_json" | "compared_actual" | "compared_actual_json") {
                         failed["actual_omitted_due_to_limit"] = json!(true);
                     }
                 }
@@ -263,7 +264,7 @@ impl CheckLedger {
         check_id: Option<u64>,
         result: Value,
         revision: ReviewRevision<'_>,
-        original: Option<&EvidenceState>,
+        originals: &Originals,
         decoders: &[String],
     ) -> Result<(u64, bool)> {
         if let Some(id) = check_id {
@@ -277,15 +278,20 @@ impl CheckLedger {
                 "Replacement check {id} must still use [E{}]",
                 history.record_id
             );
+            let prior = &history.current().result["expected"]["evidence_id"];
+            ensure!(
+                prior.is_null() || *prior == result["expected"]["evidence_id"],
+                "Replacement check {id} must still compare with [E{prior}]"
+            );
             if history.current().result == result
                 && history.current().decode_json == decoders
-                && history.current().applies(revision, original)
+                && history.current().applies(revision, Some(originals))
             {
                 return Ok((id, false));
             }
             history
                 .attempts
-                .push(CheckAttempt::new(revision, original, decoders, result));
+                .push(CheckAttempt::new(revision, originals, decoders, result));
             return Ok((id, true));
         }
         if let Some(existing) = self.checks.iter_mut().find(|check| {
@@ -293,10 +299,10 @@ impl CheckLedger {
                 && check.current().result == result
                 && check.current().decode_json == decoders
         }) {
-            if !existing.current().applies(revision, original) {
+            if !existing.current().applies(revision, Some(originals)) {
                 existing
                     .attempts
-                    .push(CheckAttempt::new(revision, original, decoders, result));
+                    .push(CheckAttempt::new(revision, originals, decoders, result));
                 return Ok((existing.check_id, true));
             }
             return Ok((existing.check_id, false));
@@ -310,7 +316,7 @@ impl CheckLedger {
             check_id,
             record_id,
             resolutions: Vec::new(),
-            attempts: vec![CheckAttempt::new(revision, original, decoders, result)],
+            attempts: vec![CheckAttempt::new(revision, originals, decoders, result)],
         });
         Ok((check_id, true))
     }
@@ -352,7 +358,7 @@ impl CheckLedger {
                 reason: reason.to_owned(),
                 after_attempt: history.attempts.len(),
             });
-            resolved.push(history.check(revision, evidence.get(&history.record_id), false));
+            resolved.push(history.check(revision, evidence, false));
         }
         Ok(resolved)
     }
@@ -651,7 +657,7 @@ impl Reviews {
         let checks: Vec<_> = ledger
             .checks
             .iter()
-            .map(|check| check.check(revision, capture.evidence.get(&check.record_id), true))
+            .map(|check| check.check(revision, &capture.evidence, true))
             .collect();
         let current = checks
             .iter()
@@ -799,12 +805,10 @@ impl Capture {
             && !self.invalidated
             && self.missing_citations.is_empty()
             && self.blocking_warnings() == 0
-            && !ledger.checks.iter().any(|check| {
-                check.pending(
-                    self.revision.revision(),
-                    self.evidence.get(&check.record_id),
-                )
-            })
+            && !ledger
+                .checks
+                .iter()
+                .any(|check| check.pending(self.revision.revision(), Some(&self.evidence)))
     }
 
     fn response(&self, ledger: &CheckLedger) -> Value {
@@ -831,7 +835,7 @@ impl Capture {
                 check.record_id == id
                     && check
                         .current()
-                        .applies(self.revision.revision(), self.evidence.get(&id))
+                        .applies(self.revision.revision(), Some(&self.evidence))
             }) {
                 let mut row = check.current().result.clone();
                 let fields = row.as_object_mut().expect("journal check is an object");
@@ -864,7 +868,31 @@ impl Capture {
                     check[name] = value.clone();
                 }
             }
-            item["replace_check"] = json!({"path":path,"expected_sha256":revision.draft_sha256,"add_checks":true,"checks":[check]});
+            if item["expected"].is_object() {
+                check["equals"] = item["expected"].clone();
+            }
+            let mut replacement = json!({"path":path,"expected_sha256":revision.draft_sha256,"add_checks":true,"checks":[check]});
+            if let Some(history) = ledger
+                .checks
+                .iter()
+                .find(|c| item["check_id"] == c.check_id)
+            {
+                let selectors = [&item["field"], &item["expected"]["field"]];
+                let decoders: Vec<_> = history
+                    .current()
+                    .decode_json
+                    .iter()
+                    .filter(|path| {
+                        selectors
+                            .iter()
+                            .any(|v| v.as_str().is_some_and(|field| decoder_applies(field, path)))
+                    })
+                    .collect();
+                if !decoders.is_empty() {
+                    replacement["decode_json"] = json!(decoders);
+                }
+            }
+            item["replace_check"] = replacement;
         }
         let ready = self.can_publish(ledger);
         let (review_state, next_tool, next_args) = if ready {
@@ -920,11 +948,7 @@ impl Capture {
         let current_check_count = ledger
             .checks
             .iter()
-            .filter(|check| {
-                check
-                    .current()
-                    .applies(revision, self.evidence.get(&check.record_id))
-            })
+            .filter(|check| check.current().applies(revision, Some(&self.evidence)))
             .count();
         page["review_progress"] = json!({"unresolved_citations":self.missing_citations.len(),
             "blocking_citation_warnings":self.blocking_warnings(),
@@ -948,7 +972,7 @@ impl Capture {
                 page["field_check_args"] =
                     json!({"path":path,"expected_sha256":revision.draft_sha256,"add_checks":true});
                 page["field_check_guidance"] = json!(format!(
-                    "For key record-level claims, copy checks from evidence cards and set equals to the value asserted in the draft. Add checks to field_check_args, up to {MAX_ADD_CHECKS} per request, before publishing when applicable."
+                    "For key record-level claims, copy checks from evidence cards and set equals to the value asserted in the draft or another cited record's field template to compare both values. Add checks to field_check_args, up to {MAX_ADD_CHECKS} per request, before publishing when applicable."
                 ));
             }
         }
@@ -981,6 +1005,8 @@ fn limit_failed_details(failed: &mut [Value]) -> bool {
             "expected",
             "actual",
             "actual_json",
+            "compared_actual",
+            "compared_actual_json",
             "actual_origin",
             "actual_type",
             "expected_type",
@@ -1046,15 +1072,13 @@ fn read_checks(
     let mut observed = 0;
     let mut written = 0;
     let mut replacements = BTreeSet::new();
+    let originals = reviewed_records(page)?.into_iter().collect::<Originals>();
     for item in page["items"]
         .as_array_mut()
         .context("Missing report review items")?
     {
         let record = record_id(item);
         let content_origin = item["content_origin"].clone();
-        let original = (item["record_id"].is_i64() && item["checks"].is_array())
-            .then(|| serde_json::from_value(item.clone()))
-            .transpose()?;
         let Some(checks) = item["checks"].as_array_mut() else {
             continue;
         };
@@ -1079,14 +1103,8 @@ fn read_checks(
             }
             result["record_id"] = json!(record_id);
             result["content_origin"] = content_origin.clone();
-            let (id, changed) = ledger.consider(
-                record_id,
-                check_id,
-                result,
-                revision,
-                original.as_ref(),
-                decoders,
-            )?;
+            let (id, changed) =
+                ledger.consider(record_id, check_id, result, revision, &originals, decoders)?;
             written += usize::from(changed);
             check["check_id"] = json!(id);
         }
@@ -1189,6 +1207,62 @@ mod tests {
     fn resolve(token: &Value, id: u64) -> Request {
         request(json!({"path":PATH,"snapshot":token,
             "resolve_checks":[{"check_id":id,"reason":"The revised draft describes this claim as unverified."}]}))
+    }
+
+    #[test]
+    fn comparison_repair_and_history_are_bound_to_both_records() -> Result<()> {
+        let (_temp, state) = state()?;
+        let mut reviews = Reviews::default();
+        let rev = revision("draft");
+        let rhs = json!({"evidence_id":2,"field":"/event/source"});
+        let pair = json!({"field":"key","expected":rhs,"actual":"abc","compared_actual":"xyz","status":"mismatch"});
+        let check_pair = |result| page("draft", None, vec![card(1, Some(result)), card(2, None)]);
+        let initial = request(
+            json!({"path":PATH,"decode_json":["/event","/other"],"fields":["/other/item"]}),
+        );
+        let failed = reviews.page(&state, SESSION, initial, rev, |_| check_pair(pair.clone()))?;
+        assert_eq!(failed["publishable"], false);
+        let row = &failed["failed_checks"][0];
+        assert_eq!(row["compared_actual"], "xyz");
+        let replacement = &row["replace_check"];
+        assert_eq!(replacement["checks"][0]["equals"], rhs);
+        assert_eq!(replacement["decode_json"], json!(["/event"]));
+        let mut repaired = pair;
+        repaired["check_id"] = row["check_id"].clone();
+        repaired["field"] = json!("alternate");
+        repaired["actual"] = json!("xyz");
+        repaired["status"] = json!("match");
+        let mut literal = repaired.clone();
+        literal["expected"] = json!("xyz");
+        assert!(
+            reviews
+                .page(&state, SESSION, request(replacement.clone()), rev, |_| {
+                    check_pair(literal)
+                })
+                .is_err()
+        );
+        let page_after =
+            reviews.page(&state, SESSION, request(replacement.clone()), rev, |_| {
+                check_pair(repaired)
+            })?;
+        assert_eq!(page_after["publishable"], true);
+        let receipt = reviews.completed(&state, SESSION, PATH, None, rev)?;
+        assert_eq!(receipt.current_passed_checks, 1);
+        let check = &receipt.checks[0];
+        assert_eq!(check["attempts"][0]["result"]["status"], "mismatch");
+        assert_eq!(
+            check["attempts"][1]["compared_evidence"]["verified_sha256"],
+            "source"
+        );
+        let mut changed = card(2, None);
+        changed["verified_sha256"] = json!("changed");
+        let mut restarted = Reviews::default();
+        let new = restarted.page(&state, SESSION, start(), rev, |_| {
+            page("draft", None, vec![card(1, None), changed])
+        })?;
+        assert_eq!(new["review_progress"]["historical_check_count"], 1);
+        assert_eq!(new["review_progress"]["current_check_count"], 0);
+        Ok(())
     }
 
     #[test]

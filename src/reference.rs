@@ -1927,6 +1927,13 @@ pub(crate) fn declared_sample_fields(
                 .map(str::to_owned)
                 .collect(),
         )),
+        Some(ParserRule::WebAccess) => Ok(Some(
+            crate::access_log::LINE
+                .capture_names()
+                .flatten()
+                .map(str::to_owned)
+                .collect(),
+        )),
         Some(ParserRule::Delimited { fields, .. }) => Ok(Some(fields)),
         Some(ParserRule::KeyValue) => Ok(None),
         Some(ParserRule::Native) | None => match format.parse::<LogFormat>()? {

@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::Path,
     sync::{
         LazyLock,
@@ -158,6 +158,7 @@ impl Context<'_> {
             "finalize_report" => {
                 let input: FinalizeReportArgs = tool_arguments(args.clone())?;
                 let draft = self.files.read_report_draft(&input.path, &protected)?;
+                report::validate_summary_table(&draft)?;
                 let markdown = crate::report_measurement::render(self.state, &draft)?;
                 let citations = Citations::parse(&markdown)?;
                 let draft_sha256 = crate::report_review::draft_sha256(&draft);
@@ -441,6 +442,7 @@ impl Context<'_> {
         let draft = self.files.read_report_draft(&request.path, protected)?;
         let draft_sha256 = crate::report_review::draft_sha256(&draft);
         request.validate_draft_sha256(&draft_sha256)?;
+        report::validate_summary_table(&draft)?;
         let rendered = report_measurement::render_with_map(self.state, &draft)?;
         let markdown = rendered.markdown.as_ref();
         let rendered_sha256 = crate::report_review::draft_sha256(markdown);
@@ -486,12 +488,29 @@ impl Context<'_> {
     fn group(&mut self, args: &Value) -> Result<Value> {
         let group: GroupArgs = tool_arguments(args.clone())?;
         if let Some(token) = group.snapshot {
-            ensure!(
-                args.as_object().is_some_and(|args| args
-                    .keys()
-                    .all(|name| matches!(name.as_str(), "snapshot" | "offset"))),
-                "Copy next_args from the group page. A snapshot accepts only snapshot and offset."
-            );
+            // Accept an echoed selector only if it describes the entire original scope.
+            // A continuation must never silently ignore a different filter or save setting.
+            if let Some(original) = self
+                .groups
+                .captures
+                .iter()
+                .find(|c| c.token == token && c.session == self.scope.session)
+            {
+                let echoed = group_scope(args);
+                ensure!(
+                    (echoed.as_object().is_some_and(|m| m.is_empty())
+                        || echoed == group_scope(&original.args))
+                        && group.limit.is_none_or(|n| n == original.page_size)
+                        && group.details.is_none_or(|v| v == original.details)
+                        && group
+                            .save
+                            .is_none_or(|v| v == original.persistence.is_some())
+                        && group
+                            .capture
+                            .is_none_or(|v| v == (original.args["capture"] == true)),
+                    "Snapshot scope or settings differ. Copy next_args alone, or omit snapshot for a new grouping."
+                );
+            }
             let offset = group
                 .offset
                 .context("Pass next_offset as offset with the snapshot")?;
@@ -500,6 +519,11 @@ impl Context<'_> {
                 .page(self.conn, self.scope.session, &token, offset);
         }
         let offset = group.offset.unwrap_or_default();
+        let page_size = group.limit.unwrap_or(GROUP_PAGE_SIZE);
+        ensure!(
+            (1..=GROUP_CAPTURE_ROWS).contains(&page_size),
+            "Group limit must be 1–{GROUP_CAPTURE_ROWS}"
+        );
         let capture = group.capture.unwrap_or_default();
         let save = group.save.unwrap_or(true);
         let details = group.details.unwrap_or_default();
@@ -526,7 +550,7 @@ impl Context<'_> {
             );
         };
         if !capture && !save {
-            let result = query::groups(self.conn, &search, &mode, GROUP_PAGE_SIZE, offset)?;
+            let result = query::groups(self.conn, &search, &mode, page_size, offset)?;
             let mut result = model_group_page(
                 with_inventory_coverage(self.conn, &search, result)?,
                 args,
@@ -548,6 +572,7 @@ impl Context<'_> {
             start: offset,
             mode,
             rows: ranked.rows,
+            page_size,
             coverage,
             args: args.clone(),
             details,
@@ -562,6 +587,12 @@ impl Context<'_> {
             );
             let persistence = match capture.measurement(self.conn) {
                 Ok(measurement) => {
+                    if matches!(
+                        capture.mode,
+                        GroupMode::Field { .. } | GroupMode::FieldPaths { .. }
+                    ) {
+                        add_field_overview(&measurement, page_size, &mut first);
+                    }
                     let count = i64::try_from(capture.rows.len().min(GROUP_CAPTURE_ROWS))?;
                     let revision =
                         aggregate_revision(self.conn, self.state, search.classification.is_some())?;
@@ -591,9 +622,7 @@ impl Context<'_> {
         explain(&capture.mode, &mut first);
         if first["snapshot"].is_string() {
             capture.field_diagnostics = first.get("field_diagnostics").cloned();
-            self.groups
-                .retire("A newer group snapshot replaced this snapshot.");
-            self.groups.capture = Some(capture);
+            self.groups.remember(capture);
         }
         Ok(first)
     }
@@ -803,9 +832,10 @@ impl Context<'_> {
             let mut passed = 0;
             for check in checks {
                 let at_review = check["checked_current_revision"] == true;
-                let changed = check["record_id"]
-                    .as_i64()
-                    .is_some_and(|id| changed_evidence_ids.contains(&id));
+                let changed = [&check["record_id"], &check["expected"]["evidence_id"]]
+                    .into_iter()
+                    .filter_map(Value::as_i64)
+                    .any(|id| changed_evidence_ids.contains(&id));
                 let at_publication = at_review && !changed;
                 check["checked_current_original_at_publication"] = json!(at_publication);
                 current += usize::from(at_publication);
@@ -853,10 +883,12 @@ impl Context<'_> {
     }
 }
 
+const MAX_GROUP_SNAPSHOTS: usize = 4;
+
 #[derive(Default)]
 pub(crate) struct GroupPager {
-    capture: Option<GroupCapture>,
-    retired: Option<RetiredGroupCapture>,
+    captures: VecDeque<GroupCapture>,
+    retired: VecDeque<RetiredGroupCapture>,
 }
 
 struct RetiredGroupCapture {
@@ -867,9 +899,26 @@ struct RetiredGroupCapture {
 }
 
 impl GroupPager {
+    fn remember(&mut self, capture: GroupCapture) {
+        // Parallel group calls in one Pi turn must not invalidate one another.
+        if self.captures.len() >= MAX_GROUP_SNAPSHOTS {
+            self.retire_oldest("Newer group snapshots replaced this snapshot.");
+        }
+        self.captures.push_back(capture);
+    }
+
     fn retire(&mut self, reason: &'static str) {
-        if let Some(capture) = self.capture.take() {
-            self.retired = Some(RetiredGroupCapture {
+        while !self.captures.is_empty() {
+            self.retire_oldest(reason);
+        }
+    }
+
+    fn retire_oldest(&mut self, reason: &'static str) {
+        if let Some(capture) = self.captures.pop_front() {
+            if self.retired.len() >= MAX_GROUP_SNAPSHOTS {
+                self.retired.pop_front();
+            }
+            self.retired.push_back(RetiredGroupCapture {
                 token: capture.token,
                 session: capture.session,
                 persistence: capture.persistence,
@@ -885,29 +934,21 @@ impl GroupPager {
         token: &str,
         offset: usize,
     ) -> Result<Value> {
-        if self
-            .capture
-            .as_ref()
+        while self
+            .captures
+            .front()
             .is_some_and(|capture| Instant::now() >= capture.expires_at)
         {
-            self.retire("The group snapshot expired.");
+            self.retire_oldest("The group snapshot expired.");
         }
-        if let Some(capture) = self
-            .capture
-            .as_ref()
-            .filter(|capture| capture.token == token)
-        {
+        if let Some(capture) = self.captures.iter().find(|capture| capture.token == token) {
             ensure!(
                 capture.session == session,
                 "The group snapshot belongs to another session."
             );
             return capture.page(conn, offset);
         }
-        if let Some(retired) = self
-            .retired
-            .as_ref()
-            .filter(|capture| capture.token == token)
-        {
+        if let Some(retired) = self.retired.iter().find(|capture| capture.token == token) {
             ensure!(
                 retired.session == session,
                 "The group snapshot belongs to another session."
@@ -971,6 +1012,7 @@ struct GroupCapture {
     captured_at: DateTime<Utc>,
     expires_at: Instant,
     start: usize,
+    page_size: usize,
     mode: GroupMode,
     rows: Vec<Value>,
     coverage: Value,
@@ -1044,22 +1086,18 @@ impl GroupCapture {
         let relative = offset
             .checked_sub(self.start)
             .filter(|&relative| {
-                relative.is_multiple_of(GROUP_PAGE_SIZE) && (relative == 0 || relative < captured)
+                relative.is_multiple_of(self.page_size) && (relative == 0 || relative < captured)
             })
             .context(
                 "Group offset is outside this capture. Copy next_args from the last page you read.",
             )?;
-        let end = self.rows.len().min(relative + GROUP_PAGE_SIZE + 1);
+        // A non-divisor page size must stop at the capture boundary. The extra
+        // ranked row is only a sentinel for a new live page, never a captured item.
+        let limit = self.page_size.min(GROUP_CAPTURE_ROWS - relative);
+        let end = self.rows.len().min(relative + limit + 1);
         let rows = self.rows[relative..end].to_vec();
-        let data = query::group_page(
-            conn,
-            &self.mode,
-            rows,
-            GROUP_PAGE_SIZE,
-            offset,
-            self.coverage.clone(),
-        )?;
-        let snapshot = (relative + GROUP_PAGE_SIZE < captured).then_some(self.token.as_str());
+        let data = query::group_page(conn, &self.mode, rows, limit, offset, self.coverage.clone())?;
+        let snapshot = (relative + limit < captured).then_some(self.token.as_str());
         let mut data = model_group_page(data, &self.args, self.details, snapshot);
         data["captured_at"] = json!(self.captured_at);
         data["captured_buckets"] = json!(captured);
@@ -1254,6 +1292,52 @@ fn count_replay(mut replay: Value) -> Result<Value> {
     Ok(replay)
 }
 
+// A small complete field distribution often fits in the already saved window.
+// Surface the tail without another scan or losing the full, replayable pages.
+fn add_field_overview(measurement: &Value, shown: usize, first: &mut Value) {
+    let range = &measurement["capture_range"];
+    if range["groups_before"] != 0 || range["groups_after"] != 0 {
+        return;
+    }
+    let Some(rows) = measurement["items"].as_array() else {
+        return;
+    };
+    let mut rest = Vec::new();
+    let mut singles = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let (key, kind) = if let Some([part]) = row["key_fields"].as_array().map(Vec::as_slice) {
+            (part["label"].as_str(), part["field_type"].as_str())
+        } else {
+            (row["key"].as_str(), row["key_type"].as_str())
+        };
+        let (Some(key), Some(kind), Some(id)) = (key, kind, row["representative_id"].as_i64())
+        else {
+            return;
+        };
+        if key.len() > 48 || row["key_truncated"] == true {
+            return;
+        }
+        let reference = format!("E{id}");
+        if index >= shown {
+            rest.push(json!({"key":key,"key_type":kind,"count":row["count"],"ref":reference}));
+        }
+        if row["count"] == 1 {
+            singles.push(reference);
+        }
+    }
+    if !rest.is_empty() {
+        first["remaining_buckets"] = json!(rest);
+    }
+    // These are leads in this measurement only. Do not assign a risk label.
+    if !singles.is_empty() && singles.len() < rows.len() {
+        let total = singles.len();
+        singles.truncate(8);
+        first["single_record_groups"] = json!({
+            "in_grouped_scope":total, "omitted":total-singles.len(), "read_args":{"ids":singles}
+        });
+    }
+}
+
 fn group_scope(args: &Value) -> Value {
     let mut scope = args.clone();
     scope
@@ -1262,7 +1346,7 @@ fn group_scope(args: &Value) -> Value {
         .retain(|name, value| {
             !matches!(
                 name.as_str(),
-                "offset" | "capture" | "snapshot" | "details" | "save"
+                "offset" | "capture" | "snapshot" | "details" | "save" | "limit"
             ) && !value.is_null()
         });
     scope
@@ -1274,6 +1358,11 @@ fn model_group_page(mut data: Value, args: &Value, details: bool, snapshot: Opti
             data["snapshot"] = json!(token);
             data["next_page_scope"] = json!("snapshot");
             data["next_args"] = json!({"snapshot":token,"offset":next});
+        } else if next > query::MAX_OFFSET as u64 {
+            data["next_offset"] = Value::Null;
+            data["pagination_limit"] = json!(
+                "More groups exist beyond the live offset limit. Narrow the filters and regroup."
+            );
         } else {
             // Past a capture boundary, carry the complete original request into a new live ranking.
             data["next_page_scope"] = json!("current_index");
@@ -1396,6 +1485,13 @@ fn add_read_refs(result: &mut Value) {
     add_record_ref(result, "record_id");
     if result.get("offset").is_some() {
         result["offset_unit"] = json!("unicode_scalars");
+        if let Some(next) = result["next_offset"].as_u64() {
+            let mut args = json!({"id": result["ref"], "offset":next});
+            if let Some(token) = result["snapshot"].as_str() {
+                args["snapshot"] = json!(token);
+            }
+            result["next_args"] = args;
+        }
     }
     for key in ["items", "neighbors"] {
         if let Some(items) = result.get_mut(key).and_then(Value::as_array_mut) {
@@ -1525,10 +1621,11 @@ pub(crate) fn tools() -> Vec<Tool> {
     group_properties["interval"] =
         json!({"type":"string","enum":["minute","hour","day"],"description":"UTC buckets."});
     group_properties["local_interval"] = json!({"type":"string","enum":["minute","hour","day"],"description":"Buckets on one indexed source's clock; requires source, with no UTC bounds."});
-    group_properties["pattern"] =
-        json!({"type":"string","description":"First nonempty regex match."});
+    group_properties["pattern"] = json!({"type":"string","description":"Group by the first nonempty regex match in each raw record. Omit field, fields and paths."});
     group_properties["exact"] = json!({"type":"boolean","description":"Group by exact message."});
     group_properties["offset"] = json!({"type":"integer","minimum":0,"description":"Copy next_args alone for the next page. next_page_scope=current_index reruns the ranking beyond a snapshot."});
+    group_properties["limit"] = json!({"type":"integer","minimum":1,"maximum":GROUP_CAPTURE_ROWS,
+        "description":"Buckets per page, default 10. The last page of a 40-bucket capture may be shorter."});
     group_properties["capture"] =
         json!({"type":"boolean","description":"Keep up to 40 ranked buckets for paging."});
     group_properties["snapshot"] = json!({"type":"string","description":"Continue the same capture using only snapshot and its next_offset as offset. For an expired saved capture, read its query_id and query_offset in case_state."});
@@ -1547,7 +1644,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "max_record_bytes":{"type":"integer","minimum":1,"maximum":16_777_216},
             "group_index":{"type":"boolean","description":"Build an optional index for repeated normalized grouping."},
             "parser":{"type":"object","additionalProperties":false,"properties":{
-                "type":{"type":"string","enum":["native","regex","delimited","key_value"]},
+                "type":{"type":"string","enum":["native","regex","delimited","key_value","web_access"],"description":"web_access handles Common and Combined HTTP access logs including explicit offsets. Use it alone."},
                 "pattern":{"type":"string","description":"Regex with named captures for a regex parser."},
                 "delimiter":{"type":"string","minLength":1,"maxLength":1,"description":"ASCII delimiter for a delimited parser."},
                 "fields":{"type":"array","items":{"type":"string"},"description":"Column names for a delimited parser."},
@@ -1624,10 +1721,10 @@ pub(crate) fn tools() -> Vec<Tool> {
             "id":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0},
             "max_bytes":{"type":"integer","minimum":1,"maximum":4096}
         }), json!(["id"])),
-        ("preview_import", "Compare native and proposed timestamp parsing on a bounded prefix. Prefer native when it already parses the structure and clock correctly. Check timestamp_validation before indexing.", json!({
+        ("preview_import", "Test structure and clock on a bounded prefix. If suggested_parser fits, preview it in options.parser. Check timestamp_validation and verify coverage after indexing.", json!({
             "id":{"type":"integer","minimum":1}, "options":options
         }), json!(["id"])),
-        ("index_source", "Index or refresh a registered file. Review preview_import when supplying parser options. A timestamp format conflict requires a corrected parser before retrying.", json!({
+        ("index_source", "Index or refresh a registered file. Check parse_recovery and timestamp_status_counts. Preview corrections before reindexing and verify the new coverage.", json!({
             "id":{"type":"integer","minimum":1},
             "options":{"type":"object","description":"Use the same options as lia_preview_import, or omit for registered defaults."},
             "replace_scope":{"type":"boolean","description":"Replace the current index scope and retain the previous one for exact historical citations."}
@@ -1661,13 +1758,17 @@ pub(crate) fn tools() -> Vec<Tool> {
             "restart":{"type":"boolean","description":"Fresh verification with optional new checks. Omit snapshot, offset and check IDs. Check history is preserved."},
             "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact source fields or JSON Pointers. Defaults to a short evidence excerpt."},
             "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"Decode inspected JSON strings at these pointers before selecting fields or checking decoded paths."},
-            "checks":{"type":"array","maxItems":8,"description":"Copy check templates from available_fields or clock_checks and supply equals from the draft.","items":{
+            "checks":{"type":"array","maxItems":8,"description":"Check claimed values or compare two cited fields with equals={evidence_id,field}. Use numeric evidence IDs.","items":{
                 "type":"object","additionalProperties":false,"required":["evidence_id","equals"],"properties":{
                     "check_id":{"type":"integer","minimum":1,"description":"Copy one unresolved check ID when correcting that check."},
                     "evidence_id":{"type":"integer","minimum":1},
                     "field":{"type":"string","description":"Exact field name or JSON Pointer. Supply field or clock."},
                     "clock":{"type":"string","enum":["original_timestamp","local_timestamp","normalized_timestamp","timestamp_basis"],"description":"Select one indexed clock attribute instead of a field."},
-                    "equals":{"description":"Value claimed by the draft.","anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"}]}
+                    "equals":{"description":"Claimed scalar, or another cited record's field for a direct equality check.","anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"},
+                        {"type":"object","additionalProperties":false,"required":["evidence_id","field"],"properties":{
+                            "evidence_id":{"type":"integer","minimum":1},"field":{"type":"string","minLength":1}
+                        }}
+                    ]}
                 }
             }},
             "offset":{"type":"integer","minimum":0,"description":"Copy from preview_next_args or the detail response's next_args."},
@@ -1686,13 +1787,13 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!(["path"])),
         ("query", "Search indexed records. Returns evidence refs, excerpts or selected fields, and coverage omissions.", query_properties, json!([])),
         ("count", "Count with lia_query filters. Include every requested condition, even if a file appears uniform. Set explicit time bounds when applicable. Check complete and omitted.", count_properties, json!([])),
-        ("group", "Choose one grouping with lia_query filters. Omit field when using interval. Fixed 10 buckets per page. Copy next_args alone, or use saved_page for saved rows. Replay via within using bucket_scope and key_sha256.", group_properties, json!([])),
+        ("group", "Choose one grouping with lia_query filters. Check total_groups and remaining_buckets. For rare values, use single_record_groups.read_args with lia_read and select fields. Copy next_args alone for full pages. Replay via within using bucket_scope and key_sha256.", group_properties, json!([])),
         ("read", "Read original evidence by ID or copied E ref. Check original_status. Set fields for typed values without raw text.", json!({
             "id":read_id,
-            "ids":{"type":"array","minItems":1,"maxItems":8,"items":read_id,
-                   "description":"Read a list of refs or IDs; a single result can continue from items[0]."},
-            "offset":{"type":"integer","minimum":0,"description":"For one record, use next_offset with its snapshot. Counts Unicode scalar values."},
-            "context":{"type":"integer","minimum":1,"maximum":4,"description":"Indexed neighbors per side in the same source's byte order. Max 16 records including repeated neighbors. Omit offset and snapshot."},
+            "ids":{"type":"array","minItems":1,"maxItems":ingest::MAX_EVIDENCE_IDS,"items":read_id,
+                   "description":"Batch up to 16 refs or IDs. For longer lists split the input. Continue each truncated item separately with its next_args."},
+            "offset":{"type":"integer","minimum":0,"description":"For a single raw record, copy next_args as returned. The offset counts Unicode scalar values."},
+            "context":{"type":"integer","minimum":0,"maximum":4,"description":"Indexed neighbors per side in byte order. 0 or omitted for none. Up to 16 distinct records, 32 including repeats. Use separately from paging."},
             "snapshot":{"type":"string","description":"Copy the token from that record's previous page in this run. For fresh verification, omit it and start at offset 0."},
             "fields":selected_fields,
             "decode_json":decode_json
@@ -1910,6 +2011,7 @@ struct ImportParserConfig {
 #[serde(rename_all = "snake_case")]
 enum ImportParserKind {
     Native,
+    WebAccess,
     Regex,
     Delimited,
     KeyValue,
@@ -1925,6 +2027,16 @@ impl ImportParserConfig {
             message_id,
         )?;
         let rule = match (input.kind, input.pattern, input.delimiter, input.fields) {
+            (ImportParserKind::WebAccess, None, None, None) => {
+                ensure!(
+                    input.timestamp_field.is_none()
+                        && input.timestamp_format.is_none()
+                        && clock.is_none()
+                        && input.record_start.is_none(),
+                    "web_access reads the record's embedded offset. Omit custom clock and boundary options."
+                );
+                return Ok(crate::access_log::parser());
+            }
             (ImportParserKind::Native, None, None, None) => ParserRule::Native,
             (ImportParserKind::KeyValue, None, None, None) => ParserRule::KeyValue,
             (ImportParserKind::Regex, Some(pattern), None, None) => ParserRule::Regex { pattern },
@@ -2622,6 +2734,7 @@ impl QueryArgs {
                     && self.local_from.is_none()
                     && self.local_to.is_none()
                     && scope.offset.is_none()
+                    && scope.limit.is_none()
                     && scope.capture.is_none()
                     && scope.snapshot.is_none()
                     && scope.details.is_none(),
@@ -2683,6 +2796,7 @@ struct GroupArgs {
     pattern: Option<String>,
     exact: Option<bool>,
     offset: Option<usize>,
+    limit: Option<usize>,
     capture: Option<bool>,
     snapshot: Option<String>,
     details: Option<bool>,
@@ -2723,6 +2837,9 @@ impl GroupArgs {
             (None, None, None, None, Some(mode), false) => mode,
             (None, None, None, None, None, true) => GroupMode::Exact,
             (None, None, None, None, None, false) => GroupMode::Normalized,
+            (_, _, _, Some(_), _, _) => bail!(
+                "Pattern groups matches in the raw record. Omit other grouping keys, or omit pattern to group by a field."
+            ),
             _ => {
                 bail!("Use one of field, fields, paths, pattern, interval, local_interval or exact")
             }
@@ -3381,8 +3498,9 @@ fn read_records(
         _ => bail!("Supply either id for one record or ids for a list."),
     };
     ensure!(
-        (1..=8).contains(&ids.len()),
-        "Use 1–8 evidence IDs or refs."
+        (1..=ingest::MAX_EVIDENCE_IDS).contains(&ids.len()),
+        "Use 1–{} evidence IDs or refs.",
+        ingest::MAX_EVIDENCE_IDS
     );
     let mut ids = ids
         .into_iter()
@@ -3390,24 +3508,37 @@ fn read_records(
         .collect::<Result<Vec<_>>>()?;
     let offset = input.offset.unwrap_or_default();
     let selection = field_selection(input.fields, input.decode_json)?;
+    let context = input.context.filter(|&radius| radius != 0);
     if selection.is_some() || ids.len() > 1 {
         ensure!(
             offset == 0 && input.snapshot.is_none(),
-            "Omit offset and snapshot for fields or multiple IDs. Use one ID without fields for text continuation."
+            "Omit offset and snapshot for fields or multiple IDs. Use one ID without fields for text continuation. Copy each item's next_args separately."
         );
         // Read overlapping windows in a single verified batch, preserving each center's order.
         let centers = ids.len();
         let mut windows = Vec::new();
-        if let Some(radius) = input.context {
+        if let Some(radius) = context {
+            let mut returned = centers;
             for index in 0..centers {
-                let start = ids.len();
-                ids.extend(evidence_neighbors(conn, ids[index], radius)?);
+                let mut window = Vec::new();
+                for neighbor in evidence_neighbors(conn, ids[index], radius)? {
+                    let position = ids
+                        .iter()
+                        .position(|&id| id == neighbor)
+                        .unwrap_or_else(|| {
+                            ids.push(neighbor);
+                            ids.len() - 1
+                        });
+                    window.push(position);
+                }
+                returned += window.len();
                 ensure!(
-                    ids.len() <= ingest::MAX_EVIDENCE_IDS,
-                    "Context exceeds {} records including repeated neighbors. Use fewer IDs or reduce context.",
-                    ingest::MAX_EVIDENCE_IDS
+                    ids.len() <= ingest::MAX_EVIDENCE_IDS
+                        && returned <= 2 * ingest::MAX_EVIDENCE_IDS,
+                    "Context exceeds the read budget. Omit context or reduce context. With context {radius}, split ids into batches of at most {}.",
+                    ingest::MAX_EVIDENCE_IDS / (1 + 2 * radius as usize)
                 );
-                windows.push(start..ids.len());
+                windows.push(window);
             }
         }
         let mut items = if let Some(selection) = selection {
@@ -3417,15 +3548,33 @@ fn read_records(
             }
             items
         } else {
-            ingest::read_evidence_many(conn, &ids, cancelled)?
+            let records = ingest::read_evidence_many(conn, &ids, cancelled)?;
+            // Avoid a separate continuation for every row in a small batch.
+            // Bound the serialized payload, including escaped characters.
+            const BATCH_TEXT_BYTES: usize = 6 * 1024;
+            let complete = windows.is_empty()
+                && records.iter().map(|r| r.raw_message.len()).sum::<usize>() <= BATCH_TEXT_BYTES
+                && serde_json::to_vec(&records.iter().map(|r| &r.raw_message).collect::<Vec<_>>())?
+                    .len()
+                    <= BATCH_TEXT_BYTES;
+            let primary_limit = if complete { BATCH_TEXT_BYTES } else { 256 };
+            records
                 .iter()
                 .enumerate()
-                .map(|(i, item)| evidence_page(item, 0, if i < centers { 256 } else { 192 }))
+                .map(|(i, item)| {
+                    evidence_page(item, 0, if i < centers { primary_limit } else { 192 })
+                })
                 .collect::<Result<Vec<_>>>()?
         };
-        for (i, range) in windows.into_iter().enumerate().rev() {
-            let neighbors = items.drain(range).collect();
-            set_evidence_neighbors(&mut items[i], neighbors);
+        if !windows.is_empty() {
+            // Clone flat previews before attaching windows. Adjacent centers can
+            // be each other's neighbors and must never nest their own context.
+            let mut primary: Vec<_> = items[..centers].to_vec();
+            for (item, window) in primary.iter_mut().zip(windows) {
+                let neighbors = window.into_iter().map(|i| items[i].clone()).collect();
+                set_evidence_neighbors(item, neighbors);
+            }
+            items = primary;
         }
         return if list {
             Ok(json!({"items":items}))
@@ -3434,7 +3583,7 @@ fn read_records(
         };
     }
     let id = ids[0];
-    let page = if let Some(radius) = input.context {
+    let page = if let Some(radius) = context {
         ensure!(
             offset == 0 && input.snapshot.is_none(),
             "Request nearby records without a continuation. To continue a long record, omit context and pass its next_offset and snapshot."
@@ -4488,6 +4637,109 @@ mod tests {
     }
 
     #[test]
+    fn access_parser_is_optional_and_shared_by_queries_and_verified_reads() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("gateway.txt");
+        let raw = r#"node - staff [03/Jan/2025:01:23:45 -0330] "GET /news HTTP/2" 304 -"#;
+        fs::write(
+            &source,
+            format!("\"{raw}\"\r\n{raw} \"-\" \"Browser\"\n\"{raw}"),
+        )?;
+        let conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        crate::reference::register(&conn)?;
+        let cancel = AtomicBool::new(false);
+        inventory::refresh(
+            &conn,
+            std::slice::from_ref(&source),
+            &ImportOptions::default(),
+            &cancel,
+        )?;
+        let call = |name, args| import_tool(&conn, name, &args, "case", None, &cancel);
+        let preview = call("preview_import", json!({"id":1}))?;
+        assert!(
+            preview.get("suggested_parser").is_none(),
+            "A malformed wrapper must not be accepted"
+        );
+        fs::write(&source, format!("\"{raw}\"\r\n{raw} \"-\" \"Browser\""))?;
+        inventory::refresh(&conn, &[source], &ImportOptions::default(), &cancel)?;
+        let preview = call("preview_import", json!({"id":1}))?;
+        assert_eq!(preview["parser_rule"], "native");
+        assert_eq!(preview["suggested_parser"], json!({"type":"web_access"}));
+        let args = json!({"id":1,"options":{"parser":preview["suggested_parser"]}});
+        let parsed = call("preview_import", args.clone())?;
+        assert_eq!(parsed["sampled_parse_failures"], 0);
+        assert_eq!(parsed["timestamp_status_counts"]["normalized"], 2);
+        assert_eq!(parsed["samples"][0]["fields"]["user"], "staff");
+        assert!(
+            call(
+                "preview_import",
+                json!({"id":1,"options":{"parser":{"type":"web_access","timestamp_field":"other"}}})
+            )
+            .is_err()
+        );
+        let indexed = call("index_source", args)?;
+        assert_eq!(indexed["timestamp_status_counts"]["normalized"], 2);
+        let groups = query::groups(
+            &conn,
+            &Search::default(),
+            &GroupMode::Field {
+                field: "status".into(),
+            },
+            10,
+            0,
+        )?;
+        assert_eq!(groups["items"][0]["key"], "304");
+        assert_eq!(groups["items"][0]["count"], 2);
+        let selected = read_records(
+            &conn,
+            tool_arguments(json!({"id":"E2","fields":["user_agent","method"],"context":0}))?,
+            &mut EvidencePager::default(),
+            &cancel,
+        )?;
+        assert_eq!(selected["original_status"], "verified");
+        assert_eq!(selected["parsed_fields"]["user_agent"], "Browser");
+        Ok(())
+    }
+
+    #[test]
+    fn group_limit_only_restricts_new_live_rankings() {
+        let page = json!({"truncated":true,"next_offset":query::MAX_OFFSET+1});
+        let snapshot = model_group_page(page.clone(), &json!({}), true, Some("token"));
+        assert_eq!(snapshot["next_args"]["offset"], query::MAX_OFFSET + 1);
+        let live = model_group_page(page, &json!({}), true, None);
+        assert_eq!(live["truncated"], true);
+        assert!(live["next_offset"].is_null() && live.get("next_args").is_none());
+        assert!(live["pagination_limit"].is_string());
+    }
+
+    #[test]
+    fn field_overview_limits_single_record_examples_to_a_complete_distribution() {
+        let mut rows =
+            vec![json!({"key":"common","key_type":"VARCHAR","count":5,"representative_id":1})];
+        for id in 6..16 {
+            rows.push(json!({"key_fields":[{"label":format!("value-{id}"),"field_type":"VARCHAR"}],"count":1,"representative_id":id}));
+        }
+        let mut measurement =
+            json!({"capture_range":{"groups_before":0,"groups_after":0},"items":rows});
+        let mut first = json!({});
+        add_field_overview(&measurement, 10, &mut first);
+        assert_eq!(first["remaining_buckets"][0]["ref"], "E15");
+        let sample = &first["single_record_groups"];
+        assert_eq!(sample["in_grouped_scope"], 10);
+        assert_eq!(sample["omitted"], 2);
+        assert_eq!(
+            sample["read_args"],
+            json!({"ids":["E6","E7","E8","E9","E10","E11","E12","E13"]})
+        );
+        measurement["capture_range"]["groups_after"] = json!(1);
+        let mut partial = json!({});
+        add_field_overview(&measurement, 1, &mut partial);
+        assert_eq!(partial, json!({}));
+    }
+
+    #[test]
     fn group_capture_pages_reuse_ranks_and_disclose_live_preview_loss() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let root = fixture.path().join("case");
@@ -4589,6 +4841,46 @@ mod tests {
             "Pi group/10 buckets: {full_bytes} bytes with details, {compact_bytes} bytes compact with snapshot"
         );
         assert!(compact_bytes * 4 < full_bytes * 3);
+        let paged = context.execute("group", &json!({"field":"action","source":1,"limit":17}))?;
+        assert_eq!(paged["query_id"], first["query_id"]);
+        assert_eq!(paged["items"].as_array().unwrap().len(), 17);
+        let middle = context.execute("group", &paged["next_args"])?;
+        let end = context.execute("group", &middle["next_args"])?;
+        assert_eq!(end["items"].as_array().unwrap().len(), 6);
+        assert_eq!(end["next_args"]["offset"], 40);
+        assert_eq!(end["next_args"]["limit"], 17);
+        assert!(end["next_args"].get("snapshot").is_none());
+        assert!(
+            context
+                .execute("group", &json!({"source":1,"limit":0}))
+                .is_err()
+        );
+        assert!(
+            context
+                .execute("group", &json!({"source":1,"limit":41}))
+                .is_err()
+        );
+        let repeated = context.execute(
+            "group",
+            &json!({"source":1,"field":"action","capture":true,"save":true,
+            "limit":10,"offset":10,"snapshot":token}),
+        )?;
+        assert_eq!(repeated["query_id"], first["query_id"]);
+        assert!(
+            context
+                .execute(
+                    "group",
+                    &json!({"source":1,"field":"different","offset":10,"snapshot":token})
+                )
+                .is_err()
+        );
+        let subset = context.execute("group", &json!({"field":"action","text":"event-1"}))?;
+        assert_eq!(subset["total_groups"], 11);
+        let last_bucket = context.execute("group", &subset["next_args"])?;
+        let summary = &subset["remaining_buckets"][0];
+        assert_eq!(summary["key"], last_bucket["items"][0]["key"]);
+        assert_eq!(summary["count"], last_bucket["items"][0]["count"]);
+        assert!(first.get("remaining_buckets").is_none());
         let wrong_session = context
             .groups
             .page(&conn, "different-session", token, 10)
@@ -4700,12 +4992,9 @@ mod tests {
             "captured_buckets":5,"groups_before":null,"groups_after":null})
         );
         let first = context.execute("group", &json!({"field":"action","capture":true}))?;
-        context
-            .groups
-            .capture
-            .as_mut()
-            .context("expected capture")?
-            .expires_at = Instant::now();
+        for capture in &mut context.groups.captures {
+            capture.expires_at = Instant::now();
+        }
         let expired = context
             .execute("group", &json!({"snapshot":first["snapshot"],"offset":10}))
             .unwrap_err();
@@ -5213,6 +5502,88 @@ mod tests {
             fs::read_to_string(source)?,
             "{\"status\":200,\"phase\":\"complete\"}\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn publication_rechecks_both_sources_of_a_field_comparison() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("case");
+        fs::create_dir(&root)?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::init(&conn)?;
+        crate::reference::register(&conn)?;
+        let left = fixture.path().join("first.jsonl");
+        let right = fixture.path().join("second.jsonl");
+        fs::write(
+            &left,
+            json!({"request":"abc","body":"X".repeat(1500)}).to_string(),
+        )?;
+        fs::write(&right, json!({"parent":"abc"}).to_string())?;
+        for path in [&left, &right] {
+            ingest::import(
+                &mut conn,
+                std::slice::from_ref(path),
+                &ImportOptions::default(),
+            )?;
+        }
+        let state = State::open(&root.join("investigation.sqlite"))?;
+        let mut context = Context {
+            conn: &conn,
+            state: &state,
+            scope: &inventory::ReviewScope {
+                session: "test",
+                objective_sha256: "test",
+            },
+            cancelled: &AtomicBool::new(false),
+            evidence: &mut EvidencePager::default(),
+            groups: &mut GroupPager::default(),
+            reviews: &mut Reviews::default(),
+            files: &CaseFiles::new(&root, None)?,
+            case_id: "test",
+        };
+        let page = context.execute("read", &json!({"id":"E1"}))?;
+        assert_eq!(page["next_args"]["id"], "E1");
+        assert_eq!(
+            context.execute("read", &page["next_args"])?["verification_mode"],
+            "snapshot"
+        );
+        let path = "audit.md";
+        let bad = context.execute("work_write",&json!({"path":path,"content":"# Title\n\n| Field | Value |\n|---|---|\n| State | A |\n| State | B |"}))?;
+        for tool in ["report_review", "finalize_report"] {
+            let mut args = json!({"path":path});
+            if tool == "finalize_report" {
+                args["title"] = json!("Title");
+            }
+            assert!(
+                context
+                    .execute(tool, &args)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Duplicate summary fields")
+            );
+        }
+        context.execute("work_write",&json!({"path":path,"content":"[E1] and [E2] share a key.","expected_sha256":bad["sha256"]}))?;
+        let review = context.execute(
+            "report_review",
+            &json!({"path":path,"checks":[
+                {"evidence_id":1,"field":"request","equals":{"evidence_id":2,"field":"parent"}}
+            ]}),
+        )?;
+        assert_eq!(review["publishable"], true, "{review}");
+        fs::remove_file(right)?;
+        let receipt = context.execute(
+            "finalize_report",
+            &json!({"path":path,"title":"Audit","review_token":review["review_token"]}),
+        )?;
+        assert_eq!(receipt["changed_evidence_ids"], json!([2]));
+        let sidecar: Value =
+            serde_json::from_slice(&fs::read(root.join("reports/audit.evidence.json"))?)?;
+        let audit = &sidecar["mechanical_review"];
+        assert_eq!(audit["current_passed_checks"], 1);
+        assert_eq!(audit["checks"][0]["compared_actual"], "abc");
+        assert_eq!(audit["current_passed_checks_at_publication"], 0);
         Ok(())
     }
 
@@ -6023,6 +6394,40 @@ mod tests {
     }
 
     #[test]
+    fn batch_reads_return_complete_short_text_or_per_record_continuations() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let original = fixture.path().join("events.log");
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        let text = "a".repeat(320);
+        let escaped = "\\".repeat(1700);
+        let short = format!("{text}\n").repeat(16);
+        fs::write(&original, format!("{short}{escaped}\n{escaped}\n"))?;
+        ingest::import(&mut conn, &[original], &ImportOptions::default())?;
+        let read = |ids: Vec<usize>| -> Result<Value> {
+            let mut page = read_records(
+                &conn,
+                tool_arguments(json!({"ids":ids}))?,
+                &mut EvidencePager::default(),
+                &AtomicBool::new(false),
+            )?;
+            add_read_refs(&mut page);
+            Ok(page)
+        };
+        let all = read((1..=16).collect())?;
+        assert_eq!(all["items"].as_array().unwrap().len(), 16);
+        assert_eq!(all["items"][15]["raw_message"], text);
+        assert!(all["items"][0].get("next_args").is_none());
+        let long = read(vec![17, 18])?;
+        assert_eq!(
+            long["items"][1]["next_args"],
+            json!({"id":"E18","offset":256})
+        );
+        assert!(read((1..=17).collect()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn exported_records_are_bounded_cited_and_resume_without_duplicate_rows() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let case = fixture.path().join("case");
@@ -6755,8 +7160,14 @@ mod tests {
                 );
             }
         }
+        let many = context.execute("read", &json!({"ids":[1,2,3,4],"context":4}))?;
+        for item in many["items"].as_array().unwrap() {
+            let neighbors = item["neighbors"].as_array().unwrap();
+            assert_eq!(neighbors.len(), if item["start_line"] == 1 { 4 } else { 5 });
+            assert!(neighbors.iter().all(|n| n.get("neighbors").is_none()));
+        }
         let too_many = context
-            .execute("read", &json!({"ids":[1,2,3,4],"context":4}))
+            .execute("read", &json!({"ids":[1,2,3,4,5,1,2],"context":4}))
             .unwrap_err();
         assert!(too_many.to_string().contains("reduce context"));
         assert_eq!(projected["neighbors"][3]["parsed_fields"]["event"], "later");

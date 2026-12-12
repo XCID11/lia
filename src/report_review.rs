@@ -122,7 +122,27 @@ pub(crate) struct FieldCheck {
     pub(crate) evidence_id: i64,
     pub(crate) field: Option<String>,
     pub(crate) clock: Option<ReviewClock>,
-    pub(crate) equals: Value,
+    equals: Expected,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(untagged, deny_unknown_fields)]
+enum Expected {
+    Field { evidence_id: i64, field: String },
+    Literal(Value),
+}
+
+impl FieldCheck {
+    fn fields(&self) -> impl Iterator<Item = (i64, &String)> {
+        let other = match &self.equals {
+            Expected::Field { evidence_id, field } => Some((*evidence_id, field)),
+            Expected::Literal(_) => None,
+        };
+        self.field
+            .iter()
+            .map(|field| (self.evidence_id, field))
+            .chain(other)
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
@@ -162,6 +182,11 @@ pub(crate) struct ResolveCheck {
 struct RecordChecks {
     selection: Option<Selection>,
     checks: Vec<FieldCheck>,
+}
+
+struct CheckInput {
+    selected: Value,
+    verified_original: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -407,7 +432,8 @@ pub(crate) fn read(
                 request
                     .checks
                     .iter()
-                    .filter_map(|check| check.field.as_ref())
+                    .flat_map(FieldCheck::fields)
+                    .map(|(_, field)| field)
             )
             .any(|field| decoder_applies(field, path))),
         "Every JSON-string decode path must be a selected preview or check field or its ancestor"
@@ -485,11 +511,7 @@ pub(crate) fn read(
             Citation::Evidence(id) => records.remove(&id).unwrap_or_else(|| {
                 let mut card = json!({"status":"not_found"});
                 if let Some(plan) = checks.get(&id) {
-                    attach_checks(
-                        &mut card,
-                        &plan.checks,
-                        &projection::unavailable("record_not_found"),
-                    );
+                    attach_checks(&mut card, &plan.checks, &BTreeMap::new());
                 }
                 card
             }),
@@ -681,11 +703,7 @@ fn read_check_cards(
         let mut card = cards.remove(&id).unwrap_or_else(|| {
             unresolved += 1;
             let mut card = json!({"status":"not_found"});
-            attach_checks(
-                &mut card,
-                &plan.checks,
-                &projection::unavailable("record_not_found"),
-            );
+            attach_checks(&mut card, &plan.checks, &BTreeMap::new());
             card
         });
         card["citation"] = json!(format!("E{id}"));
@@ -824,7 +842,7 @@ fn read_detail(
     )
 }
 
-fn decoder_applies(field: &str, path: &str) -> bool {
+pub(crate) fn decoder_applies(field: &str, path: &str) -> bool {
     let escaped;
     let field = if field.starts_with('/') {
         field
@@ -860,6 +878,7 @@ fn plan_checks(
         "Report review accepts up to {MAX_CHECKS} field checks"
     );
     let mut by_record: BTreeMap<i64, Vec<FieldCheck>> = BTreeMap::new();
+    let mut selected = BTreeMap::<i64, Vec<String>>::new();
     for check in checks {
         ensure!(
             check.check_id.is_none_or(|id| id > 0),
@@ -874,24 +893,39 @@ fn plan_checks(
             check.field.is_some() != check.clock.is_some(),
             "Select one field or clock for each check"
         );
-        ensure!(
-            !check.equals.is_object()
-                && !check.equals.is_array()
-                && !query::has_unsafe_json_integer(&check.equals)
-                && serde_json::to_vec(&check.equals)?.len() <= MAX_EXPECTED_BYTES,
-            "Expected field values must be JSON scalars of at most {MAX_EXPECTED_BYTES} bytes with safe integers"
-        );
+        match &check.equals {
+            Expected::Field { evidence_id, .. } => {
+                ensure!(
+                    check.field.is_some() && *evidence_id != check.evidence_id,
+                    "For a field comparison, specify a field on each of two different records"
+                );
+                ensure!(
+                    evidence.contains(evidence_id),
+                    "Comparison evidence E{evidence_id} is outside the draft's citations"
+                );
+                by_record.entry(*evidence_id).or_default();
+            }
+            Expected::Literal(value) => ensure!(
+                !value.is_object()
+                    && !value.is_array()
+                    && !query::has_unsafe_json_integer(value)
+                    && serde_json::to_vec(value)?.len() <= MAX_EXPECTED_BYTES,
+                "Expected field values must be JSON scalars of at most {MAX_EXPECTED_BYTES} bytes with safe integers, or an object with evidence_id and field"
+            ),
+        }
+        for (id, field) in check.fields() {
+            let names = selected.entry(id).or_default();
+            if !names.contains(field) {
+                names.push(field.clone());
+            }
+        }
         by_record.entry(check.evidence_id).or_default().push(check);
     }
     by_record
         .into_iter()
         .map(|(id, checks)| {
-            let mut names = Vec::new();
-            for name in checks
-                .iter()
-                .filter_map(|check| check.field.as_ref())
-                .chain(fields)
-            {
+            let mut names = selected.remove(&id).unwrap_or_default();
+            for name in fields {
                 if !names.contains(name) {
                     names.push(name.clone());
                 }
@@ -912,6 +946,19 @@ fn record_cards(
     show_preview: bool,
     cancelled: &AtomicBool,
 ) -> Result<BTreeMap<i64, Value>> {
+    // The other side of an equality check may be outside this preview page.
+    let mut needed = ids.iter().copied().collect::<BTreeSet<_>>();
+    for id in &ids {
+        if let Some(plan) = checks.get(id) {
+            needed.extend(
+                plan.checks
+                    .iter()
+                    .flat_map(FieldCheck::fields)
+                    .map(|(id, _)| id),
+            );
+        }
+    }
+    let ids = needed.into_iter().collect::<Vec<_>>();
     let mut times = query::citation_times(conn, &ids)?;
     let known = ids
         .into_iter()
@@ -922,7 +969,12 @@ fn record_cards(
     }
     let mut projector = EvidenceProjection::default();
     let mut records = BTreeMap::new();
-    for record in ingest::read_citation_review(conn, &known, cancelled)? {
+    let mut projections = BTreeMap::new();
+    let mut reviewed = Vec::with_capacity(known.len());
+    for chunk in known.chunks(ingest::MAX_EVIDENCE_IDS) {
+        reviewed.extend(ingest::read_citation_review(conn, chunk, cancelled)?);
+    }
+    for record in reviewed {
         let id = record.record_id;
         let mut card = times
             .remove(&id)
@@ -1013,10 +1065,23 @@ fn record_cards(
                 }
             }
         }
-        if let Some(plan) = plan {
-            attach_checks(&mut card, &plan.checks, &selected);
+        if plan.is_some() {
+            projections.insert(
+                id,
+                CheckInput {
+                    selected,
+                    verified_original: content_origin == "verified_original",
+                },
+            );
         }
         records.insert(id, card);
+    }
+    for (id, plan) in checks {
+        if !plan.checks.is_empty()
+            && let Some(card) = records.get_mut(id)
+        {
+            attach_checks(card, &plan.checks, &projections);
+        }
     }
     Ok(records)
 }
@@ -1132,10 +1197,28 @@ fn observe_fields<'a>(
     }
 }
 
-fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
+fn decode_status<'a>(selected: &'a Value, field: &str) -> Option<&'a str> {
+    selected["decode_json_status"]
+        .as_object()?
+        .iter()
+        .find(|(path, _)| decoder_applies(field, path))
+        .and_then(|(_, status)| status.as_str())
+}
+
+fn missing_field(selected: &Value, field: &str) -> bool {
+    selected["missing_fields"]
+        .as_array()
+        .is_some_and(|names| names.iter().any(|name| name == field))
+}
+
+fn attach_checks(card: &mut Value, checks: &[FieldCheck], projections: &BTreeMap<i64, CheckInput>) {
+    let missing = projection::unavailable("record_not_found");
     let mut results = Vec::with_capacity(checks.len());
     for check in checks {
         let mut row = json!({"expected":check.equals});
+        let selected = projections
+            .get(&check.evidence_id)
+            .map_or(&missing, |input| &input.selected);
         if let Some(id) = check.check_id {
             row["check_id"] = json!(id);
         }
@@ -1163,19 +1246,24 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
                 row["actual"] = actual.clone();
             }
         }
-        let decode_status = selected["decode_json_status"]
-            .as_object()
-            .and_then(|statuses| {
-                statuses
-                    .iter()
-                    .find(|(path, _)| field.is_some_and(|field| decoder_applies(field, path)))
-                    .and_then(|(_, status)| status.as_str())
-            });
-        let status = match actual {
-            Some(actual) if check_matches(check, actual) => "match",
-            Some(actual) => {
+        let decode_status = field.and_then(|name| decode_status(selected, name));
+        let status = match (actual, &check.equals) {
+            (Some(actual), Expected::Field { evidence_id, field }) => compare_fields(
+                &projections[&check.evidence_id],
+                actual,
+                *evidence_id,
+                field,
+                projections.get(evidence_id),
+                &mut row,
+            ),
+            (Some(actual), Expected::Literal(expected))
+                if check_matches(check, actual, expected) =>
+            {
+                "match"
+            }
+            (Some(actual), Expected::Literal(expected)) => {
                 let actual_type = json_type(actual);
-                let expected_type = json_type(&check.equals);
+                let expected_type = json_type(expected);
                 if actual_type != expected_type {
                     row["reason"] = json!("type_mismatch");
                     row["actual_type"] = json!(actual_type);
@@ -1183,15 +1271,8 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
                 }
                 "mismatch"
             }
-            None if selected["missing_fields"].as_array().is_some_and(|fields| {
-                fields
-                    .iter()
-                    .any(|name| field.is_some_and(|field| name.as_str() == Some(field)))
-            }) =>
-            {
-                "missing_field"
-            }
-            None => {
+            (None, _) if field.is_some_and(|name| missing_field(selected, name)) => "missing_field",
+            (None, _) => {
                 let reason = if check.clock.is_some() && card["status"] != "not_found" {
                     if check.clock == Some(ReviewClock::OriginalTimestamp)
                         && card["original_timestamp_truncated"] == true
@@ -1222,7 +1303,9 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
             }
         };
         row["status"] = json!(status);
-        if let Some(action) = check_next_action(card, status, row["reason"].as_str(), decode_status)
+        if row.get("next_action").is_none()
+            && let Some(action) =
+                check_next_action(card, status, row["reason"].as_str(), decode_status)
         {
             row["next_action"] = action;
         }
@@ -1231,11 +1314,70 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], selected: &Value) {
     card["checks"] = json!(results);
 }
 
-fn check_matches(check: &FieldCheck, actual: &Value) -> bool {
-    if actual == &check.equals {
+fn compare_fields(
+    lhs: &CheckInput,
+    actual: &Value,
+    evidence_id: i64,
+    field: &str,
+    rhs: Option<&CheckInput>,
+    row: &mut Value,
+) -> &'static str {
+    let Some(rhs) = rhs else {
+        row["reason"] = json!("comparison_record_not_found");
+        return "not_checked";
+    };
+    if !lhs.verified_original || !rhs.verified_original {
+        row["reason"] = json!("comparison_requires_verified_originals");
+        return "original_unavailable";
+    }
+    let other = &rhs.selected;
+    let Some(value) = other["parsed_fields"].get(field) else {
+        let reason = if missing_field(other, field) {
+            "missing_field"
+        } else {
+            other["projection_status"]
+                .as_str()
+                .or(decode_status(other, field).filter(|status| *status != "decoded"))
+                .unwrap_or("field_omitted")
+        };
+        row["reason"] = json!(reason);
+        row["failed_side"] = json!("expected");
+        row["next_action"] =
+            json!({"tool":"lia_read","arguments":{"id":format!("E{evidence_id}")}});
+        return "not_checked";
+    };
+    if query::has_unsafe_json_integer(value) {
+        row["compared_actual_json"] = json!(value.to_string());
+    } else {
+        row["compared_actual"] = value.clone();
+    }
+    if [actual, value].iter().any(|v| {
+        v.is_null()
+            || v.is_object()
+            || v.is_array()
+            || v.as_str().is_some_and(|s| s.trim().is_empty())
+            || query::has_unsafe_json_integer(v)
+    }) {
+        row["reason"] = json!("comparison_requires_nonempty_safe_scalars");
+        return "not_checked";
+    }
+    if actual == value {
+        "match"
+    } else {
+        row["reason"] = json!(if json_type(actual) != json_type(value) {
+            "type_mismatch"
+        } else {
+            "different_values"
+        });
+        "mismatch"
+    }
+}
+
+fn check_matches(check: &FieldCheck, actual: &Value, expected: &Value) -> bool {
+    if actual == expected {
         return true;
     }
-    let (Some(actual), Some(expected)) = (actual.as_str(), check.equals.as_str()) else {
+    let (Some(actual), Some(expected)) = (actual.as_str(), expected.as_str()) else {
         return false;
     };
     match check.clock {
@@ -1852,6 +1994,93 @@ mod tests {
             "missing"
         );
         assert_eq!(reviewed["items"][1]["checks"][0]["reason"], "unavailable");
+        Ok(())
+    }
+
+    #[test]
+    fn comparisons_require_two_cited_verified_values_even_across_pages() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        let state = State::open(&fixture.path().join("case.sqlite"))?;
+        let left = fixture.path().join("first.jsonl");
+        let right = fixture.path().join("second.jsonl");
+        let mut key = json!({"key":"x","sequence":7,"blank":"","missing":null,"tags":[1]});
+        key["identifier"] = serde_json::from_str("18446744073709551616")?;
+        let mut detail = json!({"key":"x","alternative":"y","sequence":"7","blank":"", "missing":null,
+            "tags":[1],"large":"x".repeat(1024)});
+        detail["identifier"] = serde_json::from_str("18446744073709551617")?;
+        let encoded = json!({"payload":detail.to_string()});
+        std::fs::write(&left, format!("{key}\n").repeat(16))?;
+        std::fs::write(&right, format!("{encoded}\n"))?;
+        ingest::import(&mut conn, &[left], &ImportOptions::default())?;
+        ingest::import(
+            &mut conn,
+            std::slice::from_ref(&right),
+            &ImportOptions::default(),
+        )?;
+        let draft = (1..=17).map(|id| format!("[E{id}] ")).collect::<String>();
+        let check = |name: &str, rhs: &str| {
+            json!({"evidence_id":1,"field":name,
+            "equals":{"evidence_id":17,"field":format!("/payload/{rhs}")}})
+        };
+        let cancelled = AtomicBool::new(false);
+        let mut request: Request =
+            serde_json::from_value(json!({"path":"test.md","decode_json":["/payload"],
+            "checks":[check("key","key"),check("key","alternative"),check("sequence","sequence"),
+                check("key","absent"),check("missing","missing"),check("blank","blank"),
+                check("tags","tags"),check("key","large")]}))?;
+        request.verify_all = true;
+        let page = read(&conn, &state, request.clone(), &draft, &cancelled)?;
+        let rows = &page["items"][0]["checks"];
+        assert!(page["next_offset"].is_number());
+        assert_eq!(rows[0]["status"], "match");
+        assert_eq!(rows[0]["compared_actual"], "x");
+        assert_eq!(rows[1]["status"], "mismatch");
+        assert_eq!(rows[1]["actual"], "x");
+        assert_eq!(rows[1]["compared_actual"], "y");
+        assert_eq!(rows[2]["reason"], "type_mismatch");
+        assert_eq!(rows[3]["reason"], "missing_field");
+        for index in 4..=6 {
+            assert_eq!(rows[index]["status"], "not_checked");
+        }
+        assert_eq!(rows[7]["reason"], "field_omitted");
+        let audit = &page[MECHANICAL_AUDIT_KEY]["checks"];
+        assert_eq!(audit["items"][0]["checks"], *rows);
+        assert_eq!(audit["items"][1]["record_id"], 17);
+        assert_eq!(audit["unpassed_checks"], 7);
+        let mut oversized = request.clone();
+        oversized.checks = serde_json::from_value(json!([check("identifier", "identifier")]))?;
+        let skipped = read(&conn, &state, oversized, &draft, &cancelled)?;
+        assert_eq!(skipped["items"][0]["checks"][0]["status"], "not_checked");
+        assert_eq!(
+            skipped["items"][0]["checks"][0]["reason"],
+            "comparison_requires_nonempty_safe_scalars"
+        );
+        assert!(read(&conn, &state, request.clone(), "[E1]", &cancelled).is_err());
+        for invalid in [
+            json!({"evidence_id":1,"field":"key"}),
+            json!({"evidence_id":17,"field":"key","other":true}),
+            json!({"field":"foo"}),
+        ] {
+            let bad = serde_json::from_value(
+                json!({"path":"test.md","checks":[{"evidence_id":1,"field":"key","equals":invalid}]}),
+            )?;
+            assert!(read(&conn, &state, bad, &draft, &cancelled).is_err());
+        }
+        conn.execute(
+            "UPDATE records SET raw_message = ? WHERE id = 17",
+            [encoded.to_string()],
+        )?;
+        std::fs::remove_file(right)?;
+        request.checks.truncate(1);
+        request.add_checks = true;
+        let offline = read(&conn, &state, request, &draft, &cancelled)?;
+        assert_eq!(offline["items"][1]["content_origin"], "cached_excerpt");
+        assert_eq!(
+            offline["items"][0]["checks"][0]["status"],
+            "original_unavailable"
+        );
         Ok(())
     }
 

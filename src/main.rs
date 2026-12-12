@@ -1,3 +1,4 @@
+mod access_log;
 mod case_files;
 mod core;
 mod core_tools;

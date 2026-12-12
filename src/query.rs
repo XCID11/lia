@@ -15,7 +15,7 @@ use std::{
 use crate::{projection, reference};
 
 const MAX_PAGE: usize = 200;
-const MAX_OFFSET: usize = 1_000_000;
+pub(crate) const MAX_OFFSET: usize = 1_000_000;
 const MAX_MEMBERSHIP_RANGES: usize = 1_000_000;
 const MAX_GROUP_SCOPES: usize = 8;
 const MAX_PREDICATE_SPEC_BYTES: usize = 8192;
@@ -253,14 +253,11 @@ fn canonical_json_operand(input: &str) -> Result<String> {
 pub(crate) fn has_unsafe_json_integer(value: &Value) -> bool {
     const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
     match value {
-        Value::Number(number) => {
-            number
-                .as_i64()
-                .is_some_and(|value| value.unsigned_abs() > MAX_SAFE_INTEGER)
-                || number
-                    .as_u64()
-                    .is_some_and(|value| value > MAX_SAFE_INTEGER)
-        }
+        // serde_json also represents integer literals beyond u64 as f64.
+        // Distinct large IDs can round to the same floating-point value.
+        Value::Number(number) => number
+            .as_f64()
+            .is_none_or(|value| value.abs() > MAX_SAFE_INTEGER as f64),
         Value::Array(items) => items.iter().any(has_unsafe_json_integer),
         Value::Object(fields) => fields.values().any(has_unsafe_json_integer),
         _ => false,
