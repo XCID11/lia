@@ -73,8 +73,11 @@ def prepare(app, target):
     if app == ROOT or modules.is_symlink() or not (modules / PI / "dist/bundle/cli.js").is_file():
         raise RuntimeError("Expected a staged LIA package with a bundled Pi runtime.")
     write_notices(app / "licenses", target)
-    (app / "samples").mkdir()
-    shutil.copyfile(ROOT / "samples/REPORT.md", app / "samples/REPORT.md")
+    # The sample reports live in the repository, outside the portable ZIP.
+    readme = app / "README.md"
+    readme.write_bytes(readme.read_bytes().replace(
+        b"](samples/", b"](https://github.com/sumeshi/lia/blob/main/samples/"
+    ))
 
     # Keep runtime code, schemas, assets and all license files in node_modules.
     for name in ("docs", "examples"):

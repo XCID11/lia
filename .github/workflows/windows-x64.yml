@@ -14,7 +14,6 @@ on:
       - README.md
       - pi/**
       - prompts/**
-      - samples/REPORT.md
       - scripts/package-assets.py
       - scripts/package-lia-windows.ps1
       - scripts/smoke-package.py

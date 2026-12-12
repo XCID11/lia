@@ -244,7 +244,8 @@ def verify_archive(archive, root):
     suffix = ".exe" if os.name == "nt" else ""
     binary = app / f"lia{suffix}"
     assert binary.is_file()
-    assert (app / "samples" / "REPORT.md").is_file()
+    assert not (app / "samples").exists()
+    assert "](samples/" not in (app / "README.md").read_text(encoding="utf-8")
     assert (app / "LICENSE").is_file()
     notices = (app / "licenses" / "rust-dependencies.txt").read_text(encoding="utf-8")
     for attribution in ("axum Contributors", "The rusqlite developers", "Stichting DuckDB Foundation",
