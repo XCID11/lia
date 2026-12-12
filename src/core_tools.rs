@@ -2397,7 +2397,7 @@ fn execute(
             let limit = query.limit.unwrap_or(QUERY_PAGE_SIZE);
             ensure!(
                 (1..=QUERY_MAX_PAGE_SIZE).contains(&limit),
-                "Query limit must be 1–{QUERY_MAX_PAGE_SIZE}"
+                "Invalid arguments: query limit must be 1–{QUERY_MAX_PAGE_SIZE}. For more rows pass next_after_id as after_id with the same filters and sort."
             );
             let details = query.details.unwrap_or_default();
             let selection = field_selection(query.fields.take(), query.decode_json.take())?;

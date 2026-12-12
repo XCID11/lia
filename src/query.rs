@@ -18,6 +18,7 @@ const MAX_PAGE: usize = 200;
 pub(crate) const MAX_OFFSET: usize = 1_000_000;
 const MAX_MEMBERSHIP_RANGES: usize = 1_000_000;
 const MAX_GROUP_SCOPES: usize = 8;
+const MISSING_LOCAL_SOURCE: &str = "Invalid arguments: set source to one explicit indexed source ID from lia_sources for local time bounds, sorting or grouping.";
 const MAX_PREDICATE_SPEC_BYTES: usize = 8192;
 const EARLY_TEXT_CANDIDATES: usize = 4096;
 const FIELD_PREVIEW_BYTES: usize = 8192;
@@ -815,18 +816,18 @@ impl Search {
     }
 
     fn date_bounds(&self) -> Result<DateBounds> {
-        let from = self
-            .from
-            .as_deref()
-            .map(DateTime::parse_from_rfc3339)
-            .transpose()?;
-        let to = self
-            .to
-            .as_deref()
-            .map(DateTime::parse_from_rfc3339)
-            .transpose()?;
+        let bound = |field: &str, value: Option<&str>| {
+            value.map(DateTime::parse_from_rfc3339).transpose().map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid arguments: {field} requires RFC3339 with a known offset or Z. \
+                     For offsetless times use local_from/local_to and one source ID. Do not guess an offset."
+                )
+            })
+        };
+        let from = bound("from", self.from.as_deref())?;
+        let to = bound("to", self.to.as_deref())?;
         if let (Some(from), Some(to)) = (from, to) {
-            ensure!(from < to, "from must precede to");
+            ensure!(from < to, "Invalid arguments: from must precede to");
         }
         Ok((
             from.map(|value| value.to_utc()),
@@ -858,10 +859,7 @@ impl Search {
         if !self.uses_local_chronology(explicitly_local) {
             return Ok((None, None));
         }
-        ensure!(
-            self.source.is_some(),
-            "Source-local time requires one explicit indexed source ID"
-        );
+        ensure!(self.source.is_some(), MISSING_LOCAL_SOURCE);
         ensure!(
             !utc_timeline
                 && self.from.is_none()
@@ -869,7 +867,7 @@ impl Search {
                 && !self
                     .group_scopes()
                     .any(|group| matches!(group.mode, GroupMode::Time { .. })),
-            "Use source-local time or UTC time in one selector. Remove UTC bounds, grouping or sorting to use source-local time."
+            "Invalid arguments: use source-local time or UTC time in one selector. Remove UTC bounds, grouping or sorting to use source-local time."
         );
         let from = self
             .local_from
@@ -882,7 +880,10 @@ impl Search {
             .map(parse_local_bound)
             .transpose()?;
         if let (Some(from), Some(to)) = (from, to) {
-            ensure!(from < to, "local_from must precede local_to");
+            ensure!(
+                from < to,
+                "Invalid arguments: local_from must precede local_to"
+            );
         }
         Ok((from, to))
     }
@@ -1117,9 +1118,7 @@ impl Search {
         if !self.uses_local_chronology(explicitly_local) {
             return Ok(None);
         }
-        let source = self
-            .source
-            .context("Source-local time requires one explicit indexed source ID")?;
+        let source = self.source.context(MISSING_LOCAL_SOURCE)?;
         let known: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM sources WHERE id = ?)",
             [source],
@@ -1140,6 +1139,8 @@ impl Search {
 }
 
 pub(crate) fn parse_local_bound(value: &str) -> Result<NaiveDateTime> {
+    const FORMAT_HINT: &str =
+        "Invalid arguments: use an offsetless local time YYYY-MM-DDTHH:MM:SS[.fffffffff]";
     let bytes = value.as_bytes();
     ensure!(
         (19..=29).contains(&bytes.len())
@@ -1156,13 +1157,13 @@ pub(crate) fn parse_local_bound(value: &str) -> Result<NaiveDateTime> {
                 || (bytes.len() >= 21
                     && bytes[19] == b'.'
                     && bytes[20..].iter().all(u8::is_ascii_digit))),
-        "Use an offsetless local time YYYY-MM-DDTHH:MM:SS[.fffffffff]"
+        FORMAT_HINT
     );
-    let timestamp = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f")
-        .context("Use an offsetless local time YYYY-MM-DDTHH:MM:SS[.fffffffff]")?;
+    let timestamp =
+        NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").context(FORMAT_HINT)?;
     ensure!(
         timestamp.nanosecond() < 1_000_000_000,
-        "Local time does not support leap seconds"
+        "Invalid arguments: local time does not support leap seconds"
     );
     Ok(timestamp)
 }
@@ -1606,7 +1607,7 @@ pub(crate) fn citation_times(conn: &Connection, ids: &[i64]) -> Result<HashMap<i
     let timestamp = timestamp_label("normalized_timestamp", "normalized_submicro_ns");
     let local = clock_label("local_timestamp", "local_submicro_ns", true);
     let mut statement = conn.prepare(&format!(
-        "SELECT id, {timestamp}, original_timestamp, {local} FROM records WHERE id IN ({params})"
+        "SELECT id, {timestamp}, original_timestamp, {local}, source_id FROM records WHERE id IN ({params})"
     ))?;
     Ok(statement
         .query_map(params_from_iter(ids.iter()), |row| {
@@ -1616,6 +1617,7 @@ pub(crate) fn citation_times(conn: &Connection, ids: &[i64]) -> Result<HashMap<i
                     "timestamp":row.get::<_, Option<String>>(1)?,
                     "original_timestamp":row.get::<_, Option<String>>(2)?,
                     "local_timestamp":row.get::<_, Option<String>>(3)?,
+                    "source_id":row.get::<_, i64>(4)?,
                 }),
             ))
         })?
@@ -2053,6 +2055,98 @@ fn records_page_inner(
     )
 }
 
+// Aggregate each clock with its submicrosecond part and a stable evidence
+// reference. Physical endpoints must include undated rows. Ordering tuples by
+// offset then ID keeps the endpoints independent of timestamp and insertion order.
+fn clock_bounds_sql(filter: &str, per_source: bool) -> String {
+    let from = if per_source { "records" } else { RECORDS_FROM };
+    let label =
+        |clock: &str, local| clock_label(&format!("{clock}[1]"), &format!("{clock}[2]"), local);
+    let (endpoints, group, physical) = if per_source {
+        (
+            ", min(row(byte_offset, id, utc_clock, local_clock)) AS head,
+               max(row(byte_offset, id, utc_clock, local_clock)) AS tail",
+            "GROUP BY source_id",
+            format!(
+                ", {}, {}, {}, {}",
+                label("head[3]", false),
+                label("tail[3]", false),
+                label("head[4]", true),
+                label("tail[4]", true)
+            ),
+        )
+    } else {
+        ("", "", String::new())
+    };
+    format!(
+        "WITH matches AS (
+             SELECT source_id, records.id, records.byte_offset,
+                 CASE WHEN normalized_timestamp IS NOT NULL THEN
+                     row(normalized_timestamp, normalized_submicro_ns, records.id) END AS utc_clock,
+                 CASE WHEN local_timestamp IS NOT NULL THEN
+                     row(local_timestamp, local_submicro_ns, records.id) END AS local_clock
+             FROM {from} WHERE {filter}
+         ), bounds AS (
+             SELECT count(*) AS total, count(utc_clock) AS utc_known, count(local_clock) AS local_known,
+                 CASE WHEN min(source_id) = max(source_id) THEN min(source_id) END AS single_source,
+                 min(utc_clock) AS utc_min, max(utc_clock) AS utc_max,
+                 min(local_clock) AS local_min, max(local_clock) AS local_max {endpoints}
+             FROM matches {group}
+         )
+         SELECT total, utc_known, local_known, single_source,
+                {}, {}, utc_min[3], utc_max[3], {}, {}, local_min[3], local_max[3] {physical}
+         FROM bounds",
+        label("utc_min", false), label("utc_max", false),
+        label("local_min", true), label("local_max", true),
+    )
+}
+
+fn read_clock_bounds(row: &duckdb::Row<'_>, per_source: bool) -> duckdb::Result<Value> {
+    let mut result = json!({});
+    let source = row.get::<_, Option<i64>>(3)?;
+    for (basis, count, start, endpoints) in [("utc", 1, 4, 12), ("local", 2, 8, 14)] {
+        let known = row.get::<_, i64>(count)?;
+        // Never report a single range spanning unrelated source-local clocks.
+        if known == 0 || (basis == "local" && source.is_none()) {
+            continue;
+        }
+        let mut values = json!({
+            "known":known,
+            "min":row.get::<_, String>(start)?,
+            "max":row.get::<_, String>(start + 1)?,
+            "min_ref":format!("E{}",row.get::<_, i64>(start + 2)?),
+            "max_ref":format!("E{}",row.get::<_, i64>(start + 3)?),
+        });
+        if per_source {
+            values["first_record_timestamp"] = json!(row.get::<_, Option<String>>(endpoints)?);
+            values["last_record_timestamp"] = json!(row.get::<_, Option<String>>(endpoints + 1)?);
+        } else if basis == "local" {
+            values["source_id"] = json!(source);
+        }
+        result[basis] = values;
+    }
+    Ok(result)
+}
+
+pub(crate) fn indexed_source_bounds(conn: &Connection, sources: &[i64]) -> Result<Vec<Value>> {
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; sources.len()].join(",");
+    let filter = format!("source_id IN ({placeholders})");
+    let sql = clock_bounds_sql(&filter, true);
+    let mut statement = conn.prepare(&format!("{sql} ORDER BY single_source"))?;
+    Ok(statement
+        .query_map(params_from_iter(sources.iter()), |row| {
+            let mut result = read_clock_bounds(row, true)?;
+            result["source_id"] = json!(row.get::<_, i64>(3)?);
+            result["records"] = json!(row.get::<_, i64>(0)?);
+            flag_clock_edges(&mut result);
+            Ok(result)
+        })?
+        .collect::<duckdb::Result<Vec<_>>>()?)
+}
+
 pub(crate) fn count_records(conn: &Connection, search: &Search) -> Result<Value> {
     count_with_literals(conn, search, None)
 }
@@ -2106,9 +2200,7 @@ fn count_with_literals(
             aggregates.join(", ")
         )
     } else {
-        format!(
-            "SELECT count(*), count(normalized_timestamp), count(local_timestamp) FROM {RECORDS_FROM} WHERE {filter}"
-        )
+        clock_bounds_sql(&filter, false)
     };
     let (page, pattern_truncated, pattern_unavailable) = conn.query_row(
         &sql,
@@ -2135,6 +2227,11 @@ fn count_with_literals(
                 }
                 result["patterns"] = json!(items);
                 omissions = (row.get(column)?, row.get(column + 1)?);
+            } else {
+                let bounds = read_clock_bounds(row, false)?;
+                if bounds != json!({}) {
+                    result["time_bounds"] = bounds;
+                }
             }
             Ok((result, omissions.0, omissions.1))
         },
@@ -2723,6 +2820,26 @@ pub fn sources(conn: &Connection, limit: usize, offset: usize) -> Result<Value> 
     Ok(page(&mut rows, limit, offset))
 }
 
+fn flag_clock_edges(row: &mut Value) {
+    for basis in ["local", "utc"] {
+        for (edge, bound) in [
+            ("first_record_timestamp", "min"),
+            ("last_record_timestamp", "max"),
+        ] {
+            let clock = &row[basis];
+            if clock[bound].is_string() && clock[edge] != clock[bound] {
+                row["file_order_warnings"][basis][edge] = json!(if clock[edge].is_null() {
+                    "undated"
+                } else if bound == "min" {
+                    "earlier_records_exist"
+                } else {
+                    "later_records_exist"
+                });
+            }
+        }
+    }
+}
+
 pub(crate) fn source_clock_stats(conn: &Connection, source: i64) -> Result<Value> {
     ensure!(source > 0, "source must be positive");
     let clock_labels = |clock: &str, local| {
@@ -2788,8 +2905,10 @@ pub(crate) fn source_clock_stats(conn: &Connection, source: i64) -> Result<Value
             };
             let utc = read_clock(1)?;
             let local = read_clock(9)?;
-            Ok(json!({"source_id":source, "records":records, "record_order":"source_byte_offset",
-                "scope_basis":"indexed_source", "utc":utc,"local":local}))
+            let mut result = json!({"source_id":source, "records":records, "record_order":"source_byte_offset",
+                "scope_basis":"indexed_source", "utc":utc,"local":local});
+            flag_clock_edges(&mut result);
+            Ok(result)
         },
     ).optional()?.with_context(|| format!("Unknown indexed source {source}"))
 }
@@ -4293,6 +4412,136 @@ mod tests {
     }
 
     #[test]
+    fn indexed_bounds_use_source_order_including_undated_endpoints() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let original = fixture.path().join("readings.csv");
+        fs::write(
+            &original,
+            concat!(
+                "timestamp,value\n",
+                "2026-01-01T04:05:06.000000025,first\n",
+                "2026-01-01T04:05:06.000000003,early\n",
+                "unknown,last\n",
+            ),
+        )?;
+        let mut conn = import(&original, Default::default())?;
+        let other = fixture.path().join("other.jsonl");
+        fs::write(
+            &other,
+            concat!(
+                "{\"unit\":\"undated\"}\n",
+                "{\"timestamp\":\"2026-04-01T01:00:00.000000010+01:00\"}\n",
+            ),
+        )?;
+        ingest::import(&mut conn, &[other], &Default::default())?;
+        // Archived evidence still needs review after the original moves offline.
+        conn.execute(
+            "UPDATE sources SET active=false, archived=true WHERE id=1",
+            [],
+        )?;
+        fs::remove_file(original)?;
+        assert!(indexed_source_bounds(&conn, &[])?.is_empty());
+        let bounds = indexed_source_bounds(&conn, &[2, 1])?;
+        assert_eq!(bounds.len(), 2);
+        assert_eq!(
+            bounds[0],
+            json!({
+                "source_id":1, "records":3,
+                "file_order_warnings":{"local":{"first_record_timestamp":"earlier_records_exist","last_record_timestamp":"undated"}},
+                "local":{"known":2,
+                    "min":"2026-01-01T04:05:06.000000003", "min_ref":"E2",
+                    "max":"2026-01-01T04:05:06.000000025", "max_ref":"E1",
+                    "first_record_timestamp":"2026-01-01T04:05:06.000000025",
+                    "last_record_timestamp":null}
+            })
+        );
+        assert_eq!(bounds[1]["source_id"], 2);
+        assert_eq!(bounds[1]["records"], 2);
+        assert_eq!(bounds[1]["utc"]["known"], 1);
+        assert_eq!(bounds[1]["utc"]["first_record_timestamp"], Value::Null);
+        assert_eq!(
+            bounds[1]["utc"]["last_record_timestamp"],
+            "2026-04-01T00:00:00.000000010Z"
+        );
+        assert_eq!(bounds[1]["utc"]["max_ref"], "E5");
+        assert_eq!(indexed_source_bounds(&conn, &[1])?, [bounds[0].clone()]);
+        Ok(())
+    }
+
+    #[test]
+    fn count_bounds_follow_dated_matches_and_preserve_each_clock() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("readings.jsonl");
+        fs::write(
+            &source,
+            concat!(
+                "{\"timestamp\":\"2026-03-01T13:00:00.000000009+02:00\",\"unit\":\"alpha\"}\n",
+                "{\"timestamp\":\"2026-03-01T13:00:00.000000001+01:00\",\"unit\":\"alpha\"}\n",
+                "{\"timestamp\":\"2026-03-01T13:00:00.000000009\",\"unit\":\"alpha\"}\n",
+                "{\"unit\":\"alpha\",\"label\":\"undated\"}\n",
+                "{\"timestamp\":\"2026-04-01T00:00:00Z\",\"unit\":\"beta\"}\n"
+            ),
+        )?;
+        let mut conn = import(&source, Default::default())?;
+        let other = fixture.path().join("other.jsonl");
+        fs::write(&other, "{\"timestamp\":\"2026-06-01T00:00:00Z\"}\n")?;
+        ingest::import(&mut conn, &[other], &Default::default())?;
+        let scoped = Search {
+            text: Some("alpha".into()),
+            ..Default::default()
+        };
+        let count = count_records(&conn, &scoped)?;
+        assert_eq!(count["records"], 4);
+        let field: Search = serde_json::from_value(json!({
+            "where":{"op":"field","field":"unit","value":"alpha"}
+        }))?;
+        assert_eq!(
+            count_records(&conn, &field)?["time_bounds"],
+            count["time_bounds"]
+        );
+        // Switching a matching row from an original reference to cached text
+        // must preserve the clock and evidence ID selected by either filter.
+        let raw = fs::read_to_string(&source)?;
+        conn.execute(
+            "UPDATE records SET raw_message=? WHERE id=1",
+            [raw.lines().next().unwrap()],
+        )?;
+        for search in [&scoped, &field] {
+            assert_eq!(
+                count_records(&conn, search)?["time_bounds"],
+                count["time_bounds"]
+            );
+        }
+        assert_eq!(
+            count["time_bounds"],
+            json!({
+                "utc":{"known":2,"min":"2026-03-01T11:00:00.000000009Z",
+                    "max":"2026-03-01T12:00:00.000000001Z","min_ref":"E1","max_ref":"E2"},
+                "local":{"source_id":1,"known":3,"min":"2026-03-01T13:00:00.000000001",
+                    "max":"2026-03-01T13:00:00.000000009","min_ref":"E2","max_ref":"E3"}
+            })
+        );
+        let all = count_records(&conn, &Search::default())?;
+        assert_eq!(all["time_bounds"]["utc"]["max_ref"], "E6");
+        assert!(all["time_bounds"].get("local").is_none());
+        for (text, hits) in [("undated", 1), ("absent", 0)] {
+            let count = count_records(
+                &conn,
+                &Search {
+                    text: Some(text.into()),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(count["records"], hits);
+            assert!(count.get("time_bounds").is_none());
+        }
+        // The top-level pattern count is a search population, not a hit set.
+        let pattern = count_literal_patterns(&conn, &scoped, &["alpha".into()])?;
+        assert!(pattern.get("time_bounds").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn local_clock_ranges_sort_and_group_with_one_indexed_source() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let original = fixture.path().join("source.csv");
@@ -4351,7 +4600,14 @@ mod tests {
             records_page_projected(&conn, &window, 2, 0, RecordOrder::Local, Some(6), None)
                 .is_err()
         );
-        assert_eq!(count_records(&conn, &window)?["records"], 3);
+        let in_window = count_records(&conn, &window)?;
+        assert_eq!(in_window["records"], 3);
+        assert_eq!(in_window["complete"], false);
+        assert_eq!(in_window["omitted"]["unknown_local_timestamps"], 1);
+        assert_eq!(in_window["time_bounds"]["local"]["known"], 3);
+        assert_eq!(in_window["time_bounds"]["local"]["min_ref"], "E2");
+        assert_eq!(in_window["time_bounds"]["local"]["max_ref"], "E5");
+        assert!(in_window["time_bounds"].get("utc").is_none());
         let exclusive = Search {
             local_to: Some("2026-10-01T02:10:00.000000003".into()),
             ..window.clone()

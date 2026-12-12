@@ -94,6 +94,11 @@ REPORT_STEPS = (
         "limit": {"value": "Opaque fixture limit value"},
         "timeline": "Opaque fixture timeline value",
     }),
+    ("invalid-page-size", "lia_query", {"limit": 1000}),
+    ("invalid-refs", "lia_read", {"ids": "E11,E12"}),
+    ("invalid-bounds", "lia_group", {"from": "2026-01-01T02:00:00"}),
+    ("missing-source", "lia_query", {"sort": "local_timestamp"}),
+    ("missing-support", "lia_finding", {"kind": "fact", "title": "Test", "body": "Opaque fixture claim"}),
     (DRAFT_CALL, "lia_work_write", {
         "path": REPORT_PATH, "content": INITIAL_DRAFT,
     }),
@@ -413,6 +418,15 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert "Use sort" in invalid_query["fix"], invalid_query
     compact = json.dumps(invalid_query)
     assert len(compact) < 400 and "Opaque fixture" not in compact, invalid_query
+    for call, hint in [
+        ("invalid-page-size", "next_after_id"), ("invalid-refs", "JSON array"),
+        ("invalid-bounds", "local_from"), ("missing-source", "lia_sources"),
+        ("missing-support", "query_ids"),
+    ]:
+        reply = read_tool_reply(last, call)
+        assert reply["status"] == "failed" and reply["code"] == "invalid_arguments", reply
+        assert hint in (reply.get("fix") or reply.get("error", "")), reply
+        assert "Opaque fixture" not in json.dumps(reply) and "E11,E12" not in json.dumps(reply), reply
     lines = read_tool_reply(last, LINE_READ_CALL)["result"]
     assert lines["lines"][0]["line"] == 1 and lines["lines"][0]["text"] == "# Draft — C:\\logs", lines
     for call in MISSING_REPLACEMENT_CALLS:
@@ -1034,6 +1048,10 @@ def verify_local_clock(binary, root, env, server):
     assert clocks["local"]["adjacent_inversions"] == 1 and clocks["utc"]["unknown"] == 3, clocks
     assert clocks["local"]["first_record_timestamp"] == "2026-10-01T07:00:00.000000002", clocks
     assert clocks["local"]["last_record_timestamp"] is None, clocks
+    assert clocks["file_order_warnings"]["local"] == {
+        "first_record_timestamp": "earlier_records_exist",
+        "last_record_timestamp": "undated",
+    }, clocks
 
 
 def verify_operator_clock(binary, root, env, server):

@@ -24,7 +24,7 @@ Use the full structure in order, including for preliminary, benign, no-finding, 
 | Report status | <Preliminary / Final> |
 | Incident status | <Ongoing / Resolved / Unknown> |
 | Affected systems | <Systems with observed effects or Not Established> |
-| Investigation time range | <Examined bounds or Unknown> |
+| Investigation time range | <Examined minimum and maximum on the stated clock, or Unknown> |
 | Time basis | <Verified offsets, source-local clocks, or Unknown> |
 | Report generation date | <Known generation date or Unknown> |
 
@@ -34,7 +34,7 @@ Summarize the objective, key observation, conclusion, material impact, and main 
 
 ## 2. Investigation Scope and Methodology
 
-Distinguish records indexed, scope searched and examples examined individually. Cite a saved [Q#] for the population counted. Give the time basis, exclusions and parsing limits. Cite original records for collection bounds or gaps, including any source used only for that purpose.
+Distinguish records indexed, scope searched and examples examined individually. Cite a saved [Q#] for the population counted. For a full source use indexed min/max. For a subset use its matching time_bounds. File order can differ from chronology. Cite bounds and gaps, including records with unknown times.
 
 ## 3. Timeline
 
@@ -48,7 +48,7 @@ Use the table for significant observed events on one comparable clock. Name its 
 
 ## 4. Findings and Analysis
 
-Reuse saved Findings. Cite the specific original record for quotes and field values. Check any claimed order against the stated clock or source positions. Give the interpretation, conflicting evidence and material uncertainty. Label hypotheses and verified outcomes.
+Reconcile each cited Finding with its linked records and the draft. If they disagree, check the originals and correct whichever is wrong. Use `lia_edit_node` for stale Findings. Cite the original for specific values and link any supporting [Q#] in the Finding itself. Label interpretations, counterevidence and uncertainty.
 
 ## 5. Root Cause and Attack Analysis
 
@@ -85,5 +85,5 @@ Distinguish ordinary observed identifiers from evidence-backed indicators of com
 
 1. Reopen relevant Findings and measurements in `lia_case_state`. Correct saved claims when the evidence changes. Put each actual ID in its own brackets, including tables and appendices, as in [E#] [F#] [Q#]. Avoid ranges, bare IDs and backticks. Cite a saved count or group for totals and negative results. A saved search page supports returned rows only. Check omissions and use effective labels for classification totals.
 2. Save the draft with `lia_work_write`. Append long sections and edit only the affected passages or citations. Use saved measurement inserts for aggregate tables. Compare each timeline timestamp with its cited record, including fractional seconds. Separate events at different times. Use clock checks for material claims of order. Equal timestamps leave order open unless other evidence resolves it.
-3. Send `checks` with the first `lia_report_review` for the key values and clocks asserted in the draft. If `current_check_count` is zero, no claimed values have been compared. For links based on equal identifiers, compare the two fields directly. Equality alone cannot establish identity or cause. Verify intended citations in `direct_citations`. Compare E sources and lines and Q filters with each claim. Check negatives for counterexamples and name the affected subset, including in the impact section. Correct unsupported claims or explain the uncertainty, then review the revised draft.
-4. A publishable draft passed mechanical checks. Reconcile the outcome, summary and impact with the timeline. Keep the certainty of attempts, outcomes and authorization consistent throughout. Revisit material open tasks that the logs can answer. After any edits, review again before `lia_finalize_report`. Cite relevant Findings even for negative or undetermined outcomes. For a report without citations, explicitly acknowledge the absence of cited Findings. After publication, give the report location, outcome, and material limits. If publication remains blocked, save the draft path and unresolved questions.
+3. Send `checks` with the first `lia_report_review` for values that could change the conclusion, such as the subject, target, time or result. A repeated type label can match even when the actor is wrong. Compare fields directly for links. Equality alone cannot establish identity or cause. Inspect actual matches in review coverage, including clock checks. Compare E references and Q filters with the claims. Test negative conclusions for counterexamples.
+4. Publication readiness covers mechanical checks only. Reconcile the summary, timeline and impact. Separate configured behavior, observed execution and demonstrated effects. A success status alone may leave the effect unknown. Cite evidence of the effect itself before calling it verified. Resolve material questions the logs can answer. Review edits again before `lia_finalize_report`. Cite relevant Findings even for negative conclusions. Use `no_findings` when there are no citations. After publication, give the report location, outcome and material limits. If blocked, save the draft path and unresolved questions.

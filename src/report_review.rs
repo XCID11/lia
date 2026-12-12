@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ops::Range,
     sync::atomic::AtomicBool,
 };
@@ -39,6 +39,8 @@ const MAX_FIELDS: usize = 8;
 const MAX_CHECKS: usize = 8;
 pub(crate) const MAX_ADD_CHECKS: usize = 4;
 const MAX_EXPECTED_BYTES: usize = 256;
+const REVIEW_SOURCES: usize = 2;
+const FINDING_TIME_BYTES: usize = 1024;
 pub(crate) const WARNING_AUDIT_KEY: &str = "_citation_warning_audit";
 pub(crate) const MECHANICAL_AUDIT_KEY: &str = "_mechanical_review";
 
@@ -205,6 +207,7 @@ pub(crate) struct EvidenceState {
 #[derive(Deserialize, Serialize)]
 pub(crate) struct MechanicalReview {
     pub(crate) evidence: BTreeMap<i64, EvidenceState>,
+    pub(crate) indexed_sources: Option<Value>,
     pub(crate) missing: Vec<String>,
     pub(crate) checks: Option<Value>,
 }
@@ -326,6 +329,7 @@ impl ReviewScope {
         let ids = self.evidence.iter().copied().collect::<Vec<_>>();
         let mut budget = report::CitationBudget::default();
         let mut evidence = BTreeMap::new();
+        let mut source_ids = BTreeSet::new();
         let mut known = Vec::new();
         let mut timestamps = BTreeMap::new();
         let mut time_bytes = INDEX_BYTES;
@@ -347,6 +351,7 @@ impl ReviewScope {
             }
         }
         for record in ingest::read_citation_metadata(conn, &known, cancelled)? {
+            source_ids.insert(record.source_id);
             let audit = evidence_audit(&record);
             budget.stored(&audit)?;
             evidence.insert(record.record_id, audit);
@@ -385,12 +390,28 @@ impl ReviewScope {
         Ok((
             MechanicalReview {
                 evidence,
+                indexed_sources: review_source_bounds(conn, &source_ids)?,
                 missing,
                 checks: None,
             },
             json!({"entries":entries, "omitted":omitted}),
         ))
     }
+}
+
+// These are whole indexed sources behind the E references, including those
+// linked through Findings. A saved query or a focused review can be narrower.
+fn review_source_bounds(conn: &Connection, sources: &BTreeSet<i64>) -> Result<Option<Value>> {
+    if sources.is_empty() {
+        return Ok(None);
+    }
+    let ids: Vec<_> = sources.iter().copied().take(REVIEW_SOURCES).collect();
+    let rows = query::indexed_source_bounds(conn, &ids)?;
+    Ok(Some(json!({
+        "scope":"whole_index_of_cited_records",
+        "items":rows, "omitted_sources":sources.len() - rows.len(),
+        "guidance":"Use min/max for a full indexed period. Compare known with records. Check other sources with lia_sources timeline. For subsets use the corresponding Q. Keep local clocks separate."
+    })))
 }
 
 pub(crate) fn scope_sha256(state: &State, markdown: &str) -> Result<String> {
@@ -528,6 +549,17 @@ pub(crate) fn read(
         })
         .collect::<Vec<_>>();
     let mut records = record_cards(conn, page_ids, selection.as_ref(), &checks, true, cancelled)?;
+    // Batch the bounded chronology alongside the Finding, even if its E cards
+    // are on later pages. This reads index metadata only.
+    let linked_ids = requested
+        .iter()
+        .filter_map(|entry| match entry {
+            Citation::Finding(id) => Some(ids(&scope.findings[id]["evidence"])),
+            _ => None,
+        })
+        .flat_map(|records| records.into_iter().take(PAGE))
+        .collect::<BTreeSet<_>>();
+    let linked_times = query::citation_times(conn, &linked_ids.into_iter().collect::<Vec<_>>())?;
 
     let mut items = Vec::new();
     let mut bytes = 0;
@@ -536,7 +568,7 @@ pub(crate) fn read(
     for citation in requested.iter().copied() {
         let label = citation.label();
         let mut card = match citation {
-            Citation::Finding(id) => finding_card(&scope.findings[&id]),
+            Citation::Finding(id) => finding_card(&scope.findings[&id], &linked_times),
             Citation::Evidence(id) => records.remove(&id).unwrap_or_else(|| {
                 let mut card = json!({"status":"not_found"});
                 if let Some(plan) = checks.get(&id) {
@@ -591,7 +623,12 @@ pub(crate) fn read(
         "references":all.len(),"occurrences":occurrences,"review_items":total,
         "offset":offset,"next_offset":(next < total).then_some(next),"items":items,
         "unresolved_citations":unresolved,"unpassed_checks":unpassed,
-        "review":"Compare direct_citations with your intended references. Code spans do not count. Check E sources and Q filters. For totals including zero, cite a saved lia_count instead of page_rows. Use preview_next_args or detail for an F or Q."});
+        "review":"Check E sources and Q filters against the draft. Cite a saved count for totals including zero. Use preview_next_args or detail for an F or Q."});
+    if requested.iter().any(|c| matches!(c, Citation::Finding(_))) {
+        result["finding_review"] = json!(
+            "Compare each saved claim with linked_original_times, its evidence and the draft. Read truncated bodies with detail. Correct stale Findings with lia_edit_node, link counts to query_ids and review again."
+        );
+    }
     if !omitted.is_empty() {
         result["direct_citations_omitted"] = Value::Object(omitted);
         result["direct_citation_guidance"] = json!(
@@ -879,17 +916,42 @@ fn clipped(value: &Value, limit: usize) -> Value {
     })
 }
 
-fn finding_card(finding: &Value) -> Value {
+fn finding_card(finding: &Value, times: &HashMap<i64, Value>) -> Value {
     if finding.is_null() {
         return json!({"status":"not_found"});
     }
     let body = clipped(&finding["body"], 640);
-    json!({
+    let mut card = json!({
         "kind":finding["kind"], "title":clipped(&finding["title"],192), "body":body,
         "body_truncated":body != finding["body"], "provenance":finding["provenance"],
         "review_status":finding["review_status"], "linked_evidence":finding["evidence"],
         "linked_queries":finding["query_ids"],
-    })
+    });
+    let records = ids(&finding["evidence"]);
+    if !records.is_empty() {
+        let mut preview = serde_json::Map::new();
+        let mut remaining = FINDING_TIME_BYTES;
+        for id in records.iter().take(PAGE) {
+            let Some(row) = times.get(id) else { continue };
+            if let Some(time) = row["original_timestamp"]
+                .as_str()
+                .filter(|t| !t.is_empty() && t.len() <= MAX_EXPECTED_BYTES)
+            {
+                let label = format!("E{id}");
+                let entry = json!({"source_id":row["source_id"],"time":time});
+                // Escaping can expand an original timestamp. Omit whole entries
+                // so a cut-off offset or fractional part cannot change its meaning.
+                if let Some(left) = remaining.checked_sub(label.len() + 4 + entry.to_string().len())
+                {
+                    remaining = left;
+                    preview.insert(label, entry);
+                }
+            }
+        }
+        card["linked_times_not_shown"] = json!(records.len() - preview.len());
+        card["linked_original_times"] = Value::Object(preview);
+    }
+    card
 }
 
 fn read_detail(
@@ -1660,6 +1722,9 @@ fn query_card(state: &State, id: i64) -> Result<Value> {
     match saved["kind"].as_str() {
         Some("count") => {
             card["records"] = measurement["records"].clone();
+            if let Some(bounds) = measurement.get("time_bounds") {
+                card["time_bounds"] = bounds.clone();
+            }
             if let Some(patterns) = measurement["patterns"].as_array() {
                 let shown = measurement_preview(patterns)?;
                 if shown.len() < patterns.len() {
@@ -1896,6 +1961,23 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn finding_clock_preview_never_returns_partial_timestamps() {
+        let ids = (1..=24).collect::<Vec<i64>>();
+        let times = ids.iter().map(|&i| (i, json!({
+            "source_id":2, "original_timestamp":if i == 1 {"\u{0001}".repeat(200)} else {format!("2025-01-01T00:00:00.{i:09}Z")}
+        }))).collect::<HashMap<_, _>>();
+        let card = finding_card(&json!({"evidence":ids}), &times);
+        let preview = &card["linked_original_times"];
+        assert!(preview.to_string().len() <= FINDING_TIME_BYTES + 2);
+        assert!(preview.get("E1").is_none());
+        assert_eq!(preview["E2"]["time"], times[&2]["original_timestamp"]);
+        assert_eq!(
+            card["linked_times_not_shown"],
+            ids.len() - preview.as_object().unwrap().len()
+        );
     }
 
     #[test]

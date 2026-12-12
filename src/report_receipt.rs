@@ -361,6 +361,7 @@ struct Capture {
     missing_citations: Vec<String>,
     citation_warnings: Option<Arc<WarningAudit>>,
     evidence: BTreeMap<i64, EvidenceState>,
+    indexed_sources: Option<Value>,
     checked_at: Option<DateTime<Utc>>,
     invalidated: bool,
 }
@@ -577,6 +578,7 @@ impl Reviews {
             missing_citations: Vec::new(),
             citation_warnings: None,
             evidence: BTreeMap::new(),
+            indexed_sources: None,
             checked_at: None,
             invalidated: false,
         };
@@ -677,7 +679,7 @@ impl Reviews {
             checks,
             decode_json: decoders.into_iter().collect(),
             unverified_at_review: capture.unverified_at_review(),
-            coverage: capture.coverage(),
+            coverage: capture.coverage(&ledger),
             resolved_unverified_checks: ledger
                 .checks
                 .iter()
@@ -693,14 +695,50 @@ impl Reviews {
 impl Capture {
     // Preview pages advance sequentially. Count what Core returned, without
     // claiming the model read it or verified the narrative.
-    fn coverage(&self) -> Value {
+    fn coverage(&self, ledger: &CheckLedger) -> Value {
         let items = self.page["review_items"].as_u64();
-        json!({
+        // Count only matches for this version of the draft, Findings and
+        // originals. A comparison checks both values but is one comparison.
+        let revision = self.revision.revision();
+        let mut records = BTreeSet::new();
+        let mut fields = BTreeSet::new();
+        let mut timestamps = 0;
+        let mut comparisons = 0;
+        for check in &ledger.checks {
+            let attempt = check.current();
+            let result = &attempt.result;
+            if !attempt.applies(revision, &self.evidence) || result["status"] != "match" {
+                continue;
+            }
+            records.insert(check.record_id);
+            if let Some(clock) = result["clock"].as_str() {
+                timestamps += usize::from(clock != "timestamp_basis");
+            }
+            if let Some(field) = result["field"].as_str() {
+                fields.insert(field);
+            }
+            if let Some(other) = result["expected"]["evidence_id"].as_i64() {
+                records.insert(other);
+                comparisons += usize::from(other != check.record_id);
+                if let Some(field) = result["expected"]["field"].as_str() {
+                    fields.insert(field);
+                }
+            }
+        }
+        let mut coverage = json!({
             "evidence_records_located": self.evidence.len(),
             "verified_original_records": self.evidence.len() - self.unverified_at_review(),
             "preview_items_total": items,
             "preview_items_returned": self.next_offset.map(|n| n as u64).or(items),
-        })
+            "matches_at_review":{
+                "records":records.len(), "distinct_field_selectors":fields.len(),
+                "timestamp_checks":timestamps, "cross_record_comparisons":comparisons,
+            },
+        });
+        if let Some(sources) = &self.indexed_sources {
+            coverage["indexed_sources_at_review"] = sources.clone();
+        }
+        coverage
     }
 
     fn validate_page(&self, page: &Value) -> Result<()> {
@@ -739,6 +777,7 @@ impl Capture {
             let verified: MechanicalReview =
                 serde_json::from_value(verification.context("Missing mechanical review")?)?;
             self.evidence = verified.evidence;
+            self.indexed_sources = verified.indexed_sources;
             self.missing_citations = verified.missing;
             self.checked_at = Some(Utc::now());
             verified.checks
@@ -959,13 +998,24 @@ impl Capture {
             .filter(|check| check.current().applies(revision, &self.evidence))
             .count();
         page["review_progress"] = json!({"unresolved_citations":self.missing_citations.len(),
-            "coverage":self.coverage(),
+            "coverage":self.coverage(ledger),
             "blocking_citation_warnings":self.blocking_warnings(),
             "unpassed_checks":failed.len(),"check_count":ledger.checks.len(),
             "current_check_count":current_check_count,"historical_check_count":ledger.checks.len()-current_check_count,
             "resolved_unverified_checks":ledger.checks.iter().filter(|check| check.resolution(revision).is_some()).count(),
             "unverified_at_review":self.unverified_at_review(),"all_pages_read":self.next_offset.is_none(),
             "mechanical_review_complete":self.checked_at.is_some() && !self.invalidated});
+        let matched = &page["review_progress"]["coverage"]["matches_at_review"];
+        if ready
+            && matched["records"].as_u64().is_some_and(|n| n > 1)
+            && matched["distinct_field_selectors"] == 1
+            && matched["timestamp_checks"] == 0
+            && matched["cross_record_comparisons"] == 0
+        {
+            page["review_progress"]["check_scope_note"] = json!(
+                "Only one field was matched across records. For claims about timing, identity or outcome, add checks for the actual values or qualify the claim."
+            );
+        }
         if !failed.is_empty() {
             show_failed_checks(page, failed);
             page["check_repair"] = json!(
@@ -1177,6 +1227,7 @@ mod tests {
             "reviewed_markdown_sha256":draft.trim_end(),"next_offset":next,
             "unresolved_citations":unresolved,"unpassed_checks":unpassed,"items":items});
         let verified = MechanicalReview {
+            indexed_sources: None,
             evidence: reviewed_records(&page)?.into_iter().collect(),
             missing: page["items"]
                 .as_array()

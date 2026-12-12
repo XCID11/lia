@@ -2817,7 +2817,7 @@ fn validate_finding_kind(kind: &str) -> Result<()> {
 fn validate_finding_support(evidence: &[i64], queries: &[i64]) -> Result<()> {
     ensure!(
         !evidence.is_empty() || !queries.is_empty(),
-        "A Finding needs at least one evidence record or saved query."
+        "Invalid arguments: a Finding needs at least one evidence record or saved query. Send numeric IDs in evidence for E refs or query_ids for Q refs."
     );
     Ok(())
 }

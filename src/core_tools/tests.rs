@@ -1315,12 +1315,18 @@ fn review_and_publish_all_citations_beyond_the_first_metadata_batch() -> Result<
     let last = fixture.path().join("last.jsonl");
     let timestamp = "2026-04-01T12:00:04.123456789+02:00";
     let row = format!("{{\"timestamp\":\"{timestamp}\",\"status\":\"observed\"}}\n");
-    fs::write(&first, row.repeat(102))?;
+    let middle = fixture.path().join("intermediate.jsonl");
+    fs::write(&first, row.repeat(101))?;
+    fs::write(&middle, &row)?;
     fs::write(&last, &row)?;
     let mut conn = Connection::open_in_memory()?;
     ingest::init(&conn)?;
     crate::reference::register(&conn)?;
-    ingest::import(&mut conn, &[first, last.clone()], &ImportOptions::default())?;
+    ingest::import(
+        &mut conn,
+        &[first, middle, last.clone()],
+        &ImportOptions::default(),
+    )?;
     conn.execute(
         "UPDATE records SET original_timestamp=repeat('x', 5000) WHERE id=2",
         [],
@@ -1377,6 +1383,10 @@ fn review_and_publish_all_citations_beyond_the_first_metadata_batch() -> Result<
     assert_eq!(review["references"], 309);
     assert_eq!(review["review_progress"]["all_pages_read"], false);
     let coverage = &review["review_progress"]["coverage"];
+    let indexed = &coverage["indexed_sources_at_review"];
+    assert_eq!(indexed["items"].as_array().unwrap().len(), 2);
+    assert_eq!(indexed["omitted_sources"], 1);
+    assert!(serde_json::to_vec(&review["review_progress"])?.len() < 4096);
     assert_eq!(coverage["evidence_records_located"], 103);
     assert_eq!(coverage["verified_original_records"], 103);
     assert_eq!(coverage["preview_items_total"], review["review_items"]);
@@ -1883,6 +1893,133 @@ fn publication_rechecks_both_sources_of_a_field_comparison() -> Result<()> {
         false
     );
     assert_eq!(audit["unverified_at_publication"], 1);
+    Ok(())
+}
+
+#[test]
+fn review_distinguishes_source_edges_matched_bounds_and_finding_times() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("case");
+    fs::create_dir(&root)?;
+    let input = fixture.path().join("readings.csv");
+    fs::write(
+        &input,
+        concat!(
+            "timestamp,stage,unit\n",
+            "2025-04-01T10:00:04.000000009,scheduled,river\n",
+            "2025-04-01T10:00:04.000000001,open,hill\n",
+            "2025-04-01T10:00:04.000000019,processed,river\n",
+            "2025-04-01T10:00:04.000000016,open,cave\n",
+        ),
+    )?;
+    let mut conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    crate::reference::register(&conn)?;
+    ingest::import(&mut conn, &[input], &Default::default())?;
+    let state = State::open(&root.join("investigation.sqlite"))?;
+    let files = CaseFiles::new(&root, None)?;
+    let mut context = Context {
+        conn: &conn,
+        state: &state,
+        session: "fixture",
+        cancelled: &AtomicBool::new(false),
+        evidence: &mut EvidencePager::default(),
+        groups: &mut GroupPager::default(),
+        reviews: &mut Reviews::default(),
+        files: &files,
+        case_id: "fixture",
+    };
+    let count = context.execute("count", &json!({"source":1, "text":"river"}))?;
+    assert_eq!(count["time_bounds"]["local"]["min_ref"], "E1");
+    assert_eq!(count["time_bounds"]["local"]["max_ref"], "E3");
+    context.execute(
+        "finding",
+        &json!({"kind":"hypothesis","title":"Result",
+        "body":"Delivery succeeded.","evidence":[1,3]}),
+    )?;
+    context.execute("work_write", &json!({"path":"test.md",
+        "content":"# Review\n\nTwo matching records [Q1]. Processing observed. Delivery unknown [F1]."}))?;
+    let review = context.execute(
+        "report_review",
+        &json!({"path":"test.md", "checks":[
+            {"evidence_id":1,"field":"stage","equals":"scheduled"},
+            {"evidence_id":3,"field":"stage","equals":"processed"},
+        ]}),
+    )?;
+    let progress = &review["review_progress"];
+    assert!(progress["check_scope_note"].is_string());
+    assert_eq!(
+        progress["coverage"]["matches_at_review"],
+        json!({
+            "records":2,"distinct_field_selectors":1,"timestamp_checks":0,"cross_record_comparisons":0
+        })
+    );
+    let clocks = &progress["coverage"]["indexed_sources_at_review"];
+    let source = &clocks["items"][0];
+    assert_eq!(source["records"], 4);
+    assert_eq!(source["local"]["min_ref"], "E2");
+    assert_eq!(
+        source["file_order_warnings"]["local"],
+        json!({
+            "first_record_timestamp":"earlier_records_exist","last_record_timestamp":"later_records_exist"
+        })
+    );
+    let finding = &review["items"][0];
+    assert_eq!(finding["citation"], "F1");
+    assert_eq!(
+        finding["linked_original_times"]["E3"]["time"],
+        "2025-04-01T10:00:04.000000019"
+    );
+    assert_eq!(finding["linked_times_not_shown"], 0);
+    assert_eq!(finding["review_status"], "unreviewed");
+    let q = review["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["citation"] == "Q1")
+        .unwrap();
+    assert_eq!(q["time_bounds"], count["time_bounds"]);
+    // Correct the earlier Finding without altering the already accurate draft.
+    context.execute(
+        "edit_node",
+        &json!({"id":1,"kind":"fact","body":"Processing observed [Q1]. Delivery unknown."}),
+    )?;
+    let publish = json!({"path":"test.md","title":"Review"});
+    assert!(context.execute("finalize_report", &publish).is_err());
+    let fresh = complete_report_review(&mut context, "test.md")?;
+    assert_eq!(fresh["review_progress"]["historical_check_count"], 2);
+    assert_eq!(
+        fresh["review_progress"]["coverage"]["matches_at_review"]["records"],
+        0
+    );
+    assert!(fresh["review_progress"].get("check_scope_note").is_none());
+    let updated = context.execute(
+        "report_review",
+        &json!({"path":"test.md","add_checks":true,"checks":[
+            {"evidence_id":1,"field":"unit","equals":{"evidence_id":3,"field":"unit"}},
+            {"evidence_id":3,"clock":"local_timestamp","equals":"2025-04-01T10:00:04.000000019"},
+        ]}),
+    )?;
+    let coverage = &updated["review_progress"]["coverage"];
+    assert_eq!(
+        coverage["matches_at_review"],
+        json!({
+            "records":2,"distinct_field_selectors":1,"timestamp_checks":1,"cross_record_comparisons":1
+        })
+    );
+    assert_eq!(&coverage["indexed_sources_at_review"], clocks);
+    context.execute("finalize_report", &publish)?;
+    let saved: Value = serde_json::from_slice(&fs::read(root.join("reports/test.evidence.json"))?)?;
+    assert_eq!(&saved["mechanical_review"]["coverage"], coverage);
+    assert_eq!(
+        saved["mechanical_review"]["narrative_assessed_by_core"],
+        false
+    );
+    assert_eq!(saved["findings"][0]["query_ids"], json!([1]));
+    assert_eq!(
+        saved["queries"][0]["measurement"]["time_bounds"],
+        count["time_bounds"]
+    );
     Ok(())
 }
 

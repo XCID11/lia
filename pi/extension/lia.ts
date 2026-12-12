@@ -394,7 +394,7 @@ const RESULT_FIELDS = [
   "direct_citations_omitted", "direct_citation_guidance", "direct_citations", "citation_index", "saved_page", "measurement_basis", "count_guidance",
   "classification", "status", "kind", "complete", "truncated", "omitted", "bytes",
   "records", "count", "total_groups", "matching_records", "grouped_records", "excluded_records",
-  "with_utc_timestamp", "without_utc_timestamp", "with_local_timestamp", "without_local_timestamp",
+  "with_utc_timestamp", "without_utc_timestamp", "with_local_timestamp", "without_local_timestamp", "time_bounds", "file_order_warnings",
   "key", "key_sha256", "key_fields", "representative_id", "capture_row",
   "capture_range", "bucket_scope", "timestamp", "original_status", "persistence", "source_scope",
   "inventory_scope", "coverage", "single_record_groups", "remaining_buckets", "parse_failures", "parse_recovery", "timestamp_status_counts", "suggested_parser",
@@ -853,6 +853,10 @@ function schemaAtField(parameters: ObjectValue | undefined, field: string): Obje
 }
 
 function argumentDiagnostic(field: string, reason: string, schema: ObjectValue | undefined): ObjectValue {
+  // Pi can report just the first failed anyOf branch, e.g. integer for a valid E-ref type.
+  if (Array.isArray(schema?.anyOf) && typeof schema.description === "string" && schema.description.length <= 160) {
+    return { field, constraint: schema.description };
+  }
   // The validator prints the received type, not the value. Keep only known
   // type names and copy enum choices from the registered schema.
   const mismatch = /^expected ((?:array|boolean|bytes|integer|null|number|object|string)(?: or (?:array|boolean|bytes|integer|null|number|object|string))*), got (array|boolean|bytes|integer|null|number|object|string)$/.exec(reason);
@@ -866,7 +870,7 @@ function argumentDiagnostic(field: string, reason: string, schema: ObjectValue |
   return { field, constraint: "Match the field schema." };
 }
 
-function argumentRepair(toolName: string, missing: Set<string>, unknown: Set<string>): string {
+function argumentRepair(toolName: string, missing: Set<string>, unknown: Set<string>, invalid: ObjectValue[], parameters?: ObjectValue): string {
   if (["lia_query", "lia_count", "lia_group"].includes(toolName) && unknown.has("source_id")) {
     return "Use source for the indexed source ID. Omit source_id.";
   }
@@ -893,6 +897,18 @@ function argumentRepair(toolName: string, missing: Set<string>, unknown: Set<str
   }
   if (toolName === "lia_work_write" && missing.has("path")) {
     return "Supply a work-relative path and omit unknown fields.";
+  }
+  if (toolName === "lia_read" && unknown.has("text")) {
+    return "Search text with lia_query, then copy a returned E ref to lia_read.id.";
+  }
+  if (toolName === "lia_finding") {
+    return "Supply kind, title and body. Link evidence or query_ids as arrays of numeric IDs. Omit type.";
+  }
+  // Use the registered parameter guidance, never the rejected arguments.
+  for (const { field } of invalid) {
+    if (typeof field !== "string") continue;
+    const hint = schemaAtField(parameters, field.split(".")[0])?.description;
+    if (typeof hint === "string" && hint.length <= 180) return hint;
   }
   return "Correct the listed arguments using the tool schema.";
 }
@@ -926,7 +942,7 @@ function compactArgumentError(
   if (missing.size) reply.missing = [...missing];
   if (unknown.size) reply.unknown = [...unknown];
   if (invalid.length) reply.invalid = invalid;
-  reply.fix = argumentRepair(toolName, missing, unknown);
+  reply.fix = argumentRepair(toolName, missing, unknown, invalid, parameters);
   return reply;
 }
 

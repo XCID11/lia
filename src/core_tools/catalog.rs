@@ -81,9 +81,9 @@ pub(crate) fn tools() -> Vec<Tool> {
         "within":{"type":"object"},
         "classification":classification,
         "source":{"type":"integer","minimum":1},
-        "from":{"type":"string","description":"Inclusive RFC3339 start of the searched window."},
-        "to":{"type":"string","description":"Exclusive RFC3339 end of the searched window."},
-        "local_from":{"type":"string","description":"Inclusive offsetless YYYY-MM-DDTHH:MM:SS[.fraction]; requires one source and no UTC bounds."},
+        "from":{"type":"string","description":"Inclusive RFC3339 start with known offset or Z."},
+        "to":{"type":"string","description":"Exclusive RFC3339 end with known offset or Z."},
+        "local_from":{"type":"string","description":"Inclusive offsetless YYYY-MM-DDTHH:MM:SS[.fraction]. Requires source and no UTC bounds."},
         "local_to":{"type":"string","description":"Exclusive offsetless local bound for the same indexed source."}
     });
     let mut group_properties = search_filters.clone();
@@ -157,9 +157,9 @@ pub(crate) fn tools() -> Vec<Tool> {
     cache_write["max_total_bytes"] = json!({"type":"integer","minimum":0,"maximum":materialize::DEFAULT_MAX_TOTAL_BYTES,
         "description":"Optional lower total case cache allowance."});
     query_properties["offset"] = json!({"type":"integer","minimum":0,"description":"Record position. Use after_id for continuation and omit offset."});
-    query_properties["sort"] = json!({"type":"string","enum":["id","timestamp","local_timestamp"],"description":"Order by ID (default), known UTC time or one source's offsetless local time. Check unknown_local_timestamps for local omissions."});
+    query_properties["sort"] = json!({"type":"string","enum":["id","timestamp","local_timestamp"],"description":"Ascending by id (default), timestamp (UTC) or local_timestamp (requires source). Check unknown_local_timestamps for omissions."});
     query_properties["after_id"] = json!({"type":"integer","minimum":1,"description":"Use the previous result's next_after_id with the same scope and ordering."});
-    query_properties["limit"] = json!({"type":"integer","minimum":1,"maximum":QUERY_MAX_PAGE_SIZE,"description":"Records per page. Defaults to 5."});
+    query_properties["limit"] = json!({"type":"integer","minimum":1,"maximum":QUERY_MAX_PAGE_SIZE,"description":format!("Return 1–{QUERY_MAX_PAGE_SIZE} records (default 5). For more rows, pass next_after_id as after_id with the same filters and sort.")});
     query_properties["details"] = details.clone();
     query_properties["save"] = save;
     let selected_fields = json!({
@@ -174,7 +174,7 @@ pub(crate) fn tools() -> Vec<Tool> {
     });
     query_properties["fields"] = selected_fields.clone();
     query_properties["decode_json"] = decode_json.clone();
-    let read_id = json!({"anyOf":[{"type":"integer","minimum":1},
+    let read_id = json!({"description":"One E ref or positive integer ID.","anyOf":[{"type":"integer","minimum":1},
         {"type":"string","pattern":"^E[1-9][0-9]{0,18}$"}]});
     [
         ("overview", "Get the current case's inventory and indexed totals, recent findings, open tasks and operations.", json!({
@@ -224,7 +224,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "body_offset":{"type":"integer","minimum":0,"description":"For one finding, pass its body_next_offset to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
-        ("report_review", "Verify draft citations. Include checks for key values and timestamps on the first call. A path alone checks references without comparing claimed values. Compare citation_index and count filters with the draft.", json!({
+        ("report_review", "Verify citations. Include checks for key values and times on the first call. Compare Findings, Q filters and indexed source bounds with the draft. A path alone adds no value checks.", json!({
             "path":{"type":"string","description":"Relative .md draft path under work/. Verification covers all cited IDs. Page previews with preview_next_args."},
             "restart":{"type":"boolean","description":"Rerun verification without snapshot, offset or check IDs. Restarting or editing does not clear mismatches."},
             "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact source fields or JSON Pointers. Defaults to a short evidence excerpt."},
@@ -257,19 +257,19 @@ pub(crate) fn tools() -> Vec<Tool> {
             "expected_sha256":{"type":"string","description":"Optional raw draft revision guard. Required when paging warnings past offset zero."}
         }), json!(["path"])),
         ("query", "Search indexed records. Returns evidence refs, excerpts or selected fields, and coverage omissions.", query_properties, json!([])),
-        ("count", "Count with lia_query filters. Include every requested condition, even if a file appears uniform. Set explicit time bounds when applicable. Check complete and omitted.", count_properties, json!([])),
+        ("count", "Count with lia_query filters. Include every requested condition. Check complete and omitted. Without patterns, time_bounds gives min/max known times and E refs for UTC and single-source local clocks.", count_properties, json!([])),
         ("group", "Pick one grouping key (field, fields, paths, pattern, interval, local_interval or exact) with lia_query filters. Check total_groups and capture_range. tail_preview samples outside the capture. Copy next_args alone for pages. Use within to regroup a bucket.", group_properties, json!([])),
         ("read", "Read one original or up to 16 E refs. Batch reads omit offset and snapshot. Check original_status. Select fields for typed values, or follow each truncated record's own next_args.", json!({
             "id":read_id,
             "ids":{"type":"array","minItems":1,"maxItems":ingest::MAX_EVIDENCE_IDS,"items":read_id,
-                   "description":"Batch up to 16 refs or IDs. For longer lists split the input. Continue each truncated item separately with its next_args."},
+                   "description":"Send a JSON array of separate E refs or integer IDs. Split longer lists. Continue each truncated item with its next_args."},
             "offset":{"type":"integer","minimum":0,"description":"For a single raw record, copy next_args as returned. The offset counts Unicode scalar values."},
             "context":{"type":"integer","minimum":0,"maximum":4,"description":"Indexed neighbors per side in byte order. 0 or omitted for none. Up to 16 distinct records, 32 including repeats. Use separately from paging."},
             "snapshot":{"type":"string","description":"Copy the token from that record's previous page in this run. For fresh verification, omit it and start at offset 0."},
             "fields":selected_fields,
             "decode_json":decode_json
         }), json!([])),
-        ("finding", "Save a supported observation or hypothesis and cite evidence IDs or saved queries. Use a plain title; Core assigns the Finding ID. Visible Q citations also link saved queries.", json!({
+        ("finding", "Save a supported observation or hypothesis. Link at least one numeric ID in evidence or query_ids. Visible Q citations also link saved queries. Core assigns the Finding ID.", json!({
             "kind":{"type":"string","enum":["fact","hypothesis","finding","evidence"]},
             "title":{"type":"string"}, "body":{"type":"string"},
             "evidence":evidence_ids, "query_ids":query_ids,
