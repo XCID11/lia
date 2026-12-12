@@ -782,6 +782,107 @@ fn field_overview_limits_single_record_examples_to_a_complete_distribution() {
 }
 
 #[test]
+fn field_group_tail_preview_stays_outside_saved_pages_even_across_ties() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    let source = root.join("groups.jsonl");
+    let mut content = String::new();
+    for n in 1..=75 {
+        let row = json!({
+            "key":format!("g{n}"),
+            "typed":match n { 74 => json!(1), 75 => json!("1"), _ => json!(format!("g{n}")) },
+            "nested":{"key":format!("g{}", if n <= 45 { n } else { 1 })},
+            "long":format!("{}{n}", "\u{1}".repeat(80))
+        });
+        let copies = if n <= 39 {
+            3
+        } else if n <= 43 {
+            2
+        } else {
+            1
+        };
+        content.push_str(&format!("{row}\n").repeat(copies));
+    }
+    fs::write(&source, content)?;
+    let mut conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    crate::reference::register(&conn)?;
+    ingest::import(&mut conn, &[source], &ImportOptions::default())?;
+    let state = State::open(&root.join("case.sqlite"))?;
+    let files = CaseFiles::new(root, None)?;
+    let mut context = Context {
+        conn: &conn,
+        state: &state,
+        session: "fixture",
+        cancelled: &AtomicBool::new(false),
+        evidence: &mut EvidencePager::default(),
+        groups: &mut GroupPager::default(),
+        reviews: &mut Reviews::default(),
+        files: &files,
+        case_id: "fixture",
+    };
+
+    let first = context.execute("group", &json!({"field":"key","limit":17}))?;
+    assert_eq!(first["total_groups"], 75);
+    assert_eq!(first["matching_records"], 157);
+    let tail = &first["tail_preview"];
+    assert_eq!(tail["saved"], false);
+    assert_eq!(tail["groups_outside_capture"], 35);
+    assert_eq!(tail["shown"], 32);
+    assert_eq!(tail["omitted"], 3);
+    for (i, item) in tail["items"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(
+            *item,
+            json!({"key":format!("g{}",75-i),"key_type":"VARCHAR","count":1,"ref":format!("E{}",157-i)})
+        );
+    }
+    let stored = state.saved_query(first["query_id"].as_i64().unwrap())?;
+    let measurement = &stored["payload"]["measurement"];
+    assert!(measurement.get("tail_preview").is_none());
+    assert_eq!(measurement["items"].as_array().unwrap().len(), 40);
+    assert_eq!(measurement["items"][39]["key"], "g40");
+    assert_eq!(measurement["capture_range"], first["capture_range"]);
+    let second = context.execute("group", &first["next_args"])?;
+    let last = context.execute("group", &second["next_args"])?;
+    let live = context.execute("group", &last["next_args"])?;
+    assert_eq!(last["next_offset"], 40);
+    assert_eq!(live["items"][0]["key"], "g41");
+    for page in [
+        second,
+        last,
+        live,
+        context.execute("group", &json!({"field":"key","capture":true,"save":false}))?,
+        context.execute("group", &json!({"paths":["/key","/nested/key"]}))?,
+    ] {
+        assert!(page.get("tail_preview").is_none());
+    }
+
+    let path = context.execute("group", &json!({"paths":["/nested/key"]}))?;
+    assert_eq!(path["tail_preview"]["omitted"], 0);
+    assert_eq!(
+        path["tail_preview"]["items"],
+        json!([
+            {"key":"g45","key_type":"VARCHAR","count":1,"ref":"E127"}, {"key":"g44","key_type":"VARCHAR","count":1,"ref":"E126"},
+            {"key":"g43","key_type":"VARCHAR","count":2,"ref":"E124"}, {"key":"g42","key_type":"VARCHAR","count":2,"ref":"E122"},
+            {"key":"g41","key_type":"VARCHAR","count":2,"ref":"E120"}
+        ])
+    );
+    let mixed = context.execute("group", &json!({"field":"typed"}))?;
+    let typed = &mixed["tail_preview"]["items"];
+    assert_eq!(typed[0]["key"], typed[1]["key"]);
+    assert_eq!(typed[0]["key_type"], "VARCHAR");
+    assert_eq!(typed[1]["key_type"], "UBIGINT");
+
+    let escaped = context.execute("group", &json!({"field":"long"}))?;
+    let tail = &escaped["tail_preview"];
+    assert!(serde_json::to_vec(tail)?.len() <= 3 * 1024);
+    let shown = tail["shown"].as_u64().unwrap();
+    assert!((1..32).contains(&shown));
+    assert_eq!(tail["omitted"], 35 - shown);
+    Ok(())
+}
+
+#[test]
 fn group_capture_pages_reuse_ranks_and_disclose_live_preview_loss() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().join("case");
@@ -847,6 +948,7 @@ fn group_capture_pages_reuse_ranks_and_disclose_live_preview_loss() -> Result<()
     assert_eq!(first["captured_buckets"], 40);
     assert_eq!(first["more_uncaptured_buckets"], true);
     assert_eq!(first["total_groups"], 45);
+    assert!(first.get("tail_preview").is_none()); // All counts are identical.
     assert_eq!(first["matching_records"], 45);
     assert_eq!(first["grouped_records"], 45);
     assert_eq!(first["excluded_records"], 0);

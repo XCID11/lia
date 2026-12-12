@@ -112,9 +112,12 @@ REPORT_STEPS = (
 )
 DEFAULT_REPORT_PATH = "default-objective.md"
 DEFAULT_DRAFT_CALL = "fixture-default-draft"
-DEFAULT_STEPS = (
-    LOAD_REPORTING,
-    ("fixture-default-index", "lia_index_source", {"id": 1}),
+LEAD_STEPS = (
+    ("fixture-seen", "lia_read", {"id": "E3", "fields": ["action"]}),
+    ("fixture-omitted", "lia_query", {"id": 1, "fields": ["detail"]}),
+    ("fixture-other-field", "lia_read", {"id": "E1", "fields": ["action"]}),
+)
+DEFAULT_REPORT_STEPS = (
     (DEFAULT_DRAFT_CALL, "lia_work_write", {
         "path": DEFAULT_REPORT_PATH, "content": "# Default objective\n\nThe synthetic original is [E1].\n",
     }),
@@ -338,6 +341,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     ), objectives
     expected_skill = (Path(args[0]).parent / "pi" / REPORTING_SKILL).read_bytes()
     verify_reporting_skill(last, expected_skill, origin="bundled", call=AUTOMATIC_REPORTING_CALL)
+    assert "investigation_leads" not in read_tool_reply(last, AUTOMATIC_REPORTING_CALL)
     verify_reporting_trace(args, env, DRAFT_CALL, expected_skill, origin="bundled")
     indexed = read_result(last, "fixture-index")
     assert indexed["source_id"] == 1 and indexed["records"] == 1, indexed
@@ -671,17 +675,39 @@ def verify_native_compaction(binary, root, source, env, server):
                for event in compaction_events), compaction_events
 
 
-def verify_default_investigation(binary, root, source, env, server):
+def verify_investigation_leads(payload, call, field):
+    reply = read_tool_reply(payload, call)
+    leads = reply["investigation_leads"]
+    assert leads["singletons"] == [{"field": field, "key": "pending", "key_type": "VARCHAR", "ref": "E4"}], leads
+    assert leads["omitted_on_prior_pages"] == [{"ref": "E1", "fields": ["detail"]}], leads
+    assert "x" * 128 not in json.dumps(leads)
+
+
+def verify_default_investigation(binary, root, env, server):
     case = root / "default objective case"
+    source = root / "actions.jsonl"
+    source.write_text("".join(
+        json.dumps({"action": action, "nested": {"state": action}, "detail": "x" * 820 if i < 3 else "short"}) + "\n"
+        for i, action in enumerate(("ordinary", "ordinary", "seen", "pending"))
+    ), encoding="utf-8")
     args = [str(binary), "-w", str(case)]
+    # Loading reporting before any observations must leave the review fallback available.
+    steps = (LOAD_REPORTING, ("fixture-default-index", "lia_index_source", {"id": 1}),
+             ("fixture-actions", "lia_group", {"source": 1, "field": "action", "limit": 1}),
+             *LEAD_STEPS, *DEFAULT_REPORT_STEPS)
     result, first, last = run_steps(
-        [*args, "investigate", str(source)], env, server, DEFAULT_STEPS, EXPLICIT_TOKEN,
+        [*args, "investigate", str(source)], env, server, steps, EXPLICIT_TOKEN,
     )
     objectives = list(message_texts(first, "user"))
     assert any(f"{OBJECTIVE_OPEN}{DEFAULT_OBJECTIVE}" in prompt for prompt in objectives), objectives
     verify_reporting_prompt(first, binary)
     expected_skill = (binary.parent / "pi" / REPORTING_SKILL).read_bytes()
     verify_reporting_skill(last, expected_skill, origin="bundled")
+    assert "investigation_leads" not in read_tool_reply(last, REPORTING_CALL)
+    assert read_result(last, "fixture-actions")["total_groups"] == 3
+    assert read_result(last, "fixture-seen")["original_status"] == "verified"
+    assert read_result(last, "fixture-omitted")["items"][0]["omitted_fields"] == ["detail"]
+    verify_investigation_leads(last, REVIEW_CALL, "action")
     verify_reporting_trace(args, env, DEFAULT_DRAFT_CALL, expected_skill, origin="bundled")
     assert INVESTIGATION_ANSWER in result.stdout and "Saved report #1" in result.stderr, result
     assert read_result(last, REPORT_CALL)["verified_evidence"] == 1
@@ -716,8 +742,16 @@ def verify_default_investigation(binary, root, source, env, server):
         db.commit()
     finally:
         db.close()
+    # After the skill, only a still-omitted field on a cited record merits a reminder.
+    # E1 was recovered in full, E2 was cited and E3 was not.
+    second_draft = dict(DEFAULT_REPORT_STEPS[0][2], content="# Second\n\nThe originals are [E1] and [E2].\n")
+    steps = (("fixture-path", "lia_group", {"source": 1, "paths": ["/nested/state"]}),
+             *LEAD_STEPS, ("discovery", "lia_skill", {"name": "log-discovery"}),
+             LOAD_REPORTING, ("recovered", "lia_read", {"id": "E1"}),
+             ("more", "lia_read", {"ids": ["E2", "E3"], "fields": ["detail"]}),
+             (DEFAULT_DRAFT_CALL, "lia_work_write", second_draft), *DEFAULT_REPORT_STEPS[1:])
     server.tool_steps = [(f"second-{call}", tool, dict(values, path="second.md") if "path" in values else values)
-                         for call, tool, values in DEFAULT_STEPS if tool != "lia_index_source"]
+                         for call, tool, values in steps]
     server.output_limited = True
     try:
         limited = invoke([*args, "investigate", str(source)], resumed_env, check=False)
@@ -728,6 +762,14 @@ def verify_default_investigation(binary, root, source, env, server):
     assert (case / "reports" / "second.md").is_file(), limited
     resumed = server.fixture_requests[before:]
     assert resumed and all(request[2]["model"] == selected for request in resumed)
+    last = verify_provider_request(resumed[-1], EXPLICIT_TOKEN)
+    discovery = read_tool_reply(last, "second-discovery")
+    assert discovery["name"] == "log-discovery" and "investigation_leads" not in discovery, discovery
+    verify_reporting_skill(last, expected_skill, origin="bundled", call=f"second-{REPORTING_CALL}")
+    verify_investigation_leads(last, f"second-{REPORTING_CALL}", "/nested/state")
+    review = read_tool_reply(last, f"second-{REVIEW_CALL}")["investigation_leads"]
+    assert not review["singletons"], review
+    assert review["omitted_on_prior_pages"] == [{"ref": "E2", "fields": ["detail"]}], review
 
 
 def verify_custom_reporting(binary, root, env, server):
@@ -1086,7 +1128,7 @@ def main():
                 portable_files = {item.name: item.read_bytes() for item in portable_profile.iterdir() if item.is_file()}
                 override_env = dict(env, LIA_PI_PROFILE=str(explicit_profile))
                 evidence, report, metadata = run_investigation(args, source, case, sha256(raw).hexdigest(), override_env, server)
-                verify_default_investigation(binary, root, source, override_env, server)
+                verify_default_investigation(binary, root, override_env, server)
                 verify_custom_reporting(binary, root, override_env, server)
                 verify_native_compaction(binary, root, source, override_env, server)
                 verify_interrupt(args, case, override_env, server)

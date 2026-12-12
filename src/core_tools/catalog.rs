@@ -258,7 +258,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!(["path"])),
         ("query", "Search indexed records. Returns evidence refs, excerpts or selected fields, and coverage omissions.", query_properties, json!([])),
         ("count", "Count with lia_query filters. Include every requested condition, even if a file appears uniform. Set explicit time bounds when applicable. Check complete and omitted.", count_properties, json!([])),
-        ("group", "Choose one grouping with lia_query filters. Check total_groups and remaining_buckets. For rare values, use single_record_groups.read_args with lia_read and select fields. Copy next_args alone for full pages. Replay via within using bucket_scope and key_sha256.", group_properties, json!([])),
+        ("group", "Choose one grouping with lia_query filters. Check total_groups and capture_range. tail_preview shows examples outside the saved capture. Verify relevant refs with lia_read. Copy next_args alone for full pages. Replay via within using bucket_scope and key_sha256.", group_properties, json!([])),
         ("read", "Read original evidence by ID or copied E ref. Check original_status. Set fields for typed values without raw text.", json!({
             "id":read_id,
             "ids":{"type":"array","minItems":1,"maxItems":ingest::MAX_EVIDENCE_IDS,"items":read_id,
@@ -355,7 +355,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!(["path"])),
         ("materialize", "Cache indexed log text for a selected window of one source. Evidence IDs remain stable. Returns counts and byte totals.", cache_write, json!(["source_id"])),
         ("unmaterialize", "Evict cached log text for a selected window after verifying the original. Returns counts and byte totals.", cache_window, json!(["source_id"])),
-        ("finalize_report", "Publish the reviewed revision only when publishable is true. Copy next_args from report_review and add title.", json!({
+        ("finalize_report", "Publish only after assessing coverage and conclusions. publishable confirms mechanical checks only. Copy next_args from report_review and add title.", json!({
             "path":{"type":"string","description":"Relative .md path under work/. Publishes at the same relative path under reports/."},
             "title":{"type":"string"}, "scope":selector,
             "expected_sha256":{"type":"string","description":"Optional additional check against the current draft hash."},

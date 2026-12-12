@@ -2210,14 +2210,14 @@ pub(crate) fn groups_with_status_counts(
     offset: usize,
     review_counts: GroupReviewCounts,
 ) -> Result<Value> {
-    let ranked =
-        ranked_groups_with_status_counts(conn, search, mode, limit, offset, review_counts)?;
+    let ranked = ranked_groups(conn, search, mode, limit, offset, review_counts, false)?;
     let coverage = ranked.coverage(conn, search, mode)?;
     group_page(conn, mode, ranked.rows, limit, offset, coverage)
 }
 
 pub(crate) struct RankedGroups {
     pub(crate) rows: Vec<Value>,
+    pub(crate) tail: Vec<Value>,
     counts: GroupCounts,
 }
 
@@ -2257,24 +2257,8 @@ pub(crate) fn ranked_groups(
     mode: &GroupMode,
     limit: usize,
     offset: usize,
-) -> Result<RankedGroups> {
-    ranked_groups_with_status_counts(
-        conn,
-        search,
-        mode,
-        limit,
-        offset,
-        GroupReviewCounts::Unavailable,
-    )
-}
-
-fn ranked_groups_with_status_counts(
-    conn: &Connection,
-    search: &Search,
-    mode: &GroupMode,
-    limit: usize,
-    offset: usize,
     review_counts: GroupReviewCounts,
+    preview_tail: bool,
 ) -> Result<RankedGroups> {
     check_page(limit, offset)?;
     let mut params = Vec::new();
@@ -2311,6 +2295,19 @@ fn ranked_groups_with_status_counts(
             "count(*) FILTER (WHERE c.last_id IS NULL OR members.id > c.last_id OR c.status = 3)",
         ),
     };
+    // The second bounded ranking reads only the same materialized aggregates.
+    // Reverse both sort keys so a tie spanning the capture boundary is unambiguous.
+    let tail_sql = if preview_tail
+        && offset == 0
+        && (matches!(mode, GroupMode::Field { .. })
+            || matches!(mode, GroupMode::FieldPaths { paths } if paths.len() == 1))
+    {
+        "UNION ALL SELECT *, true AS is_tail FROM (
+            SELECT * FROM grouped WHERE group_key IS NOT NULL ORDER BY tally, sample DESC LIMIT 32
+         )"
+    } else {
+        ""
+    };
     let mut statement = conn.prepare(&format!(
         "WITH members AS MATERIALIZED (
            SELECT {key} AS group_key, records.id, {clock} AS event_time, {fraction} AS event_fraction, source_id
@@ -2334,10 +2331,13 @@ fn ranked_groups_with_status_counts(
            SELECT * FROM grouped WHERE group_key IS NOT NULL ORDER BY {order} LIMIT {} OFFSET {offset}
          )
          SELECT {output_key}, tally, sample, {first_label}, {last_label}, source_count,
-                undated, unreviewed, matching_records, grouped_records, total_groups
-         FROM summary LEFT JOIN page ON true ORDER BY {order}",
+                undated, unreviewed, matching_records, grouped_records, total_groups, is_tail
+         FROM summary LEFT JOIN (
+            SELECT *, false AS is_tail FROM page {tail_sql}
+         ) ON true ORDER BY is_tail, {order}",
         limit + 1
     ))?;
+    let mut tail = Vec::new();
     // One null page row retains exact accounting when the requested page is empty.
     let mut results = statement.query_map(params_from_iter(params), |row| {
         let counts = GroupCounts {
@@ -2358,7 +2358,12 @@ fn ranked_groups_with_status_counts(
             if let Some(unreviewed) = row.get::<_, Option<i64>>(7)? {
                 group["unreviewed"] = json!(unreviewed);
             }
-            Some(group)
+            if row.get::<_, bool>(11)? {
+                tail.push(group);
+                None
+            } else {
+                Some(group)
+            }
         } else {
             None
         };
@@ -2372,7 +2377,15 @@ fn ranked_groups_with_status_counts(
     for result in results {
         rows.extend(result?.1);
     }
-    Ok(RankedGroups { rows, counts })
+    tail.reverse();
+    tail.truncate((counts.total_groups as usize).saturating_sub(limit));
+    // If every count is identical, the selection would be arbitrary.
+    if let (Some(top), Some(bottom)) = (rows.first(), tail.first())
+        && top["count"] == bottom["count"]
+    {
+        tail.clear();
+    }
+    Ok(RankedGroups { rows, tail, counts })
 }
 
 pub(crate) fn group_page(

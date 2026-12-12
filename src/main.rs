@@ -517,7 +517,7 @@ async fn launch_pi(
     if let PiMode::Automatic { objective } = mode {
         let objective = objective.as_deref().unwrap_or(DEFAULT_OBJECTIVE);
         command.arg("--print").arg(format!(
-            "<lia-investigation-objective>\n{objective}\n</lia-investigation-objective>\n\nPublish a reviewed report."
+            "<lia-investigation-objective>\n{objective}\n</lia-investigation-objective>\n\nBefore writing, decide whether any material question within this objective can still be tested with the available records. Investigate those leads now. Identify what requires outside evidence. Publish a reviewed report."
         ));
         command.stdin(std::process::Stdio::null());
     }

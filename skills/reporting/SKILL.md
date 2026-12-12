@@ -3,6 +3,10 @@ name: reporting
 description: Write, review, and publish a structured incident investigation report with evidence citations.
 ---
 
+# Decide whether to draft
+
+For a broad review, compare the strongest finding with independent leads across the full period. Use any investigation_leads as examples. A complete scan can still hide groups or omit requested fields. If another check could change the verdict, scope or impact, investigate it before writing. For a focused question, stay within its scope. Describe material limits and external follow-up explicitly.
+
 # Write the report
 
 Write the saved report in plain English unless the operator explicitly requests another report language. Copy identifiers and timestamps exactly. A number alone establishes no unit or currency. Preserve bare values and state when units are unknown.
@@ -81,4 +85,4 @@ Distinguish ordinary observed identifiers from evidence-backed indicators of com
 1. Reopen relevant Findings and measurements in `lia_case_state`. Correct saved claims when the evidence changes. Write [E#], [F#] and [Q#] in plain Markdown with actual IDs, outside backticks. Cite a saved count or group for totals and negative results. A saved search page supports returned rows only. Check omissions and use effective labels for classification totals.
 2. Save and revise the current Markdown draft with `lia_work_write`. Use saved measurement inserts for aggregate tables. Before publishing, compare the summary and impact against the timeline. Check every claim of order against timestamps. Equal timestamps leave order open unless other evidence resolves it. Keep certainty consistent for attempts, outcomes and authorization.
 3. Review the current draft with `lia_report_review`. Include field checks for important values. When a link depends on equal identifiers across two records, compare the two fields directly using the second evidence ID and field as the expected value. Equality alone cannot establish identity or cause. Verify that intended citations appear in `direct_citations`. Compare E sources and lines and Q filters with each claim. Check negatives for counterexamples and name the affected subset, including in the impact section. Assess interpretation and causality yourself. Correct unsupported claims or explain the uncertainty, then review the revised draft.
-4. Use `lia_finalize_report` when the current draft is publishable. Cite relevant Findings even for negative or undetermined outcomes. For a report without citations, explicitly acknowledge the absence of cited Findings. After publication, give the report location, outcome, and material limits. If publication remains blocked, save the draft path and unresolved questions.
+4. A publishable draft passed mechanical checks. Compare the outcome table with the executive summary and reconcile any difference in certainty. Revisit material open tasks that the logs can answer. After any edits, review again before `lia_finalize_report`. Cite relevant Findings even for negative or undetermined outcomes. For a report without citations, explicitly acknowledge the absence of cited Findings. After publication, give the report location, outcome, and material limits. If publication remains blocked, save the draft path and unresolved questions.

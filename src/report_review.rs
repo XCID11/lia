@@ -26,6 +26,9 @@ const PAGE_WITH_WARNINGS_BYTES: usize = 16 * 1024;
 const WARNING_PAGE_BYTES: usize = 8 * 1024;
 const DETAIL_BYTES: usize = 2048;
 const DRAFT_PREVIEWS: usize = 2;
+const OPENING_JSON_BYTES: usize = 1792;
+const OPEN_TODOS: usize = 3;
+const TODO_TITLE_JSON_BYTES: usize = 112;
 const RAW_PREVIEW_CHARS: usize = 256;
 const WARNING_PAGE: usize = 16;
 const OBSERVED_FIELDS: usize = 6;
@@ -567,6 +570,9 @@ pub(crate) fn read(
             result[WARNING_AUDIT_KEY] =
                 serde_json::to_value(WarningAudit::new(citations.warnings()))?;
         }
+        // Keep the model's self-check outside the citation and warning budgets.
+        // Open tasks do not participate in the evidence hash or publication decision.
+        result["investigation_review"] = investigation_review(state, markdown);
     }
     if request.verify_all {
         let (mut checked, index) = scope.verify(conn, state, cancelled)?;
@@ -579,6 +585,46 @@ pub(crate) fn read(
         result[MECHANICAL_AUDIT_KEY] = serde_json::to_value(checked)?;
     }
     Ok(result)
+}
+
+fn investigation_review(state: &State, markdown: &str) -> Value {
+    let opening = review_prefix(markdown, OPENING_JSON_BYTES);
+    let mut review = json!({
+        "rendered_opening": opening,
+        "opening_truncated": opening.len() < markdown.len(),
+        "guidance": "Compare the outcome with the executive summary and cited evidence. Check material questions these logs can answer. Separate follow-up requiring outside evidence. Tasks reflect review time. Use lia_case_state for current details."
+    });
+    let Ok((mut tasks, next)) = state.open_todos(OPEN_TODOS, 0) else {
+        review["open_todos_unavailable"] = json!(true);
+        return review;
+    };
+    for task in &mut tasks {
+        let title = task["title"].as_str().unwrap_or_default();
+        let prefix = review_prefix(title, TODO_TITLE_JSON_BYTES);
+        *task = json!({
+            "id": task["id"], "status": task["status"],
+            "title": prefix, "title_truncated": prefix.len() < title.len(),
+        });
+    }
+    review["open_todos"] = Value::Array(tasks);
+    review["more_open_todos"] = json!(next.is_some());
+    review
+}
+
+// Return a literal UTF-8 prefix, budgeting for escapes on the JSON wire.
+fn review_prefix(text: &str, mut remaining: usize) -> &str {
+    for (offset, ch) in text.char_indices() {
+        let cost = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => ch.len_utf8(),
+        };
+        if cost > remaining {
+            return &text[..offset];
+        }
+        remaining -= cost;
+    }
+    text
 }
 
 fn with_position(
@@ -1549,6 +1595,77 @@ mod tests {
     }
 
     #[test]
+    fn first_page_shows_rendered_claims_and_open_tasks_without_altering_verification() -> Result<()>
+    {
+        let conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        let state = State::open(std::path::Path::new(":memory:"))?;
+        state.save_query(
+            "count",
+            chrono::Utc::now(),
+            3,
+            true,
+            &json!({"selector":{},"revision":{},"measurement":{"records":3}}),
+        )?;
+        let draft = "# Review\n\n| Investigation outcome | Undetermined |\n\n## 1. Executive Summary\n\n{{lia:count Q1}}\n";
+        let inspect = || {
+            let mut request: Request = serde_json::from_value(json!({"path":"draft.md"}))?;
+            request.verify_all = true;
+            read(&conn, &state, request, draft, &AtomicBool::new(false))
+        };
+        let mut original = inspect()?;
+        let review = original["investigation_review"].take();
+        let opening = review["rendered_opening"].as_str().unwrap();
+        assert_eq!(opening, crate::report_measurement::render(&state, draft)?);
+        assert!(opening.contains("Matching records: 3 [Q1]."));
+        assert_eq!(review["opening_truncated"], false);
+        assert_eq!(review["open_todos"], json!([]));
+
+        let pending = state.record_todo("Check later activity", "Private notes", None)?;
+        let active = state.record_todo("Confirm scope", "", None)?;
+        state.set_todo_status(active, "in_progress", None)?;
+        let done = state.record_todo("Resolved", "", None)?;
+        state.set_todo_status(done, "completed", Some("Checked"))?;
+        let mut updated = inspect()?;
+        let review = updated["investigation_review"].take();
+        assert_eq!(
+            review["open_todos"],
+            json!([
+                {"id":active,"status":"in_progress","title":"Confirm scope","title_truncated":false},
+                {"id":pending,"status":"pending","title":"Check later activity","title_truncated":false}
+            ])
+        );
+        assert_eq!(review["more_open_todos"], false);
+        assert_eq!(updated, original);
+        Ok(())
+    }
+
+    #[test]
+    fn investigation_review_bounds_json_escapes_and_preserves_literal_utf8_prefixes() -> Result<()>
+    {
+        let state = State::open(std::path::Path::new(":memory:"))?;
+        let title = "€\n\"\u{1}\\".repeat(48);
+        for _ in 0..=OPEN_TODOS {
+            state.record_todo(&title, "", None)?;
+        }
+        let markdown = format!("# Café\r\n{}", title.repeat(20));
+        let review = investigation_review(&state, &markdown);
+        assert!(serde_json::to_vec(&review)?.len() <= 3 * 1024);
+        assert_eq!(review["opening_truncated"], true);
+        let opening = review["rendered_opening"].as_str().unwrap();
+        assert!(markdown.starts_with(opening) && !opening.is_empty());
+        assert_eq!(review["more_open_todos"], true);
+        let tasks = review["open_todos"].as_array().unwrap();
+        assert_eq!(tasks.len(), OPEN_TODOS);
+        for task in tasks {
+            assert_eq!(task["title_truncated"], true);
+            let prefix = task["title"].as_str().unwrap();
+            assert!(title.starts_with(prefix) && !prefix.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn warnings_page_and_map_only_editable_offsets_to_original_draft() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let conn = Connection::open_in_memory()?;
@@ -1599,6 +1716,7 @@ mod tests {
         assert_eq!(tail["citation_warnings"][1]["kind"], "range");
         assert!(tail["citation_warnings"][1].get("suggested").is_none());
         assert_eq!(tail["citation_warnings"][2]["kind"], "group");
+        assert!(tail.get("investigation_review").is_none());
         assert!(tail.get("citation_warning_next_args").is_none());
         assert!(
             read(
@@ -2111,6 +2229,7 @@ mod tests {
                 {"check_id":9,"evidence_id":2,"field":"outcome","equals":"ready"}
             ]}))?;
         let result = read(&conn, &state, request, draft, &AtomicBool::new(false))?;
+        assert!(result.get("investigation_review").is_none());
         assert_eq!(result["unpassed_checks"], 1);
         assert_eq!(
             result["items"][0]["checks"][0],
@@ -2217,6 +2336,7 @@ mod tests {
         loop {
             let request = serde_json::from_value(json!({"path":"draft.md","offset":offset}))?;
             let page = read(&conn, &state, request, &markdown, &cancelled)?;
+            assert_eq!(page.get("investigation_review").is_some(), pages == 0);
             assert_eq!(page["occurrences"], expected_occurrences);
             assert_eq!(
                 page["direct_citations"]["queries"],
@@ -2296,6 +2416,7 @@ mod tests {
             let mut digest: Option<String> = None;
             loop {
                 let page = detail_page(citation, offset, digest.as_deref())?;
+                assert!(page.get("investigation_review").is_none());
                 assert_eq!(page["offset"], offset);
                 let received = page["detail_sha256"].as_str().unwrap();
                 if let Some(expected) = digest.as_deref() {

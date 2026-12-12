@@ -518,7 +518,15 @@ impl Context<'_> {
             return Ok(result);
         }
 
-        let ranked = query::ranked_groups(self.conn, &search, &mode, GROUP_CAPTURE_ROWS, offset)?;
+        let ranked = query::ranked_groups(
+            self.conn,
+            &search,
+            &mode,
+            GROUP_CAPTURE_ROWS,
+            offset,
+            query::GroupReviewCounts::Unavailable,
+            save,
+        )?;
         let coverage = ranked.coverage(self.conn, &search, &mode)?;
         let coverage = with_inventory_coverage(self.conn, &search, coverage)?;
         let mut capture = GroupCapture {
@@ -574,6 +582,16 @@ impl Context<'_> {
                 }
             };
             persistence.describe(&mut first);
+            if matches!(persistence, AggregatePersistence::Saved { .. }) && !ranked.tail.is_empty()
+            {
+                let limit = ranked.tail.len();
+                // Optional live labels cannot invalidate a saved measurement.
+                if let Ok(page) =
+                    query::group_page(self.conn, &capture.mode, ranked.tail, limit, 0, json!({}))
+                {
+                    add_tail_preview(&page, &mut first);
+                }
+            }
             capture.persistence = Some(persistence);
         }
         explain(&capture.mode, &mut first);
@@ -1260,6 +1278,45 @@ fn count_replay(mut replay: Value) -> Result<Value> {
     Ok(replay)
 }
 
+fn field_label(row: &Value) -> (Option<&str>, Option<&str>) {
+    if let Some([part]) = row["key_fields"].as_array().map(Vec::as_slice) {
+        (part["label"].as_str(), part["field_type"].as_str())
+    } else {
+        (row["key"].as_str(), row["key_type"].as_str())
+    }
+}
+
+fn add_tail_preview(page: &Value, first: &mut Value) {
+    let Some(outside) = first["capture_range"]["groups_after"].as_u64() else {
+        return;
+    };
+    // Reserve space for accounting and count escaped bytes, including separators.
+    let mut budget = 3 * 1024 - 256;
+    let mut items = Vec::new();
+    for row in page["items"].as_array().into_iter().flatten() {
+        let (Some(key), Some(kind)) = field_label(row) else {
+            continue;
+        };
+        let Some(id) = row["representative_id"].as_i64() else {
+            continue;
+        };
+        if row["key_truncated"] == true || key.len() > 96 {
+            continue;
+        }
+        let item = json!({"key":key,"key_type":kind,"count":row["count"],"ref":format!("E{id}")});
+        let bytes = item.to_string().len() + 1;
+        if bytes <= budget {
+            items.push(item);
+            budget -= bytes;
+        }
+    }
+    first["tail_preview"] = json!({
+        "saved":false, "order":"count_asc_then_representative_id_desc",
+        "groups_outside_capture":outside, "shown":items.len(),
+        "omitted":outside - items.len() as u64, "items":items
+    });
+}
+
 // A small complete field distribution often fits in the already saved window.
 // Surface the tail without another scan or losing the full, replayable pages.
 fn add_field_overview(measurement: &Value, shown: usize, first: &mut Value) {
@@ -1273,11 +1330,7 @@ fn add_field_overview(measurement: &Value, shown: usize, first: &mut Value) {
     let mut rest = Vec::new();
     let mut singles = Vec::new();
     for (index, row) in rows.iter().enumerate() {
-        let (key, kind) = if let Some([part]) = row["key_fields"].as_array().map(Vec::as_slice) {
-            (part["label"].as_str(), part["field_type"].as_str())
-        } else {
-            (row["key"].as_str(), row["key_type"].as_str())
-        };
+        let (key, kind) = field_label(row);
         let (Some(key), Some(kind), Some(id)) = (key, kind, row["representative_id"].as_i64())
         else {
             return;
