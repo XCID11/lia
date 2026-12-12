@@ -4977,7 +4977,7 @@ mod tests {
     #[test]
     fn fixed_offset_parses_local_clocks_and_preserves_embedded_offsets() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("facility.jsonl");
+        let path = dir.path().canonicalize()?.join("facility.jsonl");
         fs::write(
             &path,
             concat!(
@@ -5032,7 +5032,7 @@ mod tests {
     #[test]
     fn windows_csv_never_infers_a_timezone_for_naive_time_created() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("Security.csv");
+        let path = dir.path().canonicalize()?.join("Security.csv");
         let local = "2026-01-02 03:04:05.123456789";
         let expected = "2026-01-02T03:04:05.123456789Z";
         fs::write(
@@ -5100,7 +5100,7 @@ mod tests {
     #[test]
     fn preview_and_import_reject_distorted_decimal_seconds_in_csv() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("clock.csv");
+        let path = dir.path().canonicalize()?.join("clock.csv");
         fs::write(
             &path,
             "timestamp,action\n2026-03-04 10:02:01.5,one\n2026-03-04 10:02:01.123,three\n2026-03-04 10:02:01.509504,six\n2026-03-04 10:02:01.123456789,nine\nunknown,invalid\n",
@@ -5175,7 +5175,7 @@ mod tests {
     #[test]
     fn timezone_offsets_are_compared_without_overriding_the_source_clock() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("rotations.jsonl");
+        let path = dir.path().canonicalize()?.join("rotations.jsonl");
         fs::write(
             &path,
             concat!(
@@ -5218,7 +5218,7 @@ mod tests {
     fn late_conflicts_do_not_commit_even_when_filtered_and_custom_nanosecond_counts_work()
     -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("events.log");
+        let path = dir.path().canonicalize()?.join("events.log");
         let content = "tick:2026-03-04 10:02:01.000000001|probe\n".repeat(PREVIEW_CHECKED_RECORDS)
             + "tick:2026-03-04 10:02:01.02|skip\n";
         fs::write(&path, content)?;
@@ -5247,7 +5247,7 @@ mod tests {
         )?;
         assert_eq!(stable, (1, 1, original.records, original.records));
 
-        let independent = dir.path().join("independent.txt");
+        let independent = dir.path().canonicalize()?.join("independent.txt");
         fs::write(&independent, "tick:04/03/2026 10:02:01 ns=75|precision\n")?;
         let nanos = options("%d/%m/%Y %H:%M:%S ns=%f")?;
         let projected = preview_import(&independent, &nanos, &cancelled)?;
@@ -5309,7 +5309,7 @@ mod tests {
     #[test]
     fn native_sampling_detects_headered_csv_without_renaming_or_parser_options() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("windows-export.log");
+        let path = dir.path().canonicalize()?.join("windows-export.log");
         let time = "2026-01-02 03:04:05.123456789";
         fs::write(
             &path,
@@ -5353,7 +5353,7 @@ mod tests {
     #[test]
     fn native_json_schema_samples_escaped_nested_paths_types_and_exact_values() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("events.capture");
+        let path = dir.path().canonicalize()?.join("events.capture");
         let data = json!([
             {"winlog":{"a/b":[null, "€".repeat(40)], "~":9007199254740993_u64}},
             {"winlog":{"a/b":[true]}},
@@ -5391,7 +5391,7 @@ mod tests {
     #[test]
     fn schema_reports_unknown_absence_when_traversal_cuts_off_a_record() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("events.ndjson");
+        let path = dir.path().canonicalize()?.join("events.ndjson");
         fs::write(
             &path,
             format!(
@@ -5418,7 +5418,7 @@ mod tests {
     #[test]
     fn indexed_payloads_keep_stored_framing_when_native_detection_changes() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("forced.log");
+        let path = dir.path().canonicalize()?.join("forced.log");
         let content = "TimeCreated,Message\n2026-01-02T03:04:05Z,\"first\nsecond\"\n";
         fs::write(&path, content)?;
         assert_eq!(detect_format(content.as_bytes()), LogFormat::Csv);
@@ -6483,7 +6483,7 @@ mod tests {
         )?;
         assert!(digest_absent);
 
-        File::open(&path)?.set_times(
+        OpenOptions::new().write(true).open(&path)?.set_times(
             FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000)),
         )?;
         let touch = import(&mut conn, paths, &opts)?;
@@ -6576,7 +6576,7 @@ mod tests {
     #[test]
     fn compressed_json_uses_decompressed_byte_positions() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("events.json.gz");
+        let path = dir.path().canonicalize()?.join("events.json.gz");
         let initial = b"[\n  {\"id\": 1, \"tags\": [\"x]y\", \"z\"]},\n";
         let final_member = b"  {\"id\": 2,\n   \"message\": \"hello\"}\n]\n";
         let mut file = File::create(&path)?;

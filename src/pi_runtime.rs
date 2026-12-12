@@ -758,18 +758,13 @@ mod tests {
                 .get_envs()
                 .any(|(key, _)| key == "LIA_EXPECTED_MODEL" || key == "LIA_EXPECTED_PROVIDER")
         );
-        assert!(args.contains(&custom.canonicalize()?.as_os_str()));
-        assert!(!args.contains(&bundle_root.join("skills/reporting/SKILL.md").as_os_str()));
-        assert!(
-            args.contains(
-                &bundle_root
-                    .join("skills/log-discovery/SKILL.md")
-                    .as_os_str()
-            )
-        );
+        let has_path = |path: &Path| args.iter().any(|arg| Path::new(arg) == path);
+        assert!(has_path(&custom.canonicalize()?));
+        assert!(!has_path(&bundle_root.join("skills/reporting/SKILL.md")));
+        assert!(has_path(&bundle_root.join("skills/log-discovery/SKILL.md")));
         assert!(launch.sessions_dir().starts_with(working.canonicalize()?));
         assert!(launch.profile_dir().starts_with(profile.canonicalize()?));
-        assert!(args.contains(&bundle_root.join("prompts/SYSTEM.md").as_os_str()));
+        assert!(has_path(&bundle_root.join("prompts/SYSTEM.md")));
         assert!(launch.command(true).is_err());
         fs::write(
             profile.join("models.json"),

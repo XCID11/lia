@@ -289,13 +289,15 @@ async fn case_preserves_original_coordinates_after_classification_and_append() -
     assert_eq!(set["records"], 1);
     assert_eq!(case.view("coverage", WebQuery::default())?["suspicious"], 1);
 
+    let identity = || crate::reference::file_identity(&fs::File::open(&source)?);
+    let initial = identity()?;
     fs::write(
         &source,
         format!("{original}{{\"message\":\"new event\",\"user\":\"bob\"}}\n"),
     )?;
     let evidence = case.tool("read", json!({"id":1,"context":1})).await?;
     assert_eq!(evidence["neighbors"][0]["record_id"], 2);
-    if cfg!(unix) {
+    if ingest::same_native_file(initial.as_deref(), identity()?.as_deref()) {
         assert_eq!(evidence["original_status"], "verified_prefix");
         assert_eq!(evidence["verified_byte_size"], original.len());
         assert_eq!(evidence["sha256"], evidence["indexed_sha256"]);

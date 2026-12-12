@@ -2540,6 +2540,8 @@ mod tests {
             .write(true)
             .open(&replacement_path)?
             .set_times(fs::FileTimes::new().set_modified(metadata.modified()?))?;
+        // Windows does not allow overwriting a file held by an open reader.
+        fs::rename(&source, folder.path().join("previous.log"))?;
         fs::rename(&replacement_path, &source)?;
         assert_eq!(metadata.modified()?, source.metadata()?.modified()?);
         assert_eq!(metadata.len(), source.metadata()?.len());

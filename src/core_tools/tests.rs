@@ -2264,7 +2264,7 @@ fn core_tools_preview_import_classify_and_export_verified_citations() -> Result<
 #[test]
 fn before_index_sampling_reads_bounded_ranges_in_a_large_original() -> Result<()> {
     let fixture = tempfile::tempdir()?;
-    let source = fixture.path().join("large.log");
+    let source = fixture.path().canonicalize()?.join("large.log");
     let mut handle = fs::File::create(&source)?;
     let middle = 1024 * 1024 * 1024;
     handle.set_len(2 * middle)?;
