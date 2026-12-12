@@ -170,7 +170,7 @@ pub(crate) fn tools() -> Vec<Tool> {
     let decode_json = json!({
         "type":"array","minItems":1,"maxItems":projection::MAX_DECODE_JSON_PATHS,"uniqueItems":true,
         "items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^/"},
-        "description":"List each JSON string boundary. For two encoded levels select fields [\"/data/body/id\"] with decode_json [\"/data\",\"/data/body\"]. Check decode_json_status."
+        "description":"Requires fields. List only JSON string boundaries on the selected paths. For two encoded levels select fields [\"/data/body/id\"] with decode_json [\"/data\",\"/data/body\"]. Check decode_json_status."
     });
     query_properties["fields"] = selected_fields.clone();
     query_properties["decode_json"] = decode_json.clone();
@@ -193,12 +193,12 @@ pub(crate) fn tools() -> Vec<Tool> {
             "id":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0},
             "max_bytes":{"type":"integer","minimum":1,"maximum":4096}
         }), json!(["id"])),
-        ("preview_import", "Test structure and clock on a bounded prefix. If suggested_parser fits, preview it in options.parser. Check timestamp_validation and verify coverage after indexing.", json!({
+        ("preview_import", "Test structure and clock on a bounded prefix. If suggested_parser fits, preview it in options.parser. Check timestamp_validation before using index_args. Verify coverage after indexing.", json!({
             "id":{"type":"integer","minimum":1}, "options":options
         }), json!(["id"])),
         ("index_source", "Index or refresh a registered file. Check parse_recovery and timestamp_status_counts. Preview corrections before reindexing and verify the new coverage.", json!({
             "id":{"type":"integer","minimum":1},
-            "options":{"type":"object","description":"Use the same options as lia_preview_import, or omit for registered defaults."},
+            "options":{"type":"object","description":"Copy index_args after verifying the preview. Set optional group_index directly under options."},
             "replace_scope":{"type":"boolean","description":"Replace the current index scope and retain the previous one for exact historical citations."}
         }), json!(["id"])),
         ("source_no_finding", "Optional for irrelevant files only. Requires a complete inspect_source with the same objective and SHA-256 in this session. Index sources that establish scope or limitations for citation.", json!({
@@ -224,13 +224,13 @@ pub(crate) fn tools() -> Vec<Tool> {
             "body_offset":{"type":"integer","minimum":0,"description":"For one finding, pass its body_next_offset to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
-        ("report_review", "Check citations and timeline rows. Supply checks for key record fields. Compare Findings, Q filters and indexed source bounds with the draft. Resolve issues before publication.", json!({
+        ("report_review", "Start with path and checks. Omit detail and warning_offset. Compare key fields, timeline, Findings, Q filters and source bounds with the draft. Resolve issues before publication.", json!({
             "path":{"type":"string","description":"Relative .md draft path under work/. Verification covers all cited IDs. Page previews with preview_next_args."},
             "restart":{"type":"boolean","description":"Rerun verification without snapshot, offset or check IDs. Restarting or editing does not clear mismatches."},
-            "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact source fields or JSON Pointers. Defaults to a short evidence excerpt."},
+            "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Initial preview only. Exact source fields or JSON Pointers. Omit when updating checks."},
             "no_field_checks_reason":{"type":"string","minLength":1,"maxLength":512,"description":"For a fresh review only, explain why no field check applies to the cited records (up to 512 UTF-8 bytes). Cannot waive mismatches."},
             "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"Repeat the decode_json pointers used by query/read for each side of an inner-field check. Verify the material value, not just its outer label."},
-            "checks":{"type":"array","maxItems":8,"description":"Check the claimed subject, target and outcome on their own records. Use numeric evidence IDs. For a claimed link compare both fields.","items":{
+            "checks":{"type":"array","maxItems":crate::report_review::MAX_CHECKS,"description":"Send up to eight checks per call. Check subject, target and outcome on their own records. Use numeric evidence IDs. For a claimed link compare both fields.","items":{
                 "type":"object","additionalProperties":false,"required":["evidence_id","equals"],"properties":{
                     "check_id":{"type":"integer","minimum":1,"description":"Copy from replace_check. Keep the same evidence_id and check the corrected claim."},
                     "evidence_id":{"type":"integer","minimum":1},
@@ -245,14 +245,14 @@ pub(crate) fn tools() -> Vec<Tool> {
             }},
             "offset":{"type":"integer","minimum":0,"description":"Copy preview_next_args or detail next_args one page at a time. Page sizes vary."},
             "snapshot":{"type":"string","description":"Copy preview_next_args to continue optional citation previews. If lost, send only path to recover progress."},
-            "add_checks":{"type":"boolean","description":"Add or replace up to four checks on an active review. After editing, start with path and checks alone. Omit add_checks."},
-            "resolve_checks":{"type":"array","maxItems":4,"description":"After removing or qualifying the unsupported claim in the rendered report, review the edited draft again. Then send path and resolve_checks to record it as unverified.","items":{
+            "add_checks":{"type":"boolean","description":"Use true with check_id to replace failed checks on an active review. Omit for new checks."},
+            "resolve_checks":{"type":"array","maxItems":crate::report_receipt::MAX_RESOLVE_CHECKS,"description":"After removing or qualifying the unsupported claim in the rendered report, review the edited draft again. Then send path and resolve_checks to record it as unverified.","items":{
                 "type":"object","additionalProperties":false,"required":["check_id","reason"],"properties":{
                     "check_id":{"type":"integer","minimum":1},
                     "reason":{"type":"string","description":"Explain how the report addresses the unsupported claim in 1–512 UTF-8 bytes."}
                 }
             }},
-            "detail":{"type":"string","description":"Read saved Finding or Q details by citation. Does not advance review."},
+            "detail":{"type":"string","description":"Separate request with path and one F or Q ID only. Omit detail for checks and fields."},
             "expected_detail_sha256":{"type":"string","description":"Copy from next_args when continuing citation details."},
             "warning_offset":{"type":"integer","minimum":0,"description":"List citation warnings only. Copy citation_warning_next_args for unseen candidates. Batch confirmed edits with lia_work_write."},
             "expected_sha256":{"type":"string","description":"Optional raw draft revision guard. Required when paging warnings past offset zero."}
@@ -325,7 +325,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         ("work_read", "Before editing read physical lines with start_line and line_count. Omit offset and anchor in line mode. Copy next_args to continue the same revision.", json!({
             "path":{"type":"string"},
             "offset":{"type":"integer","minimum":0,"description":"Start at 0 or copy the UTF-8 byte offset returned in next_args."},
-            "limit":{"type":"integer","minimum":4,"maximum":WORK_LINE_READ_BYTES,"description":"UTF-8 byte budget. Up to 4096 for offset or anchor reads."},
+            "limit":{"type":"integer","minimum":4,"maximum":WORK_LINE_READ_BYTES,"description":"UTF-8 byte budget. Default 4096."},
             "expected_sha256":{"type":"string","description":"Use the SHA-256 in next_args, or use a known SHA-256 when requesting an anchor in that revision."},
             "start_line":{"type":"integer","minimum":1,"description":"First 1-based physical work-file line. Omit offset and anchor."},
             "line_count":{"type":"integer","minimum":1,"maximum":WORK_LINE_READ_COUNT,"description":"Maximum complete lines to return. Defaults to 32 in line mode."},

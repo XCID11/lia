@@ -24,7 +24,111 @@ fn timestamp_preview(text: &str) -> Option<&str> {
 struct Row {
     line: usize,
     reported: String,
+    column_clock: Clock,
     ids: Vec<i64>,
+}
+
+struct MatchedRow<'a> {
+    row: &'a Row,
+    time: NaiveDateTime,
+    digits: u16,
+    // None denotes a normalized instant. Local clocks always need a source.
+    local_source: Option<i64>,
+}
+
+impl MatchedRow<'_> {
+    fn before(&self, other: &Self) -> bool {
+        let digits = self.digits.min(other.digits);
+        self.time.trunc_subsecs(digits) < other.time.trunc_subsecs(digits)
+    }
+}
+
+fn order_warnings(rows: &[MatchedRow<'_>]) -> impl Iterator<Item = Value> {
+    // Consecutive physical lines exclude uncited rows, failed comparisons,
+    // and table boundaries (each new table requires a header and separator).
+    rows.chunk_by(|a, b| a.row.line + 1 == b.row.line && a.local_source == b.local_source)
+        // A newest-first sequence is legitimate. Warn only on mixed order.
+        .filter(|run| run.windows(2).any(|pair| pair[0].before(&pair[1])))
+        .flat_map(|run| run.windows(2))
+        .filter(|pair| pair[1].before(&pair[0]))
+        .map(|pair| {
+            let (previous, current) = (pair[0].row, pair[1].row);
+            json!({
+                "reason":"out_of_order", "line":current.line,
+                "citation":format!("E{}", current.ids[0]), "reported":timestamp_preview(&current.reported),
+                "previous_citation":format!("E{}", previous.ids[0]), "previous_reported":timestamp_preview(&previous.reported),
+            })
+        })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Clock {
+    Unspecified,
+    Local,
+    Utc,
+    Unknown,
+}
+
+fn clock_label(label: &str) -> Clock {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "local" | "local time" | "local clock" | "source-local" | "source local"
+        | "source-local time" | "source local time" => Clock::Local,
+        "utc" => Clock::Utc,
+        _ => Clock::Unknown,
+    }
+}
+
+fn annotated(text: &str) -> (&str, Clock) {
+    if let Some((base, label)) = text.strip_suffix(')').and_then(|s| s.rsplit_once('(')) {
+        return (base.trim_end(), clock_label(label));
+    }
+    if let Some((base, label)) = text.rsplit_once(' ')
+        && let clock @ (Clock::Local | Clock::Utc) = clock_label(label)
+    {
+        return (base.trim_end(), clock);
+    }
+    (text, Clock::Unspecified)
+}
+
+fn time_column(header: &str) -> Option<Clock> {
+    let header = header.trim_matches('*').to_ascii_lowercase();
+    let (name, clock) = annotated(&header);
+    match name.trim_matches('*') {
+        "time" | "timestamp" | "event time" | "event timestamp" => Some(clock),
+        _ => {
+            let prefix = name
+                .strip_suffix(" time")
+                .or_else(|| name.strip_suffix(" timestamp"))?;
+            let basis = clock_label(prefix);
+            (basis != Clock::Unknown).then_some(basis.combine(clock))
+        }
+    }
+}
+
+impl Clock {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unspecified, clock) | (clock, Self::Unspecified) => clock,
+            (a, b) if a == b => a,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl Row {
+    fn time(&self) -> Option<(NaiveDateTime, u16, &'static str)> {
+        let (stamp, clock) = annotated(&self.reported);
+        let (time, digits, key) = parse_time(stamp)?;
+        // An explicit UTC label supplies the clock, never an offset for the
+        // source. A missing normalized record clock stays unassessed.
+        match self.column_clock.combine(clock) {
+            Clock::Unknown => None,
+            Clock::Local if key == "timestamp" => None,
+            Clock::Utc if key == "local_timestamp" => Some((time, digits, "timestamp")),
+            Clock::Utc if !stamp.ends_with(['Z', 'z']) && !stamp.ends_with("+00:00") => None,
+            _ => Some((time, digits, key)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -79,13 +183,13 @@ impl Timeline {
                 Event::Start(Tag::TableCell) if quoted == 0 => {
                     let cell = markdown[span].trim();
                     if header {
-                        if matches!(
-                            cell.trim_matches('*').to_ascii_lowercase().as_str(),
-                            "time" | "timestamp" | "event time" | "event timestamp"
-                        ) {
-                            columns.push(column);
+                        if let Some(clock) = time_column(cell) {
+                            columns.push((column, clock));
                         }
-                    } else if columns == [column] && !cell.contains('`') {
+                    } else if let &[(index, column_clock)] = columns.as_slice()
+                        && index == column
+                        && !cell.contains('`')
+                    {
                         let mut refs = direct.range(row.clone()).map(|(_, pair)| *pair);
                         if let Some((line, first)) = refs.next() {
                             let mut ids = vec![first];
@@ -98,6 +202,7 @@ impl Timeline {
                             timeline.rows.push(Row {
                                 line,
                                 reported: cell.trim_matches('*').to_owned(),
+                                column_clock,
                                 ids,
                             });
                         }
@@ -115,6 +220,7 @@ impl Timeline {
     pub(crate) fn observe(&mut self, id: i64, record: &Value) {
         if let Some(clocks) = self.clocks.get_mut(&id) {
             *clocks = json!({
+                "source_id":record["source_id"],
                 "local_timestamp":record["local_timestamp"], "timestamp":record["timestamp"],
                 "original_timestamp":record["original_timestamp"].as_str().and_then(timestamp_preview),
             });
@@ -126,8 +232,9 @@ impl Timeline {
         let mut unassessed = 0;
         let mut failures = Vec::new();
         let mut skipped = Vec::new();
+        let mut matched_rows = Vec::new();
         for row in &self.rows {
-            let reported = parse_time(&row.reported);
+            let reported = row.time();
             let problem = row.ids.iter().find_map(|id| {
                 let record = &self.clocks[id];
                 let comparison = reported.and_then(|(time, digits, key)| {
@@ -138,6 +245,29 @@ impl Timeline {
                 (comparison != Some(true)).then_some((id, record, comparison))
             });
             let Some((id, record, comparison)) = problem else {
+                // All citations matched at the displayed precision. A group
+                // on a local clock must also share one source.
+                if let Some((time, digits, key)) = reported {
+                    let local_source = self.clocks[&row.ids[0]]["source_id"].as_i64();
+                    if key == "timestamp"
+                        || local_source.is_some_and(|source| {
+                            row.ids
+                                .iter()
+                                .all(|id| self.clocks[id]["source_id"] == source)
+                        })
+                    {
+                        matched_rows.push(MatchedRow {
+                            row,
+                            time,
+                            digits,
+                            local_source: if key == "timestamp" {
+                                None
+                            } else {
+                                local_source
+                            },
+                        });
+                    }
+                }
                 continue;
             };
             // A group can legitimately cite context records at other times.
@@ -175,7 +305,7 @@ impl Timeline {
             issues: failures,
             ..TimelineReview::default()
         };
-        self.warn_about_timestamps(&mut review);
+        self.warn_about_timestamps(&mut review, order_warnings(&matched_rows));
         review
     }
 }
@@ -266,6 +396,54 @@ mod tests {
     }
 
     #[test]
+    fn annotated_times_use_the_declared_clock_at_displayed_precision() {
+        let review = check(concat!(
+            "Timestamp | Ref\n---|---\n",
+            "2025-02-03 04:05:06.7890123 (local) | [E1]\n",
+            "2025-02-03 04:05:06.7890124 (local) | [E1]\n",
+            "2025-02-03T04:05:06.45 (source-local) | [E2]\n",
+            "2025-02-03 03:05:06 UTC | [E2]\n",
+            "2025-02-03T03:05:06.456+00:00 (UTC) | [E2]\n\n",
+            "**Event time** (local) | Ref\n---|---\n",
+            "2025-02-03 04:05:06 | [E2]\n\n",
+            "Timestamp (UTC) | Ref\n---|---\n",
+            "2025-02-03 03:05:06 | [E2]\n",
+            "2025-02-03 04:05:06 | [E2]\n\n",
+            "UTC time | Ref\n---|---\n",
+            "2025-02-03 03:05:06 (utc) | [E2]\n",
+        ));
+        assert_eq!((review.rows, review.matched, review.mismatched), (9, 7, 2));
+        assert_eq!(
+            review.issues[0]["reported"],
+            "2025-02-03 04:05:06.7890124 (local)"
+        );
+        assert_eq!(review.issues[1]["line"], 16);
+    }
+
+    #[test]
+    fn unknown_missing_or_conflicting_table_clocks_stay_unassessed() {
+        let review = check(concat!(
+            "Time | Ref\n---|---\n",
+            "2025-02-03 04:05:06 (UTC) | [E1]\n",
+            "2025-02-03 04:05:06 (unknown local zone) | [E1]\n",
+            "2025-02-03 04:05:06 (UTC+03) | [E2]\n",
+            "2025-02-03T04:05:06+01:00 (utc) | [E2]\n\n",
+            "Time (UTC) | Ref\n---|---\n",
+            "2025-02-03 04:05:06 (local) | [E2]\n\n",
+            "Source-local timestamp | Ref\n---|---\n",
+            "2025-02-03T03:05:06Z | [E2]\n\n",
+            "Event timestamp (PST) | Ref\n---|---\n",
+            "2025-02-03 04:05:06 | [E2]\n",
+        ));
+        assert_eq!(
+            (review.rows, review.unassessed, review.mismatched),
+            (7, 7, 0)
+        );
+        assert_eq!(review.issues[0]["reason"], "clock_unavailable");
+        assert_eq!(review.issues[1]["reason"], "unsupported_timestamp");
+    }
+
+    #[test]
     fn ignores_non_event_columns_and_literal_examples() {
         let result = check(concat!(
             "Date due | Evidence\n---|---\n2025-02-03 04:05:11 | [E1]\n\n",
@@ -276,6 +454,82 @@ mod tests {
             "`2025-02-03 04:05:11` | [E1]\n",
         ));
         assert_eq!(result.rows, 0);
+    }
+
+    fn sequence(rows: &str) -> TimelineReview {
+        let body = format!("Timestamp | Ref\n---|---\n{rows}");
+        let mut timeline = Timeline::scan(&body, &Citations::scan(&body));
+        for (id, source, seconds) in [
+            (1, 1, "01.1"),
+            (2, 1, "02.2"),
+            (3, 1, "01.9"),
+            (4, 2, "00.1"),
+        ] {
+            let local = format!("2025-02-03T04:05:{seconds}");
+            timeline.observe(
+                id,
+                &json!({
+                    "source_id":source, "local_timestamp":local, "timestamp":format!("{local}Z"),
+                }),
+            );
+        }
+        timeline.finish()
+    }
+
+    #[test]
+    fn mixed_order_advisories_compare_verified_peers_on_the_displayed_clock() {
+        let grouped = sequence(concat!(
+            "2025-02-03 04:05:02 | [E2]\n",
+            "2025-02-03 04:05:01 | [E1] [E3]\n",
+            "2025-02-03 04:05:02 | [E2]\n",
+        ));
+        assert_eq!(grouped.timestamp_warnings.len(), 1);
+        assert_eq!(grouped.timestamp_warnings[0]["line"], 4);
+        let review = sequence(concat!(
+            "2025-02-03 04:05:01.1 (local) | [E1]\n",
+            "2025-02-03 04:05:02 | [E2]\n",
+            "2025-02-03 04:05:01.9 | [E3]\n",
+            "2025-02-03 04:05:01.1 | [E1]\n\n",
+            "Time | Ref\n---|---\n",
+            "2025-02-03T04:05:01.1Z | [E1]\n",
+            "2025-02-03T03:05:01.9-01:00 | [E3]\n",
+            "2025-02-03 04:05:00 (UTC) | [E4]\n",
+        ));
+        assert_eq!((review.rows, review.matched, review.mismatched), (7, 7, 0));
+        assert_eq!(review.timestamp_warnings.len(), 3);
+        for (warning, line) in review.timestamp_warnings.iter().zip([5, 6, 12]) {
+            assert_eq!(warning["reason"], "out_of_order");
+            assert_eq!(warning["line"], line);
+        }
+        assert_eq!(review.timestamp_warnings[0]["citation"], "E3");
+        assert_eq!(review.timestamp_warnings[0]["previous_citation"], "E2");
+    }
+
+    #[test]
+    fn order_skips_gaps_ties_mixed_clocks_and_descending_tables() {
+        let prefix = "2025-02-03 04:05:01.1 | [E1]\n2025-02-03 04:05:01.9 | [E3]\n";
+        for tail in [
+            "2025-02-03 04:05:01 | [E1]\n",
+            "2025-02-03 04:05:00 | [E4]\n",
+            "2025-02-03T04:05:01.1Z | [E1]\n",
+            "2025-02-03 04:05:00 | [E1]\n",
+            "Uncited | ...\n2025-02-03 04:05:01.1 | [E1]\n",
+            "\nTime | Ref\n---|---\n2025-02-03 04:05:02 | [E2]\n2025-02-03 04:05:01 | [E1]\n",
+        ] {
+            assert!(
+                sequence(&format!("{prefix}{tail}"))
+                    .timestamp_warnings
+                    .is_empty(),
+                "{tail}"
+            );
+        }
+        let many = sequence(&prefix.repeat(80));
+        assert!(many.timestamp_warnings_omitted > 0);
+        assert_eq!(
+            many.timestamp_warnings.len() + many.timestamp_warnings_omitted,
+            79
+        );
+        assert!(serde_json::to_vec(&many).unwrap().len() < 4096);
     }
 
     #[test]

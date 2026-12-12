@@ -92,11 +92,7 @@ impl Context<'_> {
                 let input: WorkReadArgs = tool_arguments(args.clone())?;
                 let limit = input.limit.unwrap_or(4096);
                 let line_mode = input.start_line.is_some() || input.line_count.is_some();
-                let max_limit = if line_mode {
-                    WORK_LINE_READ_BYTES
-                } else {
-                    4096
-                };
+                let max_limit = WORK_LINE_READ_BYTES;
                 ensure!(
                     (4..=max_limit).contains(&limit),
                     "Work read limit must be 4–{max_limit} bytes"
@@ -353,11 +349,25 @@ impl Context<'_> {
         let options = args
             .as_object()
             .context("Review arguments must be an object")?;
-        let only = |allowed: &[&str]| options.keys().all(|key| allowed.contains(&key.as_str()));
+        // A check request already reports warnings from the start. An
+        // explicit zero can accompany checks, never a warning continuation.
+        let first_warnings = request.warning_offset == Some(0)
+            && !request.checks.is_empty()
+            && request.detail.is_none()
+            && request.snapshot.is_none()
+            && request.resolve_checks.is_empty();
+        if first_warnings {
+            request.warning_offset = None;
+        }
+        let only = |allowed: &[&str]| {
+            options.keys().all(|key| {
+                (first_warnings && key == "warning_offset") || allowed.contains(&key.as_str())
+            })
+        };
         if request.warning_offset.is_some() {
             ensure!(
                 only(&["path", "warning_offset", "expected_sha256"]),
-                "List citation warnings using path and warning_offset. Copy citation_warning_next_args for the same revision."
+                "Invalid arguments: omit warning_offset when submitting checks. To page warnings, copy citation_warning_next_args alone."
             );
         } else if request.detail.is_some() {
             ensure!(
@@ -368,7 +378,7 @@ impl Context<'_> {
                     "expected_detail_sha256",
                     "expected_sha256"
                 ]),
-                "Read a citation detail with path and detail, then use its next_args."
+                "Invalid arguments: remove detail and submit the checks first. To inspect one F or Q separately, send only path and detail, then copy next_args."
             );
         } else if request.restart && request.add_checks {
             // A fresh review already appends new checks to the same durable journal.
@@ -397,7 +407,7 @@ impl Context<'_> {
                     "resolve_checks",
                     "expected_sha256"
                 ]),
-                "Omit restart and offset when updating checks. For a fresh review send path and checks without add_checks."
+                "Invalid arguments: omit fields, restart and offset when updating checks. For a fresh review send path and checks without add_checks."
             );
         } else if request.snapshot.is_some() {
             ensure!(
@@ -445,7 +455,7 @@ impl Context<'_> {
             && request.snapshot.is_none()
             && request.expected_sha256.is_some()
             && request.resolve_checks.is_empty()
-            && (1..=crate::report_review::MAX_ADD_CHECKS).contains(&request.checks.len())
+            && (1..=crate::report_review::MAX_CHECKS).contains(&request.checks.len())
             && request.checks.iter().all(|check| check.check_id.is_none());
         let mut page = self.reviews.page(
             self.state,
@@ -2858,6 +2868,15 @@ fn read_records(
         } else {
             items.remove(0)
         };
+        if centers > 1
+            && result["items"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["next_offset"].is_number()))
+        {
+            result["continuation_guidance"] = json!(
+                "For several records, use ids with fields to select the relevant values. For raw text, send each next_args separately. Offsets are specific to one record."
+            );
+        }
         if let Some(hint) = hint {
             result["field_hint"] = hint;
         }

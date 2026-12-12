@@ -160,10 +160,11 @@ impl Timeline {
         }
     }
 
-    pub(super) fn warn_about_timestamps(&self, review: &mut TimelineReview) {
-        if self.mentions.is_empty() {
-            return;
-        }
+    pub(super) fn warn_about_timestamps(
+        &self,
+        review: &mut TimelineReview,
+        order: impl Iterator<Item = Value>,
+    ) {
         // Reserve space for the table checks and draft line mappings within
         // the Pi preview. Always report how many other warnings remain.
         let mut remaining =
@@ -172,10 +173,10 @@ impl Timeline {
             // Keep the first blocking row visible even in a long list of advisories.
             remaining = remaining.saturating_sub(512);
         }
-        for mention in &self.mentions {
+        let narrative = self.mentions.iter().filter_map(|mention| {
             let record = &self.clocks[&mention.id];
             if mention.matches(record) != Some(false) {
-                continue;
+                return None;
             }
             let mut issue = json!({
                 "citation":format!("E{}",mention.id), "reason":"possible_timestamp_mismatch",
@@ -187,6 +188,9 @@ impl Timeline {
             } else {
                 issue["line"] = json!(mention.line);
             }
+            Some(issue)
+        });
+        for issue in order.chain(narrative) {
             let size = serde_json::to_vec(&issue).unwrap().len() + 32;
             if size <= remaining {
                 remaining -= size;

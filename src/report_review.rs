@@ -39,8 +39,7 @@ const OBSERVED_FIELDS: usize = 6;
 const OBSERVED_NODES: usize = 32;
 const OBSERVED_VALUE_BYTES: usize = 160;
 const MAX_FIELDS: usize = 8;
-const MAX_CHECKS: usize = 8;
-pub(crate) const MAX_ADD_CHECKS: usize = 4;
+pub(crate) const MAX_CHECKS: usize = 8;
 const MAX_EXPECTED_BYTES: usize = 256;
 const REVIEW_SOURCES: usize = 2;
 const FINDING_TIME_BYTES: usize = 1024;
@@ -388,6 +387,7 @@ impl ReviewScope {
         }
         let mut measures = serde_json::Map::new();
         let mut zero_counts = 0;
+        let mut time_bounded = 0;
         let mut measure_bytes = 1280usize;
         for &id in &self.queries {
             let label = Citation::Query(id).label();
@@ -409,6 +409,20 @@ impl ReviewScope {
                     zero_counts += usize::from(zero);
                     let mut item = json!({"complete":query["complete"],"zero_for_selector":zero});
                     item[basis] = query["result_count"].clone();
+                    if basis == "observed_groups" {
+                        for key in ["matching_records", "total_groups", "excluded_records"] {
+                            if let Some(n) = query["measurement"][key].as_u64() {
+                                item[key] = json!(n);
+                            }
+                        }
+                    }
+                    if ["from", "to", "local_from", "local_to"]
+                        .iter()
+                        .any(|key| query["selector"][key].is_string())
+                    {
+                        time_bounded += 1;
+                        item["time_bounded"] = json!(true);
+                    }
                     if let Some(findings) = links.get(&id) {
                         item["findings"] = json!(findings.iter().take(6).collect::<Vec<_>>());
                         if findings.len() > 6 {
@@ -449,7 +463,12 @@ impl ReviewScope {
                 query_scope: (!self.queries.is_empty()).then(|| json!({
                     "complete_zero_counts":zero_counts, "omitted":self.queries.len()-measures.len(),
                     "queries":measures,
-                    "guidance":"Check each negative claim against a complete zero count for that exact subject, event and interval. Pages and positive totals cannot establish absence. Inspect omitted Q details with lia_case_state."
+                    "time_bounded_queries":time_bounded,
+                    "guidance":if time_bounded > 0 {
+                        "Time filters exclude the upper bound and later records. Check whether a material outcome falls outside a narrow window. Search distinctive values across the authorized period before deferring to other sources. A negative claim needs a complete zero count for the exact selector. Inspect omitted Q details with lia_case_state."
+                    } else {
+                        "Check each negative claim against a complete zero count for that exact subject, event and interval. Pages and positive totals cannot establish absence. Inspect omitted Q details with lia_case_state."
+                    }
                 })),
                 missing,
                 checks: None,
@@ -514,8 +533,8 @@ pub(crate) fn read(
             "Supply checks to add without fields or an offset"
         );
         ensure!(
-            (1..=MAX_ADD_CHECKS).contains(&request.checks.len()),
-            "Add 1–{MAX_ADD_CHECKS} checks per request"
+            (1..=MAX_CHECKS).contains(&request.checks.len()),
+            "Add 1–{MAX_CHECKS} checks per request"
         );
     }
     let fields = request.fields.unwrap_or_default();

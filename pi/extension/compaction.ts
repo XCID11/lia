@@ -66,12 +66,26 @@ export class DraftProgress {
   #total = 0;
   #blocking = 0;
   #conflict?: string;
+  #reviewAction?: string;
 
   observe(data: JsonObject) {
     if (typeof data.start_line === "number" && typeof data.end_line === "number" && Array.isArray(data.lines)) {
       return includeRange(this.#lines, data.start_line, data.end_line + 1);
     }
     if (typeof data.review_state === "string") {
+      switch (data.review_state) {
+        case "field_review_needed":
+          this.#reviewAction = "Send lia_report_review with path and checks for decisive fields. Citation previews are optional.";
+          break;
+        case "checks_pending":
+          this.#reviewAction = "Reconcile failed checks with the draft and originals. Use replace_check for a corrected comparison.";
+          break;
+        case "publishable":
+          this.#reviewAction = "Once claims and warnings are assessed, use lia_finalize_report. Reopen only specific unresolved points.";
+          break;
+        default:
+          this.#reviewAction = undefined;
+      }
       const issue = object(data.timeline) && rows(data.timeline.issues).find(i => i.reason === "timestamp_mismatch");
       this.#conflict = issue && id(issue.draft_line) && typeof issue.citation === "string" && /^E[1-9]\d{0,18}$/.test(issue.citation)
         ? `Timestamp mismatch at draft line ${issue.draft_line} (${issue.citation}). Compare the whole claim with the original. Correct or withdraw unsupported passages and review the edit.`
@@ -94,7 +108,7 @@ export class DraftProgress {
         : "All warning pages were returned. Apply confirmed citation_fixes together. Reopen only missing details.";
       return `${this.#blocking} blocking citation warnings. ${next}`;
     }
-    return this.#conflict;
+    return this.#conflict ?? this.#reviewAction;
   }
 
   excerpt() {
@@ -517,7 +531,7 @@ function workNotes(branch: SessionEntry[], redact: Options["redact"], openedAt: 
     draft.unresolvedChecks && draft.unresolvedChecks !== "0" ? `unresolved checks: ${draft.unresolvedChecks}` : "",
     draft.unresolvedCitations && draft.unresolvedCitations !== "0" ? `unresolved citations: ${draft.unresolvedCitations}` : "",
     draft.progress.action(), draft.progress.excerpt(),
-    draft.review === "restart_required" || !draft.progress.action() ? draft.continuation : undefined,
+    draft.review === "restart_required" || draft.review === "publishable" || !draft.progress.action() ? draft.continuation : undefined,
   ].filter(Boolean).join(" | "));
   return published ? [published, ...recent] : recent;
 }

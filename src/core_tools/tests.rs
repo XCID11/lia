@@ -724,8 +724,10 @@ fn access_parser_is_optional_and_shared_by_queries_and_verified_reads() -> Resul
     let preview = call("preview_import", json!({"id":1}))?;
     assert_eq!(preview["parser_rule"], "native");
     assert_eq!(preview["suggested_parser"], json!({"type":"web_access"}));
+    assert!(preview.get("index_args").is_none());
     let args = json!({"id":1,"options":{"parser":preview["suggested_parser"]}});
     let parsed = call("preview_import", args.clone())?;
+    assert_eq!(parsed["index_args"], args);
     assert_eq!(parsed["sampled_parse_failures"], 0);
     assert_eq!(parsed["timestamp_status_counts"]["normalized"], 2);
     assert_eq!(parsed["samples"][0]["fields"]["user"], "staff");
@@ -1657,6 +1659,46 @@ fn mechanical_review_covers_hidden_references_without_preview_pages_or_tokens() 
         attempt["rendered_sha256"],
         ready["reviewed_markdown_sha256"]
     );
+    let path = "batch.md";
+    let saved = context.execute("work_write", &json!({"path":path,"content":refs}))?;
+    for selector in [json!({"anchor":"[E1]"}), json!({"offset":0})] {
+        let mut args = json!({"path":path,"limit":7000});
+        args.as_object_mut()
+            .unwrap()
+            .extend(selector.as_object().unwrap().clone());
+        assert_eq!(
+            context.execute("work_read", &args)?["sha256"],
+            saved["sha256"]
+        );
+    }
+    let opened = context.execute("report_review", &json!({"path":path}))?;
+    assert_eq!(opened["review_state"], "field_review_needed");
+    let checks = (1..=8)
+        .map(|id| json!({"evidence_id":id,"field":"decision","equals":"denied"}))
+        .collect::<Vec<_>>();
+    let mut args = json!({"path":path,"expected_sha256":saved["sha256"],"checks":checks});
+    args["detail"] = json!("F1");
+    let error = context.execute("report_review", &args).unwrap_err();
+    assert!(error.to_string().contains("remove detail"));
+    args.as_object_mut().unwrap().remove("detail");
+    for _ in 0..2 {
+        let reviewed = context.execute("report_review", &args)?;
+        assert_eq!(reviewed["review_state"], "publishable");
+        assert_eq!(reviewed["review_progress"]["current_check_count"], 8);
+        assert_eq!(reviewed["snapshot"], opened["snapshot"]);
+    }
+    args["add_checks"] = json!(true);
+    args["warning_offset"] = json!(0);
+    let replay = context.execute("report_review", &args)?;
+    assert_eq!(replay["review_progress"]["current_check_count"], 8);
+    args["checks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"evidence_id":9,"field":"decision","equals":"denied"}));
+    assert!(context.execute("report_review", &args).is_err());
+    args["checks"].as_array_mut().unwrap().pop();
+    args["expected_sha256"] = json!("0".repeat(64));
+    assert!(context.execute("report_review", &args).is_err());
     Ok(())
 }
 
@@ -2029,6 +2071,12 @@ fn partial_review_surfaces_shared_records_query_scope_and_stale_clocks() -> Resu
     context.execute("count", &json!({"source":1,"text":"north"}))?;
     context.execute("query", &json!({"source":1,"text":"north","save":true}))?;
     context.execute(
+        "group",
+        &json!({
+            "source":1,"field":"category","local_to":"2025-01-02T10:00:03","save":true
+        }),
+    )?;
+    context.execute(
         "finding",
         &json!({"kind":"hypothesis","title":"Origin",
         "body":"Check the origin at 10:00:09 [E2] against [Q1].","evidence":[1,2]}),
@@ -2042,14 +2090,14 @@ fn partial_review_surfaces_shared_records_query_scope_and_stale_clocks() -> Resu
     let body = concat!(
         "# Dispatch\n\n| Field | Value |\n| --- | --- |\n",
         "| Investigation time range | 2025-01-02 10:00:01 through 2025-01-02 10:00:10 |\n\n",
-        "Origin pending [F1]. Dispatches [F2]. A saved page [Q3].\n\n",
+        "Origin pending [F1]. Dispatches [F2]. A saved page [Q3]. A time window [Q4].\n\n",
         "{{lia:zero Q2}}\n\n",
         "An entry at 10:00:04 [E3]."
     );
     context.execute("work_write", &json!({"path":path,"content":body}))?;
     let review = context.execute(
         "report_review",
-        &json!({"path":path,"checks":[
+        &json!({"path":path,"warning_offset":0,"checks":[
             {"evidence_id":1,"field":"category","equals":"dispatch"},
             {"evidence_id":2,"field":"timestamp","equals":"2025-01-02T10:00:02"}
         ]}),
@@ -2062,6 +2110,20 @@ fn partial_review_surfaces_shared_records_query_scope_and_stale_clocks() -> Resu
     assert_eq!(scope["queries"]["Q2"]["zero_for_selector"], true);
     assert_eq!(scope["queries"]["Q3"]["page_rows"], 0);
     assert_eq!(scope["queries"]["Q3"]["zero_for_selector"], false);
+    assert_eq!(scope["time_bounded_queries"], 1);
+    assert_eq!(scope["queries"]["Q4"]["time_bounded"], true);
+    assert_eq!(scope["queries"]["Q4"]["matching_records"], 2);
+    assert_eq!(scope["queries"]["Q4"]["total_groups"], 1);
+    assert!(
+        context
+            .execute(
+                "report_review",
+                &json!({"path":path,"warning_offset":1,"checks":[
+                    {"evidence_id":1,"field":"category","equals":"dispatch"}
+                ]})
+            )
+            .is_err()
+    );
     let progress = &review["review_progress"];
     let coverage = &progress["coverage"];
     assert!(progress["check_scope_note"].is_string());
@@ -3248,8 +3310,10 @@ fn batch_reads_return_complete_short_text_or_per_record_continuations() -> Resul
     let all = read((1..=16).collect())?;
     assert_eq!(all["items"].as_array().unwrap().len(), 16);
     assert_eq!(all["items"][15]["raw_message"], text);
+    assert!(all.get("continuation_guidance").is_none());
     assert!(all["items"][0].get("next_args").is_none());
     let long = read(vec![17, 18])?;
+    assert!(long["continuation_guidance"].is_string());
     assert_eq!(
         long["items"][1]["next_args"],
         json!({"id":"E18","offset":256})

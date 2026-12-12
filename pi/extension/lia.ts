@@ -399,7 +399,7 @@ const RESULT_FIELDS = [
   "with_utc_timestamp", "without_utc_timestamp", "with_local_timestamp", "without_local_timestamp", "time_bounds", "file_order_warnings",
   "key", "key_sha256", "key_fields", "representative_id", "capture_row",
   "capture_range", "bucket_scope", "timestamp", "original_status", "persistence", "source_scope",
-  "inventory_scope", "coverage", "single_record_groups", "remaining_buckets", "parse_failures", "parse_recovery", "timestamp_status_counts", "suggested_parser",
+  "inventory_scope", "coverage", "single_record_groups", "remaining_buckets", "parse_failures", "parse_recovery", "timestamp_status_counts", "suggested_parser", "index_args", "continuation_guidance",
 ];
 
 function presentFields(source: ObjectValue, fields: readonly string[], budget: number): ObjectValue {
@@ -609,7 +609,7 @@ function observationAction(tool: string, request: ObjectValue): string {
     return Object.hasOwn(request, "start_line") ? "read_lines" : "read_page";
   }
   if (tool === "report_review") {
-    if (request.add_checks === true) return "add_checks";
+    if (request.add_checks === true || (Array.isArray(request.checks) && request.checks.length)) return "add_checks";
     if (Object.hasOwn(request, "resolve_checks")) return "resolve_checks";
     if (Object.hasOwn(request, "warning_offset")) return "read_warnings";
     if (Object.hasOwn(request, "detail")) return "read_detail";

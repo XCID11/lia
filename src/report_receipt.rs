@@ -11,15 +11,16 @@ use serde_json::{Value, json};
 use crate::{
     projection::MAX_DECODE_JSON_PATHS,
     report_review::{
-        EvidenceState, MAX_ADD_CHECKS, MECHANICAL_AUDIT_KEY, MechanicalReview, Request,
-        ResolveCheck, WARNING_AUDIT_KEY, WarningAudit, citation_repair, decoder_applies,
-        warning_args, warning_summary,
+        EvidenceState, MAX_CHECKS, MECHANICAL_AUDIT_KEY, MechanicalReview, Request, ResolveCheck,
+        WARNING_AUDIT_KEY, WarningAudit, citation_repair, decoder_applies, warning_args,
+        warning_summary,
     },
     report_timeline::TimelineReview,
     state::State,
 };
 
 const MAX_REVIEWS: usize = 8;
+pub(crate) const MAX_RESOLVE_CHECKS: usize = 4;
 const MAX_FAILED_VALUE_BYTES: usize = 256;
 const MAX_FAILED_SUMMARY_BYTES: usize = 6 * 1024;
 
@@ -311,8 +312,8 @@ impl CheckLedger {
         let mut ids = BTreeSet::new();
         let mut resolved = Vec::with_capacity(inputs.len());
         ensure!(
-            inputs.len() <= MAX_ADD_CHECKS,
-            "Resolve at most {MAX_ADD_CHECKS} checks per request"
+            inputs.len() <= MAX_RESOLVE_CHECKS,
+            "Resolve at most {MAX_RESOLVE_CHECKS} checks per request"
         );
         for item in inputs {
             let id = item.check_id;
@@ -425,6 +426,29 @@ impl Reviews {
         let path = request.path.clone();
         let mut ledger = CheckLedger::load(state, &path)?;
         let token = request.snapshot.take();
+        let current = self.captures.iter().find(|item| {
+            item.session == session
+                && item.request.path == path
+                && !item.invalidated
+                && item.revision.change(revision).is_none()
+        });
+        // Plain path + checks works both before and after the model opens a
+        // review. Keep exact replays idempotent and replacements explicit.
+        if token.is_none()
+            && !request.restart
+            && !request.checks.is_empty()
+            && request.checks.iter().all(|check| check.check_id.is_none())
+            && request.resolve_checks.is_empty()
+            && request.no_field_checks_reason.is_none()
+            && request.fields.is_none()
+            && request.offset.is_none()
+            && current.is_some_and(|old| {
+                old.request.checks != request.checks
+                    || old.request.decode_json != request.decode_json
+            })
+        {
+            request.add_checks = true;
+        }
         if token.is_some() || request.add_checks || !request.resolve_checks.is_empty() {
             ensure!(
                 !request.restart,
@@ -467,8 +491,8 @@ impl Reviews {
             }
             if request.add_checks {
                 ensure!(
-                    (1..=MAX_ADD_CHECKS).contains(&request.checks.len()),
-                    "Add or replace 1–{MAX_ADD_CHECKS} checks per request"
+                    (1..=MAX_CHECKS).contains(&request.checks.len()),
+                    "Add or replace 1–{MAX_CHECKS} checks per request"
                 );
                 let mut replacements = BTreeSet::new();
                 for check in &request.checks {
@@ -556,12 +580,7 @@ impl Reviews {
         // evidence. Reinspect the current revision instead of reusing a page.
         if !request.restart
             && request.no_field_checks_reason.is_none()
-            && let Some(old) = self.captures.iter().find(|item| {
-                item.session == session
-                    && item.request.path == path
-                    && !item.invalidated
-                    && item.revision.change(revision).is_none()
-            })
+            && let Some(old) = current
         {
             ensure!(
                 (request.checks.is_empty() || request.checks == old.request.checks)
@@ -1158,7 +1177,7 @@ impl Capture {
             || self.timeline.timestamp_warnings_omitted > 0
         {
             page["timeline_guidance"] = json!(
-                "For timestamp_mismatch, verify the entire claim and citation against the original before changing a time. Correct or withdraw unsupported claims at draft_line, in repeated passages and in stale Findings. Inspect unassessed rows and advisory timestamp_warnings, then review again."
+                "For timestamp_mismatch, verify the entire claim and citation against the original before changing a time. For out_of_order, check the row order and all claims about sequence or cause. For multiple_references, compare each cited timestamp and split distinct events into separate rows. Inspect unassessed rows and timestamp_warnings. Correct the draft and stale Findings, then review again."
             );
         }
         if let Some(offset) = self.next_offset {
@@ -1206,7 +1225,7 @@ impl Capture {
             page["field_check_args"] =
                 json!({"path":path,"expected_sha256":revision.draft_sha256,"add_checks":true});
             page["field_check_guidance"] = json!(format!(
-                "No fields matched verified originals on this revision. Copy the keys inside field_check_args to the top level and add checks (up to {MAX_ADD_CHECKS}). Set equals to the value asserted in the draft or another field. Check the subject, target or result on each relevant record. If no field applies, send path and no_field_checks_reason explaining why."
+                "No fields matched verified originals on this revision. Copy the keys inside field_check_args to the top level and add checks (up to {MAX_CHECKS}). Set equals to the value asserted in the draft or another field. Check the subject, target or result on each relevant record. If no field applies, send path and no_field_checks_reason explaining why."
             ));
         }
     }

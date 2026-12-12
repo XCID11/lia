@@ -229,6 +229,19 @@ test("draft progress only counts returned ranges and preserves unseen gaps", () 
   assert.equal(progress.action(), undefined);
 });
 
+test("field checks take priority over paging the citation preview", () => {
+  const progress = new DraftProgress();
+  progress.observe({ review_state: "field_review_needed" });
+  progress.observe({ start_line: 1, end_line: 5, lines: [{}] });
+  assert.match(progress.action(), /path and checks/);
+  progress.observe({ review_state: "checks_pending" });
+  assert.match(progress.action(), /replace_check/);
+  progress.observe({ review_state: "publishable" });
+  assert.match(progress.action(), /lia_finalize_report/);
+  progress.observe({ review_state: "restart_required" });
+  assert.equal(progress.action(), undefined);
+});
+
 test("pending conflicts survive page reads and disappear after a new draft revision", async () => {
   const path = "draft.md", sha256 = "c".repeat(64);
   const reply = (toolName, data) => ({ ...result("fixture", { path, ...data }), toolName });
@@ -272,6 +285,7 @@ test("a review preview cursor survives compaction only for its live draft", asyn
   review.timestamp = Date.now();
   const outline = async () => (await runtime.project()).messages.find(m => m.customType === "lia.case-context").content;
   assert.match(await outline(), /checks on this revision: 2/);
+  assert.match(await outline(), /lia_finalize_report/);
   assert.ok((await outline()).includes(`offset 13, snapshot ${snapshot}`));
   const edited = { ...result("edit", { path, sha256: "c".repeat(64) }), toolName: "lia_work_write" };
   runtime.branch.push({ type: "message", message: edited });

@@ -5,7 +5,7 @@ description: Write, review, and publish a structured incident investigation repo
 
 # Decide whether to draft
 
-For a broad review, compare the strongest finding with independent leads across the full period. Use any investigation_leads as examples. A complete scan can still hide groups or omit requested fields. If another check could change the verdict, scope or impact, investigate it before writing. For a focused question, stay within its scope. Describe material limits and external follow-up explicitly.
+For a broad review, compare the strongest finding with independent leads across the full period. Use any investigation_leads as examples. Before deferring a question to external evidence, search the supplied records for distinctive names or identifiers from the finding. Follow material changes beyond the initial time window to check for later use or effects. For a focused question, stay within its scope. Describe material limits and external follow-up explicitly.
 
 # Write the report
 
@@ -34,11 +34,11 @@ Summarize the objective, key observation, conclusion, material impact, and main 
 
 ## 2. Investigation Scope and Methodology
 
-Distinguish records indexed, scope searched and examples examined individually. Cite a saved [Q#] for the population counted. For a full source use indexed min/max. For a subset use its matching time_bounds. File order can differ from chronology. Cite bounds and gaps, including records with unknown times.
+Distinguish records indexed, scope searched and examples examined individually. Cite a saved [Q#] for the population counted. A text search counts matching records. Repeated mentions within one record count once. For a full source use indexed min/max. For a subset use its matching time_bounds. Cite bounds and gaps, including records with unknown times.
 
 ## 3. Timeline
 
-Use one row per observed event on a comparable clock. Copy the timestamp from the cited record, including precision and original offset. State the clock basis. Put events on incomparable clocks in the note below the table. Explain any missing times.
+Sort by observed time even when file order differs. Use a separate row for each event with a different time. Copy only the cited timestamp into the time cell, including precision and original offset. State the clock basis outside the cell. Describe incomparable clocks and missing times below the table.
 
 | Timestamp | System or entity | Event | Evidence reference |
 | --- | --- | --- | --- |

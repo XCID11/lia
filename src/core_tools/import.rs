@@ -318,6 +318,20 @@ pub(super) fn import_tool(
                 }
             }
             preview["inventory_id"] = json!(input.id);
+            // Echo only the validated, public options. Never propose a scope
+            // replacement or copy stored clock provenance into a new request.
+            if preview["sampled_records"].as_u64().is_some_and(|n| n > 0)
+                && preview["sampled_parse_failures"] == 0
+                && preview["sampled_oversized_records"] == 0
+                && preview.get("suggested_parser").is_none()
+                && serde_json::to_vec(args)?.len() <= 2048
+            {
+                let mut index_args = json!({"id":input.id});
+                if let Some(options) = args.get("options") {
+                    index_args["options"] = options.clone();
+                }
+                preview["index_args"] = index_args;
+            }
             Ok(preview)
         }
         "index_source" => {

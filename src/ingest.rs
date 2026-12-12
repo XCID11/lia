@@ -17,6 +17,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const INPUT_BUFFER: usize = 128 * 1024;
@@ -3786,18 +3787,60 @@ fn read_headers(
     Ok(Some(fields))
 }
 
-fn delimited_row(message: &str, delimiter: u8) -> Option<csv::StringRecord> {
-    let mut reader = csv::ReaderBuilder::new()
+fn delimited_reader(delimiter: u8) -> csv::ReaderBuilder {
+    let mut builder = csv::ReaderBuilder::new();
+    builder
         .delimiter(delimiter)
         .has_headers(false)
-        .terminator(csv::Terminator::Any(b'\n'))
-        .from_reader(message.as_bytes());
+        .terminator(csv::Terminator::Any(b'\n'));
+    builder
+}
+
+fn delimited_row(message: &str, delimiter: u8) -> Option<csv::StringRecord> {
+    only_row(&mut delimited_reader(delimiter).from_reader(message.as_bytes()))
+}
+
+fn only_row(reader: &mut csv::Reader<impl Read>) -> Option<csv::StringRecord> {
     let mut rows = reader.records();
     let row = rows.next()?.ok()?;
     if rows.next().is_some() {
         return None;
     }
     Some(row)
+}
+
+const REUSABLE_ROW_BYTES: usize = 64 * 1024;
+
+struct DelimitedReader {
+    delimiter: u8,
+    reader: csv::Reader<io::Cursor<Vec<u8>>>,
+}
+
+impl DelimitedReader {
+    fn new(delimiter: u8) -> Self {
+        // Validate width against the declared names in columns(), never
+        // against the first row seen by a reader shared across frames.
+        let mut reader = delimited_reader(delimiter)
+            .flexible(true)
+            .from_reader(io::Cursor::new(Vec::new()));
+        reader.set_byte_headers(csv::ByteRecord::new());
+        Self { delimiter, reader }
+    }
+
+    fn row(&mut self, message: &str) -> Option<csv::StringRecord> {
+        let bytes = self.reader.get_mut().get_mut();
+        bytes.clear();
+        // Geometric growth without doubling a large odd-sized allocation
+        // beyond the maximum reusable row size.
+        bytes.reserve_exact(message.len().next_power_of_two());
+        bytes.extend_from_slice(message.as_bytes());
+        // seek_raw also resets buffered input, BOM handling and EOF when
+        // the preceding frame was empty or contained an extra row.
+        self.reader
+            .seek_raw(SeekFrom::Start(0), csv::Position::new())
+            .ok()?;
+        only_row(&mut self.reader)
+    }
 }
 
 enum CompiledRule {
@@ -3808,6 +3851,7 @@ enum CompiledRule {
 }
 
 struct Parser {
+    delimited: Mutex<Option<DelimitedReader>>,
     options: ImportOptions,
     search_regex: Option<Regex>,
     rule: Option<CompiledRule>,
@@ -4075,6 +4119,7 @@ impl Parser {
             Some(ParserRule::Native) | None => None,
         };
         Ok(Self {
+            delimited: Mutex::default(),
             options: options.clone(),
             search_regex: options
                 .regex
@@ -4106,15 +4151,30 @@ impl Parser {
         })
     }
 
-    fn parse(
+    fn row(&self, message: &str, delimiter: u8) -> Option<csv::StringRecord> {
+        // Reuse the CSV state machine across ordinary rows. Do not retain
+        // large inputs or serialize independent readers under contention.
+        if message.len() <= REUSABLE_ROW_BYTES
+            && let Ok(mut slot) = self.delimited.try_lock()
+        {
+            if slot.as_ref().is_some_and(|r| r.delimiter != delimiter) {
+                *slot = None;
+            }
+            return slot
+                .get_or_insert_with(|| DelimitedReader::new(delimiter))
+                .row(message);
+        }
+        delimited_row(message, delimiter)
+    }
+
+    fn extract_fields(
         &self,
         message: &str,
         format: LogFormat,
         headers: Option<&[String]>,
         truncated: bool,
-    ) -> Parsed {
-        let message = message.strip_prefix('\u{feff}').unwrap_or(message);
-        let fields = if truncated {
+    ) -> Option<Value> {
+        if truncated {
             None
         } else if let Some(rule) = &self.rule {
             match rule {
@@ -4123,7 +4183,9 @@ impl Parser {
                 CompiledRule::Regex(regex) => regex
                     .captures(message)
                     .map(|captures| named_fields(regex, captures)),
-                CompiledRule::Delimited(delimiter, names) => columns(message, *delimiter, names),
+                CompiledRule::Delimited(delimiter, names) => {
+                    columns(self.row(message, *delimiter)?, names)
+                }
                 CompiledRule::KeyValue(regex) => {
                     let fields =
                         regex
@@ -4141,11 +4203,23 @@ impl Parser {
             match format {
                 LogFormat::Jsonl | LogFormat::Json => serde_json::from_str(message).ok(),
                 LogFormat::Csv | LogFormat::Tsv => {
-                    headers.and_then(|fields| columns(message, format.delimiter().unwrap(), fields))
+                    let names = headers?;
+                    columns(self.row(message, format.delimiter()?)?, names)
                 }
                 LogFormat::Text => Some(Value::Object(Map::new())),
             }
-        };
+        }
+    }
+
+    fn parse(
+        &self,
+        message: &str,
+        format: LogFormat,
+        headers: Option<&[String]>,
+        truncated: bool,
+    ) -> Parsed {
+        let message = message.strip_prefix('\u{feff}').unwrap_or(message);
+        let fields = self.extract_fields(message, format, headers, truncated);
         let original_timestamp = fields
             .as_ref()
             .and_then(|fields| {
@@ -4407,8 +4481,7 @@ fn local_clock_storage(local: NaiveDateTime) -> (DatabaseValue, i16) {
     )
 }
 
-fn columns(message: &str, delimiter: u8, names: &[String]) -> Option<Value> {
-    let row = delimited_row(message, delimiter)?;
+fn columns(row: csv::StringRecord, names: &[String]) -> Option<Value> {
     if row.len() != names.len() {
         return None;
     }
@@ -4448,16 +4521,19 @@ impl ReferenceParser {
     }
 
     pub(crate) fn fields_value(&self, raw: &str, unreadable: bool) -> Value {
-        self.parser
-            .parse(raw, self.format, self.headers.as_deref(), unreadable)
-            .fields
+        self.extract_fields(raw, unreadable)
+            .unwrap_or_else(|| Value::Object(Map::new()))
     }
 
     pub(crate) fn projectable_fields(&self, raw: &str) -> Option<Value> {
-        let parsed = self
-            .parser
-            .parse(raw, self.format, self.headers.as_deref(), false);
-        (!parsed.failed).then_some(parsed.fields)
+        self.extract_fields(raw, false)
+    }
+
+    // Field scans use the indexed clock and need only the decoded fields.
+    fn extract_fields(&self, raw: &str, unreadable: bool) -> Option<Value> {
+        let message = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        self.parser
+            .extract_fields(message, self.format, self.headers.as_deref(), unreadable)
     }
 
     pub(crate) fn indexed_timestamp_basis(&self, original: &str, indexed: &str) -> &'static str {
@@ -4494,6 +4570,86 @@ mod tests {
         let conn = Connection::open_in_memory()?;
         init(&conn)?;
         Ok(conn)
+    }
+
+    #[test]
+    fn reused_delimited_reader_matches_independent_frames() -> Result<()> {
+        let parser = Parser::new(&ImportOptions::default())?;
+        for delimiter in *b",\t|," {
+            for input in [
+                "only one column",
+                "a,b,c",
+                "",
+                "a,b",
+                "\n",
+                "\u{feff} a ,b ",
+                "a,\"quoted,\"\"value\"\"\r\nnext\"",
+                "a,b\nc,d\n",
+                "x,",
+                ",",
+                "a,b\nz",
+                "a,\"unterminated",
+                "x,y\r",
+                "  ,é",
+                "\n\nx,y\n\n",
+            ] {
+                let row = input.replace(',', &(delimiter as char).to_string());
+                assert_eq!(parser.row(&row, delimiter), delimited_row(&row, delimiter));
+            }
+        }
+        for length in [
+            REUSABLE_ROW_BYTES - 10,
+            REUSABLE_ROW_BYTES,
+            REUSABLE_ROW_BYTES + 1,
+        ] {
+            let row = format!("a,{}", "z".repeat(length - 2));
+            assert_eq!(parser.row(&row, b','), delimited_row(&row, b','));
+        }
+        let cache = parser.delimited.lock().unwrap();
+        let retained = cache.as_ref().unwrap().reader.get_ref().get_ref();
+        assert!(retained.capacity() <= REUSABLE_ROW_BYTES);
+        // Contention must fall back to an independent reader.
+        assert_eq!(parser.row("a,b", b','), delimited_row("a,b", b','));
+        Ok(())
+    }
+
+    #[test]
+    fn reference_fields_preserve_indexed_values_and_parse_failures() -> Result<()> {
+        let options = serde_json::to_string(&ImportOptions::default())?;
+        for (format, rows) in [
+            (
+                "csv",
+                [
+                    "missing",
+                    "2024-01-01T12:00:00Z,\"a,b\"",
+                    "bad,clock",
+                    "a,b,c",
+                ],
+            ),
+            (
+                "tsv",
+                ["", "\u{feff}2024-01-01 00:00:00\tb", "x\t", "x\ty\nz\tw"],
+            ),
+            (
+                "jsonl",
+                ["null", "\u{feff}{\"time\":null}", "{\"time\":1}", "invalid"],
+            ),
+        ] {
+            let parser = ReferenceParser::new(&options, format, r#"["time","value"]"#)?;
+            for raw in rows {
+                let indexed =
+                    parser
+                        .parser
+                        .parse(raw, parser.format, parser.headers.as_deref(), false);
+                assert_eq!(parser.fields_value(raw, false), indexed.fields);
+                assert_eq!(
+                    parser.projectable_fields(raw),
+                    (!indexed.failed).then_some(indexed.fields)
+                );
+                assert_eq!(parser.fields_value(raw, true), json!({}));
+            }
+        }
+        Ok(())
     }
 
     fn replay_fields(conn: &Connection, evidence: &Evidence) -> Result<Value> {
