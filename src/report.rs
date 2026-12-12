@@ -13,14 +13,48 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::state::State;
+use crate::state::{MAX_STORED_REPORT_BYTES, State};
 
 pub(crate) const FOOTER_PREFIX: &str = "\n\n## LIA case and evidence references\n\n```json\n";
 pub(crate) const FOOTER_SUFFIX: &str = "\n```\n";
 pub(crate) const FOOTER_VERSION: u8 = 4;
-pub(crate) const MAX_REPORT_SAVED_QUERIES: usize = 100;
+pub(crate) const MAX_CITATION_FIX_REFERENCES: usize = 20;
 const MAX_REPORT_EVIDENCE_BYTES: usize = 10 * 1024 * 1024;
 const QUERY_REFERENCES: &str = "query_references";
+const SIDECAR_TOO_LARGE: &str = "Report evidence exceeds 10 MiB. Split independent sections into separate drafts and keep their supporting citations.";
+pub(crate) const REPORT_TOO_LARGE: &str = "Report and evidence metadata exceed 2 MiB. Split independent sections into separate drafts and keep their supporting citations.";
+
+/// Stop expanding references as soon as the entries alone exceed the output
+/// budgets. The complete serialized report and sidecar are checked separately.
+#[derive(Default)]
+pub(crate) struct CitationBudget {
+    stored: usize,
+    captures: usize,
+}
+
+impl CitationBudget {
+    pub(crate) fn stored(&mut self, item: &impl Serialize) -> Result<()> {
+        self.stored += serde_json::to_vec(item)?.len();
+        ensure!(self.stored <= MAX_STORED_REPORT_BYTES, REPORT_TOO_LARGE);
+        Ok(())
+    }
+
+    pub(crate) fn capture(&mut self, item: &Value) -> Result<()> {
+        self.captures += serde_json::to_vec(item)?.len();
+        ensure!(
+            self.stored + self.captures <= MAX_REPORT_EVIDENCE_BYTES,
+            SIDECAR_TOO_LARGE
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn finding_snapshot(id: i64, finding: &Value) -> Value {
+    json!({
+        "finding_id":id,"title":finding["title"],"kind":finding["kind"],"body":finding["body"],
+        "review_status":finding["review_status"],"evidence":finding["evidence"],"query_ids":finding["query_ids"],
+    })
+}
 
 static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([EFQ])([+-]?[0-9]+)\]").unwrap());
 static UNBRACKETED_MARKER: LazyLock<Regex> =
@@ -690,7 +724,7 @@ pub(crate) fn encode_evidence(metadata: &Value) -> Result<String> {
     let encoded = serde_json::to_string(metadata)?;
     ensure!(
         encoded.len() <= MAX_REPORT_EVIDENCE_BYTES,
-        "Report evidence exceeds 10 MiB. Cite fewer saved queries to publish the full measurements."
+        SIDECAR_TOO_LARGE
     );
     Ok(encoded)
 }
@@ -724,9 +758,10 @@ pub(crate) fn report_evidence(state: &State, markdown: &str) -> Result<Option<Va
         .as_array_mut()
         .context("Report is missing its saved query references")?;
     ensure!(
-        (1..=MAX_REPORT_SAVED_QUERIES).contains(&references.len()),
-        "Report exceeds the saved query reference limit"
+        !references.is_empty(),
+        "Report is missing its saved query references"
     );
+    let mut budget = CitationBudget::default();
     for reference in references {
         let id = reference["query_id"]
             .as_i64()
@@ -737,6 +772,7 @@ pub(crate) fn report_evidence(state: &State, markdown: &str) -> Result<Option<Va
             reference["capture_sha256"] == captured["capture_sha256"],
             "Saved query [Q{id}] differs from its report citation"
         );
+        budget.capture(&captured)?;
         *reference = captured;
     }
     metadata

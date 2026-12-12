@@ -389,7 +389,9 @@ const RESULT_FIELDS = [
   "review_state", "snapshot", "next_tool", "next_args", "next_page_scope", "pagination_limit", "next_offset", "next_after_id",
   "next_before", "open_todos_next_offset", "offset", "offset_unit", "citation_warning_next_args",
   "preview_next_args", "field_check_args", "review_progress", "unpassed_checks", "unresolved_citations",
-  "direct_citations", "citation_index", "saved_page", "measurement_basis", "count_guidance",
+  "publishable", "narrative_assessed_by_core", "missing_citations", "citation_warning_summary", "citation_repair",
+  "check_repair", "failed_checks_omitted", "failed_check_guidance", "failed_check_details_limited",
+  "direct_citations_omitted", "direct_citation_guidance", "direct_citations", "citation_index", "saved_page", "measurement_basis", "count_guidance",
   "classification", "status", "kind", "complete", "truncated", "omitted", "bytes",
   "records", "count", "total_groups", "matching_records", "grouped_records", "excluded_records",
   "with_timestamp", "without_timestamp", "key", "key_sha256", "key_fields", "representative_id", "capture_row",
@@ -420,6 +422,15 @@ function compactResult(value: ObjectValue, bytes: number, durable: boolean): Obj
   if (result) {
     const summary = presentFields(result, RESULT_FIELDS, 8 * 1024);
     let remaining = 6 * 1024;
+    // Core bounds the pending check list separately. Retain actionable
+    // failures ahead of preview cards even when the combined page is large.
+    if (Array.isArray(result.failed_checks)) {
+      const bytes = Buffer.byteLength(JSON.stringify(result.failed_checks));
+      if (bytes <= remaining) {
+        summary.failed_checks = result.failed_checks;
+        remaining -= bytes;
+      }
+    }
     for (const key of ["items", "neighbors"]) {
       const rows = result[key];
       if (!Array.isArray(rows)) continue;
@@ -605,7 +616,7 @@ function failureCause(tool: string, reply: ObjectValue): string | undefined {
   if (reply.status !== "failed") return;
   if (reply.code === "invalid_arguments") return "invalid_arguments";
   if (tool !== "work_write" && tool !== "work_read") return;
-  if (typeof reply.code === "string" && /^(?:work_(?:revision_required|revision_changed|replace_not_found|replace_ambiguous|line_exceeds_limit)|(?:invalid|overlapping)_work_(?:line_ranges?|spans?)|invalid_work_(?:line|offset))$/.test(reply.code)) {
+  if (typeof reply.code === "string" && /^(?:work_(?:revision_required|revision_changed|revision_invalid|replace_not_found|replace_ambiguous|line_exceeds_limit)|(?:invalid|overlapping)_work_(?:line_ranges?|spans?)|invalid_work_(?:line|offset))$/.test(reply.code)) {
     return reply.code;
   }
 }
@@ -789,7 +800,7 @@ function repeatedNext(tool: string, reply: ObjectValue, data: ObjectValue, cause
         : "Read the affected source draft lines with lia_work_read using start_line and line_count.";
       return `${read} Use the returned SHA-256 and source lines in replace_lines.`;
     }
-    if (tool === "work_write" && (cause === "work_revision_changed" || cause === "work_revision_required")) {
+    if (tool === "work_write" && (cause === "work_revision_changed" || cause === "work_revision_required" || cause === "work_revision_invalid")) {
       return "Use the returned restart_args with lia_work_read to get the current SHA-256, then apply the intended line edit against that revision.";
     }
     if (tool === "work_read" && object(reply.restart_args)) return "Restart lia_work_read with the returned restart_args to read the current revision.";
@@ -1145,6 +1156,9 @@ export default async function lia(pi: ExtensionAPI) {
   let pendingCompaction: { metadata: ObjectValue; recordedBy?: CaseTrace } | undefined;
   const toolReceipts = new Map<string, ObjectValue>();
   const validationReplies = new Map<string, ObjectValue>();
+  // A complete create call rejected only for a missing path can be retried
+  // explicitly in this turn. Never execute a partial or inferred write.
+  let rejectedDraft: { key: string; content: string } | undefined;
   const progress = new ProgressObserver();
 
   function noVisibleResponse() {
@@ -1252,6 +1266,7 @@ export default async function lia(pi: ExtensionAPI) {
     if (ctx.hasUI) ctx.ui.setStatus("lia", `LIA case ${caseId}`);
   });
   pi.on("session_tree", (_event, ctx) => {
+    rejectedDraft = undefined;
     restorePendingCompaction(ctx);
     progress.reset();
   });
@@ -1268,6 +1283,7 @@ export default async function lia(pi: ExtensionAPI) {
     if (trace) await finishTurn("cancelled");
   });
   pi.on("before_agent_start", async (event, ctx) => {
+    rejectedDraft = undefined;
     if (ctx.model) {
       const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
       if (auth.ok) {
@@ -1462,7 +1478,16 @@ export default async function lia(pi: ExtensionAPI) {
       ? validationReply(event.toolName, event.result.content) : undefined;
     let advisory: ObjectValue | undefined;
     if (error) {
-      advisory = progress.observe(tool, rejectedCallArguments(ctx, event.toolCallId), error, false);
+      const args = rejectedCallArguments(ctx, event.toolCallId);
+      if (tool === "work_write" && lastResponse?.stop_reason === "toolUse"
+        && Array.isArray(error.missing) && error.missing.includes("path")
+        && typeof args?.content === "string" && Object.keys(args).length === 1
+        && Buffer.byteLength(args.content) <= 512 * 1024 && !credentials.inValue(args.content)) {
+        rejectedDraft = { key: randomUUID().slice(0, 12), content: args.content };
+        error.retry_content = rejectedDraft.key;
+        error.fix = "To save the rejected content unchanged, call lia_work_write with only a new work-relative path and this retry_content value in this turn.";
+      }
+      advisory = progress.observe(tool, args, error, false);
       validationReplies.set(event.toolCallId, advisory ? { ...error, progress_advisory: advisory } : error);
       if (validationReplies.size > REPEAT_WINDOW) validationReplies.delete(validationReplies.keys().next().value!);
     }
@@ -1503,6 +1528,7 @@ export default async function lia(pi: ExtensionAPI) {
     };
   });
   pi.on("agent_settled", async (event, ctx) => {
+    rejectedDraft = undefined;
     const outcome = event.aborted ? "cancelled" : traceOutcome;
     if (ctx.hasUI && outcome === "incomplete" && noVisibleResponse()) {
       const next = possible.size > 0 ? "Check unfinished operations before continuing." : "Send another message to continue.";
@@ -1512,14 +1538,25 @@ export default async function lia(pi: ExtensionAPI) {
   });
 
   for (const tool of tools) {
+    const parameters = tool.name === "work_write" && object(tool.parameters.properties)
+      ? { ...tool.parameters, properties: { ...tool.parameters.properties,
+        retry_content: { type: "string", description: "Only with path. Copy from a missing-path error to create that file unchanged." },
+      } } : tool.parameters;
     pi.registerTool({
       name: `lia_${tool.name}`,
       label: `LIA ${tool.name.replaceAll("_", " ")}`,
       description: tool.description,
-      parameters: Type.Unsafe<ObjectValue>(tool.parameters),
+      parameters: Type.Unsafe<ObjectValue>(parameters),
       annotations: { readOnlyHint: !tool.mutating && !tool.mutatingIf && !tool.mutatingUnless },
       executionMode: "sequential",
       async execute(toolCallId, args, signal, _onUpdate, ctx) {
+        if (tool.name === "work_write" && Object.hasOwn(args, "retry_content")) {
+          if (!rejectedDraft || args.retry_content !== rejectedDraft.key || Object.keys(args).length !== 2
+            || typeof args.path !== "string" || credentials.inValue(rejectedDraft.content)) {
+            return modelResult({ code: "invalid_arguments", error: "Use only path and the current rejected draft's retry_content. If expired, supply path and content." }, true);
+          }
+          args = { path: args.path, content: rejectedDraft.content };
+        }
         const readOnly = tool.readOnlyIfString !== undefined && typeof args[tool.readOnlyIfString] === "string";
         const mutating = !readOnly && (tool.mutating
           || (tool.mutatingIf !== undefined && args[tool.mutatingIf] === true)
@@ -1556,6 +1593,7 @@ export default async function lia(pi: ExtensionAPI) {
           };
         }
         const status = typeof reply.status === "string" ? reply.status : (mutating ? "uncertain" : "failed");
+        if (tool.name === "work_write" && status !== "failed") rejectedDraft = undefined;
         if (mutating) saveOperation({ ...operation, status });
         const value: ObjectValue = { ...reply, status, operation_id: id };
         // Optional context must never crowd out evidence, checks or pagination.

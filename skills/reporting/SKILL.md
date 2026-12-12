@@ -34,7 +34,7 @@ Summarize the objective, key observation, conclusion, material impact, and main 
 
 ## 2. Investigation Scope and Methodology
 
-Describe the sources, available and examined ranges, measured counts, and methods. Give the time basis, exclusions and parsing limits. Cite the original records that establish collection bounds or gaps, including any source used only for that purpose.
+Distinguish the records indexed, the scope searched or aggregated, and the examples examined individually. Give the time basis, exclusions and parsing limits. Cite the original records that establish collection bounds or gaps, including any source used only for that purpose.
 
 ## 3. Timeline
 
@@ -42,6 +42,7 @@ Use the table for significant observed events on one comparable clock. Name its 
 
 | Timestamp | System or entity | Event | Evidence reference |
 | --- | --- | --- | --- |
+| <Exact source timestamp> | <Observed subject> | <Observed event> | [E#] |
 
 **Source-local events** <For incomparable clocks, give the source, exact local time, event, citation, and limit on comparison.>
 
@@ -82,7 +83,7 @@ Distinguish ordinary observed identifiers from evidence-backed indicators of com
 
 ## Draft, review, and publish
 
-1. Reopen relevant Findings and measurements in `lia_case_state`. Correct saved claims when the evidence changes. Write [E#], [F#] and [Q#] in plain Markdown with actual IDs, outside backticks. Cite a saved count or group for totals and negative results. A saved search page supports returned rows only. Check omissions and use effective labels for classification totals.
-2. Save and revise the current Markdown draft with `lia_work_write`. Use saved measurement inserts for aggregate tables. Before publishing, compare the summary and impact against the timeline. Check every claim of order against timestamps. Equal timestamps leave order open unless other evidence resolves it. Keep certainty consistent for attempts, outcomes and authorization.
+1. Reopen relevant Findings and measurements in `lia_case_state`. Correct saved claims when the evidence changes. Put each actual ID in its own brackets, including tables and appendices, as in [E#] [F#] [Q#]. Avoid ranges, bare IDs and backticks. Cite a saved count or group for totals and negative results. A saved search page supports returned rows only. Check omissions and use effective labels for classification totals.
+2. Save the draft with `lia_work_write`. Append long sections and edit only the affected passages or citations. Use saved measurement inserts for aggregate tables. Compare each timeline timestamp with its cited record, including fractional seconds. Separate events at different times. Use clock checks for material claims of order. Equal timestamps leave order open unless other evidence resolves it.
 3. Review the current draft with `lia_report_review`. Include field checks for important values. When a link depends on equal identifiers across two records, compare the two fields directly using the second evidence ID and field as the expected value. Equality alone cannot establish identity or cause. Verify that intended citations appear in `direct_citations`. Compare E sources and lines and Q filters with each claim. Check negatives for counterexamples and name the affected subset, including in the impact section. Assess interpretation and causality yourself. Correct unsupported claims or explain the uncertainty, then review the revised draft.
-4. A publishable draft passed mechanical checks. Compare the outcome table with the executive summary and reconcile any difference in certainty. Revisit material open tasks that the logs can answer. After any edits, review again before `lia_finalize_report`. Cite relevant Findings even for negative or undetermined outcomes. For a report without citations, explicitly acknowledge the absence of cited Findings. After publication, give the report location, outcome, and material limits. If publication remains blocked, save the draft path and unresolved questions.
+4. A publishable draft passed mechanical checks. Reconcile the outcome, summary and impact with the timeline. Keep the certainty of attempts, outcomes and authorization consistent throughout. Revisit material open tasks that the logs can answer. After any edits, review again before `lia_finalize_report`. Cite relevant Findings even for negative or undetermined outcomes. For a report without citations, explicitly acknowledge the absence of cited Findings. After publication, give the report location, outcome, and material limits. If publication remains blocked, save the draft path and unresolved questions.

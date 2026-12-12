@@ -1307,6 +1307,132 @@ fn repair_warning_pages_map_to_work_lines_after_expanding_a_measurement() -> Res
 }
 
 #[test]
+fn review_and_publish_all_citations_beyond_the_first_metadata_batch() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("case");
+    fs::create_dir(&root)?;
+    let first = fixture.path().join("first.jsonl");
+    let last = fixture.path().join("last.jsonl");
+    let timestamp = "2026-04-01T12:00:04.123456789+02:00";
+    let row = format!("{{\"timestamp\":\"{timestamp}\",\"status\":\"observed\"}}\n");
+    fs::write(&first, row.repeat(102))?;
+    fs::write(&last, &row)?;
+    let mut conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    crate::reference::register(&conn)?;
+    ingest::import(&mut conn, &[first, last.clone()], &ImportOptions::default())?;
+    conn.execute(
+        "UPDATE records SET original_timestamp=repeat('x', 5000) WHERE id=2",
+        [],
+    )?;
+    let state = State::open(&root.join("investigation.sqlite"))?;
+    let files = CaseFiles::new(&root, None)?;
+    let mut context = Context {
+        conn: &conn,
+        state: &state,
+        session: "fixture",
+        cancelled: &AtomicBool::new(false),
+        evidence: &mut EvidencePager::default(),
+        groups: &mut GroupPager::default(),
+        reviews: &mut Reviews::default(),
+        files: &files,
+        case_id: "fixture",
+    };
+    let mut draft = String::from("# Observations\n\n");
+    for id in 1..=103 {
+        let query = state.save_query(
+            "count",
+            Utc::now(),
+            1,
+            true,
+            &json!({"selector":{"id":id},"measurement":{"records":1}}),
+        )?;
+        let finding = state.record_model_finding(
+            "fact",
+            &format!("Observation {id}"),
+            "",
+            NodeCitations {
+                records: &[id],
+                queries: &[query],
+            },
+            "fixture",
+        )?;
+        draft.push_str(&format!("[E{id}] [F{finding}] [Q{query}]\n"));
+    }
+    let path = "bulk.md";
+    let publish = json!({"path":path,"title":"Observations"});
+    let file = context.execute(
+        "work_write",
+        &json!({"path":path,"content":format!("{draft}[E999]")}),
+    )?;
+    let missing = context.execute("report_review", &json!({"path":path}))?;
+    assert_eq!(missing["missing_citations"], json!(["E999"]));
+    assert!(context.execute("finalize_report", &publish).is_err());
+    context.execute(
+        "work_write",
+        &json!({"path":path,"expected_sha256":file["sha256"],
+        "replace":{"old":"[E999]","new":"[E103]"}}),
+    )?;
+    let review = complete_report_review(&mut context, path)?;
+    assert_eq!(review["references"], 309);
+    assert_eq!(review["review_progress"]["all_pages_read"], false);
+    let coverage = &review["review_progress"]["coverage"];
+    assert_eq!(coverage["evidence_records_located"], 103);
+    assert_eq!(coverage["verified_original_records"], 103);
+    assert_eq!(coverage["preview_items_total"], review["review_items"]);
+    assert_eq!(
+        coverage["preview_items_returned"],
+        review["items"].as_array().unwrap().len()
+    );
+    for kind in ["evidence", "findings", "queries"] {
+        let shown = review["direct_citations"][kind].as_array().unwrap().len();
+        assert!(shown < 103);
+        assert_eq!(review["direct_citations_omitted"][kind], 103 - shown);
+    }
+    let index = &review["citation_index"]["entries"];
+    assert_eq!(index["E1"]["original_timestamp"], timestamp);
+    assert_eq!(index["E2"]["start_line"], 2);
+    assert!(index["E2"].get("original_timestamp").is_none());
+
+    state.edit_node(
+        103,
+        "finding",
+        NodeEdit {
+            body: Some("Corrected"),
+            ..Default::default()
+        },
+        "fixture",
+        |_| Ok(()),
+    )?;
+    assert!(context.execute("finalize_report", &publish).is_err());
+    complete_report_review(&mut context, path)?;
+    fs::remove_file(last)?;
+    let receipt = context.execute("finalize_report", &publish)?;
+    assert_eq!(receipt["verified_evidence"], 102);
+    assert_eq!(receipt["changed_evidence_ids"], json!([103]));
+    let stored = state.report_markdown(receipt["id"].as_i64().unwrap())?;
+    let restored = report::report_evidence(&state, &stored)?.unwrap();
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(root.join("reports/bulk.evidence.json"))?)?;
+    assert_eq!(restored, sidecar);
+    assert_eq!(
+        restored["mechanical_review"]["coverage"]["verified_original_records"],
+        103
+    );
+    assert_eq!(
+        restored["mechanical_review"]["narrative_assessed_by_core"],
+        false
+    );
+    assert_eq!(restored["queries"][102]["query_id"], 103);
+    assert_eq!(restored["findings"][102]["body"], "Corrected");
+    assert_eq!(
+        restored["evidence"][102]["original_state_changed_since_review"],
+        true
+    );
+    Ok(())
+}
+
+#[test]
 fn mechanical_review_covers_hidden_references_without_preview_pages_or_tokens() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().join("case");
@@ -1880,6 +2006,39 @@ fn published_report_retains_checks_evidence_state_and_original_finding() -> Resu
     assert_eq!(evidence["mechanical_review"]["unverified_at_review"], 1);
     assert_eq!(published["evidence_state_changes"], 0);
     assert_eq!(published["unverified_evidence_ids"], json!([1]));
+
+    // Correcting the citation syntax cannot turn an unavailable field into
+    // verified evidence or remove its outstanding check from the ledger.
+    let path = "still-unverified.md";
+    context.execute(
+        "work_write",
+        &json!({"path":path,"content":"Count reported in [E1]. See also E1."}),
+    )?;
+    let missing = context.execute(
+        "report_review",
+        &json!({"path":path,"checks":[{"evidence_id":1,"field":"detail","equals":"sample"}]}),
+    )?;
+    assert_eq!(
+        missing["failed_checks"][0]["status"],
+        "original_unavailable"
+    );
+    context.execute("work_write", &json!({"path":path,"expected_sha256":missing["draft_sha256"],
+        "citation_fixes":[{"byte_offset":missing["citation_warnings"][0]["byte_offset"],"references":["E1"]}]}))?;
+    let reviewed = context.execute("report_review", &json!({"path":path}))?;
+    assert_eq!(reviewed["review_state"], "checks_pending");
+    assert_eq!(reviewed["unpassed_checks"], 1);
+    assert_eq!(
+        reviewed["failed_checks"][0]["check_id"],
+        missing["failed_checks"][0]["check_id"]
+    );
+    assert!(
+        context
+            .execute(
+                "finalize_report",
+                &json!({"path":path,"title":"Unverified"})
+            )
+            .is_err()
+    );
     Ok(())
 }
 

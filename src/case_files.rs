@@ -23,6 +23,7 @@ const WORK_LINE_JSON_BYTES: usize = 18 * 1024;
 pub(crate) const WORK_LINE_EDITS: usize = 32;
 pub(crate) const WORK_SPAN_EDITS: usize = 128;
 const STAGING_PREFIX: &str = ".lia-tmp-";
+const INVALID_REVISION: &str = "expected_sha256 must contain 64 hexadecimal characters. Use restart_args with lia_work_read and copy the returned SHA-256.";
 
 struct Area {
     directory: Dir,
@@ -72,6 +73,9 @@ pub(crate) enum WorkReadError {
         line: usize,
         bytes: usize,
     },
+    InvalidRevision {
+        restart_args: Value,
+    },
     RevisionChanged {
         restart_args: Value,
     },
@@ -83,6 +87,7 @@ impl fmt::Display for WorkReadError {
             Self::InvalidOffset { .. } => {
                 f.write_str("The UTF-8 byte offset is outside the file or starts inside a character. Copy the last next_args or use restart_args.")
             }
+            Self::InvalidRevision { .. } => f.write_str(INVALID_REVISION),
             Self::RevisionChanged { .. } => {
                 f.write_str("Work file changed. Use restart_args to read the current revision and get its SHA-256.")
             }
@@ -114,6 +119,9 @@ impl WorkReadError {
                 bytes,
             } => {
                 json!({"code":"work_line_exceeds_limit","error":self.to_string(),"restart_args":restart_args,"line":line,"line_bytes":bytes})
+            }
+            Self::InvalidRevision { restart_args } => {
+                json!({"code":"work_revision_invalid","error":self.to_string(),"restart_args":restart_args})
             }
             Self::RevisionChanged { restart_args } => {
                 json!({"code":"work_revision_changed","error":self.to_string(),"restart_args":restart_args})
@@ -316,8 +324,20 @@ impl CaseFiles {
         let (name, parents) = parts.split_last().context("Missing work file name")?;
         let directory = walk(&self.work.directory, parents, false)?;
         let (mut file, size) = open_regular(&directory, name)?;
+        let restart = || match &target {
+            WorkReadTarget::Offset(_) => work_page_args(path, 0, limit, None),
+            WorkReadTarget::Anchor(anchor) => json!({"path":path,"limit":limit,"anchor":anchor}),
+            WorkReadTarget::Lines { line_count, .. } => {
+                work_line_args(path, 1, *line_count, limit, None)
+            }
+        };
         if let Some(expected) = expected_sha256 {
-            validate_work_sha256(expected)?;
+            ensure!(
+                valid_work_sha256(expected),
+                WorkReadError::InvalidRevision {
+                    restart_args: restart()
+                }
+            );
         }
         let captured = if size <= WORK_BYTES as u64 {
             let bytes = read_complete_file(&mut file, size, WORK_BYTES)?;
@@ -326,13 +346,7 @@ impl CaseFiles {
                 ensure!(
                     expected.eq_ignore_ascii_case(&digest),
                     WorkReadError::RevisionChanged {
-                        restart_args: match &target {
-                            WorkReadTarget::Offset(_) => work_page_args(path, 0, limit, None),
-                            WorkReadTarget::Anchor(anchor) =>
-                                json!({"path":path,"limit":limit,"anchor":anchor}),
-                            WorkReadTarget::Lines { line_count, .. } =>
-                                work_line_args(path, 1, *line_count, limit, None),
-                        }
+                        restart_args: restart()
                     }
                 );
             }
@@ -476,7 +490,7 @@ impl CaseFiles {
         let directory = walk(&self.work.directory, parents, expected_sha256.is_none())?;
         let mut previous = Vec::new();
         if let Some(expected) = expected_sha256 {
-            validate_work_sha256(expected)?;
+            validate_work_sha256(path, expected)?;
             previous = read_complete(&directory, name, WORK_BYTES)?;
             ensure!(
                 expected.eq_ignore_ascii_case(&sha256(&previous)),
@@ -995,10 +1009,18 @@ fn work_excerpt(text: &str, anchor: &str, limit: usize) -> Result<(usize, usize)
     Ok((start, end))
 }
 
-pub(crate) fn validate_work_sha256(digest: &str) -> Result<()> {
+fn valid_work_sha256(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(crate) fn validate_work_sha256(path: &str, digest: &str) -> Result<()> {
     ensure!(
-        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "Use the 64-character hexadecimal SHA-256 returned by lia_work_read."
+        valid_work_sha256(digest),
+        WorkEditError::new(
+            "work_revision_invalid",
+            INVALID_REVISION,
+            work_line_args(path, 1, 32, 4096, None)
+        )
     );
     Ok(())
 }
@@ -1073,6 +1095,45 @@ mod tests {
 
     fn unrestricted(_: &Path, _: bool) -> Result<bool> {
         Ok(false)
+    }
+
+    #[test]
+    fn malformed_work_revisions_block_reads_and_edits_until_a_fresh_read() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let files = CaseFiles::new(fixture.path(), None)?;
+        let path = "draft.md";
+        let original = "First\nSecond\n";
+        let written = files.write_work(path, original, None, false, &unrestricted)?;
+        let target = |start_line| WorkReadTarget::Lines {
+            start_line,
+            line_count: 1,
+        };
+        for invalid in ["a".repeat(63), "a".repeat(65), "x".repeat(64)] {
+            let read = files
+                .read_work(path, target(2), 64, Some(&invalid), &unrestricted)
+                .unwrap_err();
+            let read = read.downcast_ref::<WorkReadError>().unwrap().response();
+            assert_eq!(read["code"], "work_revision_invalid");
+            assert_eq!(read["restart_args"], work_line_args(path, 1, 1, 64, None));
+            let edit = files
+                .write_work(path, "Overwrite", Some(&invalid), false, &unrestricted)
+                .unwrap_err();
+            let edit = edit.downcast_ref::<WorkEditError>().unwrap().response();
+            assert_eq!(edit["code"], "work_revision_invalid");
+            assert_eq!(
+                edit["restart_args"],
+                work_line_args(path, 1, 32, 4096, None)
+            );
+        }
+        let fresh = files.read_work(path, target(1), 64, None, &unrestricted)?;
+        assert_eq!(fresh["sha256"], written["sha256"]);
+        let expected = fresh["sha256"].as_str().unwrap().to_ascii_uppercase();
+        files.write_work(path, "Last", Some(&expected), true, &unrestricted)?;
+        assert_eq!(
+            files.read_report_draft(path, &unrestricted)?,
+            "First\nSecond\nLast"
+        );
+        Ok(())
     }
 
     #[test]

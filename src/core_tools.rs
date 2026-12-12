@@ -10,10 +10,11 @@ use crate::{
         TimeInterval,
     },
     report::{
-        self, Citations, FOOTER_PREFIX, FOOTER_SUFFIX, FOOTER_VERSION, MAX_REPORT_SAVED_QUERIES,
+        self, Citations, FOOTER_PREFIX, FOOTER_SUFFIX, FOOTER_VERSION, MAX_CITATION_FIX_REFERENCES,
     },
     report_measurement::{self, ReportPosition},
     report_receipt::{Receipt, Reviews},
+    report_review::ReviewScope,
     runtime::{
         EvidencePager, evidence_page, finding_scope, utc_day_window, with_inventory_coverage,
     },
@@ -43,7 +44,6 @@ const SOURCE_SCHEMA_PAGE_SIZE: usize = 5;
 const GROUP_PAGE_SIZE: usize = 10;
 const GROUP_CAPTURE_ROWS: usize = 40;
 const GROUP_CAPTURE_TTL: Duration = Duration::from_secs(300);
-const MAX_CITATION_FIX_REFERENCES: usize = 20;
 
 mod catalog;
 mod import;
@@ -130,7 +130,8 @@ impl Context<'_> {
                 let citations = Citations::parse(&markdown)?;
                 let draft_sha256 = crate::report_review::draft_sha256(&draft);
                 let rendered_sha256 = crate::report_review::draft_sha256(&markdown);
-                let scope_sha256 = crate::report_review::scope_sha256(self.state, &markdown)?;
+                let scope = ReviewScope::read(self.state, &citations)?;
+                let scope_sha256 = scope.sha256()?;
                 if let Some(expected) = input.expected_sha256.as_deref() {
                     ensure!(
                         draft_sha256 == expected,
@@ -147,7 +148,8 @@ impl Context<'_> {
                         rendered_sha256: &rendered_sha256,
                     },
                 )?;
-                return self.publish_report(input, &markdown, citations, receipt, &protected);
+                return self
+                    .publish_report(input, &markdown, citations, scope, receipt, &protected);
             }
             "report_review" => return self.review_report(args, &protected),
             "export_records" => {
@@ -260,7 +262,7 @@ impl Context<'_> {
             (1..=WORK_SPAN_EDITS).contains(&fixes.len()),
             "Supply 1–{WORK_SPAN_EDITS} citation fixes"
         );
-        crate::case_files::validate_work_sha256(expected)?;
+        crate::case_files::validate_work_sha256(path, expected)?;
         let draft = self.files.read_report_draft(path, protected)?;
         ensure!(
             crate::report_review::draft_sha256(&draft).eq_ignore_ascii_case(expected),
@@ -699,6 +701,7 @@ impl Context<'_> {
         args: FinalizeReportArgs,
         draft: &str,
         citations: Citations,
+        scope: ReviewScope,
         review: Receipt<'_>,
         protected: &impl Fn(&Path, bool) -> Result<bool>,
     ) -> Result<Value> {
@@ -718,38 +721,20 @@ impl Context<'_> {
             .map(QueryArgs::unpaged_selector)
             .transpose()?
             .unwrap_or_default();
-        let mut ids = direct_evidence.clone();
-        let mut query_ids = citations.ids.queries.clone();
+        let mut budget = report::CitationBudget::default();
         let mut findings = Vec::new();
-        for &id in &citations.ids.findings {
-            let page = self.state.finding_page_by_id(id)?;
-            let found = page["items"]
-                .as_array()
-                .and_then(|items| items.first())
-                .with_context(|| format!("Finding {id} does not exist"))?;
-            let evidence: Vec<i64> = serde_json::from_value(found["evidence"].clone())?;
-            ids.extend(evidence.iter().copied());
-            let linked_queries = found
-                .get("query_ids")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_i64)
-                .collect::<Vec<_>>();
-            query_ids.extend(linked_queries.iter().copied());
-            findings.push(json!({
-                "finding_id":id,"title":found["title"],"kind":found["kind"],"body":found["body"],
-                "review_status":found["review_status"],"evidence":evidence,"query_ids":linked_queries,
-            }));
+        for (id, found) in scope.findings {
+            ensure!(!found.is_null(), "Finding {id} does not exist");
+            let snapshot = report::finding_snapshot(id, &found);
+            budget.stored(&snapshot)?;
+            findings.push(snapshot);
         }
-        ensure!(
-            query_ids.len() <= MAX_REPORT_SAVED_QUERIES,
-            "A report accepts up to {MAX_REPORT_SAVED_QUERIES} saved queries including Finding references"
-        );
-        let queries = query_ids
-            .into_iter()
-            .map(|id| report::saved_query_evidence(self.state, id))
-            .collect::<Result<Vec<_>>>()?;
+        let mut queries = Vec::new();
+        for id in scope.queries {
+            let query = report::saved_query_evidence(self.state, id)?;
+            budget.capture(&query)?;
+            queries.push(query);
+        }
         let query_count = queries.len();
         let mut evidence = Vec::new();
         let mut verified = 0;
@@ -757,37 +742,34 @@ impl Context<'_> {
         let mut unchanged_originals = BTreeSet::new();
         let mut changed_evidence_ids = Vec::new();
         let mut unverified_evidence_ids = Vec::new();
-        if !ids.is_empty() {
-            for citation in ingest::read_citation_metadata(
-                self.conn,
-                &ids.into_iter().collect::<Vec<_>>(),
-                self.cancelled,
-            )? {
-                let reviewed = review.reviewed_original(citation.record_id)?;
-                let current = crate::report_review::evidence_audit(&citation);
-                let changed = reviewed != &current;
-                if changed {
-                    changed_evidence_ids.push(citation.record_id);
-                }
-                let authentic = current.is_verified();
-                verified += usize::from(authentic);
-                if authentic {
-                    verified_sources.insert(citation.source_id);
-                    if !changed {
-                        unchanged_originals.insert(citation.record_id);
-                    }
-                } else {
-                    unverified_evidence_ids.push(citation.record_id);
-                }
-                evidence.push(json!({
-                    "record_id": citation.record_id,"source_id":citation.source_id,"path":citation.path,
-                    "indexed_sha256":current.indexed_sha256,"verified_sha256":current.verified_sha256,
-                    "original_status":current.original_status,"materialized":current.materialized,
-                    "offset_space":citation.offset_space,"byte_offset":citation.byte_offset,"byte_length":citation.byte_length,
-                    "start_line":citation.start_line,"end_line":citation.end_line,
-                    "reviewed_original":reviewed,"original_state_changed_since_review":changed,
-                }));
+        let ids = scope.evidence.into_iter().collect::<Vec<_>>();
+        for citation in ingest::read_citation_metadata(self.conn, &ids, self.cancelled)? {
+            let reviewed = review.reviewed_original(citation.record_id)?;
+            let current = crate::report_review::evidence_audit(&citation);
+            let changed = reviewed != &current;
+            if changed {
+                changed_evidence_ids.push(citation.record_id);
             }
+            let authentic = current.is_verified();
+            verified += usize::from(authentic);
+            if authentic {
+                verified_sources.insert(citation.source_id);
+                if !changed {
+                    unchanged_originals.insert(citation.record_id);
+                }
+            } else {
+                unverified_evidence_ids.push(citation.record_id);
+            }
+            let item = json!({
+                "record_id": citation.record_id,"source_id":citation.source_id,"path":citation.path,
+                "indexed_sha256":current.indexed_sha256,"verified_sha256":current.verified_sha256,
+                "original_status":current.original_status,"materialized":current.materialized,
+                "offset_space":citation.offset_space,"byte_offset":citation.byte_offset,"byte_length":citation.byte_length,
+                "start_line":citation.start_line,"end_line":citation.end_line,
+                "reviewed_original":reviewed,"original_state_changed_since_review":changed,
+            });
+            budget.stored(&item)?;
+            evidence.push(item);
         }
         let case_name = self
             .files
@@ -848,7 +830,7 @@ impl Context<'_> {
         let full_report = format!("{markdown}{FOOTER_PREFIX}{footer}{FOOTER_SUFFIX}");
         ensure!(
             full_report.len() <= MAX_STORED_REPORT_BYTES,
-            "Report and evidence metadata exceed the size limit"
+            report::REPORT_TOO_LARGE
         );
         let rendered = report::published_markdown(&full_report);
         let mut receipt =
@@ -869,8 +851,16 @@ impl Context<'_> {
         ] {
             receipt[field] = details["mechanical_review"][field].clone();
         }
-        receipt["changed_evidence_ids"] = json!(changed_evidence_ids);
-        receipt["unverified_evidence_ids"] = json!(unverified_evidence_ids);
+        for (field, mut ids) in [
+            ("changed_evidence_ids", changed_evidence_ids),
+            ("unverified_evidence_ids", unverified_evidence_ids),
+        ] {
+            if ids.len() > ingest::MAX_EVIDENCE_IDS {
+                receipt[format!("{field}_omitted")] = json!(ids.len() - ingest::MAX_EVIDENCE_IDS);
+                ids.truncate(ingest::MAX_EVIDENCE_IDS);
+            }
+            receipt[field] = json!(ids);
+        }
         receipt["query_count"] = json!(query_count);
         receipt["cited_finding_count"] = json!(details["findings"].as_array().map_or(0, Vec::len));
         receipt["no_findings"] = json!(args.no_findings);

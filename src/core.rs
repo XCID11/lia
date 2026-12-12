@@ -866,10 +866,29 @@ mod tests {
         assert_eq!(failed["code"], "invalid_work_offset");
         assert_eq!(failed["operation_id"], "bad-offset");
         assert!(failed.get("result").is_none());
+        let malformed = api
+            .clone()
+            .call(request(
+                "bad-hash",
+                json!({"path":"draft.md","offset":2,"limit":4,"expected_sha256":"abc"}),
+            ))
+            .await?;
+        assert_eq!(malformed["status"], "failed");
+        assert_eq!(malformed["code"], "work_revision_invalid");
+        assert_eq!(
+            malformed["restart_args"],
+            json!({"path":"draft.md","offset":0,"limit":4})
+        );
+        assert!(malformed.get("result").is_none());
+        let restarted = api
+            .clone()
+            .call(request("restart", malformed["restart_args"].clone()))
+            .await?;
         let first = api
             .clone()
             .call(request("first", failed["restart_args"].clone()))
             .await?;
+        assert_eq!(restarted["result"], first["result"]);
         assert_eq!(first["result"]["text"], "ab");
         let next = api
             .call(request("next", first["result"]["next_args"].clone()))

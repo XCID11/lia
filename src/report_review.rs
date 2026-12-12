@@ -21,6 +21,7 @@ use crate::{
 };
 
 const PAGE: usize = 16;
+const DIRECT_ID_PREVIEW: usize = 64;
 const PAGE_BYTES: usize = 14 * 1024;
 const PAGE_WITH_WARNINGS_BYTES: usize = 16 * 1024;
 const WARNING_PAGE_BYTES: usize = 8 * 1024;
@@ -249,20 +250,15 @@ pub(crate) fn draft_sha256(markdown: &str) -> String {
     format!("{:x}", Sha256::digest(markdown.as_bytes()))
 }
 
-struct ReviewScope {
-    findings: BTreeMap<i64, Value>,
-    evidence: BTreeSet<i64>,
-    queries: BTreeSet<i64>,
+pub(crate) struct ReviewScope {
+    pub(crate) findings: BTreeMap<i64, Value>,
+    pub(crate) evidence: BTreeSet<i64>,
+    pub(crate) queries: BTreeSet<i64>,
 }
 
 impl ReviewScope {
-    fn read(state: &State, citations: &Citations) -> Result<Self> {
-        ensure!(
-            citations.ids.findings.len() <= 20
-                && citations.ids.evidence.len() <= 20
-                && citations.ids.queries.len() <= 20,
-            "A draft accepts up to 20 distinct direct citations of each kind"
-        );
+    pub(crate) fn read(state: &State, citations: &Citations) -> Result<Self> {
+        let mut budget = report::CitationBudget::default();
         let mut scope = Self {
             findings: BTreeMap::new(),
             evidence: citations.ids.evidence.clone(),
@@ -275,18 +271,17 @@ impl ReviewScope {
                 .context("Missing Finding page")?
                 .pop()
                 .unwrap_or(Value::Null);
+            if !finding.is_null() {
+                budget.stored(&report::finding_snapshot(id, &finding))?;
+            }
             scope.evidence.extend(ids(&finding["evidence"]));
             scope.queries.extend(ids(&finding["query_ids"]));
             scope.findings.insert(id, finding);
         }
-        ensure!(
-            scope.evidence.len() <= 100 && scope.queries.len() <= 100,
-            "A draft may reference at most 100 records and 100 saved queries including Finding links"
-        );
         Ok(scope)
     }
 
-    fn sha256(&self) -> Result<String> {
+    pub(crate) fn sha256(&self) -> Result<String> {
         let dependencies = serde_json::to_vec(&(&self.findings, &self.evidence, &self.queries))?;
         Ok(format!("{:x}", Sha256::digest(dependencies)))
     }
@@ -301,17 +296,27 @@ impl ReviewScope {
         // Omit whole entries when full so a shortened selector cannot change its meaning.
         let mut entries = serde_json::Map::new();
         let mut omitted = 0;
-        let mut remaining = 3500usize;
-        let mut include = |label: String, value: Value| -> Result<()> {
-            let size = label.len() + 4 + serde_json::to_vec(&value)?.len();
-            if size <= remaining {
-                entries.insert(label, value);
-                remaining -= size;
-            } else {
-                omitted += 1;
-            }
-            Ok(())
-        };
+        const INDEX_BYTES: usize = 3500;
+        let mut remaining = INDEX_BYTES;
+        let mut include =
+            |label: String, mut value: Value, timestamp: Option<&str>| -> Result<()> {
+                let mut size = label.len() + 4 + serde_json::to_vec(&value)?.len();
+                if size <= remaining {
+                    if let Some(time) = timestamp.filter(|t| t.len() <= remaining - size) {
+                        let extra =
+                            r#","original_timestamp":"#.len() + serde_json::to_vec(time)?.len();
+                        if size + extra <= remaining {
+                            value["original_timestamp"] = json!(time);
+                            size += extra;
+                        }
+                    }
+                    entries.insert(label, value);
+                    remaining -= size;
+                } else {
+                    omitted += 1;
+                }
+                Ok(())
+            };
         let mut missing = self
             .findings
             .iter()
@@ -319,35 +324,47 @@ impl ReviewScope {
             .map(|(&id, _)| Citation::Finding(id).label())
             .collect::<Vec<_>>();
         let ids = self.evidence.iter().copied().collect::<Vec<_>>();
-        let records = query::citation_times(conn, &ids)?;
-        let known = ids
-            .into_iter()
-            .filter(|id| {
-                let exists = records.contains_key(id);
-                if !exists {
-                    missing.push(Citation::Evidence(*id).label());
-                }
-                exists
-            })
-            .collect::<Vec<_>>();
+        let mut budget = report::CitationBudget::default();
         let mut evidence = BTreeMap::new();
-        if !known.is_empty() {
-            for record in ingest::read_citation_metadata(conn, &known, cancelled)? {
-                evidence.insert(record.record_id, evidence_audit(&record));
-                include(
-                    Citation::Evidence(record.record_id).label(),
-                    json!({
-                        "source_id":record.source_id,
-                        "file":std::path::Path::new(&record.path).file_name().and_then(|s|s.to_str()),
-                        "start_line":record.start_line, "end_line":record.end_line
-                    }),
-                )?;
+        let mut known = Vec::new();
+        let mut timestamps = BTreeMap::new();
+        let mut time_bytes = INDEX_BYTES;
+        for batch in ids.chunks(ingest::CITATION_METADATA_BATCH) {
+            let records = query::citation_times(conn, batch)?;
+            for &id in batch {
+                let Some(row) = records.get(&id) else {
+                    missing.push(Citation::Evidence(id).label());
+                    continue;
+                };
+                known.push(id);
+                if let Some(time) = row["original_timestamp"].as_str()
+                    && !time.is_empty()
+                    && time.len() <= time_bytes
+                {
+                    time_bytes -= time.len();
+                    timestamps.insert(id, time.to_owned());
+                }
             }
+        }
+        for record in ingest::read_citation_metadata(conn, &known, cancelled)? {
+            let audit = evidence_audit(&record);
+            budget.stored(&audit)?;
+            evidence.insert(record.record_id, audit);
+            include(
+                Citation::Evidence(record.record_id).label(),
+                json!({
+                    "source_id":record.source_id,
+                    "file":std::path::Path::new(&record.path).file_name().and_then(|s|s.to_str()),
+                    "start_line":record.start_line, "end_line":record.end_line
+                }),
+                timestamps.get(&record.record_id).map(String::as_str),
+            )?;
         }
         for &id in &self.queries {
             let label = Citation::Query(id).label();
             match report::saved_query_evidence(state, id) {
                 Ok(query) => {
+                    budget.capture(&query)?;
                     let basis = crate::report_measurement::measurement_basis(
                         query["kind"].as_str().unwrap_or_default(),
                         &query["measurement"],
@@ -359,7 +376,7 @@ impl ReviewScope {
                         summary["more_matching_records"] =
                             query["measurement"]["truncated"].clone();
                     }
-                    include(label, summary)?;
+                    include(label, summary, None)?;
                 }
                 Err(error) if error.is::<StateItemNotFound>() => missing.push(label),
                 Err(error) => return Err(error),
@@ -464,6 +481,12 @@ pub(crate) fn read(
         .chain(scope.queries.iter().copied().map(Citation::Query))
         .collect::<Vec<_>>();
     let offset = request.offset.unwrap_or_default();
+    let card_offset = offset.min(all.len());
+    let requested = &all[card_offset..all.len().min(card_offset + PAGE)];
+    let requested_labels = requested
+        .iter()
+        .map(|id| id.label())
+        .collect::<BTreeSet<_>>();
     let mut locations = BTreeMap::<String, DraftLocations>::new();
     let mut occurrences = 0;
     let mut extra = 0;
@@ -474,6 +497,9 @@ pub(crate) fn read(
         location.count += 1;
         occurrences += 1;
         if location.count <= DRAFT_PREVIEWS {
+            if !requested_labels.contains(&label) {
+                continue;
+            }
             location.previews.push(with_position(
                 &line,
                 line.byte_start..line.byte_end,
@@ -494,8 +520,6 @@ pub(crate) fn read(
         offset == 0 || offset < total,
         "Review offset is outside the citation and occurrence list"
     );
-    let card_offset = offset.min(all.len());
-    let requested = &all[card_offset..all.len().min(card_offset + PAGE)];
     let page_ids = requested
         .iter()
         .filter_map(|entry| match *entry {
@@ -550,12 +574,30 @@ pub(crate) fn read(
         }
     }
     let next = offset + items.len();
+    let mut direct = json!({});
+    let mut omitted = serde_json::Map::new();
+    for (kind, ids) in [
+        ("evidence", &citations.ids.evidence),
+        ("findings", &citations.ids.findings),
+        ("queries", &citations.ids.queries),
+    ] {
+        direct[kind] = json!(ids.iter().take(DIRECT_ID_PREVIEW).collect::<Vec<_>>());
+        if ids.len() > DIRECT_ID_PREVIEW {
+            omitted.insert(kind.to_owned(), json!(ids.len() - DIRECT_ID_PREVIEW));
+        }
+    }
     let mut result = json!({"path":request.path,"draft_sha256":draft_sha,"draft_revision_sha256":draft_sha,"review_scope_sha256":scope_sha,
-        "direct_citations":{"evidence":citations.ids.evidence,"findings":citations.ids.findings,"queries":citations.ids.queries},
+        "direct_citations":direct,
         "references":all.len(),"occurrences":occurrences,"review_items":total,
         "offset":offset,"next_offset":(next < total).then_some(next),"items":items,
         "unresolved_citations":unresolved,"unpassed_checks":unpassed,
         "review":"Compare direct_citations with your intended references. Code spans do not count. Check E sources and Q filters. For totals including zero, cite a saved lia_count instead of page_rows. Use preview_next_args or detail for an F or Q."});
+    if !omitted.is_empty() {
+        result["direct_citations_omitted"] = Value::Object(omitted);
+        result["direct_citation_guidance"] = json!(
+            "ID previews are abbreviated. Use preview_next_args for further cards as needed. Direct citations show draft_lines."
+        );
+    }
     if offset == 0 {
         let budget = PAGE_WITH_WARNINGS_BYTES.saturating_sub(serde_json::to_vec(&result)?.len());
         add_warning_page(
@@ -671,6 +713,24 @@ fn read_warning_page(
     Ok(page)
 }
 
+// Suggest only an explicit list of separate, fully typed IDs. The operator or
+// model still has to select the fix and work_write checks every reference.
+fn grouped_references(warning: &CitationWarning) -> Option<Vec<&str>> {
+    if !matches!(warning.kind, CitationWarningKind::Group)
+        || warning.candidate.len() != warning.byte_end - warning.byte_start
+    {
+        return None;
+    }
+    let body = warning.candidate.strip_prefix('[')?.strip_suffix(']')?;
+    let references = body.split(',').map(str::trim).collect::<Vec<_>>();
+    let mut unique = BTreeSet::new();
+    ((2..=report::MAX_CITATION_FIX_REFERENCES).contains(&references.len())
+        && references
+            .iter()
+            .all(|value| report::parse_reference(value).is_some() && unique.insert(*value)))
+    .then_some(references)
+}
+
 fn add_warning_page(
     page: &mut Value,
     path: &str,
@@ -687,7 +747,12 @@ fn add_warning_page(
     let mut shown = Vec::new();
     let mut remaining = budget.saturating_sub(512);
     for warning in warnings.iter().skip(offset).take(WARNING_PAGE) {
-        let item = with_position(warning, warning.byte_start..warning.byte_end, rendered)?;
+        let mut item = with_position(warning, warning.byte_start..warning.byte_end, rendered)?;
+        if let Some(offset) = item["byte_offset"].as_u64()
+            && let Some(references) = grouped_references(warning)
+        {
+            item["proposed_fix"] = json!({"byte_offset":offset,"references":references});
+        }
         let bytes = serde_json::to_vec(&item)?.len() + 1;
         if bytes > remaining {
             break;
@@ -1792,7 +1857,12 @@ mod tests {
         );
         assert_eq!(tail["citation_warnings"][1]["kind"], "range");
         assert!(tail["citation_warnings"][1].get("suggested").is_none());
+        assert!(tail["citation_warnings"][1].get("proposed_fix").is_none());
         assert_eq!(tail["citation_warnings"][2]["kind"], "group");
+        assert_eq!(
+            tail["citation_warnings"][2]["proposed_fix"],
+            json!({"byte_offset":draft.find("[F7, Q9]").unwrap(),"references":["F7","Q9"]})
+        );
         assert!(tail.get("investigation_review").is_none());
         assert!(tail.get("citation_warning_next_args").is_none());
         assert!(

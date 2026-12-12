@@ -144,7 +144,7 @@ function successfulToolResult(message: Extract<Message, { role: "toolResult" }>)
   } catch { /* A non-structured result has no work receipt. */ }
 }
 
-const RETRIEVABLE_TOOLS = new Set(["lia_query", "lia_read", "lia_group", "lia_count", "lia_case_state"]);
+const RETRIEVABLE_TOOLS = new Set(["lia_query", "lia_read", "lia_group", "lia_count", "lia_case_state", "lia_work_read"]);
 
 function recordRefs(data: JsonObject): string[] {
   const items = Array.isArray(data.items) ? rows(data.items) : [data];
@@ -159,11 +159,35 @@ export interface ReplayStats {
   window_tokens: number;
   conversation_bytes: number;
   reduced_results: number;
+  reduced_writes: number;
   saved_bytes: number;
 }
 
+function workReceipt(data: JsonObject): boolean {
+  return typeof data.path === "string" && typeof data.sha256 === "string" && /^[a-f0-9]{64}$/.test(data.sha256);
+}
+
+// A write's body is in the assistant call, not in the small tool receipt.
+// Match only within its own batch. Call IDs may be reused later in the session.
+function shortenWrite(messages: Message[], batch: number, receipt: Extract<Message, { role: "toolResult" }>): number {
+  const source = messages[batch];
+  if (source?.role !== "assistant" || source.stopReason !== "toolUse" || receipt.isError) return 0;
+  const result = successfulToolResult(receipt);
+  if (!result || !workReceipt(result)) return 0;
+  const index = source.content.findIndex(part => part.type === "toolCall" && part.id === receipt.toolCallId);
+  const call = source.content[index];
+  if (call?.type !== "toolCall" || call.name !== receipt.toolName || call.thoughtSignature || call.argumentsError
+    || call.arguments.path !== result.path || typeof call.arguments.content !== "string"
+    || Buffer.byteLength(call.arguments.content) < 800) return 0;
+  const content = source.content.slice();
+  content[index] = { ...call, arguments: { ...call.arguments,
+    content: "[Saved body omitted from replay. Use lia_work_read for the current revision.]" } };
+  messages[batch] = { ...source, content };
+  return Buffer.byteLength(JSON.stringify(call)) - Buffer.byteLength(JSON.stringify(content[index]));
+}
+
 // Pi's estimate for the retained tail can be optimistic for dense JSON. Only
-// shorten old, retrievable results in this request. Pi still gets the complete
+// shorten old, recoverable data in this request. Pi still gets the complete
 // conversation for its native summary, and the session file is unchanged.
 export function budgetReplay(messages: Message[], window: number): ReplayStats {
   const summary = messages.findLast(m => m.role === "compactionSummary");
@@ -177,7 +201,7 @@ export function budgetReplay(messages: Message[], window: number): ReplayStats {
     total += bytes;
     if (summary && m.timestamp <= summary.timestamp) retained += bytes;
   }
-  const stats = { window_tokens: window, conversation_bytes: total, reduced_results: 0, saved_bytes: 0 };
+  const stats = { window_tokens: window, conversation_bytes: total, reduced_results: 0, reduced_writes: 0, saved_bytes: 0 };
   if (window <= 0) return stats;
   // Budget bytes, not inferred provider tokens. Aim for a smaller stable
   // prefix after compaction, then free space in chunks to avoid cache churn.
@@ -185,11 +209,23 @@ export function budgetReplay(messages: Message[], window: number): ReplayStats {
   const step = window / 4;
   const excess = Math.max(0, total - window * 1.25);
   const target = Math.max(retainedExcess, Math.ceil(excess / step) * step);
+  let batch = -1;
   for (let i = 0; i < latest && stats.saved_bytes < target; i++) {
     const m = messages[i];
-    if (m.role !== "toolResult" || !RETRIEVABLE_TOOLS.has(m.toolName) || m.content.length !== 1) continue;
+    if (m.role === "assistant") batch = i;
+    if (m.role === "user") batch = -1;
+    if (m.role !== "toolResult" || m.content.length !== 1) continue;
     // Only reduce post-compaction results if the whole request is still large.
     if (summary && m.timestamp > summary.timestamp && stats.saved_bytes >= excess) break;
+    if (m.toolName === "lia_work_write") {
+      const bytes = shortenWrite(messages, batch, m);
+      if (bytes > 0) {
+        stats.reduced_writes++;
+        stats.saved_bytes += bytes;
+      }
+      continue;
+    }
+    if (!RETRIEVABLE_TOOLS.has(m.toolName)) continue;
     const part = m.content[0];
     if (part.type !== "text" || Buffer.byteLength(part.text) < 800) continue;
     const data = successfulToolResult(m);
@@ -202,12 +238,18 @@ export function budgetReplay(messages: Message[], window: number): ReplayStats {
     const query = saved ? saved.id : data.query_id;
     const measurement = saved && object(saved.measurement) ? saved.measurement : data;
     const refs = recordRefs(measurement);
-    if (!id(query) && !refs.length) continue;
+    const work = m.toolName === "lia_work_read";
+    if (work ? !workReceipt(data) : !id(query) && !refs.length) continue;
     const page: JsonObject = {};
     for (const key of ["offset", "next_offset", "next_after_id", "matching_records", "total_groups", "records"]) {
       if (quantity(measurement[key])) page[key] = measurement[key];
     }
-    const text = JSON.stringify({
+    const text = JSON.stringify(work ? {
+      status: "completed", replay_excerpt: true, recover_with: "lia_work_read",
+      path: data.path, sha256: data.sha256, start_line: data.start_line, end_line: data.end_line,
+      offset: data.offset, offset_unit: data.offset_unit, next_args: data.next_args,
+      note: "Historical page omitted. Reopen the current revision before editing.",
+    } : {
       status: "completed", replay_excerpt: true,
       ...(id(query) ? { recover_with: "lia_case_state", query_id: query,
         query_offset: saved && quantity(measurement.offset) ? measurement.offset : undefined } : {}),
@@ -216,7 +258,7 @@ export function budgetReplay(messages: Message[], window: number): ReplayStats {
       ...page,
       note: "Prior result shortened for context. Reopen material details before relying on them.",
     });
-    const savedBytes = Buffer.byteLength(part.text) - Buffer.byteLength(text);
+    const savedBytes = Buffer.byteLength(JSON.stringify(part.text)) - Buffer.byteLength(JSON.stringify(text));
     if (savedBytes <= 0) continue;
     messages[i] = { ...m, content: [{ type: "text", text }] };
     stats.reduced_results++;

@@ -2386,6 +2386,7 @@ pub fn read_evidence_with_cancel(
 }
 
 pub(crate) const MAX_EVIDENCE_IDS: usize = 16;
+pub(crate) const CITATION_METADATA_BATCH: usize = 100;
 pub(crate) const MAX_CITATION_REVIEW_RECORD_BYTES: i64 = 128 * 1024;
 // Invalid UTF-8 can expand to three bytes per captured byte when displayed.
 const MAX_EVIDENCE_BYTES: usize = 3 * MAX_RECORD_BYTES;
@@ -2455,23 +2456,36 @@ pub fn read_evidence_many(
     read_selected_evidence(conn, record_ids, None, EvidenceMode::Full, cancelled)
 }
 
-/// Authenticate sources once per batch without retaining full record bodies.
+/// Bound SQL parameter lists, then authenticate each source once across the
+/// entire citation set. Citation metadata captures at most one original byte.
 pub(crate) fn read_citation_metadata(
     conn: &Connection,
     record_ids: &[i64],
     cancelled: &AtomicBool,
 ) -> Result<Vec<Evidence>> {
-    ensure!(
-        (1..=100).contains(&record_ids.len()),
-        "Citations accept 1–100 record IDs"
-    );
-    read_selected_evidence(
-        conn,
-        record_ids,
-        None,
-        EvidenceMode::CitationMetadata,
-        cancelled,
-    )
+    let mut results = BTreeMap::new();
+    let mut bytes = 0;
+    for batch in record_ids.chunks(CITATION_METADATA_BATCH) {
+        ensure!(
+            !cancelled.load(Ordering::Relaxed),
+            "Evidence verification cancelled"
+        );
+        let rows = load_evidence_records(conn, batch, None, EvidenceMode::CitationMetadata)?;
+        for row in rows.values() {
+            bytes += std::mem::size_of::<EvidenceRead>()
+                + row.evidence.path.len()
+                + row.evidence.sha256.len()
+                + row.evidence.current_sha256.len()
+                + row.evidence.indexed_sha256.len()
+                + row.file_identity.as_ref().map_or(0, String::len);
+        }
+        ensure!(
+            bytes <= MAX_EVIDENCE_BYTES,
+            "Citation metadata exceeds the evidence byte budget. Split the draft into independently supported sections."
+        );
+        results.extend(rows);
+    }
+    verify_selected_evidence(conn, record_ids, results, cancelled)
 }
 
 pub(crate) fn read_citation_review(
@@ -2544,7 +2558,16 @@ fn read_selected_evidence(
         "Evidence verification cancelled"
     );
 
-    let mut results = load_evidence_records(conn, record_ids, primary, mode)?;
+    let results = load_evidence_records(conn, record_ids, primary, mode)?;
+    verify_selected_evidence(conn, record_ids, results, cancelled)
+}
+
+fn verify_selected_evidence(
+    conn: &Connection,
+    record_ids: &[i64],
+    mut results: BTreeMap<i64, EvidenceRead>,
+    cancelled: &AtomicBool,
+) -> Result<Vec<Evidence>> {
     let mut sources = BTreeMap::<i64, Vec<&mut EvidenceRead>>::new();
     for result in results.values_mut() {
         sources

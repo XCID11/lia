@@ -186,7 +186,10 @@ class Provider(BaseHTTPRequestHandler):
                     step = (f"{RESULT_PAGE_PREFIX}{count}", "lia_operation", next_args)
             if step is not None:
                 call, tool, args = step
-                if call in MISSING_REPLACEMENT_CALLS or call == LINE_EDIT_CALL:
+                if call in ("save-rejected", "reuse-rejected", "mixed-rejected"):
+                    rejected = read_tool_reply(payload, "missing-draft-path")
+                    args = dict(args, retry_content=rejected.get("retry_content", "missing"))
+                elif call in MISSING_REPLACEMENT_CALLS or call == LINE_EDIT_CALL:
                     source_lines = read_tool_reply(payload, LINE_READ_CALL)["result"]
                     args = dict(args, expected_sha256=source_lines["sha256"])
                 elif call == EDIT_CALL:
@@ -392,6 +395,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     invalid = read_tool_reply(last, INVALID_DRAFT_CALL)
     assert invalid["status"] == "failed" and invalid["code"] == "invalid_arguments", invalid
     assert invalid["missing"] == ["path"] and invalid["unknown"] == ["evidence"], invalid
+    assert "retry_content" not in invalid
     assert "work-relative path" in invalid["fix"], invalid
     assert "Malformed fixture argument" not in json.dumps(invalid), invalid
     invalid_query = read_tool_reply(last, INVALID_QUERY_CALL)
@@ -690,6 +694,27 @@ def verify_native_compaction(binary, root, source, env, server):
                for event in compaction_events), compaction_events
 
 
+def verify_draft_recovery(binary, root, source, env, server):
+    case = root / "draft recovery case"
+    text = "# Draft\n\n" + "Saved content with a literal [E1].\n" * 440
+    steps = (
+        ("missing-draft-path", "lia_work_write", {"content": text}),
+        ("mixed-rejected", "lia_work_write", {"path": "mixed.md", "content": "different"}),
+        ("save-rejected", "lia_work_write", {"path": "draft.md"}),
+        ("reuse-rejected", "lia_work_write", {"path": "duplicate.md"}),
+    )
+    _, _, last = run_steps([str(binary), "-w", str(case), "chat", str(source)], env, server, steps,
+                           EXPLICIT_TOKEN, input_text="Save the draft.\n")
+    rejected = read_tool_reply(last, "missing-draft-path")
+    assert rejected["status"] == "failed" and rejected["missing"] == ["path"] and rejected["retry_content"]
+    assert "Saved content" not in json.dumps(rejected)
+    for call in ("mixed-rejected", "reuse-rejected"):
+        assert read_tool_reply(last, call)["code"] == "invalid_arguments"
+    assert read_result(last, "save-rejected")["sha256"] == sha256(text.encode()).hexdigest()
+    assert (case / "work" / "draft.md").read_bytes() == text.encode()
+    assert not (case / "work" / "mixed.md").exists() and not (case / "work" / "duplicate.md").exists()
+
+
 def verify_overflow_recovery(binary, root, source, env, server):
     profile = root / "overflow profile"
     profile.mkdir()
@@ -714,14 +739,19 @@ def verify_overflow_recovery(binary, root, source, env, server):
         }),
         *((f"overflow-note-{i}", "lia_work_write", {
             "path": f"note-{i}.md", "content": f"Fixture note {i}. " * 2600,
-        }) for i in range(3)),
+        }) for i in range(2)),
         ("overflow-query", "lia_query", {"source": 1, "save": True, "details": True}),
+        ("overflow-page", "lia_work_read", {"path": "note-1.md"}),
+        ("overflow-note-2", "lia_work_write", {"path": "note-2.md", "content": "Fixture note 2. " * 3000}),
     )
     _, _, seeded = run_steps([*args, str(source)], env, server, steps, EXPLICIT_TOKEN, input_text=goal + "\n")
-    for call, _, _ in steps[:-1]:
+    for call, _, _ in steps[:4]:
         read_result(seeded, call)
-    query = read_result(seeded, "overflow-query")
+    # Pi sees the latest result in full, even when older results are shortened.
+    query = read_result(server.fixture_requests[-3][2], "overflow-query")
     assert query["items"][0]["ref"] == "E1" and query["query_id"] == 1, query
+    page = read_result(server.fixture_requests[-2][2], "overflow-page")
+    assert page["text"].startswith("Fixture note 1.") and "Fixture note 2." in json.dumps(seeded)
 
     revision = "Restrict conclusions to the confirmed observations."
     server.tool_steps = ()
@@ -735,12 +765,16 @@ def verify_overflow_recovery(binary, root, source, env, server):
     assert len(requests) >= 3 and all(summary_request(item[2]) for item in requests[1:-1]), len(requests)
     original, retry = (verify_provider_request(requests[i], EXPLICIT_TOKEN) for i in (0, -1))
     assert server.answer in recovered.stdout, recovered.stderr
-    assert "Fixture note 0." in json.dumps(original) and "Fixture note 0." not in json.dumps(retry)
+    assert "Fixture note 0." not in json.dumps(original) and "Fixture note 0." not in json.dumps(retry)
+    assert "Saved body omitted from replay" in json.dumps(original)
     continuation = "Continue with the revised scope."
     _, resumed, _ = run_steps(args, env, server, (), EXPLICIT_TOKEN, input_text=continuation + "\n")
-    for payload in (original, retry, resumed):
+    for payload in (retry, resumed):
         excerpt = read_tool_reply(payload, "overflow-query")
         assert excerpt["replay_excerpt"] and excerpt["query_id"] == 1 and excerpt["example_refs"] == ["E1"], excerpt
+        work = read_tool_reply(payload, "overflow-page")
+        assert work["replay_excerpt"] and work["recover_with"] == "lia_work_read"
+        assert work["next_args"] == page["next_args"] and work["sha256"] == page["sha256"]
     for payload, expected in ((retry, (goal, revision)), (resumed, (goal, revision, continuation))):
         messages = "\n".join(message_texts(payload, "user"))
         assert NATIVE_SUMMARY in messages and finding in messages
@@ -752,6 +786,9 @@ def verify_overflow_recovery(binary, root, source, env, server):
     entries = list(map(json.loads, session.read_text(encoding="utf-8").splitlines()))
     [stored] = [item["message"] for item in entries if item.get("message", {}).get("toolCallId") == "overflow-query"]
     assert json.loads(stored["content"][0]["text"])["result"] == query
+    [write] = [part for item in entries if item.get("message", {}).get("role") == "assistant"
+               for part in item["message"]["content"] if part.get("id") == "overflow-note-0"]
+    assert write["arguments"]["content"] == "Fixture note 0. " * 2600
     [failed] = [item for item in entries if item.get("message", {}).get("stopReason") == "error"]
     assert any(item["type"] == "context_edit" and item["targetId"] == failed["id"]
                and item["replacement"] is None for item in entries)
@@ -759,7 +796,8 @@ def verify_overflow_recovery(binary, root, source, env, server):
     assert event["reason"] == "overflow" and event["will_retry"], event
     [replay] = [item["data"]["replay"] for item in entries if item.get("customType") == "lia.provider.request"
                 and item["data"]["after_compaction_id"] == event["compaction_id"]]
-    assert replay["window_tokens"] == 65_536 and replay["reduced_results"] == 1 and replay["saved_bytes"] > 0, replay
+    assert replay["window_tokens"] == 65_536 and replay["reduced_results"] == 2
+    assert replay["reduced_writes"] >= 1 and replay["saved_bytes"] > 0, replay
 
 
 def verify_investigation_leads(payload, call, field):
@@ -1219,6 +1257,7 @@ def main():
                 verify_default_investigation(binary, root, override_env, server)
                 verify_custom_reporting(binary, root, override_env, server)
                 verify_native_compaction(binary, root, source, override_env, server)
+                verify_draft_recovery(binary, root, source, override_env, server)
                 verify_overflow_recovery(binary, root, source, override_env, server)
                 verify_interrupt(args, case, override_env, server)
                 verify_local_clock(binary, root, override_env, server)

@@ -116,7 +116,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "max_record_bytes":{"type":"integer","minimum":1,"maximum":16_777_216},
             "group_index":{"type":"boolean","description":"Build an optional index for repeated normalized grouping."},
             "parser":{"type":"object","additionalProperties":false,"properties":{
-                "type":{"type":"string","enum":["native","regex","delimited","key_value","web_access"],"description":"web_access handles Common and Combined HTTP access logs including explicit offsets. Use it alone."},
+                "type":{"type":"string","enum":["native","regex","delimited","key_value","web_access"],"description":"For headered CSV/TSV, native reads column names. Set timestamp_field and timestamp_format as needed. Only delimited requires delimiter and fields. Use web_access alone for Common or Combined HTTP access logs."},
                 "pattern":{"type":"string","description":"Regex with named captures for a regex parser."},
                 "delimiter":{"type":"string","minLength":1,"maxLength":1,"description":"ASCII delimiter for a delimited parser."},
                 "fields":{"type":"array","items":{"type":"string"},"description":"Column names for a delimited parser."},
@@ -224,8 +224,8 @@ pub(crate) fn tools() -> Vec<Tool> {
             "body_offset":{"type":"integer","minimum":0,"description":"For one finding, pass its body_next_offset to continue."},
             "limit":{"type":"integer","minimum":1,"maximum":10}
         }), json!([])),
-        ("report_review", "Verify citations by draft path. Supply checks for key field claims. Compare citation_index to your draft before publishing, including each record's source and each count's filters.", json!({
-            "path":{"type":"string","description":"Relative .md draft path under work/."},
+        ("report_review", "Verify citations by draft path. Check key fields and clocks. Compare citation_index with the draft, including record sources, exact timestamps and count filters.", json!({
+            "path":{"type":"string","description":"Relative .md draft path under work/. Verification covers all cited IDs. Page previews with preview_next_args."},
             "restart":{"type":"boolean","description":"Rerun verification without snapshot, offset or check IDs. Restarting or editing does not clear mismatches."},
             "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Exact source fields or JSON Pointers. Defaults to a short evidence excerpt."},
             "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"Repeat the decode_json pointers used by query/read for each side of an inner-field check. Verify the material value, not just its outer label."},
@@ -329,7 +329,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "line_count":{"type":"integer","minimum":1,"maximum":WORK_LINE_READ_COUNT,"description":"Maximum complete lines to return. Defaults to 32 in line mode."},
             "anchor":{"type":"string","minLength":1,"maxLength":WORK_ANCHOR_BYTES,"description":"Exact unique literal to locate, up to 512 UTF-8 bytes. Omit offset."}
         }), json!(["path"])),
-        ("work_write", "Create or revise a work file. For an existing path, read it first and pass expected_sha256 even for a full rewrite.", json!({
+        ("work_write", "Supply path first. Create a new file with content. Append long sections and edit only affected passages. All changes to existing files require the current expected_sha256.", json!({
             "path":{"type":"string","description":"Relative to work/. Use .md for a report draft."}, "content":{"type":"string"},
             "expected_sha256":{"type":"string","description":"Current digest from work_read or the last successful edit."},
             "append":{"type":"boolean","description":"Append content verbatim to the current revision."},
