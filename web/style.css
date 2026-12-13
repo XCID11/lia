@@ -260,33 +260,36 @@ details { margin-top: 8px; color: var(--muted); font-size: 13px; }
 .evidence-meta dd { margin: 0; overflow-wrap: anywhere; font-family: var(--mono); }
 
 .report-reader {
-  display: grid; grid-template-columns: minmax(170px, 21%) minmax(0, 94ch); gap: 5%;
+  display: grid; grid-template-columns: clamp(180px, 18%, 240px) minmax(0, 1fr);
+  gap: clamp(24px, 2.5vw, 40px);
   border-top: 1px solid var(--border); padding-block: 26px;
 }
 .report-index {
   position: sticky; top: calc(var(--topbar-height) + 20px); align-self: start;
   display: flex; flex-direction: column; gap: 12px; align-items: start; overflow: auto;
-  max-height: calc(100dvh - var(--topbar-height) - 40px); padding-right: 18px;
+  max-height: calc(100dvh - var(--topbar-height) - 40px); padding-right: 6px;
 }
 .report-index .hint { margin-bottom: 8px; }
 .chapter { color: var(--muted); font-size: 13px; text-align: left; overflow-wrap: anywhere; }
 .chapter:hover { color: var(--ink); }
 .report-index .quiet-button { margin-top: 10px; }
 .chapter-picker { display: none; }
-.report-content { min-width: 0; color: #30343b; font-size: 16px; line-height: 1.7; overflow-wrap: anywhere; }
+.report-content { container-type: inline-size; min-width: 0; color: #30343b; font-size: 16px; line-height: 1.7; overflow-wrap: anywhere; }
 .report-content h2, .report-content h3, .report-content h4 { margin: 1.25em 0 .5em; color: var(--ink); letter-spacing: -.02em; }
-.report-content h2 { font-size: 26px; }
+.report-content h2 { font-size: 26px; text-wrap: balance; }
 .report-content h3 { font-size: 19px; scroll-margin-top: calc(var(--topbar-height) + 18px); }
 .report-content > :first-child { margin-top: 0; line-height: 1.25; }
 .report-content .table-wrap { margin: 18px 0; }
 .report-content table { min-width: 460px; }
+.report-content :is(th, td) { padding: 10px; }
 .report-content th { white-space: normal; }
 .report-content td { line-height: 1.55; min-width: 10ch; font-size: 14px; }
-.report-content td:first-child { min-width: 18ch; }
+.report-content td:first-child { min-width: clamp(18ch, 23cqi, 28ch); }
+.report-content .link-button { white-space: nowrap; }
 .report-content code { font-size: .9em; background: var(--surface); }
 .report-content details { margin-top: 28px; }
 .report-finding .item-list > li { padding: 0 0 20px; }
-@media (max-width: 850px) {
+@media (max-width: 1024px) {
   .report-reader { display: block; padding-block: 16px; }
   .report-index { position: static; flex-flow: row wrap; align-items: center; margin-bottom: 25px; }
   .report-index .hint, .report-index .quiet-button { margin: 0; }
