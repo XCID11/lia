@@ -127,9 +127,6 @@ Open the displayed URL in your browser.
 
 The dashboard shows the files under investigation, the timeline, grouping results, Findings, and reports. An LLM is not required to use the dashboard.
 
-<details>
-<summary>Explore the dashboard in four screenshots</summary>
-
 **Events** · Select a time range to narrow the record list.
 
 ![Events filtered to one hour with a per-minute histogram and matching records](samples/images/events.png)
@@ -145,8 +142,6 @@ The dashboard shows the files under investigation, the timeline, grouping result
 **Report timeline** · Compare the sequence of events with the records cited in each row.
 
 ![A report timeline showing source-local times and clickable evidence references](samples/images/timeline.png)
-
-</details>
 
 ## Architecture
 
