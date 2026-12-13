@@ -1,6 +1,6 @@
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isContextOverflow } from "@earendil-works/pi-ai";
-import { InvestigationLeads, type ReportProgress } from "./leads.ts";
+import { InvestigationLeads, type ReportProgress, verifiedRead } from "./leads.ts";
 
 type Message = Extract<SessionEntry, { type: "message" }>["message"];
 type JsonObject = Record<string, unknown>;
@@ -81,7 +81,9 @@ export class DraftProgress {
           this.#reviewAction = "Send lia_report_review with path and checks for decisive fields. Citation previews are optional.";
           break;
         case "checks_pending":
-          this.#reviewAction = "Reconcile failed checks with the draft and originals. Use replace_check for a corrected comparison.";
+          this.#reviewAction = object(data.next_args) && Array.isArray(data.next_args.retry_decode) && data.next_args.retry_decode.length
+            ? "Try the returned next_args with retry_decode before correcting comparisons with replace_check. Reopen lia_report_review by path if the arguments are missing or expired."
+            : "Reconcile failed checks with the draft and originals. Use replace_check for a corrected comparison.";
           break;
         case "publishable": {
           const limits = object(data.before_publish) ? data.before_publish : {};
@@ -239,6 +241,12 @@ function successfulToolResult(message: Extract<Message, { role: "toolResult" }>)
   return successfulReceipt(message)?.result;
 }
 
+function deliveredLookup(message: Extract<Message, { role: "toolResult" }>) {
+  const receipt = successfulReceipt(message);
+  if (!receipt || receipt.replayed || (object(receipt.presentation) && receipt.presentation.truncated)) return;
+  return receipt.result;
+}
+
 const RETRIEVABLE_TOOLS = new Set(["lia_query", "lia_read", "lia_group", "lia_count", "lia_case_state", "lia_work_read"]);
 
 function recordRefs(data: JsonObject): string[] {
@@ -278,8 +286,7 @@ function contentBytes(message: Message): number {
 
 function incompleteRead(data: JsonObject): boolean {
   return (Array.isArray(data.items) ? rows(data.items) : [data])
-    .some(item => item.next_offset != null || item.payload_available === false
-      || !["verified", "verified_prefix", "verified_indexed"].includes(String(item.original_status)));
+    .some(item => item.next_offset != null || !verifiedRead(item));
 }
 
 function workReceipt(data: JsonObject): boolean {
@@ -496,8 +503,10 @@ function unsavedProgress(branch: SessionEntry[]): string[] {
     if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
     const message = entry.message;
     if (["lia_index_source", "lia_finalize_report"].includes(message.toolName) && successfulToolResult(message)) break;
-    if (message.toolName !== "lia_read" && message.toolName !== "lia_query") continue;
-    const data = successfulToolResult(message);
+    // Original reads have their own verification-aware checkpoint. Do not
+    // recover a superseded or unavailable receipt as a generic lookup.
+    if (message.toolName !== "lia_query") continue;
+    const data = deliveredLookup(message);
     if (data) for (const ref of recordRefs(data)) refs.add(ref);
   }
   if (!refs.size) return [];
@@ -721,9 +730,9 @@ function caseCheckpoint(history: Message[], cut: string) {
     if (m.role === "user" && automaticObjective(operatorText(m) ?? "") !== undefined) break;
     if (m.role !== "toolResult") continue;
     if (tools.length < 6 && /^lia_[a-z_]{1,48}$/.test(m.toolName)) tools.unshift(m.toolName + (m.isError ? " (failed)" : ""));
-    if (m.toolName === "lia_index_source" && successfulToolResult(m)) break;
+    if (["lia_index_source", "lia_finalize_report"].includes(m.toolName) && successfulToolResult(m)) break;
     if (refs.size >= MAX_EVIDENCE || !["lia_query", "lia_read", "lia_group", "lia_count"].includes(m.toolName)) continue;
-    const result = successfulToolResult(m);
+    const result = deliveredLookup(m);
     if (!result || (m.toolName === "lia_read" && incompleteRead(result))) continue;
     const query = id(result.query_id);
     if (query) refs.add(`Q${query}`);
@@ -731,7 +740,7 @@ function caseCheckpoint(history: Message[], cut: string) {
   }
   return [
     `LIA case checkpoint. Retained from entry ${cut}.`,
-    "Use saved case state and the operator objective. Reopen evidence before relying on a value. Drafts and earlier conclusions can be wrong.",
+    "Use saved case state and the operator objective. Reuse verified values still visible in tool results. Reopen originals for missing details or fresh verification. Drafts and earlier conclusions can be wrong.",
     tools.length ? `Recent tools before the retained conversation: ${tools.join(", ")}.` : "",
     refs.size ? `Recent lookup references: ${[...refs].slice(0, MAX_EVIDENCE).join(", ")}.` : "",
   ].filter(Boolean).join("\n");
@@ -840,10 +849,10 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
       if (options.automatic) reminder.push("Automatic mode requires a reviewed, published report for the current objective. State remaining limitations.");
       if (saved.available && !saved.uncertain.length && (pressure.recovery || current.some(e => e.type === "compaction"))) {
         if (report) reminder.push(...report.checkpoint());
-        if (!report?.drafting && !work.length) {
-          const pending = restoreLeads(current).checkpoint(saved.evidence.map(id => `E${id}`), shownExamples);
-          if (pending) reminder.push(pending);
-          else if (!saved.findings.length && !saved.openTasks.length && !shownExamples.size) reminder.push(...unsavedProgress(current));
+        if (!work.length) {
+          const pending = restoreLeads(current).checkpoint(saved.evidence.map(id => `E${id}`), shownExamples, report?.drafting);
+          if (pending) reminder.push(options.redact(pending));
+          else if (!report?.drafting && !saved.findings.length && !saved.openTasks.length && !shownExamples.size) reminder.push(...unsavedProgress(current));
         }
       }
       caseNote = [`LIA case ${options.caseId}. Saved case data and work receipts.`,

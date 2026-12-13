@@ -144,6 +144,7 @@ impl Context<'_> {
                         draft_sha256: &draft_sha256,
                         scope_sha256: &scope_sha256,
                         rendered_sha256: &rendered_sha256,
+                        content_sha256: &citations.content_sha256(&markdown),
                     },
                 )?;
                 return self
@@ -364,7 +365,25 @@ impl Context<'_> {
                 (first_warnings && key == "warning_offset") || allowed.contains(&key.as_str())
             })
         };
-        if request.warning_offset.is_some() {
+        ensure!(
+            request.detail.is_some() || !options.contains_key("expected_detail_sha256"),
+            "Omit expected_detail_sha256 except when paging one F or Q with detail. Use expected_sha256 for the draft."
+        );
+        if options.contains_key("retry_decode") {
+            ensure!(
+                only(&[
+                    "path",
+                    "snapshot",
+                    "expected_sha256",
+                    "retry_decode",
+                    "decode_json"
+                ]) && request.snapshot.is_some()
+                    && request.expected_sha256.is_some()
+                    && !request.retry_decode.is_empty()
+                    && !request.decode_json.is_empty(),
+                "Copy the complete retry_decode next_args alone. To refresh them, send only path."
+            );
+        } else if request.warning_offset.is_some() {
             ensure!(
                 only(&["path", "warning_offset", "expected_sha256"]),
                 "Invalid arguments: omit warning_offset when submitting checks. To page warnings, copy citation_warning_next_args alone."
@@ -447,7 +466,8 @@ impl Context<'_> {
             }
             return Ok(page);
         }
-        let scope_sha256 = crate::report_review::scope_sha256(self.state, markdown)?;
+        let citations = Citations::scan(markdown);
+        let scope_sha256 = ReviewScope::read(self.state, &citations)?.sha256()?;
         // An edit invalidates the live review. Preserve a small, explicitly
         // revision-bound set of new checks for a fresh review on confirmation.
         // Replacements and resolutions must stay tied to their prior audit.
@@ -465,6 +485,7 @@ impl Context<'_> {
                 draft_sha256: &draft_sha256,
                 scope_sha256: &scope_sha256,
                 rendered_sha256: &rendered_sha256,
+                content_sha256: &citations.content_sha256(markdown),
             },
             read,
         )?;

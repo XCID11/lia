@@ -1896,6 +1896,7 @@ fn standalone_review_recovers_current_failures_and_archives_revised_claims() -> 
         ]}),
     )?;
     let reasons = json!([{"check_id":blocked["failed_checks"][0]["check_id"],
+        "evidence_id":1,"field":"status",
         "reason":"The revised text discloses that the observed status is unconfirmed."}]);
     assert!(
         context
@@ -1947,6 +1948,25 @@ fn standalone_review_recovers_current_failures_and_archives_revised_claims() -> 
     assert_eq!(changed["failed_checks"][0]["status"], "mismatch");
     assert_eq!(changed["review_progress"]["historical_check_count"], 1);
     assert_eq!(changed["review_progress"]["current_check_count"], 0);
+    let before = state.report_review_checks(path)?;
+    for (key, bad) in [
+        ("evidence_id", json!(2)),
+        ("field", json!("phase")),
+        ("clock", json!("local_timestamp")),
+        ("reason", json!("The revised claim concerns [E2].")),
+    ] {
+        let mut wrong = reasons.clone();
+        wrong[0][key] = bad;
+        assert!(
+            context
+                .execute(
+                    "report_review",
+                    &json!({"path":path,"resolve_checks":wrong})
+                )
+                .is_err()
+        );
+        assert_eq!(state.report_review_checks(path)?, before);
+    }
     let resolved = context.execute(
         "report_review",
         &json!({"path":path,"resolve_checks":reasons}),
@@ -2479,6 +2499,12 @@ fn review_distinguishes_source_edges_matched_bounds_and_finding_times() -> Resul
     let source = &clocks["items"][0];
     assert_eq!(source["records"], 4);
     assert_eq!(source["local"]["min_ref"], "E2");
+    let edges = &review["before_publish"]["file_order_warnings"];
+    assert_eq!(edges["total"], 2);
+    assert_eq!(edges["items"][0]["first_record_ref"], "E1");
+    assert_eq!(edges["items"][0]["min_ref"], "E2");
+    assert_eq!(edges["items"][1]["last_record_ref"], "E4");
+    assert_eq!(edges["items"][1]["max_ref"], "E3");
     assert_eq!(
         source["file_order_warnings"]["local"],
         json!({
@@ -2540,6 +2566,7 @@ fn review_distinguishes_source_edges_matched_bounds_and_finding_times() -> Resul
         })
     );
     assert_eq!(&coverage["indexed_sources_at_review"], clocks);
+    assert_eq!(&updated["before_publish"]["file_order_warnings"], edges);
     context.execute("finalize_report", &publish)?;
     let saved: Value = serde_json::from_slice(&fs::read(root.join("reports/test.evidence.json"))?)?;
     assert_eq!(&saved["mechanical_review"]["coverage"], coverage);
@@ -2552,6 +2579,141 @@ fn review_distinguishes_source_edges_matched_bounds_and_finding_times() -> Resul
         saved["queries"][0]["measurement"]["time_bounds"],
         count["time_bounds"]
     );
+    Ok(())
+}
+
+#[test]
+fn retry_only_authorized_decoders_and_keep_unmatched_claims_blocking() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("case");
+    fs::create_dir(&root)?;
+    let source = fixture.path().join("samples.jsonl");
+    let row = |data: Value| json!({"bundle":data.to_string()});
+    let first = row(json!({"from":"lake","to":"ridge","tag":"t42","n":3,"ok":true}));
+    let second = row(json!({"id":"t42","stage":"arrived","n":3,"ok":true}));
+    fs::write(&source, format!("{first}\n{second}\n"))?;
+    let mut conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    crate::reference::register(&conn)?;
+    ingest::import(&mut conn, &[source], &ImportOptions::default())?;
+    let state = State::open(&root.join("investigation.sqlite"))?;
+    let files = CaseFiles::new(&root, None)?;
+    let mut context = Context {
+        conn: &conn,
+        state: &state,
+        session: "audit",
+        cancelled: &AtomicBool::new(false),
+        evidence: &mut EvidencePager::default(),
+        groups: &mut GroupPager::default(),
+        reviews: &mut Reviews::default(),
+        files: &files,
+        case_id: "fixture",
+    };
+    let path = "check.md";
+    let draft = context.execute(
+        "work_write",
+        &json!({"path":path,"content":"Sent [E1]. Four arrived [E2]."}),
+    )?;
+    let first = context.execute(
+        "report_review",
+        &json!({"path":path,"checks":[
+            {"evidence_id":1,"field":"/bundle/from","role":"actor","equals":"lake"},
+            {"evidence_id":1,"field":"/bundle/to","role":"target","equals":"ridge"},
+            {"evidence_id":1,"field":"/bundle/tag","equals":{"evidence_id":2,"field":"/bundle/id"}},
+            {"evidence_id":1,"field":"/bundle/n","equals":3},
+            {"evidence_id":1,"field":"/bundle/ok","equals":true},
+            {"evidence_id":2,"field":"/bundle/stage","role":"outcome","equals":"arrived"},
+            {"evidence_id":2,"field":"/bundle/ok","equals":true},
+            {"evidence_id":2,"field":"/bundle/n","equals":4}
+        ]}),
+    )?;
+    assert_eq!(first["unpassed_checks"], 8);
+    assert_eq!(first["failed_checks"][0]["recovery"], "retry_decode");
+    assert_eq!(
+        first["next_args"]["retry_decode"],
+        json!([1, 2, 3, 4, 5, 6, 7, 8])
+    );
+    let reasons = json!({"path":path,"resolve_checks":[{"check_id":8,"evidence_id":2,
+        "field":"/bundle/n","reason":"The quantity is now identified as uncertain [E2]."}]});
+    let cited = context.execute(
+        "work_write",
+        &json!({"path":path,"expected_sha256":draft["sha256"],
+        "content":"Sent [E1] [E2]. Four arrived [E2]."}),
+    )?;
+    assert!(
+        context
+            .execute("report_review", &first["next_args"])
+            .is_err()
+    );
+    *context.reviews = Reviews::default();
+    let reopened = context.execute("report_review", &json!({"path":path}))?;
+    assert!(
+        context
+            .execute("report_review", &reasons)
+            .unwrap_err()
+            .to_string()
+            .contains("Citation or whitespace")
+    );
+    let draft = context.execute(
+        "work_write",
+        &json!({"path":path,"expected_sha256":cited["sha256"],
+        "content":"Sent [E1]. Quantity uncertain [E2]."}),
+    )?;
+    assert!(
+        context
+            .execute("report_review", &reopened["next_args"])
+            .is_err()
+    );
+    let fresh = context.execute("report_review", &json!({"path":path}))?;
+    assert!(
+        context
+            .execute("report_review", &reasons)
+            .unwrap_err()
+            .to_string()
+            .contains("retry_decode")
+    );
+    let retry = &fresh["next_args"];
+    assert_eq!(retry["decode_json"], json!(["/bundle"]));
+    let mut bad = retry.clone();
+    bad["decode_json"] = json!(["/wrong"]);
+    assert!(context.execute("report_review", &bad).is_err());
+    bad = retry.clone();
+    bad["expected_detail_sha256"] = draft["sha256"].clone();
+    assert!(
+        context
+            .execute("report_review", &bad)
+            .unwrap_err()
+            .to_string()
+            .contains("expected_detail_sha256")
+    );
+    let retried = context.execute("report_review", retry)?;
+    assert_eq!(retried["updated_checks"], 8);
+    assert_eq!(retried["added_checks"], 0);
+    assert_eq!(retried["unpassed_checks"], 1);
+    assert_eq!(retried["failed_checks"][0]["status"], "mismatch");
+    assert_eq!(retried["failed_checks"][0]["check_id"], 8);
+    assert_eq!(retried["failed_checks"][0]["expected"], 4);
+    assert_eq!(retried["failed_checks"][0]["actual"], 3);
+    assert_eq!(
+        retried["review_progress"]["coverage"]["matches_at_review"]["cross_record_comparisons"],
+        1
+    );
+    assert!(retried["next_args"].get("retry_decode").is_none());
+    assert!(context.execute("report_review", retry).is_err());
+    assert!(
+        context
+            .execute("finalize_report", &json!({"path":path,"title":"Audit"}))
+            .is_err()
+    );
+    let history = state.report_review_checks(path)?.unwrap();
+    for check in history["checks"].as_array().unwrap() {
+        let attempts = check["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0]["result"]["reason"], "decode_json_required");
+        for key in ["record_id", "field", "expected", "role"] {
+            assert_eq!(attempts[0]["result"][key], attempts[1]["result"][key]);
+        }
+    }
     Ok(())
 }
 

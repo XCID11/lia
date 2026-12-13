@@ -181,6 +181,7 @@ test("automatic checkpoints retain only references from successful evidence look
     assert.equal(compaction.firstKeptEntryId, "tail");
     assert.equal(compaction.tokensBefore, 9650);
     assert.match(compaction.summary, /E3/);
+    assert.match(compaction.summary, /Reuse verified values.*Reopen originals/);
     assert.match(compaction.summary, /Q17, E8/);
     assert.doesNotMatch(compaction.summary, /Previous observation|Invented|E999|E10[123]|Q222|secret|x{10}/);
   }
@@ -217,6 +218,64 @@ test("a saved finding and task do not hide independent observations after a cut"
   assert.doesNotMatch(line, /E4|E6|untrusted label/);
   assert.match(message.content, /F1/);
   assert.match(message.content, /T1/);
+});
+
+test("a cut retains direct reads outside known Finding links, including while starting a draft", async () => {
+  const report = new ReportProgress();
+  const record = { original_status: "verified", parsed_fields: { kind: "private value" } };
+  const history = [user, tool("read", { items: [
+    { ...record, ref: "E1" }, { ...record, ref: "E2" }, { ...record, ref: "E3" },
+    { ref: "E4", original_status: "verified_prefix", parsed_fields_json: '{"/number":9007199254740993}' },
+    { ref: "E5", original_status: "verified_indexed", raw_message: "private text", next_offset: 18,
+      neighbors: [{ ...record, ref: "E6" }] },
+    { ...record, ref: "E7", parsed_fields: { "/label=private/data": 12, "unsafe\nkey": true } },
+  ] }), ...save(1, 1, 2), tool("edit_node", { id: 1, evidence: [2] }),
+  tool("query", { items: Array.from({ length: 40 }, (_, n) => ({ ref: `E${n + 100}` })) })];
+  const runtime = fixture({ history, report, state: {
+    findings: { items: [{ id: 2, evidence: [3] }] }, open_todos: [{ id: 1 }],
+  } });
+  const prior = note => note.split("\n").find(line => line.startsWith("Prior reads"));
+  const checkpoint = prior(await runtime.afterCut());
+  assert.match(checkpoint, /E1 \(verified, kind\).*E4 \(verified_prefix, \/number\).*E5 \(verified_indexed, excerpt\).*E7/);
+  assert.doesNotMatch(checkpoint, /E[236]|private|unsafe|9007199/);
+  report.startReporting();
+  const draft = await runtime.afterCut();
+  assert.equal(prior(draft), checkpoint);
+  assert.match(draft, /lia_work_write/);
+  assert.doesNotMatch(draft, /lia_finding/);
+  const leads = restoreLeads(runtime.branch);
+  const skill = leads.take();
+  assert.deepEqual(skill.prior_reads.map(read => read.ref), ["E1", "E3", "E4", "E5", "E7"]);
+  assert.doesNotMatch(JSON.stringify(skill), /private|unsafe|9007199/);
+  const review = { direct_citations: { findings: [1], evidence: [1, 7] }, citation_index: { entries: { E3: {} } } };
+  assert.equal(leads.take({ ...review, direct_citations_omitted: { evidence: 1 } }), undefined);
+  assert.equal(leads.take(review, 12), undefined);
+  assert.deepEqual(leads.take(review).prior_reads.map(read => read.ref), ["E4", "E5"]);
+});
+
+test("read reminders ignore undelivered and superseded receipts and remain bounded", async () => {
+  const invalid = [user, result("old"), result("changed", { original_status: "changed" }),
+    { ...result("failed"), isError: true }, ...[{ replayed: true }, { presentation: { truncated: true } }].map(metadata =>
+      ({ ...result("a"), content: [text(JSON.stringify({ status: "completed", ...metadata,
+        result: { ref: "E3", original_status: "verified" } }))] }))];
+  const runtime = fixture({ history: invalid });
+  assert.doesNotMatch(await runtime.afterCut(), /E3/);
+  assert.doesNotMatch(runtime.compact("threshold", invalid.slice(2)).compaction.summary, /E3/);
+  assert.doesNotMatch(runtime.compact("threshold", [result("old"), tool("finalize_report", { id: 1 })]).compaction.summary, /E3/);
+  assert.equal(restoreLeads(runtime.branch).take(), undefined);
+  const history = Array.from({ length: 80 }, (_, n) => result(String(n), {
+    ref: `E${n + 1}`, parsed_fields: { ["a".repeat(40)]: "value" },
+  }));
+  const leads = restoreLeads(fixture({ history }).branch);
+  assert.ok(Buffer.byteLength(leads.checkpoint([])) < 1400);
+  const skill = leads.take();
+  assert.equal(skill.prior_reads.length, 12);
+  assert.ok(Buffer.byteLength(JSON.stringify(skill)) <= 3072);
+  assert.equal(skill.prior_reads[0].ref, "E49");
+  for (const end of [tool("finalize_report", { id: 1 }), tool("index_source", { replaced_sources: 1 }),
+    { role: "user", content: "<lia-investigation-objective>\nNext\n</lia-investigation-objective>" }]) {
+    assert.equal(restoreLeads(fixture({ history: [...history, end] }).branch).take(), undefined);
+  }
 });
 
 test("cuts keep the current deliverable without restarting discovery or inheriting an old automatic request", async () => {
@@ -308,6 +367,50 @@ test("aggregate reuse needs matching measurements and leaves new pages or scopes
   assert.equal(report.observe("count", { query_id: 9 }, JSON.stringify).query_id, 9);
   report.observe("index_source", {}, JSON.stringify);
   assert.equal(observe(full), undefined);
+});
+
+test("reuse recognizes only wholly repeated selections across reordered and split batches", () => {
+  const report = new ReportProgress();
+  const observe = (...items) => report.observe("read", { items }, JSON.stringify);
+  const first = { ref: "E1", original_status: "verified", parsed_fields: { code: 4, tag: "private" } };
+  const second = { ref: "E2", original_status: "verified_prefix", parsed_fields: { code: 8 } };
+  assert.equal(observe(first, second), undefined);
+  report.startReporting();
+  assert.equal(observe(first, { ...second, parsed_fields: { other: false } }), undefined);
+  const hint = observe({ ...second, parsed_fields: { other: false, code: 8 } }, { ...first, parsed_fields: { tag: "private" } });
+  assert.equal(hint.code, "reused_read");
+  assert.match(hint.next, /lia_work_write/);
+  assert.doesNotMatch(JSON.stringify(hint), /private/);
+  assert.equal(observe(first), undefined);
+  report.observe("index_source", {}, JSON.stringify);
+  assert.equal(observe(first), undefined);
+});
+
+test("reuse preserves status, revision, type and exact integers and skips unresolved reads", () => {
+  const first = { ref: "E1", original_status: "verified", sha256: "a".repeat(64), parsed_fields: { code: 4 } };
+  const invalid = [{ original_status: "changed" }, { original_status: ["verified"] }, { payload_available: false },
+    { materialized: true }, { verification_mode: "unverified" }];
+  for (const patch of [...invalid, { original_status: "verified_indexed" }, { sha256: "b".repeat(64) },
+    { parsed_fields: { code: "4" } }, { original_record_truncated: true }, { omitted_fields: ["extra"] },
+    { missing_fields: ["extra"] }, { ambiguous_fields: ["extra"] }, { neighbors: [first] },
+    { decode_json_status: { "/entry": "invalid_json" } }]) {
+    const report = new ReportProgress();
+    report.observe("read", first, JSON.stringify);
+    assert.equal(report.observe("read", { ...first, ...patch }, JSON.stringify), undefined);
+    if (invalid.includes(patch)) assert.equal(report.observe("read", first, JSON.stringify), undefined);
+  }
+  const report = new ReportProgress();
+  const read = patch => report.observe("read", { ...first, parsed_fields: undefined, ...patch }, JSON.stringify);
+  assert.equal(read({ parsed_fields_json: '{"number":9007199254740992}' }), undefined);
+  const exact = { parsed_fields_json: '{"number":9007199254740993}' };
+  assert.equal(read(exact), undefined);
+  assert.equal(read(exact).code, "reused_read");
+  report.observe("finalize_report", {}, JSON.stringify);
+  const raw = { raw_message: "original", offset: 0, truncated: false };
+  assert.equal(read(raw), undefined);
+  assert.equal(read({ ...raw, next_offset: 100 }), undefined);
+  assert.equal(read({ ...raw, offset: 1 }), undefined);
+  assert.equal(read(raw).code, "reused_read");
 });
 
 test("lead reminders separate retrieval, accepted edits and direct or linked draft references", () => {
@@ -408,6 +511,11 @@ test("field checks take priority over paging the citation preview", () => {
   assert.match(progress.action(), /path and checks/);
   progress.observe({ review_state: "checks_pending" });
   assert.match(progress.action(), /replace_check/);
+  progress.observe({ review_state: "checks_pending", next_args: { retry_decode: [1, 2], snapshot: "expired" } });
+  assert.match(progress.action(), /next_args.*retry_decode.*replace_check/);
+  assert.doesNotMatch(progress.action(), /snapshot/);
+  progress.observe({ review_state: "checks_pending", next_args: { retry_decode: [] } });
+  assert.doesNotMatch(progress.action(), /retry_decode/);
   progress.observe({ review_state: "publishable" });
   assert.match(progress.action(), /lia_finalize_report/);
   progress.observe({ review_state: "restart_required" });

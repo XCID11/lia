@@ -218,6 +218,8 @@ class Provider(BaseHTTPRequestHandler):
                 elif call in MISSING_REPLACEMENT_CALLS or call == LINE_EDIT_CALL:
                     source_lines = read_tool_reply(payload, LINE_READ_CALL)["result"]
                     args = dict(args, expected_sha256=source_lines["sha256"])
+                elif call == "second-retry-decode":
+                    args = read_result(payload, "second-encoded")["next_args"]
                 elif call == EDIT_CALL:
                     review = read_tool_reply(payload, BAD_REVIEW_CALL)["result"]
                     issue = next(warning for warning in review["citation_warnings"] if warning["blocking"])
@@ -294,6 +296,7 @@ def verify_archive(archive, root):
     assert (app / "pi" / "extension" / "lia.ts").is_file()
     assert (app / "pi" / "extension" / "compaction.ts").is_file()
     assert (app / "pi" / "extension" / "leads.ts").is_file()
+    assert (app / "pi" / "extension" / "comparisons.ts").is_file()
     assert (app / "pi" / "prompts" / "SYSTEM.md").is_file()
     assert (app / "pi" / "skills" / "log-discovery" / "SKILL.md").is_file()
     assert not (app / "pi" / "skills" / "evtxecmd").exists()
@@ -306,9 +309,10 @@ def verify_archive(archive, root):
     if os.name != "nt":
         binary.chmod(0o700)
         (app / "pi" / "node" / "bin" / "node").chmod(0o700)
-    subprocess.run([str(app / "pi" / "node" / "bin" / f"node{suffix}"), "--no-warnings",
-                    str(Path(__file__).with_name("test-compaction.mjs")),
-                    str(app / "pi" / "extension" / "compaction.ts")], check=True)
+    for module in ("compaction", "comparisons"):
+        subprocess.run([str(app / "pi" / "node" / "bin" / f"node{suffix}"), "--no-warnings",
+                        str(Path(__file__).with_name(f"test-{module}.mjs")),
+                        str(app / "pi" / "extension" / f"{module}.ts")], check=True)
     return binary
 
 
@@ -391,7 +395,11 @@ def run_investigation(args, source, case, original_sha, env, server):
     ), objectives
     expected_skill = (Path(args[0]).parent / "pi" / REPORTING_SKILL).read_bytes()
     verify_reporting_skill(last, expected_skill, origin="bundled", call=AUTOMATIC_REPORTING_CALL)
-    assert "investigation_leads" not in read_tool_reply(last, AUTOMATIC_REPORTING_CALL)
+    # The saved finding covers a count only. The verified original is still unlinked.
+    leads = read_tool_reply(last, AUTOMATIC_REPORTING_CALL)["investigation_leads"]
+    assert [item["ref"] for item in leads["prior_reads"]] == ["E1"], leads
+    assert leads["prior_reads"][0]["original_status"] == "verified", leads
+    assert not leads["singletons"] and "fixture original line" not in json.dumps(leads), leads
     verify_reporting_trace(args, env, DRAFT_CALL, expected_skill, origin="bundled", published=True)
     indexed = read_result(last, "fixture-index")
     assert indexed["source_id"] == 1 and indexed["records"] == 1, indexed
@@ -1020,7 +1028,8 @@ def verify_default_investigation(binary, root, env, server):
     case = root / "default objective case"
     source = root / "actions.jsonl"
     source.write_text("".join(
-        json.dumps({"action": action, "nested": {"state": action}, "detail": "x" * 820 if i < 3 else "short"}) + "\n"
+        json.dumps({"action": action, "nested": {"state": action}, "detail": "x" * 820 if i < 3 else "short",
+                    "batch": "synthetic-8214" if i < 2 else None, "encoded": json.dumps({"value": i})}) + "\n"
         for i, action in enumerate(("ordinary", "ordinary", "seen", "pending"))
     ), encoding="utf-8")
     args = [str(binary), "-w", str(case)]
@@ -1089,7 +1098,13 @@ def verify_default_investigation(binary, root, env, server):
              *LEAD_STEPS, ("discovery", "lia_skill", {"name": "log-discovery"}),
              LOAD_REPORTING, ("recovered", "lia_read", {"id": "E1"}),
              ("more", "lia_read", {"ids": ["E2", "E3"], "fields": ["detail"]}),
-             (DEFAULT_DRAFT_CALL, "lia_work_write", second_draft), *DEFAULT_REPORT_STEPS[1:])
+             ("pairs", "lia_read", {"ids": ["E1", "E2"], "fields": ["batch"]}),
+             (DEFAULT_DRAFT_CALL, "lia_work_write", second_draft), DEFAULT_REPORT_STEPS[1],
+             ("encoded", "lia_report_review", {"path": "second.md", "add_checks": True, "checks": [
+                 {"evidence_id": 1, "field": "/encoded/value", "equals": 0},
+                 {"evidence_id": 2, "field": "/encoded/value", "equals": 1},
+             ]}),
+             ("retry-decode", "lia_report_review", {}), DEFAULT_REPORT_STEPS[2])
     server.tool_steps = [(f"second-{call}", tool, dict(values, path="second.md") if "path" in values else values)
                          for call, tool, values in steps]
     server.output_limited = True
@@ -1109,7 +1124,16 @@ def verify_default_investigation(binary, root, env, server):
     assert discovery["name"] == "log-discovery" and "investigation_leads" not in discovery, discovery
     verify_reporting_skill(last, expected_skill, origin="bundled", call=f"second-{REPORTING_CALL}")
     verify_investigation_leads(last, f"second-{REPORTING_CALL}", "/nested/state")
-    review = read_tool_reply(last, f"second-{REVIEW_CALL}")["investigation_leads"]
+    reviewed = read_tool_reply(last, f"second-{REVIEW_CALL}")
+    pairs = reviewed["comparison_candidates"]
+    assert pairs["checks"] == [{"evidence_id": 1, "field": "batch",
+                                "equals": {"evidence_id": 2, "field": "batch"}}], pairs
+    assert "synthetic-8214" not in json.dumps(pairs)
+    assert read_result(last, "second-encoded")["next_args"]["retry_decode"] == [2, 3]
+    retried = read_result(last, "second-retry-decode")
+    assert retried["publishable"] and retried["updated_checks"] == 2, retried
+    review = reviewed["investigation_leads"]
+    assert [item["ref"] for item in review["prior_reads"]] == ["E3"], review
     assert not review["singletons"], review
     assert [sample["ref"] for sample in review["retrieved_singletons"]] == ["E3"], review
     assert review["omitted_on_prior_pages"] == [{"ref": "E2", "fields": ["detail"]}], review

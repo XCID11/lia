@@ -2088,7 +2088,7 @@ fn clock_bounds_sql(filter: &str, per_source: bool) -> String {
                max(row(byte_offset, id, utc_clock, local_clock)) AS tail",
             "GROUP BY source_id",
             format!(
-                ", {}, {}, {}, {}",
+                ", {}, {}, {}, {}, head[2], tail[2]",
                 label("head[3]", false),
                 label("tail[3]", false),
                 label("head[4]", true),
@@ -2162,6 +2162,11 @@ pub(crate) fn indexed_source_bounds(conn: &Connection, sources: &[i64]) -> Resul
             result["source_id"] = json!(row.get::<_, i64>(3)?);
             result["records"] = json!(row.get::<_, i64>(0)?);
             flag_clock_edges(&mut result);
+            if result.get("file_order_warnings").is_some() {
+                // Both clocks share physical endpoints, including undated records.
+                result["first_record_ref"] = json!(format!("E{}", row.get::<_, i64>(16)?));
+                result["last_record_ref"] = json!(format!("E{}", row.get::<_, i64>(17)?));
+            }
             Ok(result)
         })?
         .collect::<duckdb::Result<Vec<_>>>()?)
@@ -4459,6 +4464,8 @@ mod tests {
             "UPDATE sources SET active=false, archived=true WHERE id=1",
             [],
         )?;
+        // An additive import can assign a higher ID at an earlier offset.
+        conn.execute("UPDATE records SET id=7 WHERE id=1", [])?;
         fs::remove_file(original)?;
         assert!(indexed_source_bounds(&conn, &[])?.is_empty());
         let bounds = indexed_source_bounds(&conn, &[2, 1])?;
@@ -4467,16 +4474,19 @@ mod tests {
             bounds[0],
             json!({
                 "source_id":1, "records":3,
+                "first_record_ref":"E7","last_record_ref":"E3",
                 "file_order_warnings":{"local":{"first_record_timestamp":"earlier_records_exist","last_record_timestamp":"undated"}},
                 "local":{"known":2,
                     "min":"2026-01-01T04:05:06.000000003", "min_ref":"E2",
-                    "max":"2026-01-01T04:05:06.000000025", "max_ref":"E1",
+                    "max":"2026-01-01T04:05:06.000000025", "max_ref":"E7",
                     "first_record_timestamp":"2026-01-01T04:05:06.000000025",
                     "last_record_timestamp":null}
             })
         );
         assert_eq!(bounds[1]["source_id"], 2);
         assert_eq!(bounds[1]["records"], 2);
+        assert_eq!(bounds[1]["first_record_ref"], "E4");
+        assert_eq!(bounds[1]["last_record_ref"], "E5");
         assert_eq!(bounds[1]["utc"]["known"], 1);
         assert_eq!(bounds[1]["utc"]["first_record_timestamp"], Value::Null);
         assert_eq!(

@@ -260,9 +260,13 @@ pub(crate) fn tools() -> Vec<Tool> {
             "offset":{"type":"integer","minimum":0,"description":"Copy preview_next_args or detail next_args one page at a time. Page sizes vary."},
             "snapshot":{"type":"string","description":"Copy preview_next_args to continue optional citation previews. If lost, send only path to recover progress."},
             "add_checks":{"type":"boolean","description":"Use true with check_id to replace failed checks on an active review. Omit for new checks."},
-            "resolve_checks":{"type":"array","maxItems":crate::report_receipt::MAX_RESOLVE_CHECKS,"description":"After removing or qualifying the unsupported claim in the rendered report, review the edited draft again. Then send path and resolve_checks to record it as unverified.","items":{
-                "type":"object","additionalProperties":false,"required":["check_id","reason"],"properties":{
+            "retry_decode":{"type":"array","minItems":1,"maxItems":crate::report_review::MAX_CHECKS,"uniqueItems":true,"items":{"type":"integer","minimum":1},"description":"Copy next_args alone to recheck these IDs with the suggested JSON boundaries and original expectations."},
+            "resolve_checks":{"type":"array","maxItems":crate::report_receipt::MAX_RESOLVE_CHECKS,"description":"After withdrawing or qualifying a claim, review the edit. Copy its failed check ID, record as evidence_id and field or clock, then explain the change.","items":{
+                "type":"object","additionalProperties":false,"required":["check_id","evidence_id","reason"],"properties":{
                     "check_id":{"type":"integer","minimum":1},
+                    "evidence_id":{"type":"integer","minimum":1},
+                    "field":{"type":"string","minLength":1},
+                    "clock":review_checks["items"]["properties"]["clock"],
                     "reason":{"type":"string","description":"Explain how the report addresses the unsupported claim in 1–512 UTF-8 bytes."}
                 }
             }},

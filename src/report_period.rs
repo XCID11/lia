@@ -91,6 +91,45 @@ pub(crate) fn review(markdown: &str, sources: &Value) -> Option<Value> {
     }))
 }
 
+// A correct summary range says nothing about claims elsewhere that rely on
+// file order. Pair each flagged physical endpoint with a dated counterexample
+// from that source and clock, independently of the reported interval.
+pub(crate) fn file_order_warnings(sources: &Value) -> Option<Value> {
+    let mut items = Vec::new();
+    let mut total = 0;
+    for source in sources["items"].as_array()? {
+        for clock in ["local", "utc"] {
+            for (edge, edge_ref, bound, bound_ref) in [
+                (
+                    "first_record_timestamp",
+                    "first_record_ref",
+                    "min",
+                    "min_ref",
+                ),
+                ("last_record_timestamp", "last_record_ref", "max", "max_ref"),
+            ] {
+                let Some(reason) = source["file_order_warnings"][clock][edge].as_str() else {
+                    continue;
+                };
+                total += 1;
+                if items.len() < 2 {
+                    items.push(json!({
+                        "source_id":source["source_id"], "clock":clock, "reason":reason,
+                        (edge):source[clock][edge], (edge_ref):source[edge_ref],
+                        (bound):source[clock][bound], (bound_ref):source[clock][bound_ref],
+                    }));
+                }
+            }
+        }
+    }
+    (total > 0).then(|| {
+        json!({
+            "advisory":true, "scope":sources["scope"], "omitted_sources":sources["omitted_sources"],
+            "total":total, "omitted":total-items.len(), "items":items
+        })
+    })
+}
+
 // Read dates and clocks before looking for separate numbers. A date or a
 // citation identifier alone is a poor indication of a quantitative claim.
 static PERIOD: LazyLock<Regex> = LazyLock::new(|| {
@@ -421,6 +460,48 @@ mod tests {
         format!(
             "# Review\r\n\r\n| Field | Value |\r\n|---|---|\r\n| Investigation time range | {value} |"
         )
+    }
+
+    #[test]
+    fn file_order_is_advisory_even_when_the_summary_period_is_correct() {
+        let mut sources = bounds();
+        sources["scope"] = json!("whole_index_of_cited_records");
+        let source = &mut sources["items"][0];
+        source["first_record_ref"] = json!("E8");
+        source["last_record_ref"] = json!("E3");
+        source["utc"]["last_record_timestamp"] = Value::Null;
+        source["utc"]["max_ref"] = json!("E4");
+        source["file_order_warnings"] = json!({
+            "local":{"first_record_timestamp":"earlier_records_exist"},
+            "utc":{"last_record_timestamp":"undated"}
+        });
+        let range = draft("2025-06-01 10:00:01.123456789 through 2025-06-01 10:00:10.123456700");
+        assert!(review(&range, &sources).is_none());
+        let warnings = file_order_warnings(&sources).unwrap();
+        assert_eq!(warnings["advisory"], true);
+        assert_eq!(warnings["scope"], "whole_index_of_cited_records");
+        assert_eq!(
+            warnings["items"],
+            json!([
+                {"source_id":7,"clock":"local","reason":"earlier_records_exist",
+                 "first_record_ref":"E8","first_record_timestamp":"2025-06-01T10:00:02.000000000",
+                 "min_ref":"E2","min":"2025-06-01T10:00:01.123456789"},
+                {"source_id":7,"clock":"utc","reason":"undated",
+                 "last_record_ref":"E3","last_record_timestamp":null,
+                 "max_ref":"E4","max":"2025-06-01T08:00:10.123456700Z"}
+            ])
+        );
+        let mut other = sources["items"][0].clone();
+        other["source_id"] = json!(9);
+        sources["items"].as_array_mut().unwrap().push(other);
+        sources["omitted_sources"] = json!(3);
+        let bounded = file_order_warnings(&sources).unwrap();
+        assert_eq!(bounded["total"], 4);
+        assert_eq!(bounded["omitted"], 2);
+        assert_eq!(bounded["omitted_sources"], 3);
+        assert_eq!(bounded["items"], warnings["items"]);
+        assert!(bounded.to_string().len() < 800);
+        assert!(file_order_warnings(&json!({"items":[{"source_id":9}]})).is_none());
     }
 
     #[test]

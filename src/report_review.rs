@@ -99,6 +99,8 @@ pub(crate) struct Request {
     #[serde(default)]
     pub(crate) add_checks: bool,
     #[serde(default)]
+    pub(crate) retry_decode: Vec<u64>,
+    #[serde(default)]
     pub(crate) decode_json: Vec<String>,
     #[serde(default)]
     pub(crate) checks: Vec<FieldCheck>,
@@ -112,6 +114,8 @@ impl Request {
     pub(crate) fn validate_draft_sha256(&self, draft_sha: &str) -> Result<()> {
         let message = if self.warning_offset.is_some() {
             "The draft changed. Restart citation warnings with warning_offset zero."
+        } else if !self.retry_decode.is_empty() {
+            "The draft changed. Send only path to review the new draft and refresh retry_decode next_args."
         } else {
             "The draft changed. Read its current raw SHA-256 before continuing the review."
         };
@@ -197,6 +201,9 @@ impl ReviewClock {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResolveCheck {
     pub(crate) check_id: u64,
+    pub(crate) evidence_id: i64,
+    pub(crate) field: Option<String>,
+    pub(crate) clock: Option<ReviewClock>,
     pub(crate) reason: String,
 }
 
@@ -549,7 +556,8 @@ fn review_source_bounds(conn: &Connection, sources: &BTreeSet<i64>) -> Result<Op
     })))
 }
 
-pub(crate) fn scope_sha256(state: &State, markdown: &str) -> Result<String> {
+#[cfg(test)]
+fn scope_sha256(state: &State, markdown: &str) -> Result<String> {
     ReviewScope::read(state, &Citations::scan(markdown))?.sha256()
 }
 

@@ -723,6 +723,20 @@ impl Citations {
         Ok(())
     }
 
+    // A citation-only correction is useful, but cannot qualify a claim. Use
+    // the same Markdown-aware spans as review so literal examples survive.
+    pub(crate) fn content_sha256(&self, markdown: &str) -> String {
+        let mut content = String::with_capacity(markdown.len());
+        let mut start = 0;
+        for marker in &self.markers {
+            content.push_str(&markdown[start..marker.start]);
+            start = marker.start + marker.id.to_string().len() + 3;
+        }
+        content.push_str(&markdown[start..]);
+        content.retain(|c| !c.is_whitespace());
+        format!("{:x}", Sha256::digest(content.as_bytes()))
+    }
+
     pub(crate) fn review_occurrences<'a>(
         &'a self,
         markdown: &'a str,

@@ -29,6 +29,7 @@ pub(crate) struct ReviewRevision<'a> {
     pub(crate) draft_sha256: &'a str,
     pub(crate) scope_sha256: &'a str,
     pub(crate) rendered_sha256: &'a str,
+    pub(crate) content_sha256: &'a str,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -36,6 +37,8 @@ struct ReviewedDraft {
     draft_sha256: String,
     scope_sha256: String,
     rendered_sha256: String,
+    #[serde(default)]
+    content_sha256: String,
 }
 
 impl ReviewedDraft {
@@ -44,6 +47,7 @@ impl ReviewedDraft {
             draft_sha256: revision.draft_sha256.to_owned(),
             scope_sha256: revision.scope_sha256.to_owned(),
             rendered_sha256: revision.rendered_sha256.to_owned(),
+            content_sha256: revision.content_sha256.to_owned(),
         }
     }
 
@@ -64,6 +68,7 @@ impl ReviewedDraft {
             draft_sha256: &self.draft_sha256,
             scope_sha256: &self.scope_sha256,
             rendered_sha256: &self.rendered_sha256,
+            content_sha256: &self.content_sha256,
         }
     }
 }
@@ -87,6 +92,8 @@ struct CheckAttempt {
     draft_sha256: String,
     scope_sha256: String,
     rendered_sha256: String,
+    #[serde(default)]
+    content_sha256: String,
     evidence: Option<EvidenceState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     compared_evidence: Option<EvidenceState>,
@@ -118,6 +125,7 @@ impl CheckAttempt {
             draft_sha256: revision.draft_sha256.to_owned(),
             scope_sha256: revision.scope_sha256.to_owned(),
             rendered_sha256: revision.rendered_sha256.to_owned(),
+            content_sha256: revision.content_sha256.to_owned(),
             evidence: original(originals, &result["record_id"]).cloned(),
             compared_evidence: original(originals, &result["expected"]["evidence_id"]).cloned(),
             checked_at: Utc::now(),
@@ -158,6 +166,75 @@ impl CheckHistory {
     // failed check. A replacement or a recorded qualification is required.
     fn pending(&self, revision: ReviewRevision<'_>) -> bool {
         self.current().result["status"] != "match" && self.resolution(revision).is_none()
+    }
+
+    fn replacement(&self) -> Value {
+        let result = &self.current().result;
+        let mut check = json!({"check_id":self.check_id, "evidence_id":self.record_id});
+        for name in ["field", "clock", "role"] {
+            if let Some(value) = result.get(name) {
+                check[name] = value.clone();
+            }
+        }
+        if result["expected"].is_object() || result["reason"] == "decode_json_required" {
+            check["equals"] = result["expected"].clone();
+        }
+        check
+    }
+
+    // Preserve explicit boundaries on either side, excluding unrelated preview
+    // fields. A hint never changes an expectation or decodes data by itself.
+    fn repair_decoders(&self) -> Vec<&str> {
+        let attempt = self.current();
+        let selectors = [
+            &attempt.result["field"],
+            &attempt.result["expected"]["field"],
+        ];
+        let mut decoders: Vec<_> = attempt
+            .decode_json
+            .iter()
+            .map(String::as_str)
+            .filter(|path| {
+                selectors
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|field| decoder_applies(field, path)))
+            })
+            .collect();
+        for path in attempt.result["decode_json_hints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !decoders.contains(&path) {
+                decoders.push(path);
+            }
+        }
+        decoders
+    }
+
+    fn retry_decoders(&self, evidence: &Originals) -> Option<Vec<&str>> {
+        let attempt = self.current();
+        if attempt.result["reason"] != "decode_json_required" {
+            return None;
+        }
+        for id in [
+            Some(self.record_id),
+            attempt.result["expected"]["evidence_id"].as_i64(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !evidence.get(&id).is_some_and(EvidenceState::is_verified) {
+                return None;
+            }
+        }
+        let paths = self.repair_decoders();
+        (paths.len() <= MAX_DECODE_JSON_PATHS
+            && paths
+                .iter()
+                .any(|path| !attempt.decode_json.iter().any(|old| old == path)))
+        .then_some(paths)
     }
 
     fn check(&self, revision: ReviewRevision<'_>, evidence: &Originals, audit: bool) -> Value {
@@ -240,6 +317,31 @@ impl CheckLedger {
             }
             failed
         }).collect()
+    }
+
+    // Batch only identical decoder sets. Applying an additional decoder from
+    // another check could change a string into an object on one side.
+    fn retry_args(
+        &self,
+        revision: ReviewRevision<'_>,
+        evidence: &Originals,
+        path: &str,
+        token: &str,
+    ) -> Option<Value> {
+        let mut pending = self
+            .checks
+            .iter()
+            .filter(|check| check.pending(revision))
+            .filter_map(|check| Some((check.check_id, check.retry_decoders(evidence)?)));
+        let (first, paths) = pending.next()?;
+        let ids: Vec<_> = std::iter::once(first)
+            .chain(pending.filter_map(|(id, other)| (other == paths).then_some(id)))
+            .take(MAX_CHECKS)
+            .collect();
+        Some(
+            json!({"path":path,"snapshot":token,"expected_sha256":revision.draft_sha256,
+            "retry_decode":ids, "decode_json":paths}),
+        )
     }
 
     fn consider(
@@ -335,8 +437,27 @@ impl CheckLedger {
                 "Check {id} has no unresolved result"
             );
             ensure!(
-                history.current().rendered_sha256 != revision.rendered_sha256,
-                "Amend the rendered report to remove or qualify the unsupported claim before resolving check {id} as unverified"
+                history.current().rendered_sha256 != revision.rendered_sha256
+                    && history.current().content_sha256 != revision.content_sha256,
+                "Amend the rendered report to remove or qualify the unsupported claim before resolving check {id} as unverified. Citation or whitespace changes alone do not qualify."
+            );
+            let prior = &history.current().result;
+            ensure!(
+                history.record_id == item.evidence_id
+                    && prior["field"] == json!(item.field)
+                    && prior["clock"] == json!(item.clock),
+                "Check {id} must identify [E{}] and its exact field or clock. Copy the failed check target.",
+                history.record_id
+            );
+            let cited = crate::report::Citations::scan(reason).ids.evidence;
+            ensure!(
+                cited.is_empty() || cited.contains(&history.record_id),
+                "The reason for check {id} cites other evidence without [E{}]. Explain the change to this claim.",
+                history.record_id
+            );
+            ensure!(
+                history.retry_decoders(evidence).is_none(),
+                "Check {id} can be verified against the cited original. Copy retry_decode next_args before considering a qualification."
             );
             history.resolutions.push(CheckResolution {
                 draft_sha256: revision.draft_sha256.to_owned(),
@@ -481,6 +602,26 @@ impl Reviews {
             }
             if capture.invalidated {
                 return Ok(restart_page(&path, revision, &ledger, "evidence_changed"));
+            }
+            if !request.retry_decode.is_empty() {
+                ensure!(
+                    request.retry_decode.len() <= MAX_CHECKS,
+                    "Retry at most {MAX_CHECKS} checks"
+                );
+                for &id in &request.retry_decode {
+                    let history = ledger.check_mut(id)?;
+                    ensure!(
+                        history.pending(revision)
+                            && history
+                                .retry_decoders(&capture.evidence)
+                                .is_some_and(|paths| paths == request.decode_json),
+                        "Check {id} no longer has these pending JSON boundaries. Send only path for current next_args."
+                    );
+                    request
+                        .checks
+                        .push(serde_json::from_value(history.replacement())?);
+                }
+                request.add_checks = true;
             }
             if !request.resolve_checks.is_empty() {
                 ensure!(
@@ -1131,55 +1272,20 @@ impl Capture {
         let path = &self.request.path;
         let revision = self.revision.revision();
         let mut failed = ledger.failed(revision);
-        for item in &mut failed {
-            let mut check = json!({"check_id":item["check_id"],"evidence_id":item["record_id"]});
-            for name in ["field", "clock", "role"] {
-                if let Some(value) = item.get(name) {
-                    check[name] = value.clone();
-                }
+        for (item, history) in failed
+            .iter_mut()
+            .zip(ledger.checks.iter().filter(|check| check.pending(revision)))
+        {
+            let decoders = history.repair_decoders();
+            if decoders.len() > MAX_DECODE_JSON_PATHS {
+                item["recovery"] = json!(
+                    "Too many decode boundaries for one check. Inspect each side separately and narrow the check or qualify the claim."
+                );
+                continue;
             }
-            if item["expected"].is_object() || item["reason"] == "decode_json_required" {
-                check["equals"] = item["expected"].clone();
-            }
-            let mut replacement = json!({"path":path,"expected_sha256":revision.draft_sha256,"add_checks":true,"checks":[check]});
-            if let Some(history) = ledger
-                .checks
-                .iter()
-                .find(|c| item["check_id"] == c.check_id)
-            {
-                let selectors = [&item["field"], &item["expected"]["field"]];
-                let attempt = history.current();
-                let mut decoders: Vec<_> = attempt
-                    .decode_json
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|path| {
-                        selectors
-                            .iter()
-                            .any(|v| v.as_str().is_some_and(|field| decoder_applies(field, path)))
-                    })
-                    .collect();
-                // Preserve explicit boundaries on both sides. Suggestions only
-                // take effect if the caller submits this replacement.
-                for path in attempt.result["decode_json_hints"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    if !decoders.contains(&path) {
-                        decoders.push(path);
-                    }
-                }
-                if decoders.len() > MAX_DECODE_JSON_PATHS {
-                    item["recovery"] = json!(
-                        "Too many decode boundaries for one check. Inspect each side separately and narrow the check or qualify the claim."
-                    );
-                    continue;
-                }
-                if !decoders.is_empty() {
-                    replacement["decode_json"] = json!(decoders);
-                }
+            let mut replacement = json!({"path":path,"expected_sha256":revision.draft_sha256,"add_checks":true,"checks":[history.replacement()]});
+            if !decoders.is_empty() {
+                replacement["decode_json"] = json!(decoders);
             }
             item["replace_check"] = replacement;
         }
@@ -1202,7 +1308,13 @@ impl Capture {
                 json!({"path":path,"expected_sha256":revision.draft_sha256}),
             )
         } else if !failed.is_empty() {
-            ("checks_pending", "lia_report_review", json!({"path":path}))
+            (
+                "checks_pending",
+                "lia_report_review",
+                ledger
+                    .retry_args(revision, &self.evidence, path, &self.token)
+                    .unwrap_or_else(|| json!({"path":path})),
+            )
         } else if self.blocking_warnings() > 0 {
             // Never send the reviewer back to the start of a list already
             // included in this response. An edit requires explicit confirmation.
@@ -1292,10 +1404,23 @@ impl Capture {
             self.show_review_limits(page, !matched_records.is_empty());
         }
         if !failed.is_empty() {
+            page["check_repair"] = if let Some(ids) = page["next_args"]["retry_decode"].as_array() {
+                for item in failed
+                    .iter_mut()
+                    .filter(|item| ids.contains(&item["check_id"]))
+                {
+                    item["recovery"] = json!("retry_decode");
+                    item["next_action"] = json!("Copy next_args alone for this batch.");
+                }
+                json!(
+                    "Copy next_args alone to retry the listed checks on originals, keeping the fields, roles and expected values. Inspect any remaining mismatches."
+                )
+            } else {
+                json!(
+                    "Correct the check using replace_check. For a withdrawn or qualified claim, review the edited draft then supply resolve_checks with check_id, evidence_id (record_id), field or clock and the reason for this claim."
+                )
+            };
             show_failed_checks(page, failed);
-            page["check_repair"] = json!(
-                "Correct the check using replace_check. If you removed or qualified the unsupported claim in the rendered report, use resolve_checks with its check_id and reason."
-            );
         }
         if review_state == "field_review_needed" {
             page["field_check_args"] =
@@ -1327,6 +1452,14 @@ impl Capture {
         {
             limits["source_period_warning"] = warning.clone();
             guidance.push("Compare the report interval with indexed extrema.");
+        }
+        if let Some(warnings) = self
+            .indexed_sources
+            .as_ref()
+            .and_then(crate::report_period::file_order_warnings)
+        {
+            limits["file_order_warnings"] = warnings;
+            guidance.push("Recheck earliest or latest claims against time bounds. File position can differ. For a subset use its own Q.");
         }
         if let Some(warnings) = self
             .query_scope
@@ -1425,8 +1558,13 @@ fn show_failed_checks(page: &mut Value, mut failed: Vec<Value>) {
         let size = item.to_string().len() + 1;
         if size > remaining {
             if shown == 0 {
-                *item = json!({"check_id":item["check_id"],"record_id":item["record_id"],
-                    "status":item["status"],"reason":item["reason"]});
+                // The caller still needs the selector to address this exact failure.
+                item.as_object_mut().unwrap().retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "check_id" | "record_id" | "field" | "clock" | "role" | "status" | "reason"
+                    )
+                });
                 page["failed_check_details_limited"] = json!(true);
                 shown = 1;
             }
@@ -1545,6 +1683,7 @@ mod tests {
             draft_sha256,
             scope_sha256: "scope",
             rendered_sha256: draft_sha256.trim_end(),
+            content_sha256: draft_sha256.trim_end(),
         }
     }
 
@@ -1628,7 +1767,7 @@ mod tests {
 
     fn resolve(token: &Value, id: u64) -> Request {
         request(json!({"path":PATH,"snapshot":token,
-            "resolve_checks":[{"check_id":id,"reason":"The revised draft describes this claim as unverified."}]}))
+            "resolve_checks":[{"check_id":id,"evidence_id":1,"field":"/event/count","reason":"The revised draft describes this claim as unverified."}]}))
     }
 
     #[test]

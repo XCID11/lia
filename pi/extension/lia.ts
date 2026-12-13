@@ -6,6 +6,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { StopReason } from "@earendil-works/pi-ai";
 import { CustomEditor, type CompactionEntry, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { RecordComparisons } from "./comparisons.ts";
 import { InvestigationLeads, ReportProgress } from "./leads.ts";
 import { DraftProgress, restoreLeads, operatorMessages, registerCaseCompaction, type ReplayStats } from "./compaction.ts";
 
@@ -629,6 +630,7 @@ function observationAction(tool: string, request: ObjectValue): string {
     return Object.hasOwn(request, "start_line") ? "read_lines" : "read_page";
   }
   if (tool === "report_review") {
+    if (Object.hasOwn(request, "retry_decode")) return "retry_decode";
     if (request.add_checks === true || (Array.isArray(request.checks) && request.checks.length)) return "add_checks";
     if (Object.hasOwn(request, "resolve_checks")) return "resolve_checks";
     if (Object.hasOwn(request, "warning_offset")) return "read_warnings";
@@ -650,12 +652,15 @@ function failureCause(tool: string, reply: ObjectValue): string | undefined {
 function leadCounts(leads: ReturnType<InvestigationLeads["take"]>) {
   if (leads) return {
     singletons: leads.singletons.length, retrieved_singletons: leads.retrieved_singletons.length,
-    omitted_records: leads.omitted_on_prior_pages.length,
+    omitted_records: leads.omitted_on_prior_pages.length, prior_reads: leads.prior_reads.length,
   };
 }
 
 class ProgressObserver {
   readonly leads = new InvestigationLeads();
+  readonly comparisons = new RecordComparisons();
+  suggestedAtReview = false;
+  suggestedAtSkill = false;
   report = new ReportProgress();
   #calls = new Map<string, RepeatedCall>();
   #failures = new Map<string, RepeatedCall>();
@@ -664,6 +669,8 @@ class ProgressObserver {
 
   reset() {
     this.leads.reset();
+    this.comparisons.reset();
+    this.suggestedAtReview = this.suggestedAtSkill = false;
     this.report = new ReportProgress();
     this.#calls.clear();
     this.#failures.clear();
@@ -704,8 +711,10 @@ class ProgressObserver {
       }
     }
     if (reply.status === "completed" && !reply.replayed) {
-      const reuse = this.report.observe(tool, data, canonicalDigest);
-      if (reuse) return reuse;
+      if (tool !== "read" || Buffer.byteLength(JSON.stringify(reply)) <= MAX_MODEL_RESULT_BYTES) {
+        const reuse = this.report.observe(tool, data, canonicalDigest);
+        if (reuse) return reuse;
+      }
       if (mutating && ["index_source", "materialize", "unmaterialize", "classify"].includes(tool)
         && data.changed !== false && !(tool === "classify" && request.action === "preview")
         && !(tool === "index_source" && data.sources === 0 && data.skipped_sources === 1)) {
@@ -1610,6 +1619,10 @@ export default async function lia(pi: ExtensionAPI) {
           }
           value.result = required;
         }
+        // Filter on the full citation index, before any presentation-only omissions.
+        const pairs = status === "completed" && tool.name === "report_review" && !progress.suggestedAtReview
+          && object(value.result) && ["field_review_needed", "checks_pending", "publishable"].includes(String(value.result.review_state))
+          ? progress.comparisons.suggest(value.result) : undefined;
         // Keep the citation cards and corrections together if the duplicate
         // compact lookup index alone would force a lossy summary of this page.
         if (tool.name === "report_review" && object(value.result) && object(value.result.citation_index)
@@ -1641,11 +1654,17 @@ export default async function lia(pi: ExtensionAPI) {
         const leads = status === "completed" && tool.name === "report_review"
           && object(value.result) && value.result.offset === 0 && value.result.review_state
           ? progress.leads.take(value.result, MAX_MODEL_RESULT_BYTES - Buffer.byteLength(JSON.stringify(value)) - 32) : undefined;
-        const response = modelResult(leads ? { ...value, investigation_leads: leads } : value, status !== "completed", advisory, mutating);
+        const presented: ObjectValue = leads ? { ...value, investigation_leads: leads } : value;
+        if (pairs && Buffer.byteLength(JSON.stringify({ ...presented, comparison_candidates: pairs })) <= MAX_MODEL_RESULT_BYTES) {
+          presented.comparison_candidates = pairs;
+          progress.suggestedAtReview = true;
+        }
+        const response = modelResult(presented, status !== "completed", advisory, mutating);
         let observationHint: string | undefined;
         if (status === "completed" && !value.replayed && object(value.result)
           && (!response.details?.presentation_truncated || tool.name === "index_source" || tool.name === "finalize_report")) {
           progress.leads.observe(tool.name, value.result, args);
+          progress.comparisons.observe(tool.name, value.result, canonicalDigest);
           if (tool.name === "read" && !advisory) {
             observationHint = progress.report.observationHint(progress.leads,
               MAX_MODEL_RESULT_BYTES - Buffer.byteLength(response.content[0].text));
@@ -1659,6 +1678,7 @@ export default async function lia(pi: ExtensionAPI) {
           operation_id: id, status, code: reply.code, repetition: repetitionTrace(advisory),
           ...(published && { ends_turn: true, report_id: published.id }),
           investigation_leads: leadCounts(leads),
+          comparison_candidates: presented.comparison_candidates ? pairs?.checks.length : undefined,
           observation_hint: observationHint ? true : undefined,
           model_result_truncated: response.details?.presentation_truncated ?? false,
           core_result_omitted: mutating && object(reply.result) && reply.result.omitted === true || undefined,
@@ -1711,10 +1731,16 @@ export default async function lia(pi: ExtensionAPI) {
         const metadata = { ...skillDescription(skill), sha256: digest };
         const reporting = name === "reporting" && metadata.origin === "bundled" && offset === 0;
         const leads = reporting ? progress.leads.take() : undefined;
-        const page = skillPage(document, leads ? { ...metadata, investigation_leads: leads } : metadata, offset);
-        if (reporting && !page.isError) progress.report.startReporting();
+        const pairs = reporting && !progress.suggestedAtSkill ? progress.comparisons.suggest() : undefined;
+        const page = skillPage(document, {
+          ...metadata, investigation_leads: leads, comparison_candidates: pairs,
+        }, offset);
+        if (reporting && !page.isError) {
+          progress.report.startReporting();
+          if (pairs) progress.suggestedAtSkill = true;
+        }
         if (!page.isError) traceEvent("skill.read", {
-          ...metadata, offset, total_bytes: document.length,
+          ...metadata, offset, total_bytes: document.length, comparison_candidates: pairs?.checks.length,
           investigation_leads: leadCounts(leads),
         });
         return page;
