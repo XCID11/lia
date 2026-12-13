@@ -858,6 +858,7 @@ impl Context<'_> {
         details["queries"] = Value::Array(queries);
         details["published_body_sha256"] = json!(crate::report_review::draft_sha256(markdown));
         let mut audit = serde_json::to_value(review)?;
+        let mut matched = crate::report_receipt::FieldMatches::default();
         if let Some(checks) = audit["checks"].as_array_mut() {
             let mut current = 0;
             let mut passed = 0;
@@ -880,6 +881,9 @@ impl Context<'_> {
                     && (check["expected"]["evidence_id"].is_null()
                         || verified(&check["expected"]["evidence_id"]));
                 check["checked_current_original_at_publication"] = json!(at_publication);
+                if at_publication && matching {
+                    matched.include(check);
+                }
                 current += usize::from(at_publication);
                 passed += usize::from(at_publication && matching);
                 cached_matches +=
@@ -892,6 +896,7 @@ impl Context<'_> {
             audit["current_indexed_clock_matches"] = json!(indexed_clock_matches);
         }
         audit["evidence_state_changes"] = json!(changed_evidence_ids.len());
+        details["verification_scope"] = matched.summary(ids.len(), verified);
         audit["unverified_at_publication"] = json!(unverified_evidence_ids.len());
         details["mechanical_review"] = audit;
         let evidence_json = report::encode_evidence(&details)?;
@@ -914,6 +919,7 @@ impl Context<'_> {
         receipt["evidence_count"] = json!(evidence.len());
         receipt["verified_originals"] = json!(verified_sources.len());
         receipt["verified_evidence"] = json!(verified);
+        receipt["verification_scope"] = details["verification_scope"].clone();
         if let Some(totals) =
             details["mechanical_review"]["coverage"]["claim_checks_at_review"].get("totals")
         {

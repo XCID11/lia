@@ -104,6 +104,10 @@ REPORT_STEPS = (
     }),
     ("nested-checks", "lia_report_review", {"path": REPORT_PATH, "field_check_args": {"path": REPORT_PATH}}),
     ("invalid-page-size", "lia_query", {"limit": 1000}),
+    ("decode-off", "lia_query", {"fields": ["Opaque fixture key"], "decode_json": False}),
+    ("decode-on", "lia_read", {"id": "E1", "fields": ["/Opaque fixture key/id"], "decode_json": True}),
+    ("decode-check", "lia_report_review", {"path": REPORT_PATH, "decode_json": True}),
+    ("decode-path", "lia_read", {"id": "E1", "fields": ["/data/id"], "decode_json": ["Opaque fixture key"]}),
     ("invalid-refs", "lia_read", {"ids": "E11,E12"}),
     ("invalid-bounds", "lia_group", {"from": "2026-01-01T02:00:00"}),
     ("missing-source", "lia_query", {"sort": "local_timestamp"}),
@@ -456,6 +460,16 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert "Use sort" in invalid_query["fix"], invalid_query
     compact = json.dumps(invalid_query)
     assert len(compact) < 400 and "Opaque fixture" not in compact, invalid_query
+    for call in ("decode-off", "decode-on", "decode-check", "decode-path"):
+        rejected = read_tool_reply(last, call)
+        assert rejected["status"] == "failed" and rejected["code"] == "invalid_arguments", rejected
+        assert "Opaque fixture" not in json.dumps(rejected), rejected
+        if call == "decode-path":
+            issue = rejected["invalid"][0]
+            assert issue["field"] == "decode_json.0" and "starting with /" in issue["constraint"], rejected
+        else:
+            assert rejected["invalid"] == [{"field": "decode_json", "expected": "array", "actual_type": "boolean"}], rejected
+            assert ("Omit decode_json" if call == "decode-off" else '["/data"]') in rejected["fix"], rejected
     for call, hint in [
         ("nested-checks", "top level"), ("invalid-page-size", "next_after_id"), ("invalid-refs", "JSON array"),
         ("invalid-bounds", "local_from"), ("missing-source", "lia_sources"),
@@ -509,10 +523,15 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert body.startswith(REPORT_MARKDOWN) and "Matching records: 0 [Q2]." in body, body
     assert "{{lia:" not in body and "Saved groups, capture rows 1 [Q3]." in body, body
     references = json.loads(footer.removesuffix("\n```\n"))
-    assert set(references) == {"version", "citations", "evidence_file"}, references
+    assert set(references) == {"version", "citations", "evidence_file", "verification_scope"}, references
     assert references["evidence_file"] == "package-evidence.evidence.json", references
     metadata = json.loads((case / "reports" / references["evidence_file"]).read_text(encoding="utf-8"))
     assert metadata["direct_evidence"] == [1], metadata
+    scope = metadata["verification_scope"]
+    assert references["verification_scope"] == review["result"]["verification_scope"] == scope
+    assert scope["cited_records"] == scope["originals_verified"] == 1
+    assert scope["records_with_field_matches"] == scope["matched_field_checks"] == 0
+    assert scope["matched_selectors"] == [] and scope["narrative_assessed_by_core"] is False
     audit = metadata["mechanical_review"]
     assert audit["draft_sha256"] == review["result"]["draft_sha256"], metadata
     assert audit["query_scope"] == review["result"]["query_scope"], audit
@@ -1441,7 +1460,9 @@ def verify_offline_view(args, case, report, metadata, env):
                 assert original["indexed_time"]["original_timestamp"] == "2026-10-01T06:00:00Z", original
                 assert original["raw"].endswith("fixture original line"), original
             with opener.open(Request(f"{base}/api/case/reports?id=1", headers=headers), timeout=10) as response:
-                assert json.load(response)["markdown"] == report
+                shown = json.load(response)
+                assert shown["markdown"] == report
+                assert shown["verification_scope"] == metadata["verification_scope"]
             with opener.open(Request(f"{base}/api/case/report-evidence?id=1", headers=headers), timeout=10) as response:
                 assert json.load(response) == metadata
             with opener.open(Request(f"{base}/api/case/reports", headers=headers), timeout=10) as response:

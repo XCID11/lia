@@ -74,6 +74,10 @@ static COMPOUND_MARKER: LazyLock<Regex> = LazyLock::new(|| {
 static COMPOUND_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[EFQ]?[0-9]+").unwrap());
 static RANGE_SEPARATOR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[ \t]*(?:\.{2,3}|[-–—−~\x{301C}\x{FF5E}…])[ \t]*$").unwrap());
+// The separator may fall inside or outside a leading strong span.
+static TITLE_SEPARATOR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\*\*|__)?[ \t]*[-–—:.](?:\*\*|__)?(?:\s|$)").unwrap());
+pub(crate) const FINDING_LABEL_GUIDANCE: &str = "Remove local F numbering from the title. Cite [F#] only after confirming the saved Finding supports the claim. Mark literal labels as inline code.";
 
 #[derive(Debug, Serialize)]
 pub(crate) struct InvalidCitation {
@@ -84,7 +88,7 @@ pub(crate) struct InvalidCitation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) example: Option<String>,
     #[serde(skip)]
-    compound: bool,
+    kind: CitationWarningKind,
 }
 
 impl InvalidCitation {
@@ -93,7 +97,7 @@ impl InvalidCitation {
         range: Range<usize>,
         line: usize,
         example: Option<String>,
-        compound: bool,
+        kind: CitationWarningKind,
     ) -> Self {
         Self {
             line,
@@ -101,7 +105,7 @@ impl InvalidCitation {
             byte_end: range.end,
             found: markdown[range].chars().take(32).collect(),
             example,
-            compound,
+            kind,
         }
     }
 }
@@ -115,19 +119,23 @@ impl fmt::Display for InvalidCitation {
         )?;
         if let Some(example) = &self.example {
             write!(formatter, " Use {example}.")
-        } else if self.compound {
-            formatter.write_str(" Select the individual IDs you intend to cite. Use separate brackets for each selected ID.")
         } else {
-            formatter.write_str(
-                " Use the bracketed reference for a valid positive ID without leading zeros.",
-            )
+            match self.kind {
+                CitationWarningKind::Bare => write!(formatter, " {FINDING_LABEL_GUIDANCE}"),
+                CitationWarningKind::Group | CitationWarningKind::Range => formatter.write_str(
+                    " Select the individual IDs you intend to cite. Use separate brackets for each selected ID.",
+                ),
+                CitationWarningKind::Malformed => formatter.write_str(
+                    " Use the bracketed reference for a valid positive ID without leading zeros.",
+                ),
+            }
         }
     }
 }
 
 impl std::error::Error for InvalidCitation {}
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CitationWarningKind {
     Bare,
@@ -149,10 +157,14 @@ pub(crate) struct CitationWarning {
 }
 
 impl CitationWarning {
+    pub(crate) fn is_finding_label(&self) -> bool {
+        self.blocking && matches!(self.kind, CitationWarningKind::Bare)
+    }
+
     // Propose only fully typed, explicit IDs from an editable span. Never expand
     // ranges, infer missing prefixes or turn a truncated candidate into an edit.
     pub(crate) fn suggested_references(&self) -> Option<Vec<&str>> {
-        if self.candidate.len() != self.byte_end - self.byte_start {
+        if self.is_finding_label() || self.candidate.len() != self.byte_end - self.byte_start {
             return None;
         }
         let raw = self.candidate.as_str();
@@ -515,6 +527,8 @@ impl Citations {
         let mut hidden = 0;
         let mut quoted = 0;
         let mut inline_literal = 0usize;
+        let mut line_start = true;
+        let mut title_start = false;
         for (event, range) in Parser::new(markdown).into_offset_iter() {
             let visible = hidden == 0 && inline_literal == 0 && matches!(event, Event::Text(_));
             if visible
@@ -525,12 +539,23 @@ impl Citations {
                 continue;
             }
             if let Some(previous) = text.take() {
-                result.scan_text(markdown, previous, mode, quoted == 0);
+                result.scan_text(markdown, previous, mode, quoted == 0, title_start);
+                line_start = false;
             }
             if visible {
                 text = Some(range);
                 continue;
             }
+            // Only actual Markdown headings and leading bold labels reserve
+            // Finding numbers. A bold identifier inside prose is still ambiguous.
+            title_start = matches!(event, Event::Start(Tag::Heading { .. }))
+                || (line_start && matches!(event, Event::Start(Tag::Strong)));
+            line_start = matches!(
+                event,
+                Event::Start(Tag::Heading { .. } | Tag::Paragraph | Tag::Item)
+                    | Event::SoftBreak
+                    | Event::HardBreak
+            );
             match event {
                 Event::Start(Tag::Link {
                     link_type,
@@ -545,7 +570,7 @@ impl Citations {
                         && let Some(label) = fragment_label(markdown, range.clone())
                     {
                         let start = label.start;
-                        result.scan_text(markdown, label, mode, quoted == 0);
+                        result.scan_text(markdown, label, mode, quoted == 0, false);
                         if let Some(marker) = result.markers.last_mut()
                             && marker.start == start
                             && quoted == 0
@@ -570,7 +595,7 @@ impl Citations {
             }
         }
         if let Some(range) = text {
-            result.scan_text(markdown, range, mode, quoted == 0);
+            result.scan_text(markdown, range, mode, quoted == 0, title_start);
         }
         if matches!(mode, ParseMode::Draft) {
             // Markdown separates links and text into distinct parser events.
@@ -611,10 +636,6 @@ impl Citations {
         blocking: bool,
     ) {
         let line = self.lines.partition_point(|&start| start <= span.start);
-        let compound = matches!(
-            kind,
-            CitationWarningKind::Group | CitationWarningKind::Range
-        );
         if blocking
             && self
                 .first_invalid
@@ -626,7 +647,7 @@ impl Citations {
                 span.clone(),
                 line,
                 suggested.clone(),
-                compound,
+                kind,
             ));
         }
         self.warnings.push(CitationWarning {
@@ -640,7 +661,14 @@ impl Citations {
         });
     }
 
-    fn scan_text(&mut self, markdown: &str, range: Range<usize>, mode: ParseMode, unquoted: bool) {
+    fn scan_text(
+        &mut self,
+        markdown: &str,
+        range: Range<usize>,
+        mode: ParseMode,
+        unquoted: bool,
+        title_start: bool,
+    ) {
         for candidate in MARKER.captures_iter(&markdown[range.clone()]) {
             let matched = candidate.get(0).unwrap();
             let start = range.start + matched.start();
@@ -703,6 +731,16 @@ impl Citations {
                     compounds.next();
                 }
                 if compounds.peek().is_some_and(|span| span.start <= start) {
+                    continue;
+                }
+                if title_start
+                    && start == range.start
+                    && matches!(parse_reference(matched.as_str()), Some(('F', _)))
+                    && TITLE_SEPARATOR.is_match(&markdown[end..])
+                {
+                    // A section number can refer to a completely different
+                    // saved Finding. Never propose bracketing it automatically.
+                    self.warning(markdown, start..end, CitationWarningKind::Bare, None, true);
                     continue;
                 }
                 let Some(unbracketed) = prose_citation(markdown, start..end) else {
@@ -913,9 +951,12 @@ pub(crate) fn published_markdown(markdown: &str) -> Cow<'_, str> {
     let (body, _) = markdown
         .rsplit_once(FOOTER_PREFIX)
         .expect("parsed evidence footer");
-    let references = serde_json::json!({
+    let mut references = serde_json::json!({
         "version":FOOTER_VERSION,"citations":details["citations"],"evidence_file":details["evidence_file"],
     });
+    if let Some(scope) = details.get("verification_scope") {
+        references["verification_scope"] = scope.clone();
+    }
     Cow::Owned(format!("{body}{FOOTER_PREFIX}{references}{FOOTER_SUFFIX}"))
 }
 
@@ -1054,6 +1095,49 @@ mod tests {
             }
             assert_eq!(serialized, expected, "{body}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn finding_title_labels_require_a_reviewed_link_or_removing_the_number() -> Result<()> {
+        for title in [
+            "## F12 — First observation",
+            "F12: First observation\n---",
+            "## **F12. First observation**",
+            "**F12 — First observation.**",
+            "**F12**: First observation",
+            "__F12:__ First observation",
+            "- **F12 – First observation**",
+        ] {
+            let draft = format!("Café [E3].\r\n\r\n{title}");
+            let scan = Citations::scan(&draft);
+            assert!(scan.ids.findings.is_empty());
+            let warning = scan.warnings().first().context("Missing title warning")?;
+            assert!(warning.is_finding_label(), "{title}");
+            assert_eq!(warning.line, 3);
+            assert_eq!(&draft[warning.byte_start..warning.byte_end], "F12");
+            assert!(warning.suggested.is_none() && warning.suggested_references().is_none());
+            let error = Citations::parse(&draft)
+                .err()
+                .context("Accepted unlinked title")?;
+            assert!(error.to_string().contains(FINDING_LABEL_GUIDANCE));
+            // Opening a historical report never creates links from a title.
+            assert!(Citations::parse_visible(&draft)?.ids.findings.is_empty());
+        }
+        let text = concat!(
+            "## [F2] — Linked title\n\n",
+            "**[F3](#original): Title**\n\n",
+            "## F1 key settings\n\n",
+            "Press **F1**: help. Another reference to F1.\n\n",
+            "F1 — Unstyled data\n\n",
+            "## E1: Code\n\n**Q3: Quarter**\n\n",
+            "## `F5`: Keyboard shortcut\n\n**\\F5: literal**\n\n",
+            "> **F5: sample**\n\n> ### F5: raw log\n\n",
+            "```\n**F5: raw log**\n```\n",
+        );
+        let parsed = Citations::parse(text)?;
+        assert_eq!(parsed.ids.findings, BTreeSet::from([2, 3]));
+        assert!(parsed.warnings().iter().all(|w| !w.blocking));
         Ok(())
     }
 

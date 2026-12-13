@@ -176,6 +176,23 @@ impl CheckHistory {
         self.current().result["status"] != "match" && self.resolution(revision).is_none()
     }
 
+    // A missing path can be corrected while keeping the claimed value. A
+    // mistyped value can be corrected on the same field. Compare against the
+    // first attempt so two successive edits cannot replace both operands.
+    fn retains_comparison(&self, next: &Value) -> bool {
+        let first = &self.attempts[0].result;
+        let left = |row: &Value| row["field"].as_str().map(|s| field_pointer(s).into_owned());
+        let a = &first["expected"];
+        let b = &next["expected"];
+        if first["clock"] != next["clock"]
+            || a.is_object() != b.is_object()
+            || a["evidence_id"] != b["evidence_id"]
+        {
+            return false;
+        }
+        left(first) == left(next) || a == b
+    }
+
     fn replacement(&self) -> Value {
         let result = &self.current().result;
         let mut check = json!({"check_id":self.check_id, "evidence_id":self.record_id});
@@ -184,7 +201,10 @@ impl CheckHistory {
                 check[name] = value.clone();
             }
         }
-        if result["expected"].is_object() || result["reason"] == "decode_json_required" {
+        if result["expected"].is_object()
+            || result["reason"] == "decode_json_required"
+            || result["status"] == "missing_field"
+        {
             check["equals"] = result["expected"].clone();
         }
         check
@@ -372,7 +392,6 @@ impl CheckLedger {
                 "Replacement check {id} must still use [E{}]",
                 history.record_id
             );
-            let prior = &history.current().result["expected"]["evidence_id"];
             if let Some(role) = history.current().result.get("role") {
                 ensure!(
                     *role == result["role"],
@@ -380,8 +399,8 @@ impl CheckLedger {
                 );
             }
             ensure!(
-                prior.is_null() || *prior == result["expected"]["evidence_id"],
-                "Replacement check {id} must still compare with [E{prior}]"
+                history.retains_comparison(&result),
+                "Check {id} changed the comparison. Keep the original field or expected value and the same evidence."
             );
             if history.current().result == result
                 && history.current().decode_json == decoders
@@ -668,6 +687,7 @@ impl Reviews {
                     "Add or replace 1–{MAX_CHECKS} checks per request"
                 );
                 let mut replacements = BTreeSet::new();
+                let mut changed = Vec::new();
                 for check in &request.checks {
                     if let Some(id) = check.check_id {
                         ensure!(
@@ -684,8 +704,15 @@ impl Reviews {
                             "Replacement check {id} must still use [E{}]",
                             prior.record_id
                         );
+                        if !prior.retains_comparison(&check.comparison()) {
+                            changed.push(id);
+                        }
                     }
                 }
+                ensure!(
+                    changed.is_empty(),
+                    "Checks {changed:?} change the original comparison. No changes saved. Correct a field with the original equals, or correct equals on the original field. Keep clocks and record pairs. Add different claims without check_id. For withdrawn claims, amend the report and use resolve_checks."
+                );
                 let decoders = request.decode_json.clone();
                 let mut page = read(request)?;
                 capture.validate_page(&page)?;
@@ -849,7 +876,7 @@ impl Reviews {
             "The rendered Markdown changed since review. Review it again before publishing."
         );
         let ledger = CheckLedger::load(state, path)?;
-        let matched = capture.matched_original_records(&ledger);
+        let matched = capture.matched_fields(&ledger).records;
         if let Some(reason) = capture.publication_blocker(&ledger, &matched) {
             anyhow::bail!(reason);
         }
@@ -919,11 +946,56 @@ impl Reviews {
     }
 }
 
+// Only pass current matches against verified originals. Rebuild the same
+// summary at publication because either side of a comparison may have changed.
+#[derive(Default)]
+pub(crate) struct FieldMatches {
+    records: BTreeSet<i64>,
+    selectors: BTreeSet<String>,
+    comparisons: usize,
+}
+
+impl FieldMatches {
+    pub(crate) fn include(&mut self, check: &Value) {
+        if !check["field"].is_string() {
+            return;
+        }
+        self.comparisons += 1;
+        for (id, operand) in [
+            (&check["record_id"], check),
+            (&check["expected"]["evidence_id"], &check["expected"]),
+        ] {
+            if let (Some(id), Some(field)) = (id.as_i64(), operand["field"].as_str()) {
+                self.records.insert(id);
+                self.selectors.insert(field_pointer(field).into_owned());
+            }
+        }
+    }
+
+    pub(crate) fn summary(&self, cited: usize, verified: usize) -> Value {
+        let names: Vec<_> = self
+            .selectors
+            .iter()
+            .filter(|s| s.len() <= 80 && !s.chars().any(char::is_control))
+            .take(6)
+            .collect();
+        json!({
+            "cited_records": cited,
+            "originals_verified": verified,
+            "matched_field_checks": self.comparisons,
+            "records_with_field_matches": self.records.len(),
+            "matched_selectors": names,
+            "selectors_omitted": self.selectors.len() - names.len(),
+            "narrative_assessed_by_core": false
+        })
+    }
+}
+
 impl Capture {
     // A clock, a cached excerpt, and a check on an earlier draft cannot
     // establish the value of a field in a currently verified original.
-    fn matched_original_records(&self, ledger: &CheckLedger) -> BTreeSet<i64> {
-        let mut records = BTreeSet::new();
+    fn matched_fields(&self, ledger: &CheckLedger) -> FieldMatches {
+        let mut matched = FieldMatches::default();
         for history in &ledger.checks {
             let attempt = history.current();
             let result = &attempt.result;
@@ -940,13 +1012,10 @@ impl Capture {
                     .as_ref()
                     .is_none_or(EvidenceState::is_verified)
             {
-                records.insert(history.record_id);
-                if let Some(id) = result["expected"]["evidence_id"].as_i64() {
-                    records.insert(id);
-                }
+                matched.include(result);
             }
         }
-        records
+        matched
     }
 
     fn field_exception(&self, matched: &BTreeSet<i64>) -> Option<&str> {
@@ -1403,7 +1472,12 @@ impl Capture {
             }
             item["replace_check"] = replacement;
         }
-        let matched_records = self.matched_original_records(ledger);
+        let matched = self.matched_fields(ledger);
+        page["verification_scope"] = matched.summary(
+            self.evidence.len(),
+            self.evidence.values().filter(|v| v.is_verified()).count(),
+        );
+        let matched_records = matched.records;
         if let Some(audit) = self.citation_warnings.as_ref() {
             if page.get("citation_warning_summary").is_none() {
                 page["citation_warning_summary"] = warning_summary(audit.total, 0, audit.blocking);
@@ -1537,7 +1611,7 @@ impl Capture {
                 )
             } else {
                 json!(
-                    "Correct the check using replace_check. For a withdrawn or qualified claim, review the edited draft then supply resolve_checks with check_id, evidence_id (record_id), field or clock and the reason for this claim."
+                    "Use replace_check. To fix a path, keep the original equals. To fix a value, keep the original field. A different claim needs a new check. After qualifying or withdrawing a claim, review the edit and use resolve_checks with check_id, evidence_id, field or clock and reason."
                 )
             };
             show_failed_checks(page, failed);
@@ -1589,6 +1663,14 @@ impl Capture {
         {
             limits["query_period_warnings"] = warnings["total"].clone();
             guidance.push("Inspect query_scope.period_warnings. Recount with the claimed bounds or correct the stated scope.");
+        }
+        if let Some(candidates) = self
+            .query_scope
+            .as_ref()
+            .and_then(|scope| scope.get("count_candidates"))
+        {
+            limits["count_candidates"] = candidates["total"].clone();
+            guidance.push("Compare query_scope.count_candidates with the claim and its scope. Cite the supporting Q and reconcile repeated or negative claims.");
         }
         if let Some(count) = page["field_literal_review"].get("total") {
             limits["field_literal_gaps"] = count.clone();
@@ -1918,6 +2000,56 @@ mod tests {
     fn resolve(token: &Value, id: u64) -> Request {
         request(json!({"path":PATH,"snapshot":token,
             "resolve_checks":[{"check_id":id,"evidence_id":1,"field":"/event/count","reason":"The revised draft describes this claim as unverified."}]}))
+    }
+
+    #[test]
+    fn edited_comparisons_remain_bound_to_the_original_operands() -> Result<()> {
+        let (_temp, state) = state()?;
+        let mut reviews = Reviews::default();
+        let rev = revision("draft");
+        let missing = json!({"field":"result","expected":"sent","status":"missing_field"});
+        let first = reviews.page(&state, SESSION, start(), rev, |_| {
+            page("draft", None, vec![card(1, Some(missing.clone()))])
+        })?;
+        let mut repair = first["failed_checks"][0]["replace_check"].clone();
+        assert_eq!(repair["checks"][0]["equals"], "sent");
+        repair["checks"][0]["field"] = json!("delivery");
+        let retry = reviews.page(&state, SESSION, request(repair.clone()), rev, |_| {
+            page(
+                "draft",
+                None,
+                vec![card(
+                    1,
+                    Some(json!({"check_id":1,"field":"delivery",
+                "expected":"sent","actual":"queued","status":"mismatch"})),
+                )],
+            )
+        })?;
+        assert_eq!(retry["unpassed_checks"], 1);
+        // A second step cannot replace the other operand, even after a resume.
+        let mut resumed = Reviews::default();
+        resumed.page(&state, SESSION, start(), rev, |_| {
+            page("draft", None, vec![card(1, None)])
+        })?;
+        for mut target in [
+            json!({"field":"delivery","equals":"queued"}),
+            json!({"field":"result","equals":{"evidence_id":1,"field":"state"}}),
+            json!({"clock":"timestamp_basis","equals":"sent"}),
+        ] {
+            target["check_id"] = json!(1);
+            target["evidence_id"] = json!(1);
+            let next = request(json!({"path":PATH,"add_checks":true,"checks":[target]}));
+            let error = resumed
+                .page(&state, SESSION, next, rev, |_| {
+                    panic!("reject before reading")
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains("original comparison"), "{error}");
+        }
+        assert!(resumed.completed(&state, SESSION, PATH, rev).is_err());
+        let ledger = CheckLedger::load(&state, PATH)?;
+        assert_eq!(ledger.checks[0].attempts.len(), 2);
+        Ok(())
     }
 
     #[test]

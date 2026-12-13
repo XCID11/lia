@@ -168,14 +168,15 @@ pub(crate) fn tools() -> Vec<Tool> {
         "items":{"type":"string","minLength":1,"maxLength":256},
         "description":"Exact keys or JSON Pointers. For array output use an index or a unique string match like /items/label=owner/value. Filters and groups use standard pointers. Inspect field_hint. Narrow omitted_fields. Resolve ambiguous_fields against the original."
     });
+    let decode_path = json!({"type":"string","minLength":1,"maxLength":256,"pattern":"^/"});
     let decode_json = json!({
         "type":"array","minItems":1,"maxItems":projection::MAX_DECODE_JSON_PATHS,"uniqueItems":true,
-        "items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^/"},
-        "description":"Requires fields. List only JSON string boundaries on the selected paths. For two encoded levels select fields [\"/data/body/id\"] with decode_json [\"/data\",\"/data/body\"]. Check decode_json_status."
+        "items":decode_path,
+        "description":"Omit for plain fields. List JSON Pointers to encoded strings. For two levels use fields [\"/data/body/id\"] and decode_json [\"/data\",\"/data/body\"]. Check decode_json_status."
     });
     let check_decoders = json!({
-        "type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},
-        "description":"Repeat JSON string boundaries used by read on either side of a check."
+        "type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":decode_path,
+        "description":"Omit unless decoding JSON strings. Repeat the array of JSON Pointers used by read on either side of a check."
     });
     let finding_checks = json!({
         "type":"array","maxItems":crate::report_review::MAX_CHECKS,
@@ -196,7 +197,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         "Check decisive role values from the draft and compare linked identifiers. Up to eight per call. Supply field or clock."
     );
     review_checks["items"]["required"] = json!(["evidence_id", "equals"]);
-    review_checks["items"]["properties"]["check_id"] = json!({"type":"integer","minimum":1,"description":"Copy from replace_check. Keep the evidence ID and role."});
+    review_checks["items"]["properties"]["check_id"] = json!({"type":"integer","minimum":1,"description":"Only for repairs. Keep records, clock and role. Correct the field OR equals, retaining the other original operand. Omit check_id for a different claim."});
     review_checks["items"]["properties"]["clock"] = json!({"type":"string","enum":["original_timestamp","local_timestamp","normalized_timestamp","timestamp_basis"]});
     query_properties["fields"] = selected_fields.clone();
     query_properties["decode_json"] = decode_json.clone();

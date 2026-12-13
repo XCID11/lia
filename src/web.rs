@@ -555,10 +555,16 @@ async fn case_page(
                     .as_str()
                     .context("Missing report Markdown")?;
                 let citations = crate::report::view_links(markdown);
-                let evidence_available = crate::report::evidence_metadata(markdown).is_some();
+                let metadata = crate::report::evidence_metadata(markdown);
                 report["markdown"] = json!(crate::report::published_markdown(markdown));
                 report["citations"] = json!(citations);
-                report["evidence_available"] = json!(evidence_available);
+                report["evidence_available"] = json!(metadata.is_some());
+                if let Some(scope) = metadata
+                    .as_ref()
+                    .and_then(|item| item.get("verification_scope"))
+                {
+                    report["verification_scope"] = scope.clone();
+                }
                 Ok(report)
             }
             ("reports", None) => state.report_page(limit, query.before),

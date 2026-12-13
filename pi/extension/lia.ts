@@ -409,7 +409,7 @@ const RESULT_FIELDS = [
   "record_id", "record_ids", "source_id", "evidence", "query_ids", "sha256", "draft_sha256",
   "review_state", "before_publish", "rendered_changes", "snapshot", "next_tool", "next_args", "next_page_scope", "pagination_limit", "next_offset", "next_after_id",
   "next_before", "open_todos_next_offset", "offset", "offset_unit", "citation_warning_next_args",
-  "recheck_args", "recheck_summary", "finding_link_review", "field_literal_review",
+  "verification_scope", "recheck_args", "recheck_summary", "finding_link_review", "field_literal_review",
   "field_check_args", "field_check_guidance", "timeline", "timeline_guidance", "no_field_checks_reason",
   "preview_next_args", "identifier_review", "query_scope", "review_progress", "unpassed_checks", "unresolved_citations", "finding_review", "detail_args",
   "publishable", "narrative_assessed_by_core", "missing_citations", "citation_warning_summary", "citation_warning_offset",
@@ -706,6 +706,9 @@ class ProgressObserver {
     const observed = work ? fileRevision(tool === "report_review" ? data.draft_sha256 : data.sha256)
       ?? fileRevision(reply.current_sha256) ?? fileRevision(restart.expected_sha256) : undefined;
     const draft = path ? this.#drafts.get(path) : undefined;
+    if (DraftProgress.affectsPublication(tool, args) || (tool === "report_review" && reply.status !== "completed")) {
+      for (const item of this.#drafts.values()) item.progress.invalidatePublication();
+    }
     const revision = observed ?? draft?.revision ?? fileRevision(request.expected_sha256);
     if (path && observed) {
       const progress = draft?.revision === observed ? draft.progress : new DraftProgress();
@@ -720,7 +723,8 @@ class ProgressObserver {
             next: progress.action() ?? "Reuse this range and SHA-256 for a targeted edit. Reopen only missing details or a passage that needs verification.",
           };
         }
-        if (tool === "work_read" && path.endsWith(".md") && progress.complete()) {
+        if ((tool === "work_read" || (tool === "report_review" && data.review_state === "publishable"))
+          && path.endsWith(".md") && progress.complete()) {
           return {
             code: "draft_returned", action, coverage: progress.excerpt(),
             next: progress.action() ?? "For reports, use lia_report_review with this path to compare the draft with its evidence.",
@@ -852,6 +856,9 @@ function argumentDiagnostic(field: string, reason: string, schema: ObjectValue |
   }
   const bound = /^expected ((?:[<>]=? -?\d{1,12})|(?:at least|at most) \d{1,8} (?:items|characters|bytes|properties)|unique items)$/.exec(reason);
   if (bound) return { field, constraint: bound[1] };
+  if (schema?.pattern === "^/" && /^decode_json\.\d+$/.test(field)) {
+    return { field, constraint: "Use a JSON Pointer starting with /." };
+  }
   return { field, constraint: "Match the field schema." };
 }
 
@@ -1501,6 +1508,17 @@ export default async function lia(pi: ExtensionAPI) {
     let advisory: ObjectValue | undefined;
     if (error) {
       const args = rejectedCallArguments(ctx, event.toolCallId);
+      // Pi coerces a boolean to a single array item before checking the
+      // pointer pattern. Diagnose the supplied flag, never echo its siblings.
+      if (typeof args?.decode_json === "boolean" && Array.isArray(error.invalid)) {
+        const index = error.invalid.findIndex(({ field }) => field === "decode_json.0" || field === "decode_json");
+        if (index >= 0) {
+          error.invalid[index] = { field: "decode_json", expected: "array", actual_type: "boolean" };
+          error.fix = args.decode_json
+            ? 'Supply an array of JSON Pointers to encoded strings. For example, if /data holds JSON and you select /data/id, use decode_json ["/data"].'
+            : "Omit decode_json to read ordinary fields without decoding.";
+        }
+      }
       if (tool === "work_write" && lastResponse?.stop_reason === "toolUse"
         && Array.isArray(error.missing) && error.missing.includes("path")
         && typeof args?.content === "string" && Object.keys(args).length === 1

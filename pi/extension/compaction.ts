@@ -74,6 +74,21 @@ export class DraftProgress {
   #blocking = 0;
   #conflict?: string;
   #reviewAction?: string;
+  #publicationAction?: string;
+  #rereads = 0;
+
+  // A case edit can change the review scope without changing a draft byte.
+  static affectsPublication(tool: string, args?: JsonObject) {
+    return (tool === "classify" && args?.action !== "preview")
+      || ["edit_node", "index_source", "materialize", "unmaterialize", "finalize_report"].includes(tool);
+  }
+
+  invalidatePublication() {
+    if (!this.#publicationAction) return false;
+    this.#publicationAction = undefined;
+    this.#reviewAction = "Refresh lia_report_review with path alone for current status.";
+    return true;
+  }
 
   // A resumed process can reuse the returned ranges. Review decisions,
   // warnings and snapshot cursors still belong to the previous Core.
@@ -90,7 +105,9 @@ export class DraftProgress {
       || !Number.isSafeInteger(size) || start < 0 || end <= start || end > size
       || (this.#size !== undefined && size !== this.#size)) return false;
     this.#size = size;
-    return includeRange(this.#bytes, start, end);
+    const repeated = includeRange(this.#bytes, start, end);
+    if (repeated && this.complete()) this.#rereads++;
+    return repeated;
   }
 
   observe(data: JsonObject) {
@@ -105,6 +122,7 @@ export class DraftProgress {
       return this.#byteRange(data.offset, data.offset + Buffer.byteLength(data.text), data.byte_size);
     }
     if (typeof data.review_state === "string") {
+      this.#publicationAction = undefined;
       const recheck = object(data.recheck_args)
         ? "To repeat earlier checks, send lia_report_review with current recheck_args alone. Refresh by path if needed."
         : undefined;
@@ -125,10 +143,14 @@ export class DraftProgress {
           if (object(limits.identifiers)) alerts.push("unsupported or unchecked identifiers");
           if (limits.query_period_warnings || limits.source_period_warning) alerts.push("period warnings");
           if (limits.unassessed_timeline_rows) alerts.push("unassessed timestamps");
+          const counts = limits.count_candidates ? "Check count scope." : undefined;
           const assessment = object(limits.fields_except_original_time) || object(limits.additional_check_args)
             ? "Check decisive roles, links and effects or qualify them before lia_finalize_report."
             : "Once claims and warnings are assessed, use lia_finalize_report. Reopen only specific unresolved points.";
-          this.#reviewAction = [alerts.length ? `Review ${alerts.join(", ")}.` : "", recheck, assessment].filter(Boolean).join(" ");
+          this.#reviewAction = [alerts.length ? `Review ${alerts.join(", ")}.` : "", counts, recheck, assessment].filter(Boolean).join(" ");
+          this.#publicationAction = [counts, recheck,
+            "If the objective is met and claims and warnings are assessed, call lia_finalize_report alone now. Otherwise target the specific open claim with evidence checks or an edit, then review changes.",
+          ].filter(Boolean).join(" ");
           break;
         }
         default:
@@ -156,10 +178,14 @@ export class DraftProgress {
         : "All warning pages were returned. Apply confirmed citation_fixes together. Reopen only missing details.";
       return `${this.#blocking} blocking citation warnings. ${next}`;
     }
-    return this.#conflict ?? this.#reviewAction;
+    return this.#conflict ?? (this.complete() ? this.#publicationAction : undefined) ?? this.#reviewAction;
   }
 
   excerpt() {
+    if (this.complete() && this.#publicationAction) {
+      const repeats = this.#rereads ? ` Rereads since full coverage: ${this.#rereads}.` : "";
+      return `All draft bytes were returned for this revision.${repeats} Skip another full pass.`;
+    }
     if (this.complete()) return "All draft bytes were returned for this revision. Reopen only passages needed for edits or verification.";
     const ranges = this.#lines.slice(0, 6).map(([a, b]) => a + 1 === b ? String(a) : `${a}-${b - 1}`);
     const lines = ranges.length ? `Previously returned draft lines: ${ranges.join(", ")}${this.#lines.length > ranges.length ? ", …" : ""}` : "";
@@ -565,8 +591,9 @@ function unsavedProgress(branch: SessionEntry[]): string[] {
 function workNotes(branch: SessionEntry[], redact: Options["redact"], openedAt: number, restoreDraft: Options["restoreDraft"]): string[] {
   const drafts = new Map<string, Draft>();
   const calls = new Map<string, JsonObject>();
+  const lastRequest = branch.findLastIndex(entry => entry.type === "message" && !!operatorText(entry.message));
   let published: string | undefined;
-  for (const entry of branch) {
+  for (const [index, entry] of branch.entries()) {
     if (entry.type !== "message") continue;
     const message = entry.message;
     if (message.role === "assistant") {
@@ -578,6 +605,11 @@ function workNotes(branch: SessionEntry[], redact: Options["redact"], openedAt: 
     const tool = message.toolName;
     const args = calls.get(message.toolCallId);
     const review = tool === "lia_report_review";
+    if (DraftProgress.affectsPublication(tool.slice(4), args) || (review && message.isError)) {
+      for (const draft of drafts.values()) {
+        if (draft.progress.invalidatePublication()) draft.continuation = undefined;
+      }
+    }
     if (!review && !["lia_work_write", "lia_work_read", "lia_finalize_report"].includes(tool)) continue;
     const data = tool === "lia_work_read" ? deliveredLookup(message) : successfulToolResult(message);
     if (!data) continue;
@@ -604,7 +636,8 @@ function workNotes(branch: SessionEntry[], redact: Options["redact"], openedAt: 
       // A review cursor belongs to the running Core. A new process must
       // recover the review by path, never replay a stale snapshot token.
       const next = data.preview_next_args;
-      const live = message.timestamp >= openedAt;
+      const live = message.timestamp >= openedAt && index > lastRequest;
+      if (!live && draft.review === "publishable") draft.progress = draft.progress.readsOnly();
       draft.continuation = !live || draft.review === "restart_required"
         ? "Resume lia_report_review with path alone for current status and preview cursor."
         : object(next) && next.path === path && id(next.offset) && typeof next.snapshot === "string"

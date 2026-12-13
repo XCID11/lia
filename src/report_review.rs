@@ -162,6 +162,20 @@ enum Expected {
 }
 
 impl FieldCheck {
+    pub(crate) fn comparison(&self) -> Value {
+        let mut row = json!({"expected":self.equals});
+        if let Some(field) = &self.field {
+            row["field"] = json!(field);
+        }
+        if let Some(clock) = self.clock {
+            row["clock"] = json!(clock);
+        }
+        if let Some(role) = self.role {
+            row["role"] = json!(role);
+        }
+        row
+    }
+
     fn fields(&self) -> impl Iterator<Item = (i64, &String)> {
         let other = match &self.equals {
             Expected::Field { evidence_id, field } => Some((*evidence_id, field)),
@@ -517,6 +531,7 @@ impl ReviewScope {
             .map(|(&id, finding)| (id, ids(&finding["evidence"])))
             .filter(|(_, records)| !records.is_empty())
             .collect();
+        let candidates = crate::report_counts::review(state, markdown, &self.queries)?;
         let mut review =
             MechanicalReview {
                 evidence,
@@ -525,7 +540,7 @@ impl ReviewScope {
                 finding_records,
                 timeline: timeline.finish(),
                 indexed_sources: review_source_bounds(conn, &source_ids)?,
-                query_scope: (!self.queries.is_empty()).then(|| json!({
+                query_scope: (!self.queries.is_empty() || candidates.is_some()).then(|| json!({
                     "complete_zero_counts":zero_counts, "omitted":self.queries.len()-measures.len(),
                     "queries":measures,
                     "time_bounded_queries":time_bounded,
@@ -538,6 +553,9 @@ impl ReviewScope {
                 missing,
                 checks: None,
             };
+        if let (Some(scope), Some(items)) = (&mut review.query_scope, candidates) {
+            scope["count_candidates"] = items;
+        }
         if let Some(scope) = &mut review.query_scope
             && let Some(warnings) =
                 crate::report_period::query_warnings(markdown, citations, &selectors)
@@ -854,9 +872,13 @@ pub(crate) fn read(
                 checked
                     .query_scope
                     .as_mut()
-                    .and_then(|scope| scope.get_mut("period_warnings"))
-                    .and_then(|warnings| warnings["items"].as_array_mut())
                     .into_iter()
+                    .filter_map(Value::as_object_mut)
+                    .flatten()
+                    .filter(|(key, _)| {
+                        matches!(key.as_str(), "period_warnings" | "count_candidates")
+                    })
+                    .filter_map(|(_, warnings)| warnings["items"].as_array_mut())
                     .flatten(),
             )
             .chain(
@@ -1037,6 +1059,9 @@ fn add_warning_page(
         };
         if warning.candidate.len() != warning.byte_end - warning.byte_start {
             item["candidate_truncated"] = json!(true);
+        }
+        if warning.is_finding_label() {
+            item["guidance"] = json!(report::FINDING_LABEL_GUIDANCE);
         }
         if let Some(offset) = item["byte_offset"].as_u64()
             && let Some(references) = warning.suggested_references()
@@ -1904,10 +1929,7 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], projections: &BTreeMap
     let missing = projection::unavailable("record_not_found");
     let mut results = Vec::with_capacity(checks.len());
     for check in checks {
-        let mut row = json!({"expected":check.equals});
-        if let Some(role) = check.role {
-            row["role"] = json!(role);
-        }
+        let mut row = check.comparison();
         let selected = projections
             .get(&check.evidence_id)
             .map_or(&missing, |input| &input.selected);
@@ -1915,7 +1937,6 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], projections: &BTreeMap
             row["check_id"] = json!(id);
         }
         let (actual, field) = if let Some(clock) = check.clock {
-            row["clock"] = json!(clock);
             row["actual_origin"] = json!("indexed_clock");
             let actual = card.get(clock.key()).filter(|value| {
                 !value.is_null()
@@ -1928,7 +1949,6 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], projections: &BTreeMap
                 .field
                 .as_deref()
                 .expect("validated field check has one target");
-            row["field"] = json!(field);
             if let Some(path) = projections
                 .get(&check.evidence_id)
                 .and_then(|p| p.resolved_paths.get(field))
@@ -2432,6 +2452,33 @@ mod tests {
             assert_eq!(task["title_truncated"], true);
             let prefix = task["title"].as_str().unwrap();
             assert!(title.starts_with(prefix) && !prefix.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unlinked_finding_titles_never_suggest_an_unverified_link() -> Result<()> {
+        let state = State::open(std::path::Path::new(":memory:"))?;
+        let conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        let draft = "# Summary\n\n**F7 — Unexpected change.**";
+        for args in [
+            json!({"path":"draft.md"}),
+            json!({"path":"draft.md","warning_offset":0}),
+        ] {
+            let page = read(
+                &conn,
+                &state,
+                serde_json::from_value(args)?,
+                draft,
+                &AtomicBool::new(false),
+            )?;
+            assert_eq!(page["citation_warning_summary"]["blocking"], 1);
+            let warning = &page["citation_warnings"][0];
+            assert_eq!(warning["candidate"], "F7");
+            assert_eq!(warning["draft_line"], 3);
+            assert_eq!(warning["guidance"], report::FINDING_LABEL_GUIDANCE);
+            assert!(warning.get("proposed_fix").is_none());
         }
         Ok(())
     }

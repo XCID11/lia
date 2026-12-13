@@ -592,6 +592,53 @@ test("current review advice describes rechecks and citation issues without copyi
   assert.doesNotMatch(progress.action(), /field values|Finding links|recheck_args/);
 });
 
+test("a fully returned publishable draft prompts a decision without overriding review blockers", () => {
+  const progress = new DraftProgress();
+  const review = {
+    review_state: "publishable", before_publish: { count_candidates: 1, additional_check_args: {} },
+    field_literal_review: { total: 2 }, recheck_args: { path: "draft.md", snapshot: "private" },
+  };
+  const page = (offset, text) => progress.observe({ offset, text, offset_unit: "utf8_bytes", byte_size: 6 });
+  progress.observe(review);
+  page(0, "abcd");
+  assert.equal(page(0, "ab"), true);
+  assert.match(progress.action(), /field values.*count scope.*Check decisive/);
+  assert.doesNotMatch(progress.excerpt(), /Rereads/);
+  page(4, "ef");
+  assert.match(progress.action(), /count scope.*recheck_args alone.*If the objective.*lia_finalize_report alone now.*specific open claim/);
+  assert.doesNotMatch(progress.action(), /field values|Check decisive|private/);
+  assert.equal(page(2, "cd"), true);
+  assert.equal(progress.observe({ start_line: 1, end_line: 1, lines: [{}], byte_start: 0, byte_end: 6, byte_size: 6 }), true);
+  assert.match(progress.excerpt(), /Rereads since full coverage: 2.*Skip another full pass/);
+  progress.observe({ citation_warning_summary: { total: 2, blocking: 1 } });
+  assert.doesNotMatch(progress.action(), /finalize/);
+  progress.observe({ review_state: "checks_pending", citation_warning_summary: { total: 0, blocking: 0 } });
+  assert.match(progress.action(), /replace_check/);
+  assert.doesNotMatch(progress.action(), /finalize|count scope/);
+});
+
+test("publication advice survives a live cut but expires on resume, case edits and failed publication", async () => {
+  const path = "draft.md", sha256 = "c".repeat(64);
+  const page = { ...result("read", { path, sha256, offset_unit: "utf8_bytes", byte_size: 4, offset: 0, text: "seen" }), toolName: "lia_work_read" };
+  const review = { ...result("review", { path, draft_sha256: sha256, review_state: "publishable" }), toolName: "lia_report_review", timestamp: 1 };
+  const runtime = fixture({ history: [user, page, review, page] });
+  const stale = await runtime.afterCut();
+  assert.match(stale, /path alone/);
+  assert.doesNotMatch(stale, /lia_finalize_report/);
+  for (const [toolName, isError] of [["lia_edit_node", false], ["lia_finalize_report", true]]) {
+    runtime.branch.push({ type: "message", message: { ...review, timestamp: Date.now() } });
+    assert.match(await runtime.afterCut(), /lia_finalize_report alone now.*Skip another full pass/);
+    runtime.branch.push({ type: "message", message: { ...result("change"), toolName, isError } });
+    const changed = await runtime.afterCut();
+    assert.match(changed, /Refresh lia_report_review with path alone.*All draft bytes/);
+    assert.doesNotMatch(changed, /lia_finalize_report/);
+  }
+  runtime.branch.push({ type: "message", message: { ...review, timestamp: Date.now() } });
+  const followup = (await runtime.resume()).find(m => m.customType === "lia.case-context").content;
+  assert.doesNotMatch(followup, /lia_finalize_report/);
+  assert.match(followup, /path alone/);
+});
+
 test("pending conflicts survive page reads and disappear after a new draft revision", async () => {
   const path = "draft.md", sha256 = "c".repeat(64);
   const reply = (toolName, data) => ({ ...result("fixture", { path, ...data }), toolName });

@@ -38,7 +38,7 @@ Summarize the objective, key observation, conclusion, material impact, and main 
 
 ## 2. Investigation Scope and Methodology
 
-Distinguish records indexed, scope searched and examples examined individually. Cite a saved [Q#] for the population counted. A text search counts matching records. Repeated mentions within one record count once. Distinguish indexed coverage from the period actually examined. Include gaps and records with unknown times.
+Distinguish the indexed population, scope searched, individual reads and specific field comparisons. Describe how you investigated. Leave verification totals to LIA's published receipt. Verifying original bytes does not verify every field or claim. Cite the saved [Q#] for each material count, including zero. A text search counts matching records, once per record. Include gaps and records with unknown times.
 
 ## 3. Timeline
 
@@ -52,7 +52,7 @@ Sort by observed time even when file order differs. Use a separate row for each 
 
 ## 4. Findings and Analysis
 
-Reconcile each cited Finding with its linked records and the draft. If they disagree, check the originals and correct whichever is wrong. Use `lia_edit_node` for stale Findings. Cite the original for specific values and link any supporting [Q#] in the Finding itself. Label interpretations, counterevidence and uncertainty.
+Use descriptive headings. Never assign local F numbers. Cite a saved Finding as [F#] after checking its title, body and links. Reconcile it with the draft and originals, using `lia_edit_node` for stale Findings. Cite the original for specific values and link any supporting [Q#] in the Finding itself. Label interpretations, counterevidence and uncertainty.
 
 ## 5. Root Cause and Attack Analysis
 
@@ -100,6 +100,6 @@ Distinguish ordinary observed identifiers from evidence-backed indicators of com
      {"evidence_id":2,"field":"state","role":"outcome","equals":"accepted"}
    ]}
    ```
-4. Compare each count's subject and period with `query_scope`. Check `identifier_review` and `field_literal_review` against each cited line. A value may be omitted or paraphrased. Verify that the line still describes the right record. For `finding_link_review`, compare the saved Finding and its evidence before changing a citation. Inspect time warnings and unassessed rows. Equal times leave order open.
-5. Follow `next_args` for decoding or corrections. Correct or qualify unsupported claims wherever repeated, including saved Findings. Review each revision. Copy `recheck_args` alone to repeat prior matches, then check new or changed claims separately. Inspect `investigation_review` and `before_publish`. Read truncated claims in full. Core verifies submitted comparisons only. Zero checks leave that aspect untested. State remaining limits. If blocked, save the draft path and open questions.
+4. Compare counts and absence claims across the summary, findings and limitations. Use `query_scope` to confirm the exact subject and period. Equal counts alone cannot identify a query. Compare `identifier_review`, `field_literal_review` and `finding_link_review` with the cited lines. Allow faithful paraphrases. Inspect time warnings and unassessed rows. Equal times leave order open.
+5. Follow `next_args` for repairs. When correcting a field name, keep the original expected value. Add unrelated comparisons separately. Correct or qualify unsupported claims wherever repeated. Review each revision. Copy `recheck_args` alone to repeat prior matches. Compare the methodology with `verification_scope`. Inspect `investigation_review` and `before_publish`. Reopen only specific unresolved claims. If blocked, save the draft path and open questions.
 6. Call `lia_finalize_report` alone as the last action. Successful publication ends the turn and LIA shows the saved location. If publication fails, resolve the reported issue before retrying.

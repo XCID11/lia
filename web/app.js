@@ -543,7 +543,7 @@ function reportTableRow(line, refs, reportId, tag) {
   return row;
 }
 
-function reportView({ id, markdown, citations, title, created_at, evidence_available }) {
+function reportView({ id, markdown, citations, title, created_at, evidence_available, verification_scope: scope }) {
   const article = element("article", "report-content");
   const byLine = new Map();
   for (const citation of list(citations)) {
@@ -608,6 +608,16 @@ function reportView({ id, markdown, citations, title, created_at, evidence_avail
   }
   if (code) article.append(element("pre", "", code.join("\n")));
   if (article.firstElementChild?.tagName !== "H2") article.prepend(element("h2", "", title));
+  if (scope?.cited_records > 0) {
+    const names = list(scope.matched_selectors).join(", ");
+    const more = scope.selectors_omitted ? ` (+${count(scope.selectors_omitted)} more)` : "";
+    const fields = names ? ` (${names}${more})` : "";
+    const total = count(scope.cited_records);
+    article.firstElementChild.after(element("p", "hint",
+      `At publication, LIA verified the originals for ${count(scope.originals_verified)} of ${total} cited records. ` +
+      `Field comparisons matched on ${count(scope.records_with_field_matches)} of ${total} records${fields}. ` +
+      "These checks cover only the compared values. The conclusions require analyst review."));
+  }
   const aside = element("nav", "report-index", link("All reports", "reports"),
     element("p", "hint", String(created_at).replace("T", " ").replace(/\.\d+Z$/, " UTC")));
   // On narrow screens keep every column, including evidence links, in view.

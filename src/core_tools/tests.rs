@@ -1884,6 +1884,57 @@ fn standalone_review_recovers_current_failures_and_archives_revised_claims() -> 
     assert_eq!(audit["current_passed_checks_at_publication"], 2);
     assert!(audit.to_string().contains("\"mismatch\""), "{audit}");
 
+    // A successful label check is independent of a missing check on a
+    // substantive claim. Reject a mixed repair batch without partial success.
+    let path = "operands.md";
+    context.execute(
+        "work_write",
+        &json!({"path":path,"content":"Status 200, phase complete [E1]."}),
+    )?;
+    let missing = context.execute(
+        "report_review",
+        &json!({"path":path,"checks":[
+            {"evidence_id":1,"field":"old_status","equals":200},
+            {"evidence_id":1,"field":"old_phase","equals":"complete"}
+        ]}),
+    )?;
+    assert_eq!(missing["unpassed_checks"], 2);
+    let ledger = state.report_review_checks(path)?;
+    let mut batch = json!({"path":path,"add_checks":true,"checks":[
+        {"check_id":1,"evidence_id":1,"field":"status","equals":200},
+        {"check_id":2,"evidence_id":1,"field":"status","equals":200}
+    ]});
+    let error = context.execute("report_review", &batch).unwrap_err();
+    assert!(error.to_string().contains("Checks [2]"), "{error}");
+    assert_eq!(state.report_review_checks(path)?, ledger);
+    let separate = context.execute(
+        "report_review",
+        &json!({"path":path,"checks":[
+            {"evidence_id":1,"field":"status","equals":200}
+        ]}),
+    )?;
+    assert_eq!(separate["unpassed_checks"], 2);
+    assert_eq!(
+        separate["verification_scope"]["matched_selectors"],
+        json!(["/status"])
+    );
+    assert!(
+        context
+            .execute("finalize_report", &json!({"path":path,"title":"Pending"}))
+            .is_err()
+    );
+    batch["checks"][1] = json!({"check_id":2,"evidence_id":1,"field":"/phase","equals":"complete"});
+    let repaired = context.execute("report_review", &batch)?;
+    assert_eq!(repaired["publishable"], true);
+    assert_eq!(
+        repaired["verification_scope"]["matched_selectors"],
+        json!(["/phase", "/status"])
+    );
+    assert_eq!(
+        repaired["verification_scope"]["records_with_field_matches"],
+        1
+    );
+
     let path = "uncertain.md";
     let draft = context.execute(
         "work_write",
@@ -2072,6 +2123,14 @@ fn publication_rechecks_both_sources_of_a_field_comparison() -> Result<()> {
         ]}),
     )?;
     assert_eq!(review["publishable"], true, "{review}");
+    assert_eq!(
+        review["verification_scope"],
+        json!({
+            "cited_records":2,"originals_verified":2,"matched_field_checks":1,
+            "records_with_field_matches":2,"matched_selectors":["/parent","/request"],
+            "selectors_omitted":0,"narrative_assessed_by_core":false
+        })
+    );
     fs::remove_file(right)?;
     let receipt = context.execute(
         "finalize_report",
@@ -2080,6 +2139,16 @@ fn publication_rechecks_both_sources_of_a_field_comparison() -> Result<()> {
     assert_eq!(receipt["changed_evidence_ids"], json!([2]));
     let sidecar: Value =
         serde_json::from_slice(&fs::read(root.join("reports/audit.evidence.json"))?)?;
+    assert_eq!(sidecar["verification_scope"], receipt["verification_scope"]);
+    assert_eq!(sidecar["verification_scope"]["originals_verified"], 1);
+    assert_eq!(
+        sidecar["verification_scope"]["records_with_field_matches"],
+        0
+    );
+    assert_eq!(
+        sidecar["verification_scope"]["matched_selectors"],
+        json!([])
+    );
     let audit = &sidecar["mechanical_review"];
     assert_eq!(audit["current_passed_checks"], 2);
     assert_eq!(audit["current_indexed_clock_matches"], 1);
@@ -2111,6 +2180,10 @@ fn publication_rechecks_both_sources_of_a_field_comparison() -> Result<()> {
         &json!({"path":path,"title":"Cached excerpt"}),
     )?;
     assert_eq!(receipt["verified_evidence"], 0);
+    assert_eq!(
+        receipt["verification_scope"]["records_with_field_matches"],
+        0
+    );
     assert_eq!(receipt["unverified_evidence_ids"], json!([1]));
     assert_eq!(receipt["changed_evidence_ids"], json!([]));
     let sidecar: Value =
