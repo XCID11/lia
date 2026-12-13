@@ -335,7 +335,7 @@ impl ReviewScope {
     ) -> Result<(MechanicalReview, Value)> {
         let mut timeline = Timeline::scan(markdown, citations);
         timeline.scan_findings(&self.findings);
-        let mut identifiers = Identifiers::scan(markdown, &self.findings);
+        let mut identifiers = Identifiers::scan(markdown, citations, &self.findings);
         // A compact cross-check for citations outside the visible preview page.
         // Omit whole entries when full so a shortened selector cannot change its meaning.
         let mut entries = serde_json::Map::new();
@@ -615,8 +615,18 @@ pub(crate) fn read(
         &request.decode_json,
         request.checks,
     )?;
+    let read_checks = |plan| {
+        read_check_cards(
+            conn,
+            plan,
+            &draft_sha,
+            &scope_sha,
+            cancelled,
+            (markdown, &citations, &scope),
+        )
+    };
     if request.add_checks {
-        return read_check_cards(conn, checks, &draft_sha, &scope_sha, cancelled);
+        return read_checks(checks);
     }
     let all = scope
         .findings
@@ -785,6 +795,14 @@ pub(crate) fn read(
         // Keep the model's self-check outside the citation and warning budgets.
         // Open tasks and uncited items do not affect the evidence hash or publication decision.
         result["investigation_review"] = investigation_review(state, markdown, &citations, &scope);
+        // Keep the concrete edits visible even if Pi drops the opening preview.
+        if let Some(period) = rendered.generated_range() {
+            result["rendered_changes"]["investigation_time_range"] = json!(period);
+        }
+        if rendered.section_numbers_corrected > 0 {
+            result["rendered_changes"]["section_numbers_corrected"] =
+                json!(rendered.section_numbers_corrected);
+        }
     }
     if request.verify_all {
         let (mut checked, index) = scope.verify(conn, state, markdown, &citations, cancelled)?;
@@ -859,9 +877,7 @@ pub(crate) fn read(
         }
         result["citation_index"] = index;
         if !checks.is_empty() {
-            checked.checks = Some(read_check_cards(
-                conn, checks, &draft_sha, &scope_sha, cancelled,
-            )?);
+            checked.checks = Some(read_checks(checks)?);
         }
         result[MECHANICAL_AUDIT_KEY] = serde_json::to_value(checked)?;
     }
@@ -1179,6 +1195,7 @@ fn read_check_cards(
     draft_sha: &str,
     scope_sha: &str,
     cancelled: &AtomicBool,
+    (markdown, citations, scope): (&str, &Citations, &ReviewScope),
 ) -> Result<Value> {
     let mut cards = record_cards(
         conn,
@@ -1201,6 +1218,32 @@ fn read_check_cards(
         });
         card["citation"] = json!(format!("E{id}"));
         card["review_item"] = json!("citation");
+        // A field match can be a description copied from the record. Check
+        // literal overlap separately, leaving paraphrases to the reviewer.
+        let lines = std::cell::LazyCell::new(|| {
+            let mut labels = BTreeSet::from([format!("E{id}")]);
+            for (finding, node) in &scope.findings {
+                if ids(&node["evidence"]).contains(&id) {
+                    labels.insert(format!("F{finding}"));
+                }
+            }
+            citations
+                .review_occurrences(markdown)
+                .filter(|(label, _)| labels.contains(label))
+                .map(|(_, line)| (line.line_start, line.line_end))
+                .collect::<BTreeSet<_>>()
+        });
+        for check in card["checks"].as_array_mut().into_iter().flatten() {
+            if check["status"] == "match"
+                && check["role"].is_string()
+                && let Some(value) = check["expected"].as_str().filter(|s| !s.trim().is_empty())
+            {
+                let found = lines
+                    .iter()
+                    .any(|&(start, end)| markdown[start..end].contains(value));
+                check["role_literal_in_cited_line"] = json!(found);
+            }
+        }
         unpassed += check_failures(&card);
         card.as_object_mut()
             .expect("review card is an object")

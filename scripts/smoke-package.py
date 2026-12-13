@@ -48,6 +48,13 @@ COUNT_CALL = "fixture-save-count"
 GROUP_CALL = "fixture-save-group"
 SAVED_GROUP_CALL = "fixture-read-group"
 FINDING_CALL = "fixture-save-finding"
+NODE_EDITS = (
+    ("node-alias", "lia_edit_node", {"node_id": 1, "title": "Scoped fixture count"}),
+    ("node-matching", "lia_edit_node", {"id": 1, "node_id": 1, "title": "Verified fixture count"}),
+    ("node-conflict", "lia_edit_node", {"id": 1, "node_id": 2, "title": "Wrong target"}),
+    ("node-string", "lia_edit_node", {"node_id": "1", "title": "Invalid alias"}),
+    ("node-unknown", "lia_edit_node", {"node_id": 1, "title": "Unknown field", "extra": True}),
+)
 INVALID_DRAFT_CALL = "fixture-invalid-draft"
 INVALID_QUERY_CALL = "fixture-invalid-query"
 DRAFT_CALL = "fixture-draft-report"
@@ -87,6 +94,7 @@ REPORT_STEPS = (
     (SAVED_GROUP_CALL, "lia_case_state", {"query_id": 3}),
     (FINDING_CALL, "lia_finding", {"kind": "fact", "title": "Fixture count",
                                   "body": "The scoped text search returned zero rows.", "query_ids": [2]}),
+    *NODE_EDITS,
     (AUTOMATIC_REPORTING_CALL, "lia_skill", {"name": "reporting"}),
     (INVALID_DRAFT_CALL, "lia_work_write", {"content": INVALID_DRAFT_TEXT, "evidence": [1]}),
     (INVALID_QUERY_CALL, "lia_query", {
@@ -400,7 +408,8 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert [item["ref"] for item in leads["prior_reads"]] == ["E1"], leads
     assert leads["prior_reads"][0]["original_status"] == "verified", leads
     assert not leads["singletons"] and "fixture original line" not in json.dumps(leads), leads
-    verify_reporting_trace(args, env, DRAFT_CALL, expected_skill, origin="bundled", published=True)
+    events = verify_reporting_trace(args, env, DRAFT_CALL, expected_skill, origin="bundled", published=True)
+    verify_node_edits(last, events)
     indexed = read_result(last, "fixture-index")
     assert indexed["source_id"] == 1 and indexed["records"] == 1, indexed
     evidence = read_result(last, "fixture-read-original")
@@ -517,6 +526,7 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert metadata["published_body_sha256"] == review["result"]["reviewed_markdown_sha256"] == sha256(body.encode()).hexdigest(), metadata
     assert metadata["direct_queries"] == [1, 2, 3] and metadata["findings"][0]["query_ids"] == [2], metadata
     assert metadata["findings"][0]["kind"] == "fact", metadata
+    assert metadata["findings"][0]["title"] == "Verified fixture count", metadata
     assert metadata["findings"][0]["body"] == "The scoped text search returned zero rows.", metadata
     measurements = {query["query_id"]: query for query in metadata["queries"]}
     assert measurements[1]["measurement"]["patterns"] == patterns, measurements
@@ -576,6 +586,28 @@ def read_result(payload, call):
     reply = read_tool_reply(payload, call)
     assert reply["status"] == "completed", (call, reply)
     return reply["result"]
+
+
+def verify_node_edits(payload, events):
+    schema = next(tool["function"]["parameters"] for tool in payload["tools"]
+                  if tool["function"]["name"] == "lia_edit_node")
+    assert "id" in schema["required"] and "node_id" not in schema["properties"], schema
+    calls = {part["id"]: part["arguments"] for event in events if event["kind"] == "provider.completion"
+             for part in json.loads(event["body"]["content"])["completion"]["content"]
+             if part["type"] == "toolCall" and part["name"] == "lia_edit_node"}
+    assert calls == {call: args for call, _, args in NODE_EDITS}, calls
+    statuses = {event["data"]["provider_call_sha256"]: event["data"]["status"] for event in events
+                if event["kind"] == "tool.status" and event["data"]["tool"] == "edit_node"}
+    for call in ("node-alias", "node-matching"):
+        result = read_result(payload, call)
+        assert result["id"] == 1 and result["changed"], result
+        assert statuses[sha256(call.encode()).hexdigest()] == "completed", statuses
+    for call, field in (("node-conflict", "node_id"), ("node-string", "node_id"), ("node-unknown", "extra")):
+        rejected = read_tool_reply(payload, call)
+        assert rejected["code"] == "invalid_arguments" and rejected["unknown"] == [field], rejected
+        if field == "node_id":
+            assert "Omit node_id" in rejected["fix"], rejected
+        assert statuses[sha256(call.encode()).hexdigest()] == "not_executed", statuses
 
 
 def session_entries(case):
@@ -712,6 +744,7 @@ def verify_reporting_trace(args, env, draft_call, expected, *, origin, published
         assert saved["data"]["status"] == "completed" and saved["data"]["report_id"] == 1, saved
         assert not any(event["kind"] == "provider.request" and event["sequence"] > saved["sequence"]
                        for event in events)
+    return events
 
 
 def verify_reporting_prompt(payload, binary):

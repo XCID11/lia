@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 const SYSTEM_PATH: &str = "prompts/SYSTEM.md";
 const SYSTEM: &str = include_str!("../prompts/SYSTEM.md");
+pub(crate) const REPORTING_SKILL: &str = include_str!("../skills/reporting/SKILL.md");
 pub(crate) const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 const MAX_FRONTMATTER_BYTES: usize = 16 * 1024;
 
@@ -28,7 +29,7 @@ const SKILLS: &[(&str, &str)] = &[
         "log-classification",
         include_str!("../skills/log-classification/SKILL.md"),
     ),
-    ("reporting", include_str!("../skills/reporting/SKILL.md")),
+    ("reporting", REPORTING_SKILL),
 ];
 
 #[derive(Default, Serialize)]

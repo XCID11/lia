@@ -944,6 +944,8 @@ impl Capture {
         // labels belong to the investigator. Equal values alone do not assign
         // roles or establish identity across sources.
         let mut roles = BTreeMap::<&str, BTreeSet<i64>>::new();
+        let mut absent_literals = Vec::new();
+        let mut absent_count = 0;
         let mut links = BTreeSet::new();
         for check in &ledger.checks {
             let attempt = check.current();
@@ -969,6 +971,13 @@ impl Capture {
                     other_fields.insert(field);
                     if let Some(role) = result["role"].as_str() {
                         roles.entry(role).or_default().insert(check.record_id);
+                        if result["role_literal_in_cited_line"] == false {
+                            absent_count += 1;
+                            if absent_literals.len() < 4 {
+                                absent_literals.push(json!({"check_id":check.check_id,
+                                    "record_id":check.record_id,"role":role}));
+                            }
+                        }
                     }
                 }
             }
@@ -1041,6 +1050,10 @@ impl Capture {
                 "finding_examples":examples,"findings_omitted":self.finding_records.len() - examples.len(),
                 "role_meaning_assessed_by_core":false
             });
+            if absent_count > 0 {
+                coverage["claim_checks_at_review"]["role_literals_not_in_cited_lines"] =
+                    json!({"total":absent_count,"examples":absent_literals});
+            }
             let missing = self
                 .evidence
                 .iter()
@@ -1451,7 +1464,7 @@ impl Capture {
             .and_then(|v| v.get("period_warning"))
         {
             limits["source_period_warning"] = warning.clone();
-            guidance.push("Compare the report interval with indexed extrema.");
+            guidance.push("Check the interval. Use {{lia:range}} for one indexed source or {{lia:range Q3}} with the actual count ID for a subset.");
         }
         if let Some(warnings) = self
             .indexed_sources
@@ -1480,6 +1493,12 @@ impl Capture {
         if matched {
             let claims = &coverage["claim_checks_at_review"]["totals"];
             limits["claim_checks"] = claims.clone();
+            if let Some(gaps) =
+                coverage["claim_checks_at_review"].get("role_literals_not_in_cited_lines")
+            {
+                limits["role_literals_not_in_cited_lines"] = gaps.clone();
+                guidance.push("These matched strings do not appear verbatim on lines citing the record or its Finding. Check paraphrases and whether the fields support the claimed roles.");
+            }
             if claims["actor"] == 0 || claims["target"] == 0 {
                 guidance.push("If attributing an action, check the actor and target against the draft with role and literal equals. A type or description alone cannot identify the participants.");
             }

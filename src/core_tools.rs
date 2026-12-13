@@ -47,6 +47,7 @@ const GROUP_CAPTURE_TTL: Duration = Duration::from_secs(300);
 
 mod catalog;
 mod import;
+mod read_guidance;
 
 pub(crate) use catalog::{sqlite_mutation, tools};
 use import::{import_tool, source_schema};
@@ -124,7 +125,8 @@ impl Context<'_> {
                 let input: FinalizeReportArgs = tool_arguments(args.clone())?;
                 let draft = self.files.read_report_draft(&input.path, &protected)?;
                 report::validate_summary_table(&draft)?;
-                let markdown = crate::report_measurement::render(self.state, &draft)?;
+                let markdown =
+                    report_measurement::render_case(self.conn, self.state, &draft)?.markdown;
                 let citations = Citations::parse(&markdown)?;
                 let draft_sha256 = crate::report_review::draft_sha256(&draft);
                 let rendered_sha256 = crate::report_review::draft_sha256(&markdown);
@@ -270,7 +272,7 @@ impl Context<'_> {
             crate::report_review::draft_sha256(&draft).eq_ignore_ascii_case(expected),
             WorkEditError::changed_revision(path)
         );
-        let rendered = report_measurement::render_with_map(self.state, &draft)?;
+        let rendered = report_measurement::render_case(self.conn, self.state, &draft)?;
         let candidates = Citations::scan(&rendered.markdown);
         let spans: BTreeMap<usize, usize> = candidates
             .warnings()
@@ -438,7 +440,7 @@ impl Context<'_> {
         let draft_sha256 = crate::report_review::draft_sha256(&draft);
         request.validate_draft_sha256(&draft_sha256)?;
         report::validate_summary_table(&draft)?;
-        let rendered = report_measurement::render_with_map(self.state, &draft)?;
+        let rendered = report_measurement::render_case(self.conn, self.state, &draft)?;
         let markdown = rendered.markdown.as_ref();
         let rendered_sha256 = crate::report_review::draft_sha256(markdown);
         let read = |request| {
@@ -2978,24 +2980,12 @@ fn read_records(
             }
             items = primary;
         }
-        let mut result = if list {
+        let result = if list {
             json!({"items":items})
         } else {
             items.remove(0)
         };
-        if centers > 1
-            && result["items"]
-                .as_array()
-                .is_some_and(|rows| rows.iter().any(|row| row["next_offset"].is_number()))
-        {
-            result["continuation_guidance"] = json!(
-                "For several records, use ids with fields to select the relevant values. For raw text, send each next_args separately. Offsets are specific to one record."
-            );
-        }
-        if let Some(hint) = hint {
-            result["field_hint"] = hint;
-        }
-        return Ok(result);
+        return Ok(read_guidance::finish(result, hint));
     }
     let id = ids[0];
     let mut page = if let Some(radius) = context {
@@ -3035,11 +3025,8 @@ fn read_records(
         page
     };
     let hint = take_field_hint(std::slice::from_mut(&mut page));
-    let mut result = if list { json!({"items":[page]}) } else { page };
-    if let Some(hint) = hint {
-        result["field_hint"] = hint;
-    }
-    Ok(result)
+    let result = if list { json!({"items":[page]}) } else { page };
+    Ok(read_guidance::finish(result, hint))
 }
 
 fn set_evidence_neighbors(page: &mut Value, neighbors: Vec<Value>) {

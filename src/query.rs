@@ -844,6 +844,15 @@ impl Search {
                 .any(|group| matches!(group.mode, GroupMode::LocalTime { .. }))
     }
 
+    fn uses_utc_chronology(&self, explicitly_utc: bool) -> bool {
+        explicitly_utc
+            || self.from.is_some()
+            || self.to.is_some()
+            || self
+                .group_scopes()
+                .any(|group| matches!(group.mode, GroupMode::Time { .. }))
+    }
+
     fn group_uses_local_clock(&self, mode: &GroupMode) -> Result<bool> {
         // Non-time buckets inherit the selector's clock for first/last seen and coverage.
         let local = self.uses_local_chronology(matches!(mode, GroupMode::LocalTime { .. }));
@@ -861,12 +870,7 @@ impl Search {
         }
         ensure!(self.source.is_some(), MISSING_LOCAL_SOURCE);
         ensure!(
-            !utc_timeline
-                && self.from.is_none()
-                && self.to.is_none()
-                && !self
-                    .group_scopes()
-                    .any(|group| matches!(group.mode, GroupMode::Time { .. })),
+            !self.uses_utc_chronology(utc_timeline),
             "Invalid arguments: use source-local time or UTC time in one selector. Remove UTC bounds, grouping or sorting to use source-local time."
         );
         let from = self
@@ -1099,10 +1103,7 @@ impl Search {
     // Count candidates before time and content filters. A missing UTC timestamp
     // prevents testing a UTC window even if a source-local clock is available.
     fn utc_omission_counts(&self, conn: &Connection, timeline: bool) -> Result<(i64, i64)> {
-        let time_groups = self
-            .group_scopes()
-            .any(|group| matches!(group.mode, GroupMode::Time { .. }));
-        if !timeline && !time_groups && self.from.is_none() && self.to.is_none() {
+        if !self.uses_utc_chronology(timeline) {
             return Ok((0, 0));
         }
         let mut params = Vec::new();
@@ -2389,18 +2390,18 @@ pub(crate) fn ranked_groups(
             "tally DESC, sample",
         ),
     };
-    let sort = if local {
-        RecordOrder::Local
-    } else {
-        RecordOrder::Utc
-    };
-    let (clock, fraction) = sort.clock_columns().expect("group clock columns");
+    // Only unbounded, non-time groups may fall back to a source's local clock.
+    // Keep the two clocks separate until each bucket's membership is known.
+    let allow_fallback =
+        !local && !search.uses_utc_chronology(matches!(mode, GroupMode::Time { .. }));
     // Undated records without a time filter still match the selector. The
     // null-key aggregate counts them as excluded from the time buckets.
     let metadata = search.metadata_for_order(&mut params, RecordOrder::Id)?;
     let filter = search.with_content_predicate(&mut params, metadata, false)?;
-    let first_label = clock_label("first_seen[1]", "first_seen[2]", local);
-    let last_label = clock_label("last_seen[1]", "last_seen[2]", local);
+    let first_utc = clock_label("first_utc[1]", "first_utc[2]", false);
+    let last_utc = clock_label("last_utc[1]", "last_utc[2]", false);
+    let first_local = clock_label("first_local[2]", "first_local[3]", true);
+    let last_local = clock_label("last_local[2]", "last_local[3]", true);
     let (join, unreviewed) = match review_counts {
         GroupReviewCounts::Unavailable => ("", "NULL::BIGINT"),
         GroupReviewCounts::NoReviewedRecords => ("", "count(*)"),
@@ -2424,16 +2425,18 @@ pub(crate) fn ranked_groups(
     };
     let mut statement = conn.prepare(&format!(
         "WITH members AS MATERIALIZED (
-           SELECT {key} AS group_key, records.id, {clock} AS event_time, {fraction} AS event_fraction, source_id
+           SELECT {key} AS group_key, records.id, source_id,
+                  CASE WHEN NOT {local} AND normalized_timestamp IS NOT NULL
+                      THEN row(normalized_timestamp, normalized_submicro_ns) END AS utc_clock,
+                  CASE WHEN ({local} OR ({allow_fallback} AND normalized_timestamp IS NULL))
+                            AND local_timestamp IS NOT NULL
+                      THEN row(source_id, local_timestamp, local_submicro_ns) END AS local_clock
            FROM {RECORDS_FROM} WHERE {filter}
          ), grouped AS MATERIALIZED (
            SELECT group_key, count(*) AS tally, min(id) AS sample,
-                  min(row(event_time, event_fraction))
-                      FILTER (WHERE event_time IS NOT NULL) AS first_seen,
-                  max(row(event_time, event_fraction))
-                      FILTER (WHERE event_time IS NOT NULL) AS last_seen,
+                  count(utc_clock) AS utc_known, min(utc_clock) AS first_utc, max(utc_clock) AS last_utc,
+                  count(local_clock) AS local_known, min(local_clock) AS first_local, max(local_clock) AS last_local,
                   count(DISTINCT source_id) AS source_count,
-                  count(*) FILTER (WHERE event_time IS NULL) AS undated,
                   {unreviewed} AS unreviewed
            FROM members {join} GROUP BY group_key
          ), summary AS (
@@ -2444,8 +2447,9 @@ pub(crate) fn ranked_groups(
          ), page AS (
            SELECT * FROM grouped WHERE group_key IS NOT NULL ORDER BY {order} LIMIT {} OFFSET {offset}
          )
-         SELECT {output_key}, tally, sample, {first_label}, {last_label}, source_count,
-                undated, unreviewed, matching_records, grouped_records, total_groups, is_tail
+         SELECT {output_key}, tally, sample, {first_utc}, {last_utc}, source_count,
+                utc_known, unreviewed, matching_records, grouped_records, total_groups, is_tail,
+                {first_local}, {last_local}, local_known, first_local[1]
          FROM summary LEFT JOIN (
             SELECT *, false AS is_tail FROM page {tail_sql}
          ) ON true ORDER BY is_tail, {order}",
@@ -2460,15 +2464,31 @@ pub(crate) fn ranked_groups(
             total_groups: row.get(10)?,
         };
         let group = if let Some(key) = row.get::<_, Option<String>>(0)? {
+            let tally = row.get::<_, i64>(1)?;
+            let sources = row.get::<_, i64>(5)?;
+            let utc_known = row.get::<_, i64>(6)?;
+            let local_known = row.get::<_, i64>(14)?;
+            let use_local = sources == 1 && utc_known == 0 && local_known > 0;
+            let (first, known) = if use_local {
+                (12, local_known)
+            } else {
+                (3, utc_known)
+            };
             let mut group = json!({
                 "key_sha256": key,
-                "count": row.get::<_, i64>(1)?,
+                "count": tally,
                 "representative_id": row.get::<_, i64>(2)?,
-                "first_seen": row.get::<_, Option<String>>(3)?,
-                "last_seen": row.get::<_, Option<String>>(4)?,
-                "source_count": row.get::<_, i64>(5)?,
-                "undated_records": row.get::<_, i64>(6)?,
+                "time_basis": if use_local { "source_local" } else { "utc" },
+                "first_seen": row.get::<_, Option<String>>(first)?,
+                "last_seen": row.get::<_, Option<String>>(first + 1)?,
+                "source_count": sources,
+                "undated_records": tally - known,
             });
+            if use_local {
+                group["source_id"] = json!(row.get::<_, i64>(15)?);
+            } else if local_known > 0 {
+                group["local_only_records"] = json!(local_known);
+            }
             if let Some(unreviewed) = row.get::<_, Option<i64>>(7)? {
                 group["unreviewed"] = json!(unreviewed);
             }
@@ -4389,6 +4409,88 @@ mod tests {
     }
 
     #[test]
+    fn group_clocks_follow_each_buckets_membership_without_combining_sources() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let first = fixture.path().join("first.csv");
+        fs::write(
+            &first,
+            concat!(
+                "timestamp,unit\n",
+                "2026-04-12T09:10:00.000000900,A\n",
+                "2026-04-12T09:10:00.000000001,A\n",
+                "unknown,A\n",
+                "2026-04-12T12:00:00,B\n",
+                "2026-04-12T14:00:00+02:00,C\n",
+                "unknown,D\n",
+            ),
+        )?;
+        let mut conn = import(&first, Default::default())?;
+        let second = fixture.path().join("second.csv");
+        fs::write(&second, "timestamp,unit\n2026-04-12T10:00:00,B\n")?;
+        ingest::import(&mut conn, &[second], &Default::default())?;
+        let mode = GroupMode::Field {
+            field: "unit".into(),
+        };
+        let result = groups(&conn, &Search::default(), &mode, 10, 0)?;
+        assert_eq!(result["complete"], true);
+        assert_eq!(result["grouped_records"], 7);
+        assert_eq!(result["excluded_records"], 0);
+        let items = &result["items"];
+        let local = &items[0];
+        assert_eq!(local["key"], "A");
+        assert_eq!(local["time_basis"], "source_local");
+        assert_eq!(local["source_id"], 1);
+        assert_eq!(local["first_seen"], "2026-04-12T09:10:00.000000001");
+        assert_eq!(local["last_seen"], "2026-04-12T09:10:00.000000900");
+        assert_eq!(local["undated_records"], 1);
+
+        let shared = &items[1];
+        assert_eq!(shared["key"], "B");
+        assert_eq!(shared["source_count"], 2);
+        assert_eq!(shared["time_basis"], "utc");
+        assert!(shared.get("source_id").is_none());
+        assert!(shared["first_seen"].is_null() && shared["last_seen"].is_null());
+        assert_eq!(shared["undated_records"], 2);
+        assert_eq!(shared["local_only_records"], 2);
+
+        let utc = &items[2];
+        assert_eq!(utc["key"], "C");
+        assert_eq!(utc["time_basis"], "utc");
+        assert_eq!(utc["first_seen"], "2026-04-12T12:00:00.000000Z");
+        assert_eq!(utc["undated_records"], 0);
+        assert!(utc.get("local_only_records").is_none());
+        let unknown = &items[3];
+        assert_eq!(unknown["key"], "D");
+        assert_eq!(unknown["undated_records"], 1);
+        assert!(unknown.get("local_only_records").is_none());
+        assert!(unknown["first_seen"].is_null() && unknown["last_seen"].is_null());
+
+        let single = Search {
+            source: Some(2),
+            ..Default::default()
+        };
+        let scoped = groups(&conn, &single, &mode, 10, 0)?;
+        assert_eq!(scoped["items"][0]["source_id"], 2);
+        assert_eq!(scoped["items"][0]["time_basis"], "source_local");
+        assert_eq!(scoped["items"][0]["undated_records"], 0);
+        let utc_hour = GroupMode::Time {
+            interval: TimeInterval::Hour,
+        };
+        let buckets = groups(&conn, &single, &utc_hour, 10, 0)?;
+        assert_eq!(buckets["total_groups"], 0);
+        assert_eq!(buckets["excluded_records"], 1);
+        assert_eq!(buckets["omitted"]["unknown_timestamps"], 1);
+        let bounded = Search {
+            from: Some("2026-04-12T00:00:00Z".into()),
+            ..single
+        };
+        let filtered = groups(&conn, &bounded, &mode, 10, 0)?;
+        assert_eq!(filtered["matching_records"], 0);
+        assert_eq!(filtered["omitted"]["unknown_timestamps"], 1);
+        Ok(())
+    }
+
+    #[test]
     fn field_groups_use_the_local_clock_of_their_range_and_replayed_bucket() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let source = fixture.path().join("measurements.jsonl");
@@ -4425,12 +4527,16 @@ mod tests {
             let result = groups(&conn, scope, &mode, 10, 0)?;
             let row = &result["items"][0];
             assert_eq!(result["time_basis"], "source_local");
+            assert_eq!(row["time_basis"], "source_local");
+            assert_eq!(row["source_id"], 1);
             assert_eq!(row["count"], 2);
             assert_eq!(row["undated_records"], 0);
             assert_eq!(row["first_seen"], "2026-04-12T09:10:00.000000001");
             assert_eq!(row["last_seen"], "2026-04-12T09:45:00.000000");
         }
         let utc = groups(&conn, &all, &mode, 10, 0)?;
+        assert_eq!(utc["items"][0]["time_basis"], "utc");
+        assert_eq!(utc["items"][0]["local_only_records"], 1);
         assert_eq!(utc["items"][0]["undated_records"], 1);
         assert_eq!(utc["items"][0]["first_seen"], "2026-04-12T06:45:00.000000Z");
         Ok(())

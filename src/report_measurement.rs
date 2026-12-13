@@ -13,6 +13,9 @@ use crate::{
     state::{MAX_REPORT_BYTES, State},
 };
 
+#[path = "report_sections.rs"]
+mod report_sections;
+
 const DIRECTIVE_PREFIX: &str = "{{lia:";
 const MAX_INSERTS: usize = 20;
 const MAX_TABLE_ROWS: usize = 20;
@@ -93,6 +96,7 @@ pub(crate) fn annotate_capture_rows(rows: &mut [Value]) {
 
 pub(crate) struct RenderedReport<'a> {
     pub(crate) markdown: Cow<'a, str>,
+    pub(crate) section_numbers_corrected: usize,
     draft: &'a str,
     draft_lines: Vec<usize>,
     inserts: Vec<MeasurementInsert>,
@@ -121,6 +125,13 @@ pub(crate) enum ReportPosition {
 }
 
 impl RenderedReport<'_> {
+    pub(crate) fn generated_range(&self) -> Option<&str> {
+        let first = self.inserts.first()?;
+        self.draft[first.draft.clone()]
+            .starts_with("{{lia:range")
+            .then(|| &self.markdown[first.rendered.clone()])
+    }
+
     pub(crate) fn position(&self, span: Range<usize>) -> Option<ReportPosition> {
         if span.start >= span.end
             || !self.markdown.is_char_boundary(span.start)
@@ -173,14 +184,38 @@ impl RenderedReport<'_> {
     }
 }
 
+// The same expansion and position map serve citation edits, review and
+// publication. A changed range must produce a different reviewed hash.
+pub(crate) fn render_case<'a>(
+    conn: &duckdb::Connection,
+    state: &State,
+    draft: &'a str,
+) -> Result<RenderedReport<'a>> {
+    let period = crate::report_period::range_insert(conn, state, draft)?;
+    let mut report = expand(state, draft, period)?;
+    report.section_numbers_corrected = report_sections::correct_numbering(&mut report.markdown);
+    Ok(report)
+}
+
+#[cfg(test)]
 pub(crate) fn render<'a>(state: &State, draft: &'a str) -> Result<Cow<'a, str>> {
     Ok(render_with_map(state, draft)?.markdown)
 }
 
+#[cfg(test)]
 pub(crate) fn render_with_map<'a>(state: &State, draft: &'a str) -> Result<RenderedReport<'a>> {
+    expand(state, draft, None)
+}
+
+fn expand<'a>(
+    state: &State,
+    draft: &'a str,
+    period: Option<(Range<usize>, String)>,
+) -> Result<RenderedReport<'a>> {
     let body = draft.trim_end();
     let mut result = RenderedReport {
         markdown: Cow::Borrowed(body),
+        section_numbers_corrected: 0,
         draft,
         // Work-file line edits split at LF (including CRLF). The Markdown parser
         // may also treat a bare CR as a rendered line break.
@@ -195,6 +230,17 @@ pub(crate) fn render_with_map<'a>(state: &State, draft: &'a str) -> Result<Rende
 
     let mut rendered = String::new();
     let mut copied = 0;
+    // Only the opening summary can contain the inline range. All standalone
+    // measurement paragraphs follow it, so their offsets still refer to draft.
+    if let Some((span, text)) = period {
+        rendered.push_str(&body[..span.start]);
+        rendered.push_str(&text);
+        copied = span.end;
+        result.inserts.push(MeasurementInsert {
+            rendered: span.start..rendered.len(),
+            draft: span,
+        });
+    }
     let mut nested = 0;
     for (event, range) in Parser::new(body).into_offset_iter() {
         match event {

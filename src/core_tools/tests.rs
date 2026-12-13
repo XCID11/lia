@@ -2438,6 +2438,135 @@ fn timeline_and_original_fields_gate_publication_independently() -> Result<()> {
 }
 
 #[test]
+fn report_range_uses_scoped_extrema_and_audits_role_literals() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("case");
+    fs::create_dir(&root)?;
+    let input = fixture.path().join("readings.csv");
+    fs::write(
+        &input,
+        concat!(
+            "timestamp,stage,unit\n",
+            "2025-04-01T10:00:04.000000009,scheduled,river\n",
+            "2025-04-01T10:00:04.000000001,open,hill\n",
+            "2025-04-01T10:00:04.000000019,processed,river\n",
+            "2025-04-01T10:00:04.000000016,open,cave\n",
+        ),
+    )?;
+    let mut conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    crate::reference::register(&conn)?;
+    ingest::import(&mut conn, &[input], &Default::default())?;
+    let state = State::open(&root.join("investigation.sqlite"))?;
+    let files = CaseFiles::new(&root, None)?;
+    let mut context = Context {
+        conn: &conn,
+        state: &state,
+        session: "fixture",
+        cancelled: &AtomicBool::new(false),
+        evidence: &mut EvidencePager::default(),
+        groups: &mut GroupPager::default(),
+        reviews: &mut Reviews::default(),
+        files: &files,
+        case_id: "fixture",
+    };
+    let count = context.execute("count", &json!({"source":1, "text":"river"}))?;
+    let draft = concat!(
+        "# Draft\r\n\r\n| Field | Value |\r\n|---|---|\r\n",
+        "| Investigation time range | {{lia:range}} |\r\n\r\n",
+        "Dispatch recorded [E1].\n\n",
+        "Unit hill [E2].\n\n",
+        "The word scheduled only appears here [E3].\n\n",
+        "{{lia:count Q1}}\n"
+    );
+    let full = report_measurement::render_case(&conn, &state, draft)?;
+    let rendered = &full.markdown;
+    assert!(
+        rendered.contains(
+            "04.000000001 through 2025-04-01T10:00:04.000000019 (source-local, 4/4 dated) [E2] [E3]"
+        ),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("{{lia:"));
+    let at = rendered.find("Dispatch").unwrap();
+    let map = serde_json::to_value(full.position(at..at + 8))?;
+    assert_eq!(map["byte_start"], draft.find("Dispatch").unwrap());
+    let at = rendered.find("[E2]").unwrap();
+    assert_eq!(
+        serde_json::to_value(full.position(at..at + 4))?["directive_line"],
+        5
+    );
+    let subset = draft.replace("{{lia:range}}", "{{lia:range Q1}}");
+    let selected = report_measurement::render_case(&conn, &state, &subset)?;
+    assert!(selected.markdown.contains("Matches in [Q1]"));
+    assert!(
+        selected
+            .markdown
+            .contains(count["time_bounds"]["local"]["min"].as_str().unwrap())
+    );
+    assert!(selected.markdown.contains("2/2 dated) [E1] [E3]"));
+    let manual = draft.replace("{{lia:range}}", "Selected interval unknown");
+    assert!(
+        report_measurement::render_case(&conn, &state, &manual)?
+            .markdown
+            .contains("Selected interval unknown")
+    );
+    let code = format!("~~~\n{draft}~~~");
+    assert_eq!(
+        report_measurement::render_case(&conn, &state, &code)?.markdown,
+        code
+    );
+    let path = "period.md";
+    context.execute("work_write", &json!({"path":path,"content":draft}))?;
+    let first = context.execute(
+        "report_review",
+        &json!({"path":path,"checks":[
+            {"evidence_id":1,"field":"stage","role":"outcome","equals":"scheduled"},
+            {"evidence_id":2,"field":"unit","role":"target","equals":"hill"}
+        ]}),
+    )?;
+    assert_eq!(first["publishable"], true, "{first}");
+    assert!(
+        first["investigation_review"]["rendered_opening"]
+            .as_str()
+            .unwrap()
+            .contains("4/4 dated")
+    );
+    let period = first["rendered_changes"]["investigation_time_range"]
+        .as_str()
+        .unwrap();
+    assert!(period.contains("[E2] [E3]") && rendered.contains(period));
+    let gaps = &first["before_publish"]["role_literals_not_in_cited_lines"];
+    assert_eq!(gaps["total"], 1, "{first}");
+    assert_eq!(gaps["examples"][0]["record_id"], 1);
+    let publish = json!({"path":path,"title":"Period","expected_sha256":first["draft_sha256"]});
+    // The same draft bytes must not authorize different rendered endpoints.
+    conn.execute("UPDATE records SET local_submicro_ns=2 WHERE id=2", [])?;
+    assert!(context.execute("finalize_report", &publish).is_err());
+    conn.execute("UPDATE records SET local_submicro_ns=1 WHERE id=2", [])?;
+    let published = context.execute("finalize_report", &publish)?;
+    assert_eq!(published["verified_evidence"], 3);
+    let stored = state.report_markdown(published["id"].as_i64().unwrap())?;
+    assert_eq!(
+        stored.rsplit_once(FOOTER_PREFIX).unwrap().0,
+        rendered.as_ref()
+    );
+    assert_eq!(fs::read_to_string(root.join("work/period.md"))?, draft);
+    let evidence = report::report_evidence(&state, &stored)?.unwrap();
+    let receipt = &evidence["mechanical_review"];
+    assert_eq!(
+        receipt["coverage"]["claim_checks_at_review"]["role_literals_not_in_cited_lines"],
+        *gaps
+    );
+    assert_eq!(receipt["current_passed_checks_at_publication"], 2);
+    assert_eq!(
+        first["reviewed_markdown_sha256"],
+        format!("{:x}", Sha256::digest(rendered.as_bytes()))
+    );
+    Ok(())
+}
+
+#[test]
 fn review_distinguishes_source_edges_matched_bounds_and_finding_times() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().join("case");
@@ -4651,6 +4780,50 @@ fn bucket_replay_preserves_filters_and_rejects_conflicting_scope() -> Result<()>
         assert!(regroup.selector().is_err());
         let request: QueryArgs = serde_json::from_value(args)?;
         assert!(request.selector().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn saved_groups_keep_the_source_local_range_and_missing_count() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    let source = root.join("events.csv");
+    fs::write(
+        &source,
+        "timestamp,phase\n2026-04-12T09:42:00,open\n2026-04-12T09:13:00,open\nunknown,open\n",
+    )?;
+    let mut conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    crate::reference::register(&conn)?;
+    ingest::import(&mut conn, &[source], &ImportOptions::default())?;
+    let mut context = Context {
+        conn: &conn,
+        state: &State::open(&root.join("case.sqlite"))?,
+        session: "fixture",
+        cancelled: &AtomicBool::new(false),
+        evidence: &mut EvidencePager::default(),
+        groups: &mut GroupPager::default(),
+        reviews: &mut Reviews::default(),
+        files: &CaseFiles::new(root, None)?,
+        case_id: "fixture",
+    };
+    // Field captures resolve labels and pattern captures retain just the ranked rows.
+    for args in [
+        json!({"source":1,"field":"phase"}),
+        json!({"pattern":"open"}),
+    ] {
+        let live = context.execute("group", &args)?;
+        let saved = context.execute("case_state", &json!({"query_id":live["query_id"]}))?;
+        let measurement = &saved["saved_query"]["measurement"];
+        for row in [&live["items"][0], &measurement["items"][0]] {
+            assert_eq!(row["count"], 3);
+            assert_eq!(row["time_basis"], "source_local");
+            assert_eq!(row["source_id"], 1);
+            assert_eq!(row["undated_records"], 1);
+            assert_eq!(row["first_seen"], "2026-04-12T09:13:00.000000");
+            assert_eq!(row["last_seen"], "2026-04-12T09:42:00.000000");
+        }
     }
     Ok(())
 }

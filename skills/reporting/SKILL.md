@@ -17,6 +17,8 @@ Write the saved report in plain English unless the operator explicitly requests 
 
 Use the full structure in order, including for preliminary, benign, no-finding, and incomplete investigations. Shorten only on explicit request. The outcome describes incident evidence. For a factual question alone, answer it directly in the summary and use **Undetermined** if incident assessment is outside scope. A verified count alone cannot confirm an incident. Limit negative outcomes to observable scope. Report status and incident status are independent.
 
+In the opening English table, keep `{{lia:range}}` for one full indexed source. For a specific source use `{{lia:range S2}}`. For a subset use `{{lia:range Q3}}` with a complete saved count without patterns. Substitute actual IDs. Review the rendered endpoints. For other scopes or translated headers, write the supported range and clock yourself or use Unknown.
+
 ```markdown
 # <Concise investigation title>
 
@@ -26,7 +28,7 @@ Use the full structure in order, including for preliminary, benign, no-finding, 
 | Report status | <Preliminary / Final> |
 | Incident status | <Ongoing / Resolved / Unknown> |
 | Affected systems | <Systems with observed effects or Not Established> |
-| Investigation time range | <Examined minimum and maximum on the stated clock, or Unknown> |
+| Investigation time range | {{lia:range}} |
 | Time basis | <Verified offsets, source-local clocks, or Unknown> |
 | Report generation date | <Known generation date or Unknown> |
 
@@ -36,7 +38,7 @@ Summarize the objective, key observation, conclusion, material impact, and main 
 
 ## 2. Investigation Scope and Methodology
 
-Distinguish records indexed, scope searched and examples examined individually. Cite a saved [Q#] for the population counted. A text search counts matching records. Repeated mentions within one record count once. For a full source use indexed min/max. For a subset use its matching time_bounds. Cite bounds and gaps, including records with unknown times.
+Distinguish records indexed, scope searched and examples examined individually. Cite a saved [Q#] for the population counted. A text search counts matching records. Repeated mentions within one record count once. Distinguish indexed coverage from the period actually examined. Include gaps and records with unknown times.
 
 ## 3. Timeline
 
@@ -87,7 +89,7 @@ Distinguish ordinary observed identifiers from evidence-backed indicators of com
 
 1. Check prior reads for material observations missing from the draft. Reuse available values and reopen missing details with `lia_case_state` or `lia_read`. Correct saved claims when the evidence changes. Use separate plain [E#] [F#] [Q#] citations. Avoid ranges. Cite a saved count or group for totals. A search page supports only the rows returned. Use effective labels for classification totals.
 2. Save the draft with `lia_work_write`. For long reports, append sections using the latest draft hash and start each new section with a blank line. Edit only affected passages or citations. For a zero-match claim, put the exact count’s `measurement_insert.zero` on its own line between blank lines. Check the selector against the claim. If coverage or observability is uncertain, state that limitation.
-3. Check the central claim first. In `lia_report_review`, compare each asserted actor, target and outcome with its own field. Set `role` and take the expected value from the **draft**. For a link, compare the full identifier fields across records. Use suggested comparisons only when the fields share meaning and scope. Reuse applicable checks from saved observations. Type codes and descriptions alone cannot establish roles. Leave unfamiliar meanings open without a trusted reference.
+3. Check the central claim first. In `lia_report_review`, compare each asserted actor, target and outcome with its own field. Set `role` and take the expected value from the **draft**. For a link, compare the full identifier fields across records. Use suggested comparisons only when the fields share meaning and scope. Reuse applicable checks from saved observations. A type or description alone cannot establish who acted or what changed. Verify each link on its own record. Never borrow a value from an adjacent event. Leave unfamiliar meanings open without a trusted reference.
 
    Example for two records with different field names. Use the actual selectors, values and evidence IDs for this investigation.
    ```json
@@ -99,5 +101,5 @@ Distinguish ordinary observed identifiers from evidence-backed indicators of com
    ]}
    ```
 4. If `next_args` includes `retry_decode`, copy it alone to recheck the original values. Resolve an unsupported claim as unverified only after withdrawing or qualifying that specific claim. Compare each count's stated period with `query_scope`. Recount or correct the wording when the bounds differ. Check `identifier_review` against the exact record supporting each literal. Inspect time warnings and unassessed rows. Equal times leave order open. A conflict can mean the wrong event was cited. Correct or withdraw the whole claim wherever repeated, including saved Findings. Review the changed draft.
-5. Inspect `investigation_review` and `before_publish` for gaps. Zero role checks or record pairs means those comparisons were not made. Check decisive claims or narrow them throughout the report. Read truncated claims in full. Reconcile Findings and measurements with the summary and impact. Describe unresolved limits. Avoid blanket statements that all claims were verified. Core checks submitted values only. If blocked, save the draft path and open questions.
+5. Inspect `investigation_review` and `before_publish` for gaps. Zero role checks or record pairs means those comparisons were not made. For role literals absent from cited lines, check that any paraphrase preserves the field meaning. Narrow unsupported claims throughout the report. Read truncated claims in full. Reconcile Findings and measurements with the summary and impact. Describe unresolved limits. Avoid blanket statements that all claims were verified. Core checks submitted values only. If blocked, save the draft path and open questions.
 6. Call `lia_finalize_report` alone as the last action. Successful publication ends the turn and LIA shows the saved location. If publication fails, resolve the reported issue before retrying.

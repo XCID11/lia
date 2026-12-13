@@ -1,12 +1,13 @@
-//! Advisory comparisons of reported periods with indexed and saved query bounds.
+//! Render scoped time ranges and compare hand-written periods with evidence.
 use std::{cmp::Ordering, collections::BTreeMap, sync::LazyLock};
 
+use anyhow::{Context, Result, ensure};
 use chrono::{NaiveDate, NaiveDateTime, SubsecRound, TimeDelta, Timelike};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use regex::{Match, Regex};
 use serde_json::{Value, json};
 
-use crate::{report, report_timeline::parse_time};
+use crate::{query, report, report_timeline::parse_time, state::State};
 
 fn period_cell(markdown: &str) -> Option<(usize, &str)> {
     let mut period = false;
@@ -15,9 +16,10 @@ fn period_cell(markdown: &str) -> Option<(usize, &str)> {
             Event::End(TagEnd::Table) => break,
             Event::Start(Tag::TableRow) => period = false,
             Event::Start(Tag::TableCell) => {
-                let cell = markdown[span.clone()].trim();
+                let raw = &markdown[span.clone()];
+                let cell = raw.trim();
                 if period {
-                    return Some((span.start, cell));
+                    return Some((span.start + raw.len() - raw.trim_start().len(), cell));
                 }
                 period = cell
                     .trim_matches('*')
@@ -28,6 +30,119 @@ fn period_cell(markdown: &str) -> Option<(usize, &str)> {
         }
     }
     None
+}
+
+const RANGE_HELP: &str = "Use {{lia:range}} for one indexed source, {{lia:range S2}} for a specific source, or {{lia:range Q3}} for a complete saved count. Use actual IDs. For a manual period replace the entire cell.";
+
+/// Never override a period supplied by the investigator. Source bounds cover
+/// indexed records only. A subset must use its own saved count or manual text.
+pub(crate) fn range_insert(
+    conn: &duckdb::Connection,
+    state: &State,
+    draft: &str,
+) -> Result<Option<(std::ops::Range<usize>, String)>> {
+    if !draft.contains("{{lia:range") {
+        return Ok(None);
+    }
+    let Some((offset, cell)) =
+        period_cell(draft).filter(|(_, value)| value.starts_with("{{lia:range"))
+    else {
+        // Do not publish a placeholder copied into a translated or misplaced
+        // table. Code examples and ordinary prose remain literal.
+        for (event, span) in
+            Parser::new_ext(draft, pulldown_cmark::Options::ENABLE_TABLES).into_offset_iter()
+        {
+            if matches!(event, Event::Start(Tag::TableCell)) {
+                ensure!(
+                    !draft[span].trim_start().starts_with("{{lia:range"),
+                    "Place the range marker in the opening Field / Value table under Investigation time range or write the period manually."
+                );
+            }
+        }
+        return Ok(None);
+    };
+    let rest = &cell["{{lia:range".len()..];
+    let arg = rest.strip_suffix("}}").context(RANGE_HELP)?.trim();
+    let id = |text: &str| -> Result<i64> {
+        let id = text
+            .parse::<i64>()
+            .ok()
+            .filter(|v| *v > 0 && v.to_string() == text);
+        id.context(RANGE_HELP)
+    };
+    let (label, total, clocks) = if let Some(value) = arg.strip_prefix('Q') {
+        let q = id(value)?;
+        let saved = report::saved_query_evidence(state, q)?;
+        let measurement = &saved["measurement"];
+        ensure!(
+            saved["kind"] == "count"
+                && saved["complete"] == true
+                && measurement["patterns"].is_null(),
+            "Use a complete saved count without patterns for the matching period of [Q{q}]."
+        );
+        let count = measurement["records"].as_u64().context(RANGE_HELP)?;
+        ensure!(
+            count > 0 || crate::report_measurement::zero_for_selector(&saved),
+            "Cannot assert zero matches from [Q{q}] with missing fields or incomplete coverage."
+        );
+        (
+            format!("Matches in [Q{q}]"),
+            count,
+            measurement["time_bounds"].clone(),
+        )
+    } else {
+        let selected = if arg.is_empty() {
+            None
+        } else {
+            Some(id(arg.strip_prefix('S').context(RANGE_HELP)?)?)
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id FROM sources WHERE {} AND records > 0 AND (? IS NULL OR id = ?) LIMIT 2",
+            query::CURRENT_SOURCE
+        ))?;
+        let ids = stmt
+            .query_map([selected, selected], |row| row.get::<_, i64>(0))?
+            .collect::<duckdb::Result<Vec<_>>>()?;
+        ensure!(
+            ids.len() == 1,
+            "The range needs one active indexed source. {RANGE_HELP}"
+        );
+        let clocks = query::indexed_source_bounds(conn, &ids)?
+            .pop()
+            .context(RANGE_HELP)?;
+        let count = clocks["records"].as_u64().context(RANGE_HELP)?;
+        (format!("Indexed source {}", ids[0]), count, clocks)
+    };
+    let mut ranges = Vec::new();
+    for (key, name) in [("utc", "UTC"), ("local", "source-local")] {
+        let clock = &clocks[key];
+        let Some(known) = clock["known"].as_u64() else {
+            continue;
+        };
+        let start = clock["min"].as_str().context(RANGE_HELP)?;
+        let end = clock["max"].as_str().context(RANGE_HELP)?;
+        let first = clock["min_ref"].as_str().context(RANGE_HELP)?;
+        let last = clock["max_ref"].as_str().context(RANGE_HELP)?;
+        let mut text = format!("{start} through {end} ({name}, {known}/{total} dated) [{first}]");
+        if first != last {
+            text.push_str(&format!(" [{last}]"));
+        }
+        ranges.push(text);
+        if known == total {
+            break;
+        }
+    }
+    let period = if total == 0 {
+        "no matching records".to_owned()
+    } else if ranges.is_empty() {
+        format!("no comparable time range for {total} records")
+    } else {
+        ranges.join(" / ")
+    };
+    Ok(Some((
+        offset..offset + cell.len(),
+        format!("{label} — {period}"),
+    )))
 }
 
 pub(crate) fn review(markdown: &str, sources: &Value) -> Option<Value> {
@@ -41,7 +156,10 @@ pub(crate) fn review(markdown: &str, sources: &Value) -> Option<Value> {
     if cell.len() > 512 || cell.contains('`') {
         return None;
     }
-    let (range, note) = cell.split_once(" (").unwrap_or((cell, ""));
+    let (range, note) = cell
+        .split_once(" (")
+        .or_else(|| cell.split_once(", "))
+        .unwrap_or((cell, ""));
     let (start, end) = [" through ", " to ", " – ", " — ", " - ", " .. "]
         .iter()
         .find_map(|sep| range.split_once(sep))?;
@@ -463,6 +581,51 @@ mod tests {
     }
 
     #[test]
+    fn range_marker_requires_a_known_scope_and_preserves_undated_coverage() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let mut conn = duckdb::Connection::open_in_memory()?;
+        crate::ingest::init(&conn)?;
+        let state = State::open(&root.join("case.sqlite"))?;
+        let auto = draft("{{lia:range}}");
+        assert!(range_insert(&conn, &state, &auto).is_err());
+        let first = root.join("sequence.log");
+        let second = root.join("messages.log");
+        std::fs::write(
+            &first,
+            "2025-06-01T12:10:30Z open\n2025-06-01T12:10:00Z ready\n",
+        )?;
+        std::fs::write(&second, "pending\nunknown\n")?;
+        crate::ingest::import(&mut conn, &[first], &Default::default())?;
+        crate::ingest::import(&mut conn, &[second], &Default::default())?;
+        let render = |value: &str| range_insert(&conn, &state, &draft(value));
+        assert!(render("{{lia:range}}").is_err());
+        assert!(render("{{lia:range S0}}").is_err());
+        assert!(render("{{lia:range S3}}").is_err());
+        assert!(render("{{lia:range Q1}}").is_err());
+        assert!(render("{{lia:range S1}} extra").is_err());
+        assert!(
+            range_insert(
+                &conn,
+                &state,
+                &auto.replace("Investigation time range", "Other")
+            )
+            .is_err()
+        );
+        assert!(render("`{{lia:range}}`")?.is_none());
+        let utc = render("{{lia:range S1}}")?.unwrap().1;
+        assert!(utc.contains("(UTC, 2/2 dated) [E2] [E1]"), "{utc}");
+        assert!(!utc.contains("source-local"));
+        let undated = render("{{lia:range S2}}")?.unwrap().1;
+        assert!(
+            undated.contains("no comparable time range for 2 records"),
+            "{undated}"
+        );
+        assert!(!undated.contains("[E"));
+        Ok(())
+    }
+
+    #[test]
     fn file_order_is_advisory_even_when_the_summary_period_is_correct() {
         let mut sources = bounds();
         sources["scope"] = json!("whole_index_of_cited_records");
@@ -512,6 +675,13 @@ mod tests {
         assert_eq!(warning["differences"][0]["matches_file_edge"], true);
         assert_eq!(warning["differences"][0]["ref"], "E2");
         assert_eq!(warning["differences"][1]["bound"], "max");
+        let annotated = draft(
+            "2025-06-01 10:00:02 to 2025-06-01 10:00:11, source-local clock, offset unknown [E1] [E4]",
+        );
+        assert_eq!(
+            review(&annotated, &bounds()).unwrap()["differences"],
+            warning["differences"]
+        );
         for range in [
             "2025-06-01 10:00:01.1234567 through 2025-06-01 10:00:10",
             "2025-06-01T10:00:03 to 2025-06-01T10:00:05",
@@ -532,6 +702,7 @@ mod tests {
             draft(&format!("`{utc}`")),
             draft("2025-06-01 08:00:00 to 2025-06-01 08:00:10Z"),
             draft("2025-06-01 08:00:00 to 2025-06-01 08:00:10 (UTC)"),
+            draft("2025-06-01 08:00:00 to 2025-06-01 08:00:10, UTC [E1]"),
         ] {
             assert!(review(&text, &bounds()).is_none());
         }

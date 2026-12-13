@@ -407,7 +407,7 @@ const RECEIPT_FIELDS = [
 const RESULT_FIELDS = [
   "id", "ref", "citation", "path", "query_id", "report_id", "finding_id", "todo_id", "inventory_id",
   "record_id", "record_ids", "source_id", "evidence", "query_ids", "sha256", "draft_sha256",
-  "review_state", "before_publish", "snapshot", "next_tool", "next_args", "next_page_scope", "pagination_limit", "next_offset", "next_after_id",
+  "review_state", "before_publish", "rendered_changes", "snapshot", "next_tool", "next_args", "next_page_scope", "pagination_limit", "next_offset", "next_after_id",
   "next_before", "open_todos_next_offset", "offset", "offset_unit", "citation_warning_next_args",
   "field_check_args", "field_check_guidance", "timeline", "timeline_guidance", "no_field_checks_reason",
   "preview_next_args", "identifier_review", "query_scope", "review_progress", "unpassed_checks", "unresolved_citations", "finding_review", "detail_args",
@@ -419,6 +419,7 @@ const RESULT_FIELDS = [
   "records", "count", "total_groups", "matching_records", "grouped_records", "excluded_records",
   "with_utc_timestamp", "without_utc_timestamp", "with_local_timestamp", "without_local_timestamp", "time_bounds", "file_order_warnings",
   "key", "key_sha256", "key_fields", "representative_id", "capture_row",
+  "time_basis", "first_seen", "last_seen", "undated_records", "local_only_records",
   "capture_range", "bucket_scope", "timestamp", "original_status", "persistence", "source_scope",
   "inventory_scope", "coverage", "single_record_groups", "remaining_buckets", "parse_failures", "parse_recovery", "timestamp_status_counts", "suggested_parser", "index_args", "continuation_guidance",
 ];
@@ -797,6 +798,16 @@ function rejectedCallArguments(ctx: ExtensionContext, callId: string): ObjectVal
   }
 }
 
+function prepareEditNodeArguments(args: unknown): ObjectValue {
+  // Keep the provider call intact for history and traces. Leave ambiguous IDs
+  // and every other unknown field for Pi's strict schema to reject.
+  if (!object(args) || !Object.hasOwn(args, "node_id")) return args as ObjectValue;
+  const { node_id, ...rest } = args;
+  if (typeof node_id !== "number" || !Number.isSafeInteger(node_id) || node_id < 1
+    || (Object.hasOwn(args, "id") && args.id !== node_id)) return args;
+  return { ...rest, id: node_id };
+}
+
 function schemaAtField(parameters: ObjectValue | undefined, field: string): ObjectValue | undefined {
   let node = parameters;
   if (field === "root") return node;
@@ -860,6 +871,9 @@ function argumentRepair(toolName: string, missing: Set<string>, unknown: Set<str
   }
   if (toolName === "lia_report_review" && unknown.has("field_check_args")) {
     return "Send path, expected_sha256, add_checks and checks at the top level. Omit the field_check_args wrapper.";
+  }
+  if (toolName === "lia_edit_node" && unknown.has("node_id")) {
+    return "Verify the intended node and supply its positive integer id. Omit node_id.";
   }
   if (toolName === "lia_finding") {
     const kind = schemaAtField(parameters, "kind")?.description;
@@ -1538,6 +1552,7 @@ export default async function lia(pi: ExtensionAPI) {
       label: `LIA ${tool.name.replaceAll("_", " ")}`,
       description: tool.description,
       parameters: Type.Unsafe<ObjectValue>(parameters),
+      prepareArguments: tool.name === "edit_node" ? prepareEditNodeArguments : undefined,
       annotations: { readOnlyHint: !tool.mutating && !tool.mutatingIf && !tool.mutatingUnless },
       executionMode: "sequential",
       async execute(toolCallId, args, signal, _onUpdate, ctx) {

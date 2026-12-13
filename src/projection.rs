@@ -622,7 +622,19 @@ impl EvidenceProjection {
     ) -> Result<Value> {
         let mut result = evidence_metadata(evidence);
         let projected = match self.fields(conn, evidence)? {
-            Ok(fields) => selection.project_fields(&fields)?,
+            Ok(fields) => {
+                let mut row = selection.project_fields(&fields)?;
+                // A miss on a flat key has no parent path to inspect. Reuse
+                // the verified record's bounded key sample for reads only.
+                if row.get("missing_fields").is_some()
+                    && row.get("field_hint").is_none()
+                    && crate::runtime::verified_payload(evidence)
+                    && let Some(hint) = fields.as_object().and_then(|map| object_hint(map, ""))
+                {
+                    row["field_hint"] = hint;
+                }
+                row
+            }
             Err(reason) => unavailable(reason),
         };
         attach_projection(&mut result, projected);

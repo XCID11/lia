@@ -277,7 +277,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!(["path"])),
         ("query", "Search indexed records. Returns evidence refs, excerpts or selected fields, and coverage omissions.", query_properties, json!([])),
         ("count", "Count with lia_query filters. Include every requested condition. Check complete and omitted. Without patterns, time_bounds gives min/max known times and E refs for UTC and single-source local clocks.", count_properties, json!([])),
-        ("group", "Pick one grouping key (field, fields, paths, pattern, interval, local_interval or exact) with lia_query filters. Check total_groups and capture_range. tail_preview samples outside the capture. Copy next_args alone for pages. Use within to regroup a bucket.", group_properties, json!([])),
+        ("group", "Pick one grouping key (field, fields, paths, pattern, interval, local_interval or exact) with lia_query filters. Check time_basis and local_only_records before comparing group times. Check total_groups and capture_range. tail_preview samples outside the capture. Copy next_args alone for pages. Use within to regroup a bucket.", group_properties, json!([])),
         ("read", "Read one original or up to 16 E refs. Batch reads omit offset and snapshot. Check original_status. Prefer fields for typed values. Adapt field_hint.read_args for long records. Use next_args for raw continuation.", json!({
             "id":read_id,
             "ids":{"type":"array","minItems":1,"maxItems":ingest::MAX_EVIDENCE_IDS,"items":read_id,
@@ -350,7 +350,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "line_count":{"type":"integer","minimum":1,"maximum":WORK_LINE_READ_COUNT,"description":"Maximum complete lines to return. Defaults to 32 in line mode."},
             "anchor":{"type":"string","minLength":1,"maxLength":WORK_ANCHOR_BYTES,"description":"Exact unique literal to locate, up to 512 UTF-8 bytes. Omit offset."}
         }), json!(["path"])),
-        ("work_write", "Supply path first and exactly one of content, replace_lines, replace or citation_fixes. Existing files require the latest expected_sha256. Prefer replace_lines for draft edits.", json!({
+        ("work_write", "Supply path first and exactly one of content, replace_lines, replace or citation_fixes. Existing files require the latest expected_sha256. Prefer replace_lines for draft edits. In the opening Investigation time range cell, {{lia:range}} renders one indexed source. Specify S or Q inside the marker for a source or saved count.", json!({
             "path":{"type":"string","description":"Relative to work/. Use .md for a report draft."}, "content":{"type":"string","description":"Full text or append only. Omit this field entirely for partial edits."},
             "expected_sha256":{"type":"string","description":"Current digest from work_read or the last successful edit."},
             "append":{"type":"boolean","description":"Append content verbatim to the current revision."},
