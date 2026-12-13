@@ -883,6 +883,11 @@ impl Context<'_> {
         receipt["evidence_count"] = json!(evidence.len());
         receipt["verified_originals"] = json!(verified_sources.len());
         receipt["verified_evidence"] = json!(verified);
+        if let Some(totals) =
+            details["mechanical_review"]["coverage"]["claim_checks_at_review"].get("totals")
+        {
+            receipt["claim_checks_at_review"] = totals.clone();
+        }
         for field in [
             "evidence_state_changes",
             "unverified_at_review",
@@ -1745,6 +1750,10 @@ struct FindingArgs {
     evidence: Vec<i64>,
     #[serde(default)]
     query_ids: Vec<i64>,
+    #[serde(default)]
+    checks: Vec<crate::report_review::FieldCheck>,
+    #[serde(default)]
+    decode_json: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1789,6 +1798,10 @@ struct EditNodeArgs {
     replace_query_ids: Option<Vec<i64>>,
     #[serde(default)]
     remove_query_ids: Vec<i64>,
+    #[serde(default)]
+    checks: Vec<crate::report_review::FieldCheck>,
+    #[serde(default)]
+    decode_json: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -2590,6 +2603,13 @@ fn execute(
         "finding" => {
             let input: FindingArgs = tool_arguments(args.clone())?;
             validate_evidence(conn, &input.evidence)?;
+            let verified = crate::report_review::check_observation(
+                conn,
+                &input.evidence,
+                input.checks,
+                &input.decode_json,
+                cancelled,
+            )?;
             let id = state.record_model_finding(
                 &input.kind,
                 &input.title,
@@ -2600,7 +2620,9 @@ fn execute(
                 },
                 session,
             )?;
-            Ok(json!({"id": id, "review_status": "unreviewed"}))
+            let mut saved = json!({"id": id, "review_status": "unreviewed"});
+            attach_observation_checks(&mut saved, verified);
+            Ok(saved)
         }
         "entity" => {
             let input: EntityArgs = tool_arguments(args.clone())?;
@@ -2638,7 +2660,12 @@ fn execute(
                 Some(category) => category,
                 None => state.node_category(input.id)?,
             };
-            state.edit_node(
+            ensure!(
+                category == "finding" || (input.checks.is_empty() && input.decode_json.is_empty()),
+                "Only Findings accept checks and decode_json."
+            );
+            let mut verified = Value::Null;
+            let mut saved = state.edit_node(
                 input.id,
                 &category,
                 NodeEdit {
@@ -2657,8 +2684,20 @@ fn execute(
                     },
                 },
                 &pi_actor(session),
-                |records| query::validate_evidence(conn, records),
-            )
+                |records| {
+                    query::validate_evidence(conn, records)?;
+                    verified = crate::report_review::check_observation(
+                        conn,
+                        records,
+                        input.checks,
+                        &input.decode_json,
+                        cancelled,
+                    )?;
+                    Ok(())
+                },
+            )?;
+            attach_observation_checks(&mut saved, verified);
+            Ok(saved)
         }
         "edit_relation" => {
             let input: EditRelationArgs = tool_arguments(args.clone())?;
@@ -2785,6 +2824,33 @@ fn field_selection(
     }
 }
 
+// Suggest an alternative to paging through a long raw record. Only inspect
+// the verified capture already in memory. Parsing is optional and bounded,
+// so a hint can never prevent the analyst from reading the original.
+fn raw_read_hint(conn: &Connection, record: &ingest::Evidence) -> Option<Value> {
+    if !crate::runtime::verified_payload(record) || record.raw_message.len() > 64 * 1024 {
+        return None;
+    }
+    let parsed = projection::EvidenceProjection::default()
+        .fields(conn, record)
+        .ok()?
+        .ok()?;
+    let object = parsed.as_object()?;
+    let hint = projection::object_hint(object, "")?;
+    let candidates = hint["possible_json_strings"].as_array()?;
+    let fields = candidates
+        .iter()
+        .chain(hint["available_paths"].as_array()?)
+        .take(projection::MAX_FIELDS)
+        .collect::<Vec<_>>();
+    let mut args = json!({"id":format!("E{}", record.record_id),"fields":fields});
+    if !candidates.is_empty() {
+        args["decode_json"] =
+            json!(&candidates[..candidates.len().min(projection::MAX_DECODE_JSON_PATHS)]);
+    }
+    Some(json!({"read_args":args,"omitted_keys":object.len()-fields.len()}))
+}
+
 fn read_records(
     conn: &Connection,
     input: ReadArgs,
@@ -2858,13 +2924,21 @@ fn read_records(
                     .len()
                     <= BATCH_TEXT_BYTES;
             let primary_limit = if complete { BATCH_TEXT_BYTES } else { 256 };
-            records
+            let mut pages = records
                 .iter()
                 .enumerate()
                 .map(|(i, item)| {
                     evidence_page(item, 0, if i < centers { primary_limit } else { 192 })
                 })
-                .collect::<Result<Vec<_>>>()?
+                .collect::<Result<Vec<_>>>()?;
+            if let Some(index) = pages[..centers]
+                .iter()
+                .position(|page| page["next_offset"].is_number())
+                && let Some(hint) = raw_read_hint(conn, &records[index])
+            {
+                pages[index]["field_hint"] = hint;
+            }
+            pages
         };
         let hint = take_field_hint(&mut items);
         if !windows.is_empty() {
@@ -2897,7 +2971,7 @@ fn read_records(
         return Ok(result);
     }
     let id = ids[0];
-    let page = if let Some(radius) = context {
+    let mut page = if let Some(radius) = context {
         ensure!(
             offset == 0 && input.snapshot.is_none(),
             "Request nearby records without a continuation. To continue a long record, omit context and pass its next_offset and snapshot."
@@ -2906,6 +2980,11 @@ fn read_records(
         let (primary, adjacent) =
             ingest::read_evidence_with_neighbors(conn, id, &neighbors, cancelled)?;
         let mut page = evidence_page(&primary, 0, 1024)?;
+        if page["next_offset"].is_number()
+            && let Some(hint) = raw_read_hint(conn, &primary)
+        {
+            page["field_hint"] = hint;
+        }
         set_evidence_neighbors(
             &mut page,
             adjacent
@@ -2915,13 +2994,25 @@ fn read_records(
         );
         page
     } else {
-        evidence.page(conn, id, offset, 1024, input.snapshot.as_deref(), cancelled)?
+        let mut page =
+            evidence.page(conn, id, offset, 1024, input.snapshot.as_deref(), cancelled)?;
+        if offset == 0
+            && input.snapshot.is_none()
+            && let Some(record) = page["snapshot"]
+                .as_str()
+                .and_then(|token| evidence.fresh_capture(token))
+            && let Some(hint) = raw_read_hint(conn, record)
+        {
+            page["field_hint"] = hint;
+        }
+        page
     };
-    if list {
-        Ok(json!({"items":[page]}))
-    } else {
-        Ok(page)
+    let hint = take_field_hint(std::slice::from_mut(&mut page));
+    let mut result = if list { json!({"items":[page]}) } else { page };
+    if let Some(hint) = hint {
+        result["field_hint"] = hint;
     }
+    Ok(result)
 }
 
 fn set_evidence_neighbors(page: &mut Value, neighbors: Vec<Value>) {
@@ -3193,6 +3284,13 @@ fn export_positions(conn: &Connection, ids: &[i64]) -> Result<BTreeMap<i64, (Val
         });
         Ok((id, (position, row.get::<_, bool>(5)?)))
     })?.collect::<duckdb::Result<_>>()?)
+}
+
+fn attach_observation_checks(saved: &mut Value, verified: Value) {
+    if !verified.is_null() {
+        saved["verified_fields_at_save"] = verified;
+        saved["narrative_assessed_by_core"] = json!(false);
+    }
 }
 
 fn validate_evidence(conn: &Connection, evidence: &[i64]) -> Result<()> {

@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 const { budgetReplay, registerCaseCompaction, restoreLeads, DraftProgress } = await import(
   pathToFileURL(resolve(process.argv[2] ?? "pi/extension/compaction.ts"))
 );
-const { ReportProgress } = await import(
+const { InvestigationLeads, ReportProgress } = await import(
   new URL("leads.ts", pathToFileURL(resolve(process.argv[2] ?? "pi/extension/compaction.ts")))
 );
 const model = { contextWindow: 10_000, provider: "fixture", id: "small" };
@@ -241,6 +241,48 @@ test("cuts keep the current deliverable without restarting discovery or inheriti
   const old = { role: "user", content: "<lia-investigation-objective>\nEarlier investigation\n</lia-investigation-objective>" };
   const chat = fixture({ history: [old, user] });
   assert.doesNotMatch(await chat.afterCut(), /Automatic mode requires|Reporting skill loaded/);
+});
+
+test("an observation suggestion waits for distinct verified reads, fits the response and appears once", () => {
+  const leads = new InvestigationLeads();
+  const report = new ReportProgress();
+  const hint = budget => report.observationHint(leads, budget ?? 1024);
+  const first = { ref: "E1", original_status: "verified", raw_message: "untrusted text" };
+  const batch = { items: [first, { ref: "E2", original_status: "verified_prefix" },
+    { ref: "E3", original_status: "unavailable" }, { ref: "E4", original_status: "verified", payload_available: false }] };
+  leads.observe("query", { items: [first, { ref: "E3" }, { ref: "E4" }] });
+  leads.observe("read", { ...first, neighbors: [{ ...first, ref: "E9" }] });
+  leads.observe("read", batch);
+  leads.observe("read", { ...first, offset: 10 });
+  assert.equal(hint(), undefined);
+  leads.observe("query", { items: Array.from({ length: 40 }, (_, n) => ({ ref: `E${n + 100}` })) });
+  leads.observe("read", { ref: "E5", original_status: "verified_indexed" });
+  assert.equal(hint(16), undefined);
+  const message = hint();
+  assert.match(message, /lia_finding.*actor.*target.*identifiers/);
+  assert.doesNotMatch(message, /untrusted|E[1-9]/);
+  leads.reset();
+  leads.observe("read", batch);
+  leads.observe("read", { ref: "E5", original_status: "verified" });
+  assert.equal(hint(), undefined);
+});
+
+test("early observation suggestions stop after saving a Finding or entering reporting", () => {
+  const leads = new InvestigationLeads();
+  leads.observe("read", { items: [1, 2, 3].map(id => ({ ref: `E${id}`, original_status: "verified" })) });
+  for (const [tool, data] of [
+    ["finding", { id: 1 }], ["case_state", { findings: { items: [{ id: 1 }] } }],
+    ["edit_node", { id: 1, evidence: [1] }], ["work_write", {}], ["report_review", {}],
+  ]) {
+    const report = new ReportProgress();
+    report.observe(tool, data, JSON.stringify);
+    assert.equal(report.observationHint(leads, 1024), undefined);
+  }
+  const reporting = new ReportProgress();
+  reporting.startReporting();
+  assert.equal(reporting.observationHint(leads, 1024), undefined);
+  leads.observe("finding", { id: 9 }, { evidence: [1] });
+  assert.equal(new ReportProgress().observationHint(leads, 1024), undefined);
 });
 
 test("aggregate reuse needs matching measurements and leaves new pages or scopes alone", () => {

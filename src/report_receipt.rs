@@ -221,7 +221,7 @@ impl CheckLedger {
                 "status":result["status"],"reason":result["reason"],
                 "rendered_report_changed":check.current().rendered_sha256 != revision.rendered_sha256,
                 "expected":result["expected"],"recovery":"replace_check_or_amend_draft_and_resolve_unverified"});
-            for name in ["field", "clock", "actual_origin"] {
+            for name in ["field", "clock", "role", "actual_origin"] {
                 if let Some(value) = result.get(name) {
                     failed[name] = value.clone();
                 }
@@ -263,6 +263,12 @@ impl CheckLedger {
                 history.record_id
             );
             let prior = &history.current().result["expected"]["evidence_id"];
+            if let Some(role) = history.current().result.get("role") {
+                ensure!(
+                    *role == result["role"],
+                    "Replacement check {id} must keep role {role}. If the claim was withdrawn, amend the report and resolve the check."
+                );
+            }
             ensure!(
                 prior.is_null() || *prior == result["expected"]["evidence_id"],
                 "Replacement check {id} must still compare with [E{prior}]"
@@ -785,9 +791,14 @@ impl Capture {
         // first spelling for display without changing the recorded checks.
         let mut fields = BTreeMap::new();
         let mut other_fields = BTreeSet::new();
-        let mut by_record = BTreeMap::<i64, BTreeSet<&str>>::new();
+        let mut by_record = BTreeMap::<i64, BTreeMap<_, &str>>::new();
         let mut timestamps = 0;
         let mut comparisons = 0;
+        // Count records, not replays or alternate spellings of a path. Role
+        // labels belong to the investigator. Equal values alone do not assign
+        // roles or establish identity across sources.
+        let mut roles = BTreeMap::<&str, BTreeSet<i64>>::new();
+        let mut links = BTreeSet::new();
         for check in &ledger.checks {
             let attempt = check.current();
             let result = &attempt.result;
@@ -799,23 +810,44 @@ impl Capture {
                 timestamps += usize::from(clock != "timestamp_basis");
             }
             if let Some(field) = result["field"].as_str() {
+                let key = result["resolved_field"].as_str().unwrap_or(field);
                 let field = *fields.entry(field_pointer(field)).or_insert(field);
                 if original_records.contains(&check.record_id)
                     && result["matches_original_time"] != true
                 {
-                    by_record.entry(check.record_id).or_default().insert(field);
+                    by_record
+                        .entry(check.record_id)
+                        .or_default()
+                        .entry(field_pointer(key))
+                        .or_insert(field);
                     other_fields.insert(field);
+                    if let Some(role) = result["role"].as_str() {
+                        roles.entry(role).or_default().insert(check.record_id);
+                    }
                 }
             }
             if let Some(other) = result["expected"]["evidence_id"].as_i64() {
                 records.insert(other);
                 comparisons += usize::from(other != check.record_id);
+                if other != check.record_id
+                    && original_records.contains(&check.record_id)
+                    && original_records.contains(&other)
+                    && result["matches_original_time"] != true
+                    && result["compared_matches_original_time"] != true
+                {
+                    links.insert((check.record_id.min(other), check.record_id.max(other)));
+                }
                 if let Some(field) = result["expected"]["field"].as_str() {
+                    let key = result["compared_resolved_field"].as_str().unwrap_or(field);
                     let field = *fields.entry(field_pointer(field)).or_insert(field);
                     if original_records.contains(&other)
                         && result["compared_matches_original_time"] != true
                     {
-                        by_record.entry(other).or_default().insert(field);
+                        by_record
+                            .entry(other)
+                            .or_default()
+                            .entry(field_pointer(key))
+                            .or_insert(field);
                         other_fields.insert(field);
                     }
                 }
@@ -835,6 +867,34 @@ impl Capture {
         // One field check can be shared by many Findings. Show how much
         // remains unchecked even if every Finding links to that one record.
         if self.evidence.values().any(EvidenceState::is_verified) {
+            let counts = |ids: Option<&[i64]>| {
+                let includes = |id: &i64| ids.is_none_or(|ids| ids.contains(id));
+                let count = |role: &str| {
+                    roles.get(role).map_or(0, |records| {
+                        records.iter().filter(|id| includes(id)).count()
+                    })
+                };
+                json!({
+                    "actor":count("actor"),"target":count("target"),"outcome":count("outcome"),
+                    "compared_pairs":links.iter().filter(|(a,b)| includes(a) && includes(b)).count()
+                })
+            };
+            let examples = self
+                .finding_records
+                .iter()
+                .take(5)
+                .map(|(id, ids)| {
+                    let mut item = counts(Some(ids));
+                    item["finding"] = json!(format!("F{id}"));
+                    item["records"] = json!(ids.len());
+                    item
+                })
+                .collect::<Vec<_>>();
+            coverage["claim_checks_at_review"] = json!({
+                "totals":counts(None),
+                "finding_examples":examples,"findings_omitted":self.finding_records.len() - examples.len(),
+                "role_meaning_assessed_by_core":false
+            });
             let missing = self
                 .evidence
                 .iter()
@@ -858,7 +918,7 @@ impl Capture {
             let examples = single
                 .clone()
                 .filter_map(|(id, fields)| {
-                    let field = fields.first()?;
+                    let field = fields.values().next()?;
                     (field.len() <= 48 && !field.chars().any(char::is_control))
                         .then(|| json!({"ref":format!("E{id}"),"field":field}))
                 })
@@ -1067,7 +1127,7 @@ impl Capture {
         let mut failed = ledger.failed(revision);
         for item in &mut failed {
             let mut check = json!({"check_id":item["check_id"],"evidence_id":item["record_id"]});
-            for name in ["field", "clock"] {
+            for name in ["field", "clock", "role"] {
                 if let Some(value) = item.get(name) {
                     check[name] = value.clone();
                 }
@@ -1232,7 +1292,7 @@ impl Capture {
             page["field_check_args"] =
                 json!({"path":path,"expected_sha256":revision.draft_sha256,"add_checks":true});
             page["field_check_guidance"] = json!(format!(
-                "No fields matched verified originals on this revision. Copy the keys inside field_check_args to the top level and add checks (up to {MAX_CHECKS}). Set equals to the value asserted in the draft or another field. Check the subject, target or result on each relevant record. If no field applies, send path and no_field_checks_reason explaining why."
+                "No fields matched verified originals on this revision. Copy the keys inside field_check_args to the top level and add checks (up to {MAX_CHECKS}). For actor, target and outcome, set role and set equals to the value asserted in the draft. Compare linked IDs in a separate check with equals set to {{evidence_id,field}}. If no field applies, send path and no_field_checks_reason explaining why."
             ));
         }
     }
@@ -1246,6 +1306,19 @@ impl Capture {
         let missing = fields["verified_records_unchecked"].as_u64().unwrap_or(0);
         let mut limits = json!({});
         let mut guidance = Vec::new();
+        if matched {
+            let claims = &coverage["claim_checks_at_review"]["totals"];
+            limits["claim_checks"] = claims.clone();
+            if claims["actor"] == 0 || claims["target"] == 0 {
+                guidance.push("If attributing an action, check the actor and target against the draft with role and literal equals. A type or description alone cannot identify the participants.");
+            }
+            if claims["outcome"] == 0 {
+                guidance.push("If claiming an effect, check the recorded outcome or state what remains unknown.");
+            }
+            if self.evidence.len() > 1 && claims["compared_pairs"] == 0 {
+                guidance.push("No record pairs compared beyond time. For claimed links compare scoped identifiers with equals:{evidence_id,field} or leave the link open.");
+            }
+        }
         if matched && (single > 0 || missing > 0) {
             limits["fields_except_original_time"] = json!({
                 "single_field_records":single, "unchecked_records":missing
@@ -1256,7 +1329,7 @@ impl Capture {
             }
             limits["cross_record_comparisons"] =
                 coverage["matches_at_review"]["cross_record_comparisons"].clone();
-            guidance.push("A match confirms only the checked value. For material claims about roles, links or outcomes, check the corresponding fields with lia_report_review or qualify the claim.");
+            guidance.push("A match confirms only the checked value. Check decisive fields with lia_report_review or qualify the claim.");
             page["review_progress"]["check_scope_note"] = json!(
                 "See unchecked_examples and single_selector_examples for record IDs. Compare full values across records for a claimed link."
             );
@@ -1273,7 +1346,10 @@ impl Capture {
             limits["remaining_repeat_previews"] = json!(items.saturating_sub(next.max(cards)));
             guidance.push("Use preview_next_args if a material claim still needs context.");
         }
-        if !guidance.is_empty() {
+        if !limits.as_object().unwrap().is_empty() {
+            if guidance.is_empty() {
+                guidance.push("Role labels are investigator supplied. Matching fields alone cannot establish identity, cause or the accuracy of the narrative.");
+            }
             limits["guidance"] = json!(guidance.join(" "));
             page["before_publish"] = limits;
         }
@@ -1556,7 +1632,20 @@ mod tests {
                 Ok(response)
             },
         )?;
-        assert!(last.get("before_publish").is_none());
+        // Paging through all occurrences clears the preview advice. Two
+        // unrelated labels on a single record still do not check attribution.
+        let limits = &last["before_publish"];
+        assert!(limits.get("remaining_citation_cards").is_none());
+        assert!(limits.get("remaining_repeat_previews").is_none());
+        assert!(limits.get("fields_except_original_time").is_none());
+        assert_eq!(limits["claim_checks"]["actor"], 0);
+        assert_eq!(limits["claim_checks"]["target"], 0);
+        assert!(
+            limits["guidance"]
+                .as_str()
+                .unwrap()
+                .contains("actor and target")
+        );
         assert_eq!(last["review_progress"]["all_pages_read"], true);
         Ok(())
     }

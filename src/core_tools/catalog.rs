@@ -166,13 +166,38 @@ pub(crate) fn tools() -> Vec<Tool> {
     let selected_fields = json!({
         "type":"array","minItems":1,"maxItems":projection::MAX_FIELDS,"uniqueItems":true,
         "items":{"type":"string","minLength":1,"maxLength":256},
-        "description":"Exact keys or JSON Pointers. For missing_fields inspect field_hint from one record. omitted_fields exist but exceed display limits. Select child paths or read the original."
+        "description":"Exact keys or JSON Pointers. For array output use an index or a unique string match like /items/label=owner/value. Filters and groups use standard pointers. Inspect field_hint. Narrow omitted_fields. Resolve ambiguous_fields against the original."
     });
     let decode_json = json!({
         "type":"array","minItems":1,"maxItems":projection::MAX_DECODE_JSON_PATHS,"uniqueItems":true,
         "items":{"type":"string","minLength":1,"maxLength":256,"pattern":"^/"},
         "description":"Requires fields. List only JSON string boundaries on the selected paths. For two encoded levels select fields [\"/data/body/id\"] with decode_json [\"/data\",\"/data/body\"]. Check decode_json_status."
     });
+    let check_decoders = json!({
+        "type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},
+        "description":"Repeat JSON string boundaries used by read on either side of a check."
+    });
+    let finding_checks = json!({
+        "type":"array","maxItems":crate::report_review::MAX_CHECKS,
+        "description":"Optional on Findings. Check roles against literal values and links against another field before saving. A failed check cancels the write.",
+        "items":{"type":"object","additionalProperties":false,"required":["evidence_id","field","equals"],"properties":{
+            "evidence_id":{"type":"integer","minimum":1},
+            "field":{"type":"string","minLength":1,"description":"Exact key or pointer as in lia_read."},
+            "role":{"type":"string","enum":["actor","target","outcome"],"description":"Role asserted for a nonempty literal. Omit for other checks."},
+            "equals":{"description":"Claimed scalar or {evidence_id,field} for a linked value.","anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"},
+                {"type":"object","additionalProperties":false,"required":["evidence_id","field"],"properties":{
+                    "evidence_id":{"type":"integer","minimum":1},"field":{"type":"string","minLength":1}
+                }}
+            ]}
+        }}
+    });
+    let mut review_checks = finding_checks.clone();
+    review_checks["description"] = json!(
+        "Check decisive role values from the draft and compare linked identifiers. Up to eight per call. Supply field or clock."
+    );
+    review_checks["items"]["required"] = json!(["evidence_id", "equals"]);
+    review_checks["items"]["properties"]["check_id"] = json!({"type":"integer","minimum":1,"description":"Copy from replace_check. Keep the evidence ID and role."});
+    review_checks["items"]["properties"]["clock"] = json!({"type":"string","enum":["original_timestamp","local_timestamp","normalized_timestamp","timestamp_basis"]});
     query_properties["fields"] = selected_fields.clone();
     query_properties["decode_json"] = decode_json.clone();
     let read_id = json!({"description":"One E ref or positive integer ID.","anyOf":[{"type":"integer","minimum":1},
@@ -230,20 +255,8 @@ pub(crate) fn tools() -> Vec<Tool> {
             "restart":{"type":"boolean","description":"Rerun verification without snapshot, offset or check IDs. Restarting or editing does not clear mismatches."},
             "fields":{"type":"array","maxItems":8,"items":{"type":"string"},"description":"Initial preview only. Exact source fields or JSON Pointers. Omit when updating checks."},
             "no_field_checks_reason":{"type":"string","minLength":1,"maxLength":512,"description":"For a fresh review only, explain why no field check applies to the cited records (up to 512 UTF-8 bytes). Cannot waive mismatches."},
-            "decode_json":{"type":"array","maxItems":projection::MAX_DECODE_JSON_PATHS,"items":{"type":"string"},"description":"Repeat the decode_json pointers used by query/read for each side of an inner-field check. Verify the material value, not just its outer label."},
-            "checks":{"type":"array","maxItems":crate::report_review::MAX_CHECKS,"description":"Send up to eight checks per call. Check subject, target and outcome on their own records. Use numeric evidence IDs. For a claimed link compare both fields.","items":{
-                "type":"object","additionalProperties":false,"required":["evidence_id","equals"],"properties":{
-                    "check_id":{"type":"integer","minimum":1,"description":"Copy from replace_check. Keep the same evidence_id and check the corrected claim."},
-                    "evidence_id":{"type":"integer","minimum":1},
-                    "field":{"type":"string","description":"Exact field name or JSON Pointer. Supply field or clock."},
-                    "clock":{"type":"string","enum":["original_timestamp","local_timestamp","normalized_timestamp","timestamp_basis"],"description":"Select one indexed clock attribute instead of a field."},
-                    "equals":{"description":"Claimed scalar or {evidence_id,field} for a different field on the same record or a field on another cited record.","anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"null"},
-                        {"type":"object","additionalProperties":false,"required":["evidence_id","field"],"properties":{
-                            "evidence_id":{"type":"integer","minimum":1},"field":{"type":"string","minLength":1}
-                        }}
-                    ]}
-                }
-            }},
+            "decode_json":check_decoders,
+            "checks":review_checks,
             "offset":{"type":"integer","minimum":0,"description":"Copy preview_next_args or detail next_args one page at a time. Page sizes vary."},
             "snapshot":{"type":"string","description":"Copy preview_next_args to continue optional citation previews. If lost, send only path to recover progress."},
             "add_checks":{"type":"boolean","description":"Use true with check_id to replace failed checks on an active review. Omit for new checks."},
@@ -261,7 +274,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         ("query", "Search indexed records. Returns evidence refs, excerpts or selected fields, and coverage omissions.", query_properties, json!([])),
         ("count", "Count with lia_query filters. Include every requested condition. Check complete and omitted. Without patterns, time_bounds gives min/max known times and E refs for UTC and single-source local clocks.", count_properties, json!([])),
         ("group", "Pick one grouping key (field, fields, paths, pattern, interval, local_interval or exact) with lia_query filters. Check total_groups and capture_range. tail_preview samples outside the capture. Copy next_args alone for pages. Use within to regroup a bucket.", group_properties, json!([])),
-        ("read", "Read one original or up to 16 E refs. Batch reads omit offset and snapshot. Check original_status. Select fields for typed values, or follow each truncated record's own next_args.", json!({
+        ("read", "Read one original or up to 16 E refs. Batch reads omit offset and snapshot. Check original_status. Prefer fields for typed values. Adapt field_hint.read_args for long records. Use next_args for raw continuation.", json!({
             "id":read_id,
             "ids":{"type":"array","minItems":1,"maxItems":ingest::MAX_EVIDENCE_IDS,"items":read_id,
                    "description":"Send a JSON array of separate E refs or integer IDs. Split longer lists. Continue each truncated item with its next_args."},
@@ -271,11 +284,11 @@ pub(crate) fn tools() -> Vec<Tool> {
             "fields":selected_fields,
             "decode_json":decode_json
         }), json!([])),
-        ("finding", "Save a Finding. Link at least one record or saved query. List every visible [E#] as a numeric ID in evidence. Use query_ids for saved queries or cite [Q#] in the body. Core assigns the Finding ID.", json!({
+        ("finding", "Save a material observation early. Include numeric evidence for each [E#] and query_ids or [Q#] for saved results. Use checks for important attributions and links.", json!({
             "kind":{"type":"string","enum":["fact","hypothesis","finding","evidence"],
                 "description":"Use fact for direct observations, hypothesis for untested explanations, finding for supported interpretations, evidence for supporting details."},
             "title":{"type":"string"}, "body":{"type":"string"},
-            "evidence":evidence_ids, "query_ids":query_ids,
+            "evidence":evidence_ids, "query_ids":query_ids, "checks":finding_checks, "decode_json":check_decoders,
         }), json!(["kind","title","body"])),
         ("entity", "Save a distinct entity. Use the identifier as title, its type as kind, optional context in body and supporting record IDs in evidence.", json!({
             "kind":{"type":"string"}, "title":{"type":"string"}, "body":{"type":"string"}, "evidence":evidence_ids
@@ -289,6 +302,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "id":{"type":"integer","minimum":1}, "category":{"type":"string","enum":["finding","entity"],"description":"Optional category check. The node ID already identifies the saved category."},
             "kind":{"type":"string","enum":["fact","hypothesis","finding","evidence"],"description":"New Finding kind."},
             "title":{"type":"string"}, "body":{"type":"string"}, "evidence":evidence_ids, "query_ids":query_ids,
+            "checks":finding_checks, "decode_json":check_decoders,
             "replace_evidence":{"type":"array","maxItems":MAX_EVIDENCE,"items":{"type":"integer","minimum":1},"description":"Replace all linked Finding records. Omit evidence and remove_evidence."},
             "remove_evidence":{"type":"array","maxItems":MAX_EVIDENCE,"items":{"type":"integer","minimum":1},"description":"Remove specific linked Finding records."},
             "replace_query_ids":{"type":"array","maxItems":MAX_QUERY_EVIDENCE,"items":{"type":"integer","minimum":1},"description":"Replace all linked saved queries. Omit query_ids and remove_query_ids."},

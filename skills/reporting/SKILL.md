@@ -87,7 +87,17 @@ Distinguish ordinary observed identifiers from evidence-backed indicators of com
 
 1. Reopen missing details with `lia_case_state`. Correct saved claims when the evidence changes. Cite individual references as [E#] [F#] [Q#]. Cite a saved count or group for totals. A search page supports only the rows returned. Use effective labels for classification totals.
 2. Save the draft with `lia_work_write`. For long reports, append sections using the latest draft hash and start each new section with a blank line. Edit only affected passages or citations. For a zero-match claim, put the exact count’s `measurement_insert.zero` on its own line between blank lines. Check the selector against the claim. If coverage or observability is uncertain, state that limitation.
-3. Use `lia_report_review` checks on the records that establish **who did what to whom and with what result**. Check full identifiers in their own roles before quoting any fragment. Compare fields directly for claimed links. Times and type codes alone cannot establish roles or outcomes. Check unfamiliar codes against a trusted reference or leave their meaning open. Inspect field coverage gaps and read truncated claims in full.
+3. Check the central claim first. In `lia_report_review`, compare each asserted actor, target and outcome with its own field. Set `role` and take the expected value from the **draft**. For a link, compare the full identifier fields across records. Reuse applicable checks from saved observations. Type codes and descriptions alone cannot establish roles. Leave unfamiliar meanings open without a trusted reference.
+
+   Example for two records with different field names. Use the actual selectors, values and evidence IDs for this investigation.
+   ```json
+   {"checks":[
+     {"evidence_id":1,"field":"sender","role":"actor","equals":"A"},
+     {"evidence_id":1,"field":"recipient","role":"target","equals":"B"},
+     {"evidence_id":1,"field":"transfer","equals":{"evidence_id":2,"field":"reference"}},
+     {"evidence_id":2,"field":"state","role":"outcome","equals":"accepted"}
+   ]}
+   ```
 4. Compare `query_scope` with each linked claim. Review time warnings and unassessed rows. Equal timestamps leave order open. A time conflict can mean the wrong event was cited. Check the whole claim against the original. Correct or withdraw it wherever repeated, including saved Findings. Batch confirmed citation fixes. Review the changed draft.
-5. Mechanical readiness leaves the conclusions to you. Use `investigation_review` and `before_publish` to check material gaps against the objective. Reconcile saved Findings, measurements and open questions with the summary and impact. Add missing checks for decisive claims. A successful operation alone may leave its intended effect unverified. Cite the effect itself or qualify it consistently throughout. Resolve material questions the logs can answer and describe remaining limits. If blocked, save the draft path and open questions.
+5. Inspect `investigation_review` and `before_publish` for gaps. Zero role checks or record pairs means those comparisons were not made. Check decisive claims or narrow them throughout the report. Read truncated claims in full. Reconcile Findings and measurements with the summary and impact. Describe unresolved limits. Avoid blanket statements that all claims were verified. Core checks submitted values only. If blocked, save the draft path and open questions.
 6. Call `lia_finalize_report` alone as the last action. Successful publication ends the turn and LIA shows the saved location. If publication fails, resolve the reported issue before retrying.

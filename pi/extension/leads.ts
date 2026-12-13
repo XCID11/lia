@@ -22,6 +22,7 @@ export class InvestigationLeads {
   #samples = new Map<string, { example: ObjectValue; retrieved: boolean }>();
   #omissions = new Map<string, string[]>();
   #seen = new Map<string, boolean>();
+  #originalReads = new Set<string>();
   #findings = new Map<string, string[]>();
   #shown = false;
   #reviewed = false;
@@ -30,6 +31,7 @@ export class InvestigationLeads {
     this.#samples.clear();
     this.#omissions.clear();
     this.#seen.clear();
+    this.#originalReads.clear();
     this.#findings.clear();
     this.#shown = false;
     this.#reviewed = false;
@@ -85,6 +87,9 @@ export class InvestigationLeads {
         if (tool === "read" && (item.payload_available === false ||
           !["verified", "verified_prefix", "verified_indexed"].includes(String(item.original_status)))) continue;
         remember(this.#seen, ref, true);
+        // Query pages can evict previously seen IDs. Remember just the first
+        // three distinct originals requested directly, excluding neighbors.
+        if (tool === "read" && this.#originalReads.size < 3 && items.includes(item)) this.#originalReads.add(ref);
         const sample = this.#samples.get(ref);
         if (sample) sample.retrieved = true;
         const missing = Array.isArray(item.omitted_fields)
@@ -103,6 +108,10 @@ export class InvestigationLeads {
         else this.#omissions.delete(ref);
       }
     }
+  }
+
+  get unsavedReads() {
+    return !this.#findings.size && this.#originalReads.size === 3;
   }
 
   checkpoint(savedEvidence: string[], shown = new Set<string>()) {
@@ -161,11 +170,21 @@ export class InvestigationLeads {
 export class ReportProgress {
   #reporting = false;
   #draftStarted = false;
+  #observationClosed = false;
   #lookups = 0;
   #missing: string[] = [];
   #aggregates = new Map<string, { query: number; count: number }>();
 
   startReporting() { this.#reporting = true; }
+
+  // Only suggest a save once per turn, even if source replacement resets leads.
+  observationHint(leads: InvestigationLeads, budget: number) {
+    if (this.#observationClosed || this.#reporting || this.#draftStarted || !leads.unsavedReads) return;
+    const hint = "If a material observation is ready, save it now with lia_finding. Use checks on named fields to distinguish actor from target. Compare identifiers across records for claimed links. Leave uncertain links open.";
+    if (Buffer.byteLength(JSON.stringify({ observation_hint: hint })) > budget) return;
+    this.#observationClosed = true;
+    return hint;
+  }
 
   rejectedFinding(missing: unknown) {
     this.#missing = ["kind", "title", "body"].filter(key => Array.isArray(missing) && missing.includes(key));
@@ -187,6 +206,10 @@ export class ReportProgress {
 
   observe(tool: string, result: ObjectValue, digest: (value: unknown) => string) {
     if (tool === "finding") this.#missing = [];
+    if (tool === "finding" || (tool === "edit_node" && Array.isArray(result.evidence))
+      || (tool === "case_state" && object(result.findings) && Array.isArray(result.findings.items) && result.findings.items.length)) {
+      this.#observationClosed = true;
+    }
     if (tool === "work_write" || tool === "report_review" || tool === "finalize_report") {
       this.#draftStarted = true;
       this.#missing = [];

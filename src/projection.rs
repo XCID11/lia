@@ -146,8 +146,19 @@ impl Selection {
     }
 
     pub(crate) fn project_fields(&self, record: &Value) -> Result<Value> {
+        Ok(self.project_with_paths(record)?.0)
+    }
+
+    // Retain physical paths privately so review can reject two aliases for
+    // the same original value, including selectors above decoded strings.
+    pub(crate) fn project_with_paths(
+        &self,
+        record: &Value,
+    ) -> Result<(Value, BTreeMap<String, String>)> {
+        let mut indices = BTreeMap::new();
         let mut fields = Map::new();
         let mut missing = Vec::new();
+        let mut ambiguous = Vec::new();
         let mut hint = None;
         let mut omitted = Vec::new();
         let mut wide = Vec::new();
@@ -164,7 +175,10 @@ impl Selection {
             for &index in &field.decoders {
                 let path = &self.decoders[index].path;
                 let decoded = decodes[index].get_or_init(|| {
-                    decode_json(value_at(root, &path[depth..]), &mut decode_budget)
+                    match selected_at(root, path, depth, &mut indices) {
+                        Ok(value) => decode_json(value, &mut decode_budget),
+                        Err(Ambiguous) => JsonDecode::Ambiguous,
+                    }
                 });
                 match decoded {
                     JsonDecode::Parsed(value) => {
@@ -173,13 +187,23 @@ impl Selection {
                     }
                     JsonDecode::Native => {}
                     JsonDecode::Missing => break,
+                    JsonDecode::Ambiguous => {
+                        ambiguous.push(name);
+                        continue 'fields;
+                    }
                     JsonDecode::Invalid | JsonDecode::Limit => continue 'fields,
                 }
             }
             let value = if field.path.is_none() && depth == 0 {
                 record.get(name)
             } else {
-                value_at(root, &field.segments()[depth..])
+                match selected_at(root, field.segments(), depth, &mut indices) {
+                    Ok(value) => value,
+                    Err(Ambiguous) => {
+                        ambiguous.push(name);
+                        continue;
+                    }
+                }
             };
             let Some(value) = value else {
                 missing.push(name);
@@ -209,6 +233,9 @@ impl Selection {
                 }
             } else {
                 omitted.push(name);
+                if hint.is_none() && structured {
+                    hint = omitted_array_hint(name, value);
+                }
             }
         }
         // At most MAX_FIELDS candidates, each bounded by MAX_VALUES_BYTES.
@@ -216,12 +243,17 @@ impl Selection {
             if size <= remaining {
                 fields.insert(name.clone(), value);
                 remaining -= size;
+            } else if hint.is_none() {
+                hint = omitted_array_hint(name, &value);
             }
         }
         omitted.retain(|name| !fields.contains_key(name.as_str()));
         let mut result = json!({"parsed_fields": fields});
         if !missing.is_empty() {
             result["missing_fields"] = json!(missing);
+        }
+        if !ambiguous.is_empty() {
+            result["ambiguous_fields"] = json!(ambiguous);
         }
         if let Some(hint) = hint {
             result["field_hint"] = hint;
@@ -238,6 +270,7 @@ impl Selection {
                     JsonDecode::Parsed(_) => "decoded",
                     JsonDecode::Invalid => "invalid_json",
                     JsonDecode::Limit => "byte_limit",
+                    JsonDecode::Ambiguous => "ambiguous_field",
                     JsonDecode::Native | JsonDecode::Missing => return None,
                 };
                 Some((boundary.name.clone(), json!(status)))
@@ -246,7 +279,28 @@ impl Selection {
         if !statuses.is_empty() {
             result["decode_json_status"] = Value::Object(statuses);
         }
-        Ok(result)
+        let mut resolved = BTreeMap::new();
+        if !indices.is_empty() {
+            for field in &self.fields {
+                let Some(path) = &field.path else { continue };
+                if !field.name.contains('=') || !fields.contains_key(&field.name) {
+                    continue;
+                }
+                let numeric: String = path
+                    .iter()
+                    .enumerate()
+                    .map(|(i, key)| {
+                        indices
+                            .get(&path[..=i])
+                            .map_or_else(|| pointer(key), |index| format!("/{index}"))
+                    })
+                    .collect();
+                if numeric != field.name {
+                    resolved.insert(field.name.clone(), numeric);
+                }
+            }
+        }
+        Ok((result, resolved))
     }
 }
 
@@ -261,11 +315,16 @@ pub(crate) fn looks_encoded(value: &Value) -> bool {
     })
 }
 
+fn pointer(key: &str) -> String {
+    format!("/{}", key.replace('~', "~0").replace('/', "~1"))
+}
+
 fn field_hint(mut root: &Value, path: &[String], depth: usize) -> Option<Value> {
-    let pointer = |key: &str| format!("/{}", key.replace('~', "~0").replace('/', "~1"));
     let mut prefix: String = path[..depth].iter().map(|key| pointer(key)).collect();
     for key in &path[depth..] {
-        if let Some(child) = value_at(root, std::slice::from_ref(key)) {
+        if let Ok(Some(child)) =
+            selected_at(root, std::slice::from_ref(key), 0, &mut BTreeMap::new())
+        {
             prefix.push_str(&pointer(key));
             root = child;
             continue;
@@ -276,38 +335,121 @@ fn field_hint(mut root: &Value, path: &[String], depth: usize) -> Option<Value> 
         {
             return Some(json!({"possible_json_strings":[prefix]}));
         }
-        let object = root.as_object()?;
-        let mut candidates = object
-            .iter()
-            .take(32)
-            .filter(|(key, _)| key.len() <= MAX_FIELD_BYTES)
-            .map(|(key, value)| (looks_encoded(value), format!("{prefix}{}", pointer(key))))
-            .collect::<Vec<_>>();
-        candidates.sort_by_key(|(encoded, _)| !encoded);
-        let mut available = Vec::new();
-        let mut strings = Vec::new();
-        // Count escapes and separators, leaving space for labels and the E ref.
-        let mut remaining = HINT_PATH_BYTES;
-        for (encoded, name) in candidates {
-            let size = json!(name).to_string().len() + 1;
-            if size <= remaining && name.len() <= MAX_FIELD_BYTES {
-                remaining -= size;
-                if encoded {
-                    strings.push(name);
-                } else {
-                    available.push(name);
-                }
-            }
+        if let Some(items) = root.as_array() {
+            return array_hint(&prefix, items, false);
         }
-        let shown = available.len() + strings.len();
-        return (shown > 0).then(|| {
-            json!({
-                "available_paths":available, "possible_json_strings":strings,
-                "omitted_keys":object.len()-shown
-            })
-        });
+        return object_hint(root.as_object()?, &prefix);
     }
     None
+}
+
+pub(crate) fn object_hint(object: &Map<String, Value>, prefix: &str) -> Option<Value> {
+    let mut candidates = object
+        .iter()
+        .take(32)
+        .filter(|(key, _)| key.len() <= MAX_FIELD_BYTES)
+        .map(|(key, value)| (looks_encoded(value), format!("{prefix}{}", pointer(key))))
+        .collect::<Vec<_>>();
+    candidates.sort_by_key(|(encoded, _)| !encoded);
+    let mut available = Vec::new();
+    let mut strings = Vec::new();
+    // Count escapes and separators, leaving space for labels and the E ref.
+    let mut remaining = HINT_PATH_BYTES;
+    for (encoded, name) in candidates {
+        let size = json!(name).to_string().len() + 1;
+        if size <= remaining && name.len() <= MAX_FIELD_BYTES {
+            remaining -= size;
+            if encoded {
+                strings.push(name);
+            } else {
+                available.push(name);
+            }
+        }
+    }
+    let shown = available.len() + strings.len();
+    (shown > 0).then(|| {
+        json!({
+            "available_paths":available, "possible_json_strings":strings,
+            "omitted_keys":object.len()-shown
+        })
+    })
+}
+
+// A selected JSON string may decode to a large array under a few wrappers.
+// Follow only an unambiguous chain, without parsing any additional strings.
+fn omitted_array_hint(name: &str, mut value: &Value) -> Option<Value> {
+    let mut path = if name.starts_with('/') {
+        name.to_owned()
+    } else {
+        pointer(name)
+    };
+    while let Some(object) = value.as_object() {
+        if object.len() > 16 || path.len() > MAX_FIELD_BYTES || path.matches('/').count() >= 14 {
+            return None;
+        }
+        let mut children = object.iter().filter(|(_, v)| v.is_object() || v.is_array());
+        let (key, child) = children.next()?;
+        if children.next().is_some() || key.len() > MAX_FIELD_BYTES {
+            return None;
+        }
+        path.push_str(&pointer(key));
+        value = child;
+    }
+    array_hint(&path, value.as_array()?, true)
+}
+
+fn array_hint(path: &str, items: &[Value], show_examples: bool) -> Option<Value> {
+    let template = format!("{path}/<key>=<string>/<field>");
+    if template.len() > MAX_FIELD_BYTES || path.matches('/').count() > 14 {
+        return None;
+    }
+    let keys: Vec<_> = items
+        .iter()
+        .take(8)
+        .find_map(Value::as_object)?
+        .keys()
+        .take(6)
+        .filter(|key| key.len() <= 48)
+        .collect();
+    if keys.is_empty() {
+        return None;
+    }
+    let mut hint = json!({
+        "array_path": path, "item_keys": keys, "array_selector_template": template
+    });
+    let remaining = HINT_PATH_BYTES.checked_sub(hint.to_string().len())?;
+    if show_examples {
+        // Show a few possible labels only for explicitly requested content.
+        // Missing field hints describe the structure without disclosing values.
+        let mut remaining = remaining.saturating_sub(r#","string_examples":{}"#.len());
+        for key in keys.into_iter().filter(|key| !key.contains('=')) {
+            let mut examples = Vec::new();
+            for label in items
+                .iter()
+                .take(32)
+                .filter_map(|item| item.get(key)?.as_str())
+            {
+                if label.len() <= 40
+                    && label.starts_with(char::is_alphabetic)
+                    && label
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+                    && !examples.contains(&label)
+                {
+                    examples.push(label);
+                    if examples.len() == 6 {
+                        break;
+                    }
+                }
+            }
+            let cost = json!({key:examples}).to_string().len();
+            if !examples.is_empty() && cost <= remaining {
+                remaining -= cost;
+                hint["string_examples"][key] = json!(examples);
+            }
+        }
+    }
+    Some(hint)
 }
 
 fn check_field_size(path: &str) -> Result<()> {
@@ -322,6 +464,7 @@ enum JsonDecode {
     Parsed(Value),
     Native,
     Missing,
+    Ambiguous,
     Invalid,
     Limit,
 }
@@ -348,6 +491,41 @@ pub(crate) fn value_at<'a>(mut value: &'a Value, path: &[String]) -> Option<&'a 
         };
     }
     Some(value)
+}
+
+struct Ambiguous;
+
+// Only explicit projection paths support named array entries. Predicates and
+// grouping use standard pointers and cannot represent an ambiguous result.
+fn selected_at<'a, 'p>(
+    mut value: &'a Value,
+    path: &'p [String],
+    depth: usize,
+    indices: &mut BTreeMap<&'p [String], usize>,
+) -> Result<Option<&'a Value>, Ambiguous> {
+    for (i, segment) in path.iter().enumerate().skip(depth) {
+        let next = if let Value::Array(items) = value
+            && let Some((key, label)) = segment.split_once('=')
+        {
+            let mut matches = items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| item.get(key).and_then(Value::as_str) == Some(label));
+            let first = matches.next();
+            if matches.next().is_some() {
+                return Err(Ambiguous);
+            }
+            first.map(|(index, item)| {
+                indices.insert(&path[..=i], index);
+                item
+            })
+        } else {
+            value_at(value, std::slice::from_ref(segment))
+        };
+        let Some(child) = next else { return Ok(None) };
+        value = child;
+    }
+    Ok(Some(value))
 }
 
 pub(crate) fn unavailable(status: &str) -> Value {
@@ -479,6 +657,100 @@ mod tests {
             fields.iter().map(|name| (*name).to_owned()).collect(),
             decode_paths.iter().map(|path| (*path).to_owned()).collect(),
         )
+    }
+
+    #[test]
+    fn array_labels_follow_unique_exact_string_keys_without_rewriting_objects() -> Result<()> {
+        let field = "/attrs/k~1ey=from~0a~1b=c/value";
+        let owner = json!({"k/ey":"from~a/b=c","value":"north"});
+        let other = json!({"k/ey":"from~a/b=C","value":"south"});
+        let projection = selection(&[field, "/attrs/0/value", "/k=label", "/attrs/k=1"], &[])?;
+        for (attrs, first) in [
+            (json!([owner,other,{"k":1}]), "north"),
+            (json!([other,owner,{"k":1}]), "south"),
+        ] {
+            let row = json!({"attrs":attrs,"k=label":null});
+            let result = projection.project_fields(&row)?;
+            assert_eq!(
+                result["parsed_fields"],
+                json!({field:"north","/attrs/0/value":first,"/k=label":null})
+            );
+            assert_eq!(result["missing_fields"], json!(["/attrs/k=1"]));
+            assert!(result.get("ambiguous_fields").is_none());
+            assert!(result["field_hint"].get("string_examples").is_none());
+            assert!(value_at(&row, &parse_pointer(field)?).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn physical_paths_include_aliases_on_both_sides_of_a_decode_boundary() -> Result<()> {
+        let inner = json!({"rows":[{"@key":"left","#data":"a"},{"@key":"right","#data":"b"}]});
+        let row = json!({"in/box":[null,{"name":"one","content":inner.to_string()}]});
+        let named = "/in~1box/name=one/content/rows/@key=right/#data";
+        let mixed = "/in~1box/name=one/content/rows/1/#data";
+        let numeric = "/in~1box/1/content/rows/1/#data";
+        let selected = selection(
+            &[named, mixed, numeric],
+            &["/in~1box/name=one/content", "/in~1box/1/content"],
+        )?;
+        let (result, paths) = selected.project_with_paths(&row)?;
+        assert_eq!(
+            result["parsed_fields"],
+            json!({named:"b", mixed:"b", numeric:"b"})
+        );
+        assert_eq!(paths[named], numeric);
+        assert_eq!(paths[mixed], numeric);
+        assert_eq!(paths.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_labels_are_ambiguous_even_when_only_one_item_has_the_child() -> Result<()> {
+        let doc = json!([
+            {"tag":"origin","inner":r#"{"code":"wrong"}"#},
+            {"tag":"recipient","inner":r#"{"code":"right"}"#},
+            {"tag":"origin"}
+        ]);
+        let row = json!({"blob":doc.to_string()});
+        let origin = "/blob/tag=origin/inner";
+        let nested = "/blob/tag=origin/inner/code";
+        let target = "/blob/tag=recipient/inner/code";
+        for decoders in [
+            &["/blob", "/blob/tag=recipient/inner"][..],
+            &["/blob", "/blob/tag=recipient/inner", origin][..],
+        ] {
+            let projection = selection(&[origin, nested, target], decoders)?;
+            let result = Selection::from_spec(&projection.spec()?)?.project_fields(&row)?;
+            assert_eq!(result["parsed_fields"], json!({target:"right"}));
+            assert_eq!(result["ambiguous_fields"], json!([origin, nested]));
+            assert!(result.get("missing_fields").is_none());
+            assert!(result.get("omitted_fields").is_none());
+            if decoders.contains(&origin) {
+                assert_eq!(result["decode_json_status"][origin], "ambiguous_field");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn omitted_decoded_arrays_offer_bounded_examples_for_narrower_reads() -> Result<()> {
+        let data: Vec<_> = (0..40)
+            .map(|i| json!({"label": format!("item{i}"), "content":"x".repeat(60)}))
+            .collect();
+        let record = json!({"raw":json!({"data/set":{"rows":data}}).to_string()});
+        let result = selection(&["raw"], &["/raw"])?.project_fields(&record)?;
+        assert_eq!(result["omitted_fields"], json!(["raw"]));
+        let hint = &result["field_hint"];
+        assert_eq!(hint["array_path"], "/raw/data~1set/rows");
+        assert_eq!(hint["item_keys"], json!(["content", "label"]));
+        assert_eq!(hint["string_examples"]["label"][0], "item0");
+        assert!(hint["string_examples"].get("content").is_none());
+        assert!(hint.to_string().len() <= HINT_PATH_BYTES);
+        let field = "/raw/data~1set/rows/label=item0/content";
+        let selected = selection(&[field], &["/raw"])?.project_fields(&record)?;
+        assert_eq!(selected["parsed_fields"][field], "x".repeat(60));
+        Ok(())
     }
 
     #[test]
@@ -689,7 +961,7 @@ mod tests {
     fn decoded_query_and_evidence_projection_agree_across_formats_and_cache() -> Result<()> {
         let fixture = tempfile::tempdir()?;
         let at = "2026-12-11T03:21:00Z";
-        let payload = r#"{"status":503,"tags":[null,true],"detail":"{\"value\":42}"}"#;
+        let payload = r#"{"status":503,"tags":[null,true],"detail":"{\"value\":42}","attrs":[{"label":"owner","value":"south"}]}"#;
         let csv = fixture.path().join("quoted.csv");
         let mut writer = csv::Writer::from_path(&csv)?;
         writer.write_record(["timestamp", "payload"])?;
@@ -713,13 +985,15 @@ mod tests {
                 "/payload/tags/0",
                 "/payload/tags/1",
                 "/payload/detail/value",
+                "/payload/attrs/label=owner/value",
             ],
             &["/payload", "/payload/detail"],
         )?;
         let expect_result = |row: &Value| {
             assert_eq!(
                 row["parsed_fields"],
-                json!({"/payload/status":503, "/payload/tags/0":null, "/payload/tags/1":true, "/payload/detail/value":42})
+                json!({"/payload/status":503, "/payload/tags/0":null, "/payload/tags/1":true, "/payload/detail/value":42,
+                    "/payload/attrs/label=owner/value":"south"})
             );
             assert_eq!(
                 row["decode_json_status"],

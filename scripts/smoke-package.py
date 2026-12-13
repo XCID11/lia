@@ -1047,6 +1047,10 @@ def verify_default_investigation(binary, root, env, server):
     verify_reporting_trace(args, env, DEFAULT_DRAFT_CALL, expected_skill, origin="bundled", published=True)
     assert DEFAULT_REPORT_PATH in result.stderr and "Saved report #1" in result.stderr, result
     assert published_result(case, REPORT_CALL)["verified_evidence"] == 1
+    assert published_result(case, REPORT_CALL)["claim_checks_at_review"] == {
+        "actor": 0, "target": 0, "outcome": 0, "compared_pairs": 0,
+    }
+    assert "Core did not assess the narrative." in result.stderr, result.stderr
     assert (case / "reports" / DEFAULT_REPORT_PATH).is_file()
     proof = json.loads((case / "reports" / "default-objective.evidence.json").read_text(encoding="utf-8"))
     assert proof["direct_evidence"] == [1], proof

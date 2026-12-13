@@ -757,6 +757,9 @@ function repeatedNext(tool: string, reply: ObjectValue, data: ObjectValue, cause
   if (tool === "report_review") {
     return "The review result is unchanged. Use the reported draft revision and review state when deciding what needs review.";
   }
+  if (tool === "read" && object(data.field_hint) && object(data.field_hint.read_args)) {
+    return "Adapt field_hint.read_args to compare the relevant named values. Use next_args for more original text.";
+  }
   if (object(data.next_args)) return `Use the returned next_args with ${resultTool}.`;
   if (tool === "work_read") return "Reuse the excerpt and its SHA-256. For another page use the returned next_offset and expected_sha256.";
   if (tool === "read") return "Reuse the excerpt and its original status. Select a new record or page for a new question, and verify the original again when needed.";
@@ -1639,9 +1642,15 @@ export default async function lia(pi: ExtensionAPI) {
           && object(value.result) && value.result.offset === 0 && value.result.review_state
           ? progress.leads.take(value.result, MAX_MODEL_RESULT_BYTES - Buffer.byteLength(JSON.stringify(value)) - 32) : undefined;
         const response = modelResult(leads ? { ...value, investigation_leads: leads } : value, status !== "completed", advisory, mutating);
+        let observationHint: string | undefined;
         if (status === "completed" && !value.replayed && object(value.result)
           && (!response.details?.presentation_truncated || tool.name === "index_source" || tool.name === "finalize_report")) {
           progress.leads.observe(tool.name, value.result, args);
+          if (tool.name === "read" && !advisory) {
+            observationHint = progress.report.observationHint(progress.leads,
+              MAX_MODEL_RESULT_BYTES - Buffer.byteLength(response.content[0].text));
+            if (observationHint) response.content[0].text = JSON.stringify({ ...value, observation_hint: observationHint });
+          }
         }
         const published = tool.name === "finalize_report" && status === "completed"
           && object(reply.result) && typeof reply.result.id === "number" && reply.result.id > 0
@@ -1650,6 +1659,7 @@ export default async function lia(pi: ExtensionAPI) {
           operation_id: id, status, code: reply.code, repetition: repetitionTrace(advisory),
           ...(published && { ends_turn: true, report_id: published.id }),
           investigation_leads: leadCounts(leads),
+          observation_hint: observationHint ? true : undefined,
           model_result_truncated: response.details?.presentation_truncated ?? false,
           core_result_omitted: mutating && object(reply.result) && reply.result.omitted === true || undefined,
         });
@@ -1661,6 +1671,10 @@ export default async function lia(pi: ExtensionAPI) {
           if (typeof published.evidence_count === "number" && published.evidence_count > 0
             && typeof published.verified_evidence === "number") {
             notice.push(`Verified ${published.verified_evidence}/${published.evidence_count} cited records against originals.`);
+          }
+          const checked = published.claim_checks_at_review;
+          if (object(checked)) {
+            notice.push(`Review matches by declared role — actor ${checked.actor}, target ${checked.target}, outcome ${checked.outcome}. Record pairs compared ${checked.compared_pairs}. Core did not assess the narrative.`);
           }
           const changed = typeof published.evidence_state_changes === "number" && published.evidence_state_changes > 0;
           if (changed) notice.push("Evidence status changed since review. See the evidence JSON.");

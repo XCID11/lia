@@ -146,6 +146,15 @@ pub(crate) struct EvidencePager {
 }
 
 impl EvidencePager {
+    // A tool may inspect the record it just paged without verifying and
+    // reading the original a second time. Earlier captures stay private.
+    pub(crate) fn fresh_capture(&self, token: &str) -> Option<&ingest::Evidence> {
+        self.snapshots
+            .back()
+            .filter(|capture| capture.token == token)
+            .map(|capture| &capture.evidence)
+    }
+
     pub(crate) fn expire(&mut self) {
         let now = Instant::now();
         self.snapshots.retain(|capture| now < capture.expires_at);

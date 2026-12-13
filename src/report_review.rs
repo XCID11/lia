@@ -131,7 +131,18 @@ pub(crate) struct FieldCheck {
     pub(crate) evidence_id: i64,
     pub(crate) field: Option<String>,
     pub(crate) clock: Option<ReviewClock>,
+    role: Option<ClaimRole>,
     equals: Expected,
+}
+
+// Declared by the investigator. Core can check the value at a path, but
+// cannot determine from its spelling what that field means in a new format.
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum ClaimRole {
+    Actor,
+    Target,
+    Outcome,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
@@ -195,9 +206,18 @@ struct RecordChecks {
 
 struct CheckInput {
     selected: Value,
+    resolved_paths: BTreeMap<String, String>,
     original_time: Option<String>,
     decode_hints: BTreeMap<String, String>,
     verified_original: bool,
+}
+
+impl CheckInput {
+    fn path<'a>(&'a self, field: &'a str) -> std::borrow::Cow<'a, str> {
+        self.resolved_paths
+            .get(field)
+            .map_or_else(|| field_pointer(field), |path| path.as_str().into())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -541,24 +561,6 @@ pub(crate) fn read(
     ensure!(
         fields.len() <= MAX_FIELDS,
         "Report review accepts up to {MAX_FIELDS} selected fields"
-    );
-    ensure!(
-        request.decode_json.len() <= projection::MAX_DECODE_JSON_PATHS,
-        "Select at most {} JSON-string decode paths",
-        projection::MAX_DECODE_JSON_PATHS
-    );
-    ensure!(
-        request.decode_json.iter().all(|path| fields
-            .iter()
-            .chain(
-                request
-                    .checks
-                    .iter()
-                    .flat_map(FieldCheck::fields)
-                    .map(|(_, field)| field)
-            )
-            .any(|field| decoder_applies(field, path))),
-        "Every JSON-string decode path must be a selected preview or check field or its ancestor"
     );
     let selection = (!fields.is_empty())
         .then(|| scoped_selection(fields.clone(), &request.decode_json))
@@ -1019,6 +1021,99 @@ fn check_failures(card: &Value) -> usize {
         .count()
 }
 
+// Check an observation while the source is still in view. This receipt belongs
+// to the write operation. It never contributes checks to a later report draft.
+pub(crate) fn check_observation(
+    conn: &Connection,
+    records: &[i64],
+    checks: Vec<FieldCheck>,
+    decoders: &[String],
+    cancelled: &AtomicBool,
+) -> Result<Value> {
+    if checks.is_empty() {
+        ensure!(
+            decoders.is_empty(),
+            "decode_json requires checks on a Finding"
+        );
+        return Ok(Value::Null);
+    }
+    let cited = records.iter().copied().collect::<BTreeSet<_>>();
+    for check in &checks {
+        ensure!(
+            check.check_id.is_none() && check.clock.is_none(),
+            "Finding checks use field and equals. Omit clock and check_id."
+        );
+        for (id, _) in check.fields() {
+            ensure!(
+                cited.contains(&id),
+                "Finding check E{id} must be in its evidence."
+            );
+        }
+    }
+    let count = checks.len();
+    let plan = plan_checks(&cited, &[], decoders, checks)?;
+    let cards = record_cards(
+        conn,
+        plan.keys().copied().collect(),
+        None,
+        &plan,
+        false,
+        cancelled,
+    )?;
+    let mut matched = Vec::new();
+    let mut failures = Vec::new();
+    for id in plan.keys() {
+        let card = cards
+            .get(id)
+            .with_context(|| format!("E{id} is unavailable. Finding not saved."))?;
+        ensure!(
+            card["content_origin"] == "verified_original",
+            "Finding not saved. E{id} requires a verified original for field checks."
+        );
+        for row in card["checks"].as_array().into_iter().flatten() {
+            if row["status"] != "match" {
+                let mut failure =
+                    json!({"evidence_id":id, "field":row["field"], "status":row["status"]});
+                for key in [
+                    "role",
+                    "actual",
+                    "compared_actual",
+                    "reason",
+                    "failed_side",
+                    "decode_json_hints",
+                ] {
+                    if let Some(v) = row.get(key).filter(|v| v.to_string().len() <= 128) {
+                        failure[key] = v.clone();
+                    }
+                }
+                failures.push(failure);
+                continue;
+            }
+            let mut args =
+                json!({"evidence_id":id, "field":row["field"], "equals":row["expected"]});
+            if let Some(role) = row.get("role") {
+                args["role"] = role.clone();
+            }
+            matched.push(args);
+        }
+    }
+    ensure!(
+        failures.is_empty(),
+        "Finding not saved. {} of {count} checks failed. Read the original fields and correct or qualify the claim. First failures: {}",
+        failures.len(),
+        json!(&failures[..failures.len().min(2)])
+    );
+    ensure!(
+        matched.len() == count,
+        "Incomplete checks. Finding not saved."
+    );
+    let mut result = json!({"checks":matched});
+    if !decoders.is_empty() {
+        result["decode_json"] = json!(decoders);
+    }
+    Ok(result)
+}
+
 fn read_check_cards(
     conn: &Connection,
     checks: BTreeMap<i64, RecordChecks>,
@@ -1240,6 +1335,23 @@ fn plan_checks(
     checks: Vec<FieldCheck>,
 ) -> Result<BTreeMap<i64, RecordChecks>> {
     ensure!(
+        decode_json.len() <= projection::MAX_DECODE_JSON_PATHS,
+        "Select at most {} JSON-string decode paths",
+        projection::MAX_DECODE_JSON_PATHS
+    );
+    ensure!(
+        decode_json.iter().all(|path| fields
+            .iter()
+            .chain(
+                checks
+                    .iter()
+                    .flat_map(FieldCheck::fields)
+                    .map(|(_, field)| field)
+            )
+            .any(|field| decoder_applies(field, path))),
+        "Every JSON-string decode path must be a selected preview or check field or its ancestor"
+    );
+    ensure!(
         checks.len() <= MAX_CHECKS,
         "Report review accepts up to {MAX_CHECKS} field checks"
     );
@@ -1259,6 +1371,14 @@ fn plan_checks(
             check.field.is_some() != check.clock.is_some(),
             "Select one field or clock for each check"
         );
+        if check.role.is_some() {
+            ensure!(
+                check.field.is_some()
+                    && matches!(&check.equals, Expected::Literal(v)
+                    if !v.is_null() && !v.as_str().is_some_and(|s| s.trim().is_empty())),
+                "A role needs a field and a nonempty literal value. Compare linked identifiers in a separate check without role."
+            );
+        }
         match &check.equals {
             Expected::Field { evidence_id, field } => {
                 ensure!(
@@ -1405,6 +1525,7 @@ fn record_cards(
         let plan = checks.get(&id);
         let selection = plan.and_then(|plan| plan.selection.as_ref()).or(selection);
         let mut selected = Value::Null;
+        let mut resolved_paths = BTreeMap::new();
         let mut decode_hints = BTreeMap::new();
         if show_preview || selection.is_some() {
             let parsed = if record.byte_length > ingest::MAX_CITATION_REVIEW_RECORD_BYTES {
@@ -1413,7 +1534,11 @@ fn record_cards(
                 projector.fields(conn, &record)?
             };
             selected = match (&parsed, selection) {
-                (Ok(fields), Some(selection)) => selection.project_fields(fields)?,
+                (Ok(fields), Some(selection)) => {
+                    let (result, paths) = selection.project_with_paths(fields)?;
+                    resolved_paths = paths;
+                    result
+                }
                 (Err(status), _) => projection::unavailable(status),
                 (Ok(_), None) => Value::Null,
             };
@@ -1445,8 +1570,10 @@ fn record_cards(
             for name in [
                 "projection_status",
                 "missing_fields",
+                "ambiguous_fields",
                 "omitted_fields",
                 "decode_json_status",
+                "field_hint",
             ] {
                 if let Some(value) = selected.get(name) {
                     card[name] = value.clone();
@@ -1458,6 +1585,7 @@ fn record_cards(
                 id,
                 CheckInput {
                     selected,
+                    resolved_paths,
                     original_time: card["original_timestamp"]
                         .as_str()
                         .filter(|s| !s.is_empty() && card["original_timestamp_truncated"] != true)
@@ -1619,8 +1747,8 @@ fn missing_decoder<'a>(fields: &Value, selected: &Value, field: &'a str) -> Opti
         })
 }
 
-fn missing_field(selected: &Value, field: &str) -> bool {
-    selected["missing_fields"]
+fn listed_field(selected: &Value, list: &str, field: &str) -> bool {
+    selected[list]
         .as_array()
         .is_some_and(|names| names.iter().any(|name| name == field))
 }
@@ -1630,6 +1758,9 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], projections: &BTreeMap
     let mut results = Vec::with_capacity(checks.len());
     for check in checks {
         let mut row = json!({"expected":check.equals});
+        if let Some(role) = check.role {
+            row["role"] = json!(role);
+        }
         let selected = projections
             .get(&check.evidence_id)
             .map_or(&missing, |input| &input.selected);
@@ -1651,6 +1782,12 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], projections: &BTreeMap
                 .as_deref()
                 .expect("validated field check has one target");
             row["field"] = json!(field);
+            if let Some(path) = projections
+                .get(&check.evidence_id)
+                .and_then(|p| p.resolved_paths.get(field))
+            {
+                row["resolved_field"] = json!(path);
+            }
             (selected["parsed_fields"].get(field), Some(field))
         };
         if let Some(actual) = actual {
@@ -1662,6 +1799,12 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], projections: &BTreeMap
         }
         let decode_status = field.and_then(|name| decode_status(selected, name));
         let status = match (actual, &check.equals) {
+            (Some(_), _)
+                if check.role.is_some() && !projections[&check.evidence_id].verified_original =>
+            {
+                row["reason"] = json!("role_requires_verified_original");
+                "original_unavailable"
+            }
             (Some(actual), Expected::Field { evidence_id, field }) => compare_fields(
                 &projections[&check.evidence_id],
                 actual,
@@ -1685,7 +1828,20 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], projections: &BTreeMap
                 }
                 "mismatch"
             }
-            (None, _) if field.is_some_and(|name| missing_field(selected, name)) => "missing_field",
+            (None, _)
+                if field.is_some_and(|name| listed_field(selected, "missing_fields", name)) =>
+            {
+                "missing_field"
+            }
+            (None, _)
+                if field.is_some_and(|name| listed_field(selected, "ambiguous_fields", name)) =>
+            {
+                row["reason"] = json!("ambiguous_field");
+                row["next_action"] = json!(
+                    "Multiple array items match. Inspect the original and use a unique selector or a verified index."
+                );
+                "not_checked"
+            }
             (None, _) => {
                 let reason = if check.clock.is_some() && card["status"] != "not_found" {
                     if check.clock == Some(ReviewClock::OriginalTimestamp)
@@ -1801,9 +1957,23 @@ fn compare_fields(
         row["reason"] = json!("comparison_requires_verified_originals");
         return "original_unavailable";
     }
+    if let Some(path) = rhs.resolved_paths.get(field) {
+        row["compared_resolved_field"] = json!(path);
+    }
+    if std::ptr::eq(lhs, rhs)
+        && lhs.path(row["field"].as_str().expect("field comparison")) == rhs.path(field)
+    {
+        row["reason"] = json!("same_field");
+        row["next_action"] = json!(
+            "The two selectors resolve to the same field. Choose a distinct field or record."
+        );
+        return "not_checked";
+    }
     let other = &rhs.selected;
     let Some(value) = other["parsed_fields"].get(field) else {
-        let reason = if missing_field(other, field) {
+        let reason = if listed_field(other, "ambiguous_fields", field) {
+            "ambiguous_field"
+        } else if listed_field(other, "missing_fields", field) {
             "missing_field"
         } else {
             other["projection_status"]

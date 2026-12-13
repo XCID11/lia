@@ -2538,6 +2538,171 @@ fn review_distinguishes_source_edges_matched_bounds_and_finding_times() -> Resul
 }
 
 #[test]
+fn role_checks_guard_observations_and_review_links_independently() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("case");
+    fs::create_dir(&root)?;
+    let source = fixture.path().join("handoffs.jsonl");
+    let event = |entries: Value| json!({"type":"handoff", "description":"transfer", "attributes":entries.to_string()});
+    let first = event(json!([
+        {"key":"sender","v":"east"}, {"key":"recipient","v":"west"}, {"key":"package","v":"P03"}
+    ]));
+    let next = event(json!([
+        {"key":"inbound","v":"P03"}, {"key":"state","v":"received"}, {"key":"sender","v":"west"}
+    ]));
+    let duplicate = event(json!([{"key":"inbound","v":"P03"},{"key":"inbound","v":"P04"}]));
+    fs::write(&source, format!("{first}\n{next}\n{duplicate}\n"))?;
+    let mut conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    crate::reference::register(&conn)?;
+    ingest::import(&mut conn, &[source], &ImportOptions::default())?;
+    let state = State::open(&root.join("investigation.sqlite"))?;
+    let files = CaseFiles::new(&root, None)?;
+    let mut context = Context {
+        conn: &conn,
+        state: &state,
+        session: "roles",
+        cancelled: &AtomicBool::new(false),
+        evidence: &mut EvidencePager::default(),
+        groups: &mut GroupPager::default(),
+        reviews: &mut Reviews::default(),
+        files: &files,
+        case_id: "test",
+    };
+    let sender = "/attributes/key=sender/v";
+    let recipient = "/attributes/key=recipient/v";
+    let package = "/attributes/key=package/v";
+    let inbound = "/attributes/key=inbound/v";
+    let fields = json!({"fields":[sender,recipient],"decode_json":["/attributes"],"id":1});
+    let read = context.execute("read", &fields)?;
+    let query = context.execute("query", &fields)?;
+    assert_eq!(query["items"][0]["parsed_fields"], read["parsed_fields"]);
+    assert_eq!(read["parsed_fields"][sender], "east");
+    let checks = json!([
+        {"evidence_id":1,"field":sender,"role":"actor","equals":"east"},
+        {"evidence_id":1,"field":recipient,"role":"target","equals":"west"},
+        {"evidence_id":1,"field":package,"equals":{"evidence_id":2,"field":inbound}},
+        {"evidence_id":2,"field":"/attributes/key=state/v","role":"outcome","equals":"received"}
+    ]);
+    let observation = json!({"kind":"fact","title":"Transfer","evidence":[1,2],
+        "body":"East sent a package to west [E1]. Its receipt is recorded [E2].",
+        "checks":checks,"decode_json":["/attributes"]});
+    let mut reversed = observation.clone();
+    reversed["checks"][0]["equals"] = json!("west");
+    reversed["checks"][1]["equals"] = json!("east");
+    let error = context
+        .execute("finding", &reversed)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("2 of 4") && error.contains("actor") && error.contains("target"),
+        "{error}"
+    );
+    let mut unlinked = observation.clone();
+    unlinked["evidence"] = json!([1]);
+    assert!(context.execute("finding", &unlinked).is_err());
+    let saved = context.execute("finding", &observation)?;
+    assert_eq!(saved["id"], 1);
+    assert_eq!(saved["review_status"], "unreviewed");
+    assert_eq!(saved["verified_fields_at_save"]["checks"], checks);
+    let edit =
+        json!({"id":1,"body":"Reversed","checks":reversed["checks"],"decode_json":["/attributes"]});
+    assert!(context.execute("edit_node", &edit).is_err());
+    let mut corrected = edit;
+    corrected["checks"] = checks.clone();
+    corrected["body"] = observation["body"].clone();
+    let updated = context.execute("edit_node", &corrected)?;
+    assert_eq!(updated["changed"], false);
+
+    let path = "transfer.md";
+    let publish = json!({"path":path,"title":"Transfer"});
+    context.execute(
+        "work_write",
+        &json!({"path":path,"content":"# Transfer\n\nEast to west [F1] [E1] [E2]."}),
+    )?;
+    let labels = context.execute(
+        "report_review",
+        &json!({"path":path,"checks":[
+            {"evidence_id":1,"field":"type","equals":"handoff"},
+            {"evidence_id":2,"field":"type","equals":"handoff"},
+            {"evidence_id":1,"field":"description","equals":"transfer"},
+            {"evidence_id":2,"field":"description","equals":"transfer"}
+        ]}),
+    )?;
+    // Even two labels per record cannot count as checking roles or links.
+    assert_eq!(
+        labels["before_publish"]["claim_checks"],
+        json!({"actor":0,"target":0,"outcome":0,"compared_pairs":0})
+    );
+    let failed = context.execute(
+        "report_review",
+        &json!({"path":path,
+        "checks":[reversed["checks"][0]],"decode_json":["/attributes"]}),
+    )?;
+    assert_eq!(failed["publishable"], false);
+    assert!(context.execute("finalize_report", &publish).is_err());
+    let mut repair = failed["failed_checks"][0]["replace_check"].clone();
+    assert_eq!(repair["checks"][0]["role"], "actor");
+    repair["checks"][0]["equals"] = json!("east");
+    let mut dropped = repair.clone();
+    dropped["checks"][0].as_object_mut().unwrap().remove("role");
+    assert!(context.execute("report_review", &dropped).is_err());
+    context.execute("report_review", &repair)?;
+    let reviewed = context.execute(
+        "report_review",
+        &json!({"path":path,
+        "checks":checks, "decode_json":["/attributes"]}),
+    )?;
+    let coverage = &reviewed["review_progress"]["coverage"]["claim_checks_at_review"];
+    assert_eq!(
+        coverage["totals"],
+        json!({"actor":1,"target":1,"outcome":1,"compared_pairs":1})
+    );
+    assert_eq!(coverage["finding_examples"][0]["compared_pairs"], 1);
+    assert_eq!(coverage["role_meaning_assessed_by_core"], false);
+    let published = context.execute("finalize_report", &publish)?;
+    assert_eq!(published["claim_checks_at_review"], coverage["totals"]);
+    let companion: Value =
+        serde_json::from_slice(&fs::read(root.join("reports/transfer.evidence.json"))?)?;
+    let audit = &companion["mechanical_review"];
+    assert_eq!(audit["coverage"]["claim_checks_at_review"], *coverage);
+    assert!(
+        audit["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["role"] == "actor"
+                && v["resolved_field"] == "/attributes/0/v"
+                && v["attempts"][0]["result"]["status"] == "mismatch")
+    );
+
+    let path = "ambiguous.md";
+    context.execute(
+        "work_write",
+        &json!({"path":path,"content":"# Other\n\n[E1] [E3]"}),
+    )?;
+    let blocked = context.execute(
+        "report_review",
+        &json!({"path":path,"decode_json":["/attributes"],"checks":[
+            {"evidence_id":1,"field":sender,"equals":{"evidence_id":1,"field":"/attributes/0/v"}},
+            {"evidence_id":1,"field":package,"equals":{"evidence_id":3,"field":inbound}},
+            {"evidence_id":3,"field":inbound,"role":"target","equals":"P03"}
+        ]}),
+    )?;
+    assert_eq!(blocked["unpassed_checks"], 3);
+    let failures = blocked["failed_checks"].as_array().unwrap();
+    assert_eq!(
+        failures
+            .iter()
+            .filter(|v| v["reason"] == "ambiguous_field")
+            .count(),
+        2
+    );
+    assert!(failures.iter().any(|v| v["reason"] == "same_field"));
+    Ok(())
+}
+
+#[test]
 fn published_report_retains_checks_evidence_state_and_original_finding() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().join("case");
@@ -3200,6 +3365,52 @@ fn before_index_sampling_reads_bounded_ranges_in_a_large_original() -> Result<()
 }
 
 #[test]
+fn raw_read_first_page_offers_replayable_paths_without_replacing_original() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let source = fixture.path().join("changes.csv");
+    let padding = "x".repeat(7168);
+    let row = format!(r#"{padding},"{{""from"":""west"",""to"":""east""}}",accepted"#);
+    fs::write(
+        &source,
+        format!("padding,body/~,status\n{row}\nshort,plain,ok\n"),
+    )?;
+    let mut conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    ingest::import(&mut conn, &[source], &ImportOptions::default())?;
+    let mut pager = EvidencePager::default();
+    let mut read = |args| -> Result<Value> {
+        let mut page = read_records(
+            &conn,
+            tool_arguments(args)?,
+            &mut pager,
+            &AtomicBool::new(false),
+        )?;
+        add_read_refs(&mut page);
+        Ok(page)
+    };
+    let first = read(json!({"id":"E1"}))?;
+    assert_eq!(first["raw_message"], &row[..1024]);
+    assert_eq!(first["field_hint"]["ref"], "E1");
+    let args = &first["field_hint"]["read_args"];
+    assert_eq!(args["decode_json"], json!(["/body~1~0"]));
+    let next = read(first["next_args"].clone())?;
+    assert_eq!(next["raw_message"], &row[1024..2048]);
+    assert_eq!(next["snapshot"], first["snapshot"]);
+    assert!(next.get("field_hint").is_none());
+    let selected = read(args.clone())?;
+    assert_eq!(selected["original_status"], "verified");
+    assert_eq!(selected["parsed_fields"]["/body~1~0"]["from"], "west");
+    assert_eq!(selected["parsed_fields"]["/status"], "accepted");
+    assert!(read(json!({"id":"E2"}))?.get("field_hint").is_none());
+    for request in [json!({"ids":[2,1]}), json!({"id":1,"context":1})] {
+        let result = read(request)?;
+        assert_eq!(result["field_hint"], first["field_hint"]);
+        assert_eq!(result.to_string().matches("\"field_hint\"").count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn projected_query_and_evidence_use_complete_records_and_preserve_typed_values() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let case = fixture.path().join("case");
@@ -3266,6 +3477,14 @@ fn projected_query_and_evidence_use_complete_records_and_preserve_typed_values()
     assert!(selected.get("raw").is_none());
     assert_eq!(selected["id"], 1);
     assert_eq!(selected["ref"], "E1");
+
+    let first = context.execute("read", &json!({"ids":["E1"]}))?;
+    assert_eq!(
+        first["field_hint"]["read_args"]["decode_json"],
+        json!(["/payload"])
+    );
+    let partial = context.execute("read", &json!({"id":4}))?;
+    assert!(partial.get("field_hint").is_none());
 
     let decoding = json!({"id":1,"fields":["/payload/status"],"decode_json":["/payload"]});
     let decoded = context.execute("query", &decoding)?;
