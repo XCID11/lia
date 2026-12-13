@@ -22,6 +22,7 @@ interface Options {
   caseId: string;
   automatic?: boolean;
   reportProgress?(): ReportProgress;
+  restoreDraft?(path: string, revision: string, progress: DraftProgress): void;
   redact(text: string): string;
   readCase(session: string, signal: AbortSignal): Promise<unknown>;
   unresolvedOperations(): unknown[];
@@ -38,6 +39,7 @@ interface Draft {
   path: string;
   sha256: string;
   progress: DraftProgress;
+  active: boolean;
   review?: string;
   continuation?: string;
   currentChecks?: string;
@@ -65,20 +67,50 @@ function includeRange(ranges: [number, number][], start: number, end: number) {
 
 export class DraftProgress {
   #lines: [number, number][] = [];
+  #bytes: [number, number][] = [];
+  #size?: number;
   #warnings: [number, number][] = [];
   #total = 0;
   #blocking = 0;
   #conflict?: string;
   #reviewAction?: string;
 
+  // A resumed process can reuse the returned ranges. Review decisions,
+  // warnings and snapshot cursors still belong to the previous Core.
+  readsOnly() {
+    const copy = new DraftProgress();
+    copy.#lines = this.#lines.slice();
+    copy.#bytes = this.#bytes.slice();
+    copy.#size = this.#size;
+    return copy;
+  }
+
+  #byteRange(start: unknown, end: unknown, size: unknown) {
+    if (typeof start !== "number" || typeof end !== "number" || typeof size !== "number"
+      || !Number.isSafeInteger(size) || start < 0 || end <= start || end > size
+      || (this.#size !== undefined && size !== this.#size)) return false;
+    this.#size = size;
+    return includeRange(this.#bytes, start, end);
+  }
+
   observe(data: JsonObject) {
-    if (typeof data.start_line === "number" && typeof data.end_line === "number" && Array.isArray(data.lines)) {
-      return includeRange(this.#lines, data.start_line, data.end_line + 1);
+    if (typeof data.start_line === "number" && typeof data.end_line === "number" && Array.isArray(data.lines)
+      && data.lines.length > 0 && data.start_line > 0) {
+      const repeated = includeRange(this.#lines, data.start_line, data.end_line + 1);
+      // Exclusive file offsets include each physical CRLF/LF. This also
+      // detects an already delivered range after switching read modes.
+      return this.#byteRange(data.byte_start, data.byte_end, data.byte_size) || repeated;
+    }
+    if (data.offset_unit === "utf8_bytes" && typeof data.offset === "number" && typeof data.text === "string") {
+      return this.#byteRange(data.offset, data.offset + Buffer.byteLength(data.text), data.byte_size);
     }
     if (typeof data.review_state === "string") {
+      const recheck = object(data.recheck_args)
+        ? "To repeat earlier checks, send lia_report_review with current recheck_args alone. Refresh by path if needed."
+        : undefined;
       switch (data.review_state) {
         case "field_review_needed":
-          this.#reviewAction = "Send lia_report_review with path and checks for decisive fields. Citation previews are optional.";
+          this.#reviewAction = recheck ?? "Send lia_report_review with path and checks for decisive fields. Citation previews are optional.";
           break;
         case "checks_pending":
           this.#reviewAction = object(data.next_args) && Array.isArray(data.next_args.retry_decode) && data.next_args.retry_decode.length
@@ -88,13 +120,15 @@ export class DraftProgress {
         case "publishable": {
           const limits = object(data.before_publish) ? data.before_publish : {};
           const alerts = [];
+          if (object(data.field_literal_review) && id(data.field_literal_review.total)) alerts.push("field values on cited lines");
+          if (object(data.finding_link_review) && id(data.finding_link_review.total)) alerts.push("Finding links on cited lines");
           if (object(limits.identifiers)) alerts.push("unsupported or unchecked identifiers");
           if (limits.query_period_warnings || limits.source_period_warning) alerts.push("period warnings");
           if (limits.unassessed_timeline_rows) alerts.push("unassessed timestamps");
           const assessment = object(limits.fields_except_original_time) || object(limits.additional_check_args)
             ? "Check decisive roles, links and effects or qualify them before lia_finalize_report."
             : "Once claims and warnings are assessed, use lia_finalize_report. Reopen only specific unresolved points.";
-          this.#reviewAction = alerts.length ? `Review ${alerts.join(", ")}. ${assessment}` : assessment;
+          this.#reviewAction = [alerts.length ? `Review ${alerts.join(", ")}.` : "", recheck, assessment].filter(Boolean).join(" ");
           break;
         }
         default:
@@ -126,8 +160,20 @@ export class DraftProgress {
   }
 
   excerpt() {
+    if (this.complete()) return "All draft bytes were returned for this revision. Reopen only passages needed for edits or verification.";
     const ranges = this.#lines.slice(0, 6).map(([a, b]) => a + 1 === b ? String(a) : `${a}-${b - 1}`);
-    return ranges.length ? `Previously returned draft lines: ${ranges.join(", ")}${this.#lines.length > ranges.length ? ", …" : ""}` : undefined;
+    const lines = ranges.length ? `Previously returned draft lines: ${ranges.join(", ")}${this.#lines.length > ranges.length ? ", …" : ""}` : "";
+    const bytes = this.#bytes.slice(0, 4).map(([a, b]) => `[${a},${b})`);
+    return [lines, bytes.length ? `Returned UTF-8 bytes ${bytes.join(", ")}${this.#bytes.length > bytes.length ? ", …" : ""} of ${this.#size}. First gap at offset ${this.#firstGap()}.` : ""]
+      .filter(Boolean).join(". ") || undefined;
+  }
+
+  #firstGap() {
+    return this.#bytes[0]?.[0] === 0 ? this.#bytes[0][1] : 0;
+  }
+
+  complete() {
+    return this.#size !== undefined && this.#firstGap() === this.#size;
   }
 }
 
@@ -516,7 +562,7 @@ function unsavedProgress(branch: SessionEntry[]): string[] {
   ];
 }
 
-function workNotes(branch: SessionEntry[], redact: Options["redact"], openedAt: number): string[] {
+function workNotes(branch: SessionEntry[], redact: Options["redact"], openedAt: number, restoreDraft: Options["restoreDraft"]): string[] {
   const drafts = new Map<string, Draft>();
   const calls = new Map<string, JsonObject>();
   let published: string | undefined;
@@ -533,7 +579,7 @@ function workNotes(branch: SessionEntry[], redact: Options["redact"], openedAt: 
     const args = calls.get(message.toolCallId);
     const review = tool === "lia_report_review";
     if (!review && !["lia_work_write", "lia_work_read", "lia_finalize_report"].includes(tool)) continue;
-    const data = successfulToolResult(message);
+    const data = tool === "lia_work_read" ? deliveredLookup(message) : successfulToolResult(message);
     if (!data) continue;
     if (tool === "lia_finalize_report") {
       const report = id(data.id);
@@ -546,8 +592,8 @@ function workNotes(branch: SessionEntry[], redact: Options["redact"], openedAt: 
     if (typeof path !== "string" || !path.endsWith(".md") || Buffer.byteLength(path) > 1024
       || typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) continue;
     const previous = drafts.get(path);
-    if (tool === "lia_work_read" && !previous) continue;
-    const draft: Draft = previous?.sha256 === sha256 ? previous : { path, sha256, progress: new DraftProgress() };
+    const draft: Draft = previous?.sha256 === sha256 ? previous : { path, sha256, active: false, progress: new DraftProgress() };
+    draft.active ||= tool !== "lia_work_read" || !!previous?.active;
     draft.progress.observe(data);
     if (review && typeof data.review_state === "string") {
       draft.review = line(data.review_state, 40, redact);
@@ -571,7 +617,8 @@ function workNotes(branch: SessionEntry[], redact: Options["redact"], openedAt: 
     const oldest = drafts.keys().next().value;
     if (drafts.size > MAX_WATCHED_DRAFTS && oldest !== undefined) drafts.delete(oldest);
   }
-  const recent = [...drafts.values()].slice(-2).reverse().map((draft) => [
+  for (const draft of drafts.values()) restoreDraft?.(draft.path, draft.sha256, draft.progress);
+  const recent = [...drafts.values()].filter(d => d.active).slice(-2).reverse().map((draft) => [
     `Draft ${line(draft.path, 180, redact)}`,
     `SHA-256 ${draft.sha256}`,
     draft.review ? `last observed review: ${draft.review}` : "",
@@ -843,7 +890,7 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
       }
       const saved = savedState(snapshot, options.unresolvedOperations(), options.redact);
       const current = operator[0]?.automatic ? branch.slice(branch.findIndex(e => e.id === operator[0].id)) : branch;
-      const work = workNotes(current, options.redact, openedAt);
+      const work = workNotes(current, options.redact, openedAt, options.restoreDraft);
       const reminder: string[] = [];
       const report = options.reportProgress?.();
       if (options.automatic) reminder.push("Automatic mode requires a reviewed, published report for the current objective. State remaining limitations.");

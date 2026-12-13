@@ -317,6 +317,8 @@ pub struct OperationReceipt {
     pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restart_args: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finding_repair: Option<Value>,
     pub replayed: bool,
 }
 
@@ -2091,6 +2093,7 @@ struct SavedOutcome {
 // Failed receipts keep a NULL result. Store retry details with the error and
 // continue to display the plain message in Activity.
 const WORK_EDIT_DIAGNOSTIC_PREFIX: &str = "work_edit_error_v1:";
+const FINDING_DIAGNOSTIC_PREFIX: &str = "finding_link_error_v1:";
 
 fn receipt_outcome(result: Result<Value>) -> Result<SavedOutcome> {
     Ok(match result {
@@ -2144,7 +2147,11 @@ fn receipt_outcome(result: Result<Value>) -> Result<SavedOutcome> {
             };
             let diagnostic = error
                 .downcast_ref::<crate::case_files::WorkEditError>()
-                .map(|error| format!("{WORK_EDIT_DIAGNOSTIC_PREFIX}{}", error.response()));
+                .map(|error| format!("{WORK_EDIT_DIAGNOSTIC_PREFIX}{}", error.response()))
+                .or_else(|| error.downcast_ref::<FindingLinkError>().map(|error| {
+                    let fields = json!({"code":"invalid_arguments", "error":error.message, "finding_repair":error.repair});
+                    format!("{FINDING_DIAGNOSTIC_PREFIX}{fields}")
+                }));
             let text = format!("{error:#}");
             let error = truncate(&text, 8192).to_owned();
             SavedOutcome {
@@ -2187,14 +2194,14 @@ fn operation_row(db: &Connection, id: &str) -> Result<Option<(OperationReceipt, 
                 _ => bail!("Invalid saved operation status"),
             };
             let result = result.as_deref().map(serde_json::from_str).transpose()?;
-            let diagnostic = if tool == "work_write" && status == OperationStatus::Failed {
-                error.as_deref().and_then(|value| {
-                    serde_json::from_str::<Value>(value.strip_prefix(WORK_EDIT_DIAGNOSTIC_PREFIX)?)
-                        .ok()
-                })
-            } else {
-                None
-            };
+            let diagnostic = error.as_deref().and_then(|value| {
+                let prefix = match (&status, tool.as_str()) {
+                    (OperationStatus::Failed, "work_write") => WORK_EDIT_DIAGNOSTIC_PREFIX,
+                    (OperationStatus::Failed, "finding" | "edit_node") => FINDING_DIAGNOSTIC_PREFIX,
+                    _ => return None,
+                };
+                serde_json::from_str::<Value>(value.strip_prefix(prefix)?).ok()
+            });
             let diagnostic_text = |key| diagnostic.as_ref()?.get(key)?.as_str().map(str::to_owned);
             Ok((
                 OperationReceipt {
@@ -2206,6 +2213,10 @@ fn operation_row(db: &Connection, id: &str) -> Result<Option<(OperationReceipt, 
                     result,
                     error: diagnostic_text("error").or(error),
                     code: diagnostic_text("code"),
+                    finding_repair: diagnostic
+                        .as_ref()
+                        .and_then(|d| d.get("finding_repair"))
+                        .cloned(),
                     restart_args: diagnostic
                         .and_then(|mut value| value.as_object_mut()?.remove("restart_args")),
                     replayed: false,
@@ -2866,8 +2877,79 @@ fn validate_finding_support(evidence: &[i64], queries: &[i64]) -> Result<()> {
     Ok(())
 }
 
+// Keep the rejected operation unchanged. Suggestions name only explicit
+// references and never have authority to create links or rewrite the body.
+#[derive(Debug)]
+struct FindingLinkError {
+    message: String,
+    repair: Value,
+}
+
+impl fmt::Display for FindingLinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for FindingLinkError {}
+
+fn require_finding_links(missing: BTreeSet<i64>, edits: Vec<Value>, groups: usize) -> Result<()> {
+    if missing.is_empty() && groups == 0 {
+        return Ok(());
+    }
+    let shown: Vec<_> = missing.iter().copied().take(20).collect();
+    let more = missing.len() - shown.len();
+    let mut message = String::from("Invalid arguments:");
+    let mut repair = json!({});
+    if groups > 0 {
+        message.push_str(" Cite each selected record separately as [E#]. Check suggested body edits against the originals.");
+        repair["edits_omitted"] = json!(groups - edits.len());
+        repair["body_edits"] = json!(edits);
+    }
+    if !shown.is_empty() {
+        let refs = shown
+            .iter()
+            .map(|id| format!("[E{id}]"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        message.push_str(&format!(" The evidence lacks {refs}"));
+        let ids = json!(shown);
+        // Numeric retry hints must survive the Pi client without rounding.
+        if !crate::query::has_unsafe_json_integer(&ids) {
+            repair["missing_evidence"] = ids;
+        }
+        if more > 0 {
+            repair["missing_evidence_omitted"] = json!(more);
+            message.push_str(&format!(
+                " and {more} more. Split the Finding or narrow its claims and citations."
+            ));
+        } else if repair.get("missing_evidence").is_none() {
+            message.push_str(
+                ". Verify the IDs. Some exceed the exact integer range of the tool client.",
+            );
+        } else {
+            message.push_str(". Include verified IDs in evidence or correct the body and checks. If removing links, update the body too.");
+        }
+    } else {
+        message.push_str(" Keep the selected numeric IDs in evidence.");
+    }
+    Err(FindingLinkError { message, repair }.into())
+}
+
+pub(crate) fn require_check_evidence(
+    cited: &BTreeSet<i64>,
+    ids: impl Iterator<Item = i64>,
+) -> Result<()> {
+    require_finding_links(
+        ids.filter(|id| !cited.contains(id)).collect(),
+        Vec::new(),
+        0,
+    )
+}
+
 fn finding_body_citations(body: &str, evidence: &[i64]) -> Result<Citations> {
-    const MAX_MISSING_REFS: usize = 20;
+    let mut edits = Vec::new();
+    let mut groups = 0;
     let citations = Citations::parse_visible(body)?;
     let mut missing = citations
         .ids
@@ -2884,11 +2966,31 @@ fn finding_body_citations(body: &str, evidence: &[i64]) -> Result<Citations> {
             continue;
         }
         let label = match warning.kind {
-            CitationWarningKind::Group | CitationWarningKind::Range => bail!(
-                "Invalid arguments: Finding body uses {} on line {}. Cite each selected record separately as [E#] and include its numeric ID in evidence.",
-                warning.candidate,
-                warning.line
-            ),
+            CitationWarningKind::Group | CitationWarningKind::Range => {
+                groups += 1;
+                let mut edit = json!({"line":warning.line, "found":warning.candidate});
+                if let Some(refs) = warning.suggested_references()
+                    && refs.iter().all(|label| label.starts_with('E'))
+                {
+                    let suggestion = refs
+                        .iter()
+                        .map(|label| format!("[{label}]"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    edit["suggested"] = json!(suggestion);
+                    for label in refs {
+                        if let Some(('E', id)) = parse_reference(label)
+                            && !evidence.contains(&id)
+                        {
+                            missing.insert(id);
+                        }
+                    }
+                }
+                if edits.len() < 4 {
+                    edits.push(edit);
+                }
+                continue;
+            }
             CitationWarningKind::Malformed => {
                 token.trim_matches(['(', ')', '\u{FF08}', '\u{FF09}', ' ', '\t'])
             }
@@ -2909,24 +3011,7 @@ fn finding_body_citations(body: &str, evidence: &[i64]) -> Result<Citations> {
             missing.insert(id);
         }
     }
-    if !missing.is_empty() {
-        // Give the caller one repair for a whole batch, without echoing the body.
-        let refs = missing
-            .iter()
-            .take(MAX_MISSING_REFS)
-            .map(|id| format!("[E{id}]"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let more = missing.len().saturating_sub(MAX_MISSING_REFS);
-        if more > 0 {
-            bail!(
-                "Invalid arguments: evidence lacks {refs} and {more} more. Split the Finding or narrow its claims and citations."
-            );
-        }
-        bail!(
-            "Invalid arguments: evidence lacks {refs}. Add the numeric IDs to evidence or correct the body. A saved query cannot replace a cited record."
-        );
-    }
+    require_finding_links(missing, edits, groups)?;
     Ok(citations)
 }
 
@@ -3332,6 +3417,104 @@ mod tests {
             .to_string();
         assert!(error.contains("[E20] and 3 more"));
         assert!(!error.contains("[E21]"));
+    }
+
+    #[test]
+    fn finding_repair_lists_only_explicit_ids_and_survives_replay() -> Result<()> {
+        let state = in_memory()?;
+        let body = "Private first [E7, E8].\nPrivate second (E9, E8). [E10] `[E12]`";
+        let args = json!({"kind":"fact","title":"Test","body":body,"evidence":[7]});
+        let receipt =
+            state.run_operation("bad.links", "finding", &args, OperationKind::Sqlite, || {
+                state
+                    .record_model_finding(
+                        "fact",
+                        "Test",
+                        body,
+                        NodeCitations::records(&[7]),
+                        "session",
+                    )
+                    .map(Value::from)
+            })?;
+        assert_eq!(receipt.status, OperationStatus::Failed);
+        assert_eq!(receipt.code.as_deref(), Some("invalid_arguments"));
+        assert!(receipt.result.is_none());
+        assert!(!serde_json::to_string(&receipt)?.contains("Private"));
+        let repair = receipt.finding_repair.as_ref().unwrap();
+        assert_eq!(repair["missing_evidence"], json!([8, 9, 10]));
+        assert_eq!(
+            repair["body_edits"],
+            json!([
+                {"line":1, "found":"[E7, E8]", "suggested":"[E7] [E8]"},
+                {"line":2, "found":"(E9, E8)", "suggested":"[E9] [E8]"}
+            ])
+        );
+        let replay =
+            state.run_operation("bad.links", "finding", &args, OperationKind::Sqlite, || {
+                panic!("replayed")
+            })?;
+        assert!(replay.replayed);
+        assert_eq!(replay.finding_repair, receipt.finding_repair);
+        assert_eq!(state.findings(None, 10, 0, None)?["items"], json!([]));
+
+        let id = state.record_model_finding(
+            "fact",
+            "Test",
+            "Verified [E7] [E8].",
+            NodeCitations::records(&[7, 8]),
+            "session",
+        )?;
+        let before = state.finding_page_by_id(id)?;
+        let rejected = state.run_operation(
+            "bad.edit",
+            "edit_node",
+            &json!({"id":id,"remove_evidence":[8]}),
+            OperationKind::Sqlite,
+            || {
+                state.edit_node(
+                    id,
+                    "finding",
+                    NodeEdit {
+                        records: CitationEdit {
+                            remove: &[8],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    "analyst",
+                    |_| Ok(()),
+                )
+            },
+        )?;
+        assert_eq!(rejected.status, OperationStatus::Failed);
+        assert_eq!(
+            rejected.finding_repair,
+            Some(json!({"missing_evidence":[8]}))
+        );
+        assert_eq!(state.finding_page_by_id(id)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn finding_repair_never_expands_ranges_or_ambiguous_groups() {
+        let body = "E1-E9. [E2, 4]. (E3, Q4). (E4, E4). [E7, E8].";
+        let error = finding_body_citations(body, &[]).err().unwrap();
+        let repair = &error.downcast_ref::<FindingLinkError>().unwrap().repair;
+        assert_eq!(repair["edits_omitted"], 1, "{repair}");
+        assert_eq!(repair["missing_evidence"], json!([7, 8]));
+        for edit in repair["body_edits"].as_array().unwrap() {
+            assert!(edit.get("suggested").is_none(), "{edit}");
+        }
+        let error =
+            require_check_evidence(&BTreeSet::from([2]), [3, 2, 1, 3].into_iter()).unwrap_err();
+        let repair = &error.downcast_ref::<FindingLinkError>().unwrap().repair;
+        assert_eq!(repair["missing_evidence"], json!([1, 3]));
+        let error = finding_body_citations("[E9223372036854775807]", &[])
+            .err()
+            .unwrap();
+        let repair = &error.downcast_ref::<FindingLinkError>().unwrap().repair;
+        assert!(repair.get("missing_evidence").is_none());
+        assert!(error.to_string().contains("[E9223372036854775807]"));
     }
 
     #[test]

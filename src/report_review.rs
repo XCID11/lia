@@ -99,6 +99,8 @@ pub(crate) struct Request {
     #[serde(default)]
     pub(crate) add_checks: bool,
     #[serde(default)]
+    pub(crate) recheck: bool,
+    #[serde(default)]
     pub(crate) retry_decode: Vec<u64>,
     #[serde(default)]
     pub(crate) decode_json: Vec<String>,
@@ -114,6 +116,8 @@ impl Request {
     pub(crate) fn validate_draft_sha256(&self, draft_sha: &str) -> Result<()> {
         let message = if self.warning_offset.is_some() {
             "The draft changed. Restart citation warnings with warning_offset zero."
+        } else if self.recheck {
+            "The draft changed. Send only path to obtain current recheck_args."
         } else if !self.retry_decode.is_empty() {
             "The draft changed. Send only path to review the new draft and refresh retry_decode next_args."
         } else {
@@ -217,6 +221,7 @@ struct CheckInput {
     resolved_paths: BTreeMap<String, String>,
     original_time: Option<String>,
     decode_hints: BTreeMap<String, String>,
+    encoded_retries: BTreeMap<String, Value>,
     verified_original: bool,
 }
 
@@ -244,6 +249,7 @@ pub(crate) struct MechanicalReview {
     pub(crate) indexed_sources: Option<Value>,
     pub(crate) query_scope: Option<Value>,
     pub(crate) identifier_review: Option<Value>,
+    pub(crate) finding_link_review: Option<Value>,
     pub(crate) missing: Vec<String>,
     pub(crate) checks: Option<Value>,
 }
@@ -515,6 +521,7 @@ impl ReviewScope {
             MechanicalReview {
                 evidence,
                 identifier_review: identifiers.finish(&self.evidence, &finding_records),
+                finding_link_review: crate::report_links::review(markdown, citations, &self.findings),
                 finding_records,
                 timeline: timeline.finish(),
                 indexed_sources: review_source_bounds(conn, &source_ids)?,
@@ -622,7 +629,7 @@ pub(crate) fn read(
             &draft_sha,
             &scope_sha,
             cancelled,
-            (markdown, &citations, &scope),
+            (rendered, &citations, &scope),
         )
     };
     if request.add_checks {
@@ -837,6 +844,14 @@ pub(crate) fn read(
             )
             .chain(
                 checked
+                    .finding_link_review
+                    .as_mut()
+                    .and_then(|review| review["items"].as_array_mut())
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(
+                checked
                     .query_scope
                     .as_mut()
                     .and_then(|scope| scope.get_mut("period_warnings"))
@@ -985,31 +1000,6 @@ pub(crate) fn citation_repair(path: &str, draft_sha: &str) -> Value {
         "instruction":"Check each candidate in context. Leave ordinary labels alone. Batch confirmed proposed_fix objects or explicit byte_offset and references pairs in citation_fixes. Resolve blocking warnings and review the edited draft."})
 }
 
-// Propose only fully typed, explicit IDs from an editable span. Never expand
-// ranges, infer missing prefixes or turn a truncated candidate into an edit.
-fn suggested_references(warning: &CitationWarning) -> Option<Vec<&str>> {
-    if warning.candidate.len() != warning.byte_end - warning.byte_start {
-        return None;
-    }
-    let raw = warning.candidate.as_str();
-    let body = raw
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .or_else(|| raw.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
-        .unwrap_or(raw)
-        .trim();
-    if !matches!(warning.kind, CitationWarningKind::Group) {
-        return report::parse_reference(body).map(|_| vec![body]);
-    }
-    let references = body.split(',').map(str::trim).collect::<Vec<_>>();
-    let mut unique = BTreeSet::new();
-    ((2..=report::MAX_CITATION_FIX_REFERENCES).contains(&references.len())
-        && references
-            .iter()
-            .all(|value| report::parse_reference(value).is_some() && unique.insert(*value)))
-    .then_some(references)
-}
-
 fn add_warning_page(
     page: &mut Value,
     path: &str,
@@ -1049,7 +1039,7 @@ fn add_warning_page(
             item["candidate_truncated"] = json!(true);
         }
         if let Some(offset) = item["byte_offset"].as_u64()
-            && let Some(references) = suggested_references(warning)
+            && let Some(references) = warning.suggested_references()
         {
             item["proposed_fix"] = json!({"byte_offset":offset,"references":references});
         }
@@ -1118,13 +1108,13 @@ pub(crate) fn check_observation(
             check.check_id.is_none() && check.clock.is_none(),
             "Finding checks use field and equals. Omit clock and check_id."
         );
-        for (id, _) in check.fields() {
-            ensure!(
-                cited.contains(&id),
-                "Finding check E{id} must be in its evidence."
-            );
-        }
     }
+    crate::state::require_check_evidence(
+        &cited,
+        checks
+            .iter()
+            .flat_map(|check| check.fields().map(|(id, _)| id)),
+    )?;
     let count = checks.len();
     let plan = plan_checks(&cited, &[], decoders, checks)?;
     let cards = record_cards(
@@ -1189,13 +1179,86 @@ pub(crate) fn check_observation(
     Ok(result)
 }
 
+// A value present in an appendix or a second claim must not mask an
+// unsupported value on the actual timeline row. Missing text is advisory:
+// a citation need not restate every field of the original.
+fn annotate_literals(
+    id: i64,
+    checks: &mut [Value],
+    rendered: &RenderedReport<'_>,
+    citations: &Citations,
+    scope: &ReviewScope,
+) {
+    let markdown = rendered.markdown.as_ref();
+    let direct = format!("E{id}");
+    let lines = std::cell::LazyCell::new(|| {
+        let mut labels = BTreeSet::from([direct.clone()]);
+        for (finding, node) in &scope.findings {
+            if ids(&node["evidence"]).contains(&id) {
+                labels.insert(format!("F{finding}"));
+            }
+        }
+        let mut lines = BTreeMap::new();
+        for (label, at) in citations.review_occurrences(markdown) {
+            if labels.contains(&label) {
+                let row = lines
+                    .entry(at.line)
+                    .or_insert((at.line_start..at.line_end, None));
+                if label == direct
+                    && let Some(ReportPosition::Draft { line, .. }) =
+                        rendered.position(at.byte_start..at.byte_end)
+                {
+                    row.1 = Some(line);
+                }
+            }
+        }
+        lines
+    });
+    for check in checks {
+        if check["status"] != "match"
+            || !check["field"].is_string()
+            || check["matches_original_time"] == true
+        {
+            continue;
+        }
+        let Some(literal) = check["expected"].as_str().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let mut found = false;
+        let mut missing = 0;
+        let mut examples = Vec::new();
+        for (&line, (span, draft)) in lines.iter() {
+            if markdown[span.clone()].contains(literal) {
+                found = true;
+            } else if let Some(draft) = draft {
+                missing += 1;
+                let table = markdown[span.clone()].matches('|').take(2).count() == 2;
+                if examples.len() < 3 || table {
+                    examples.push((!table, line, draft));
+                    examples.sort_unstable();
+                    examples.truncate(3);
+                }
+            }
+        }
+        if check["role"].is_string() {
+            check["role_literal_in_cited_line"] = json!(found);
+        }
+        if missing != 0 {
+            let items: Vec<_> = examples.into_iter()
+                .map(|(plain, line, draft)| json!({"line":line,"draft_line":draft,"table_row":!plain}))
+                .collect();
+            check["literal_gaps"] = json!({"total":missing,"items":items});
+        }
+    }
+}
+
 fn read_check_cards(
     conn: &Connection,
     checks: BTreeMap<i64, RecordChecks>,
     draft_sha: &str,
     scope_sha: &str,
     cancelled: &AtomicBool,
-    (markdown, citations, scope): (&str, &Citations, &ReviewScope),
+    (rendered, citations, scope): (&RenderedReport<'_>, &Citations, &ReviewScope),
 ) -> Result<Value> {
     let mut cards = record_cards(
         conn,
@@ -1218,31 +1281,8 @@ fn read_check_cards(
         });
         card["citation"] = json!(format!("E{id}"));
         card["review_item"] = json!("citation");
-        // A field match can be a description copied from the record. Check
-        // literal overlap separately, leaving paraphrases to the reviewer.
-        let lines = std::cell::LazyCell::new(|| {
-            let mut labels = BTreeSet::from([format!("E{id}")]);
-            for (finding, node) in &scope.findings {
-                if ids(&node["evidence"]).contains(&id) {
-                    labels.insert(format!("F{finding}"));
-                }
-            }
-            citations
-                .review_occurrences(markdown)
-                .filter(|(label, _)| labels.contains(label))
-                .map(|(_, line)| (line.line_start, line.line_end))
-                .collect::<BTreeSet<_>>()
-        });
-        for check in card["checks"].as_array_mut().into_iter().flatten() {
-            if check["status"] == "match"
-                && check["role"].is_string()
-                && let Some(value) = check["expected"].as_str().filter(|s| !s.trim().is_empty())
-            {
-                let found = lines
-                    .iter()
-                    .any(|&(start, end)| markdown[start..end].contains(value));
-                check["role_literal_in_cited_line"] = json!(found);
-            }
+        if let Some(checks) = card["checks"].as_array_mut() {
+            annotate_literals(id, checks, rendered, citations, scope);
         }
         unpassed += check_failures(&card);
         card.as_object_mut()
@@ -1629,6 +1669,7 @@ fn record_cards(
         let mut selected = Value::Null;
         let mut resolved_paths = BTreeMap::new();
         let mut decode_hints = BTreeMap::new();
+        let mut encoded_retries = BTreeMap::new();
         if show_preview || selection.is_some() {
             let parsed = if record.byte_length > ingest::MAX_CITATION_REVIEW_RECORD_BYTES {
                 Err("record_too_large_for_review_use_lia_read")
@@ -1647,6 +1688,9 @@ fn record_cards(
             if plan.is_some()
                 && let Ok(fields) = &parsed
             {
+                if content_origin == "verified_original" {
+                    encoded_retries = projection::encoded_retries(fields, &selected, id);
+                }
                 for field in selected["missing_fields"]
                     .as_array()
                     .into_iter()
@@ -1693,6 +1737,7 @@ fn record_cards(
                         .filter(|s| !s.is_empty() && card["original_timestamp_truncated"] != true)
                         .map(str::to_owned),
                     decode_hints,
+                    encoded_retries,
                     verified_original: content_origin == "verified_original",
                 },
             );
@@ -2008,21 +2053,24 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], projections: &BTreeMap
 }
 
 fn suggest_decoders(check: &FieldCheck, projections: &BTreeMap<i64, CheckInput>, row: &mut Value) {
-    let failed = if row["failed_side"] == "expected" {
-        row["expected"]["evidence_id"].as_i64()
-    } else {
-        Some(check.evidence_id)
-    };
+    // The same record may occur on both sides of a comparison.
+    let failed_side = usize::from(row["failed_side"] == "expected");
     let mut hints = BTreeSet::new();
-    for (id, name) in check.fields() {
+    for (side, (id, name)) in check.fields().enumerate() {
         let Some(input) = projections.get(&id) else {
             continue;
         };
         let Some(path) = input.decode_hints.get(name) else {
+            if side == failed_side
+                && let Some(args) = input.encoded_retries.get(name)
+            {
+                row["reason"] = json!("possible_encoded_field");
+                row["next_action"] = json!({"tool":"lia_read","arguments":args});
+            }
             continue;
         };
         hints.insert(path);
-        if Some(id) == failed {
+        if side == failed_side {
             row["reason"] = json!("decode_json_required");
             let mut paths = input.selected["decode_json_status"]
                 .as_object()
@@ -3119,7 +3167,8 @@ mod tests {
         assert_eq!(
             result["items"][0]["checks"][0],
             json!({
-                "check_id":7,"field":"outcome","expected":"ready","status":"match","actual":"ready"
+                "check_id":7,"field":"outcome","expected":"ready","status":"match","actual":"ready",
+                "literal_gaps":{"total":1,"items":[{"line":1,"draft_line":1,"table_row":false}]}
             })
         );
         assert_eq!(result["items"][1]["original_status"], "verified");

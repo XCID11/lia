@@ -890,6 +890,7 @@ fn work_line_page(
     Ok(
         json!({"path":path,"mode":"lines","coordinate_space":"work_file",
               "start_line":start_line,"end_line":end_line,"total_lines":total_lines,"lines":lines,
+              "byte_start":start_offset,"byte_end":start_offset+consumed,
               "byte_size":text.len(),"sha256":digest,"next_line":next_line,"next_args":next_args,
               "ends_with_newline":text.ends_with('\n')}),
     )
@@ -1251,6 +1252,8 @@ mod tests {
         assert_eq!(first["coordinate_space"], "work_file");
         assert_eq!(first["total_lines"], 4);
         assert_eq!(first["end_line"], 2);
+        assert_eq!(first["byte_start"], 0);
+        assert_eq!(first["byte_end"], "“Log”\r\n\r\n".len());
         assert_eq!(
             first["lines"],
             json!([
@@ -1263,6 +1266,8 @@ mod tests {
             work_line_args(path, 3, 4, 13, Some(digest))
         );
         let second = read(3, 13, Some(digest))?;
+        assert_eq!(second["byte_start"], first["byte_end"]);
+        assert_eq!(second["byte_end"], content.len());
         assert_eq!(
             second["lines"],
             json!([
@@ -1293,6 +1298,8 @@ mod tests {
             &unrestricted,
         )?;
         assert_eq!(empty["total_lines"], 0);
+        assert_eq!(empty["byte_start"], 0);
+        assert_eq!(empty["byte_end"], 0);
         assert_eq!(empty["lines"], json!([]));
         Ok(())
     }

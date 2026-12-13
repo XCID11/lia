@@ -208,6 +208,111 @@ mod tests {
     }
 
     #[test]
+    fn missing_encoded_paths_offer_verified_reads_and_explicit_check_replacements() -> Result<()> {
+        use crate::core_tools::{CaseFiles, Context, GroupPager, Reviews, State};
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let source = root.join("messages.jsonl");
+        let content =
+            json!({"items":[{"label":"origin","v":"ridge"},{"label":"destination","v":"lake"}]});
+        let original = json!({"outer/key":content.to_string()});
+        fs::write(&source, format!("{original}\n"))?;
+        let mut conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        ingest::import(&mut conn, &[source], &Default::default())?;
+        let mut core = Context {
+            conn: &conn,
+            state: &State::open(&root.join("case.sqlite"))?,
+            session: "fixture",
+            cancelled: &AtomicBool::new(false),
+            evidence: &mut EvidencePager::default(),
+            groups: &mut GroupPager::default(),
+            reviews: &mut Reviews::default(),
+            files: &CaseFiles::new(root, None)?,
+            case_id: "fixture",
+        };
+        let full = "/outer~1key/items/label=origin/v";
+        let other = "/outer~1key/items/label=destination/v";
+        let relative = "items/label=origin/v";
+        let miss = core.execute(
+            "read",
+            &json!({"id":"E1","fields":[relative,"destination",full]}),
+        )?;
+        assert_eq!(miss["parsed_fields"], json!({}));
+        assert_eq!(
+            miss["missing_fields"],
+            json!([relative, "destination", full])
+        );
+        assert!(!miss.to_string().contains("ridge") && !miss.to_string().contains("lake"));
+        let retry = &miss["field_hint"]["read_args"];
+        assert_eq!(
+            *retry,
+            json!({"id":"E1","fields":[full,other],"decode_json":["/outer~1key"]})
+        );
+        let read = core.execute("read", retry)?;
+        assert_eq!(read["parsed_fields"], json!({full:"ridge",other:"lake"}));
+
+        let path = "review.md";
+        core.execute(
+            "work_write",
+            &json!({"path":path,"content":"Origin ridge [E1]."}),
+        )?;
+        let review = core.execute(
+            "report_review",
+            &json!({"path":path,"checks":[
+                {"evidence_id":1,"field":relative,"equals":"ridge","role":"actor"}
+            ]}),
+        )?;
+        assert_eq!(review["review_state"], "checks_pending");
+        assert!(review["next_args"].get("retry_decode").is_none());
+        let failed = &review["failed_checks"][0];
+        assert_eq!(failed["reason"], "possible_encoded_field");
+        assert_eq!(failed["next_action"]["arguments"]["fields"], json!([full]));
+        let repair = &failed["replace_check"];
+        assert_eq!(
+            repair["checks"][0],
+            json!({"check_id":1,"evidence_id":1,
+            "field":full,"role":"actor","equals":"ridge"})
+        );
+        assert_eq!(repair["decode_json"], json!(["/outer~1key"]));
+        let fixed = core.execute("report_review", repair)?;
+        assert_eq!(fixed["publishable"], true);
+        assert_eq!(fixed["review_progress"]["current_check_count"], 1);
+
+        // A missing comparison between two fields in the same record
+        // must suggest the failed side, without changing either selector.
+        let pair = core.execute(
+            "report_review",
+            &json!({"path":path,"add_checks":true,"checks":[
+                {"evidence_id":1,"field":relative,"equals":{"evidence_id":1,"field":"destination"}}
+            ]}),
+        )?;
+        let failed = &pair["failed_checks"][0];
+        assert_eq!(failed["next_action"]["arguments"]["fields"], json!([full]));
+        assert_eq!(failed["replace_check"]["checks"][0]["field"], relative);
+        Ok(())
+    }
+
+    #[test]
+    fn uncertain_or_oversized_encoded_paths_never_offer_a_replacement() {
+        let valid = json!({"zone":"south"}).to_string();
+        let duplicate = json!([{"k":"zone","v":"south"},{"k":"zone","v":"north"}]).to_string();
+        let unsupported = json!([{"k":"zone","v":"south","other":"north"}]).to_string();
+        for record in [
+            json!({"a":valid,"b":valid}),
+            json!({"a":duplicate}),
+            json!({"a":unsupported}),
+            json!({"a":valid,"b":"{oops"}),
+            json!({"a":valid,"b":format!("[{}]"," ".repeat(16*1024))}),
+            json!({"a":json!({"zone":"long".repeat(256)}).to_string()}),
+        ] {
+            let retries =
+                crate::projection::encoded_retries(&record, &json!({"missing_fields":["zone"]}), 1);
+            assert!(retries.is_empty(), "{retries:?}");
+        }
+    }
+
+    #[test]
     fn complete_projections_are_unchanged() {
         let result = json!({"items":[
             {"record_id":1,"parsed_fields":{"/details/status":null},"decode_json_status":{"/details":"decoded"}},

@@ -148,6 +148,33 @@ pub(crate) struct CitationWarning {
     pub(crate) blocking: bool,
 }
 
+impl CitationWarning {
+    // Propose only fully typed, explicit IDs from an editable span. Never expand
+    // ranges, infer missing prefixes or turn a truncated candidate into an edit.
+    pub(crate) fn suggested_references(&self) -> Option<Vec<&str>> {
+        if self.candidate.len() != self.byte_end - self.byte_start {
+            return None;
+        }
+        let raw = self.candidate.as_str();
+        let body = raw
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .or_else(|| raw.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
+            .unwrap_or(raw)
+            .trim();
+        if !matches!(self.kind, CitationWarningKind::Group) {
+            return parse_reference(body).map(|_| vec![body]);
+        }
+        let references = body.split(',').map(str::trim).collect::<Vec<_>>();
+        let mut unique = BTreeSet::new();
+        ((2..=MAX_CITATION_FIX_REFERENCES).contains(&references.len())
+            && references
+                .iter()
+                .all(|value| parse_reference(value).is_some() && unique.insert(*value)))
+        .then_some(references)
+    }
+}
+
 fn positive_id(number: &str) -> Option<i64> {
     number.parse::<i64>().ok().filter(|&id| id > 0)
 }

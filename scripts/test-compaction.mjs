@@ -101,7 +101,7 @@ test("only complete retrievable batches can be omitted and references remain rec
 });
 
 // Pi omits the failed response from its projection before trying native recovery.
-function fixture({ automatic = false, report, enabled = true, unresolved = [], saved = 0, history, failure = {}, state = { findings: { items: [] }, open_todos: [] } } = {}) {
+function fixture({ automatic = false, report, restoreDraft, enabled = true, unresolved = [], saved = 0, history, failure = {}, state = { findings: { items: [] }, open_todos: [] } } = {}) {
   const messages = history ?? [user, assistant(reasoning, call("old")), result("old"), ...latest];
   const branch = [
     ...messages.map((message, id) => ({ type: "message", message, id: String(id) })),
@@ -120,7 +120,7 @@ function fixture({ automatic = false, report, enabled = true, unresolved = [], s
   registerCaseCompaction({
     on: (name, fn) => { hooks[name] = fn; }, getSettings: () => ({ compaction: { enabled } }),
   }, {
-    caseId: "test", automatic, reportProgress: () => report, redact: value => value, unresolvedOperations: () => unresolved,
+    caseId: "test", automatic, reportProgress: () => report, restoreDraft, redact: value => value, unresolvedOperations: () => unresolved,
     readCase: async () => state, onReplay: stats => replays.push(stats),
   });
   return {
@@ -504,6 +504,61 @@ test("draft progress only counts returned ranges and preserves unseen gaps", () 
   assert.equal(progress.action(), undefined);
 });
 
+test("draft pages, anchors and physical lines share exact UTF-8 coverage", () => {
+  const progress = new DraftProgress();
+  const page = (offset, text, mode) => progress.observe({ offset, offset_unit: "utf8_bytes", text, mode, byte_size: 13 });
+  const line = (n, byte_start, byte_end) => progress.observe({
+    mode: "lines", start_line: n, end_line: n, lines: [{}], byte_start, byte_end, byte_size: 13,
+  });
+  assert.equal(page(0, "abc…\r\n"), false);
+  assert.equal(line(1, 0, 8), true);
+  assert.equal(page(3, "…", "anchor"), true);
+  assert.equal(line(3, 10, 13), false);
+  assert.equal(page(11, "bc"), true);
+  assert.match(progress.excerpt(), /\[0,8\), \[10,13\).*gap at offset 8/);
+  assert.equal(progress.complete(), false);
+  assert.equal(page(8, "d\n"), false);
+  assert.equal(progress.complete(), true);
+  assert.match(progress.excerpt(), /All draft bytes/);
+  assert.equal(page(0, "abc…\r\nd\nabc"), true);
+});
+
+test("resume restores only delivered ranges on the current path and hash, without stale review actions", async () => {
+  const path = "report.md", sha256 = "d".repeat(64);
+  const receipt = (toolName, data) => ({ ...result("fixture", { path, ...data }), toolName });
+  const page = (offset, text, extra = {}) => receipt("lia_work_read", {
+    sha256, offset_unit: "utf8_bytes", byte_size: 12, text, offset, ...extra,
+  });
+  const partial = page(4, "skip");
+  const hidden = JSON.parse(partial.content[0].text);
+  const history = [
+    user, receipt("lia_work_write", { sha256 }), page(0, "abcd"),
+    page(8, "last"), page(4, "efgh", { path: "other.md" }),
+    { ...partial, isError: true },
+    { ...partial, content: [text(JSON.stringify({ ...hidden, presentation: { truncated: true } }))] },
+    { ...partial, content: [text(JSON.stringify({ ...hidden, replayed: true }))] },
+    receipt("lia_report_review", { draft_sha256: sha256, review_state: "publishable" }),
+  ];
+  const seen = new Map();
+  const runtime = fixture({ history, restoreDraft: (name, hash, progress) => seen.set(name, [hash, progress.readsOnly()]) });
+  for (const note of [await runtime.afterCut(), (await runtime.resume()).find(m => m.customType === "lia.case-context").content]) {
+    assert.match(note, /gap at offset 4/);
+    assert.doesNotMatch(note, /other.md|efgh|skip/);
+  }
+  const [hash, restored] = seen.get(path);
+  assert.equal(hash, sha256);
+  assert.equal(restored.action(), undefined);
+  const data = message => JSON.parse(message.content[0].text).result;
+  assert.equal(restored.observe(data(page(0, "ab"))), true);
+  assert.equal(restored.observe(data(page(4, "efgh"))), false);
+  assert.equal(restored.complete(), true);
+  const next = "e".repeat(64);
+  runtime.branch.push({ type: "message", message: receipt("lia_work_write", { sha256: next }) });
+  assert.doesNotMatch(await runtime.afterCut(), /gap at offset|draft bytes/);
+  assert.equal(seen.get(path)[0], next);
+  assert.equal(seen.get(path)[1].observe(data(page(0, "abcd", { sha256: next }))), false);
+});
+
 test("field checks take priority over paging the citation preview", () => {
   const progress = new DraftProgress();
   progress.observe({ review_state: "field_review_needed" });
@@ -520,6 +575,21 @@ test("field checks take priority over paging the citation preview", () => {
   assert.match(progress.action(), /lia_finalize_report/);
   progress.observe({ review_state: "restart_required" });
   assert.equal(progress.action(), undefined);
+});
+
+test("current review advice describes rechecks and citation issues without copying arguments", () => {
+  const progress = new DraftProgress();
+  const recheck_args = { path: "example.md", snapshot: "stale", recheck: true };
+  progress.observe({ review_state: "field_review_needed", recheck_args });
+  assert.match(progress.action(), /recheck_args alone/);
+  assert.doesNotMatch(progress.action(), /stale|example.md/);
+  progress.observe({ review_state: "checks_pending", recheck_args });
+  assert.match(progress.action(), /replace_check/);
+  assert.doesNotMatch(progress.action(), /recheck_args/);
+  progress.observe({ review_state: "publishable", recheck_args, field_literal_review: { total: 1 }, finding_link_review: { total: 3 } });
+  assert.match(progress.action(), /field values.*Finding links.*recheck_args alone.*lia_finalize_report/);
+  progress.observe({ review_state: "publishable", field_literal_review: { total: 0 } });
+  assert.doesNotMatch(progress.action(), /field values|Finding links|recheck_args/);
 });
 
 test("pending conflicts survive page reads and disappear after a new draft revision", async () => {

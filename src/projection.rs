@@ -13,7 +13,7 @@ pub(crate) const MAX_FIELDS: usize = 16;
 pub(crate) const MAX_DECODE_JSON_PATHS: usize = 4;
 const MAX_FIELD_BYTES: usize = 256;
 const HINT_PATH_BYTES: usize = 440;
-const MAX_SELECTION_BYTES: usize = 2048;
+pub(crate) const MAX_SELECTION_BYTES: usize = 2048;
 const MAX_VALUE_BYTES: usize = 512;
 const MAX_VALUES_BYTES: usize = 1536;
 const MAX_DECODE_STRING_BYTES: usize = 16 * 1024;
@@ -304,8 +304,8 @@ impl Selection {
     }
 }
 
-// An opening delimiter is a hint to inspect a string, never permission to
-// parse it or proof that it is valid JSON.
+// An opening delimiter suggests a possible boundary. It does not establish
+// that the string is valid JSON or authorize projecting its contents.
 pub(crate) fn looks_encoded(value: &Value) -> bool {
     value.as_str().is_some_and(|s| {
         matches!(
@@ -377,12 +377,17 @@ pub(crate) fn object_hint(object: &Map<String, Value>, prefix: &str) -> Option<V
 
 // A selected JSON string may decode to a large array under a few wrappers.
 // Follow only an unambiguous chain, without parsing any additional strings.
-fn omitted_array_hint(name: &str, mut value: &Value) -> Option<Value> {
-    let mut path = if name.starts_with('/') {
+fn omitted_array_hint(name: &str, value: &Value) -> Option<Value> {
+    let path = if name.starts_with('/') {
         name.to_owned()
     } else {
         pointer(name)
     };
+    let (path, items) = wrapped_array(path, value)?;
+    array_hint(&path, items, true)
+}
+
+fn wrapped_array(mut path: String, mut value: &Value) -> Option<(String, &[Value])> {
     while let Some(object) = value.as_object() {
         if object.len() > 16 || path.len() > MAX_FIELD_BYTES || path.matches('/').count() >= 14 {
             return None;
@@ -395,7 +400,7 @@ fn omitted_array_hint(name: &str, mut value: &Value) -> Option<Value> {
         path.push_str(&pointer(key));
         value = child;
     }
-    array_hint(&path, value.as_array()?, true)
+    Some((path, value.as_array()?))
 }
 
 fn array_hint(path: &str, items: &[Value], show_examples: bool) -> Option<Value> {
@@ -450,6 +455,143 @@ fn array_hint(path: &str, items: &[Value], show_examples: bool) -> Option<Value>
         }
     }
     Some(hint)
+}
+
+// Read and report hints may inspect bounded structure in a verified original.
+// Never project an unrequested value, alter a check, or run this per search hit.
+// A decoder still has to be explicitly selected for the suggested read.
+pub(crate) fn encoded_retries(
+    record: &Value,
+    selected: &Value,
+    id: i64,
+) -> BTreeMap<String, Value> {
+    let mut retries = BTreeMap::new();
+    let (Some(missing), Some(fields)) = (selected["missing_fields"].as_array(), record.as_object())
+    else {
+        return retries;
+    };
+    if fields.len() > 64 {
+        return retries;
+    }
+    let mut budget = MAX_DECODE_RECORD_BYTES;
+    let mut containers = Vec::new();
+    for (key, value) in fields.iter().filter(|(_, v)| looks_encoded(v)) {
+        if containers.len() >= MAX_DECODE_JSON_PATHS || key.len() > MAX_FIELD_BYTES {
+            return retries;
+        }
+        // Decline to pick a path if we cannot inspect all possible wrappers.
+        let JsonDecode::Parsed(value) = decode_json(Some(value), &mut budget) else {
+            return retries;
+        };
+        containers.push((pointer(key), value));
+    }
+    for name in missing.iter().filter_map(Value::as_str) {
+        let suffix = if name.starts_with('/') {
+            name.to_owned()
+        } else {
+            format!("/{name}")
+        };
+        let Ok(parts) = parse_pointer(&suffix) else {
+            continue;
+        };
+        let anchored = fields.contains_key(&parts[0]);
+        let mut candidate = None;
+        for (boundary, container) in &containers {
+            let path = if anchored {
+                if pointer(&parts[0]) != *boundary || parts.len() < 2 {
+                    continue;
+                }
+                suffix.clone()
+            } else if parts.len() == 1 && container.get(&parts[0]).is_none() {
+                let Some(relative) = named_member(container, &parts[0]) else {
+                    continue;
+                };
+                format!("{boundary}{relative}")
+            } else {
+                format!("{boundary}{suffix}")
+            };
+            if path.len() > MAX_FIELD_BYTES {
+                continue;
+            }
+            let Ok(path_parts) = parse_pointer(&path) else {
+                continue;
+            };
+            let Ok(Some(actual)) = selected_at(container, &path_parts, 1, &mut BTreeMap::new())
+            else {
+                continue;
+            };
+            if candidate.is_some()
+                || actual.is_object()
+                || actual.is_array()
+                || serde_json::to_writer(&mut JsonBudget(MAX_VALUE_BYTES), actual).is_err()
+            {
+                candidate = None;
+                break;
+            }
+            candidate =
+                Some(json!({"id":format!("E{id}"),"fields":[path],"decode_json":[boundary]}));
+        }
+        if let Some(args) = candidate
+            && args.to_string().len() <= HINT_PATH_BYTES
+        {
+            retries.insert(name.to_owned(), args);
+        }
+    }
+    retries
+}
+
+fn encoded_read_args(record: &Value, selected: &Value, id: i64) -> Option<Value> {
+    let mut hints = encoded_retries(record, selected, id).into_values();
+    let mut args = hints.next()?;
+    for hint in hints {
+        if hint["decode_json"] != args["decode_json"]
+            || args["fields"].as_array()?.contains(&hint["fields"][0])
+        {
+            continue;
+        }
+        let mut batch = args.clone();
+        batch["fields"]
+            .as_array_mut()?
+            .push(hint["fields"][0].clone());
+        if batch.to_string().len() <= HINT_PATH_BYTES {
+            args = batch;
+        }
+    }
+    Some(args)
+}
+
+// A bare label can refer to a two-column array of named values. Follow
+// only a single chain of wrappers. Never infer a positional array index.
+fn named_member(value: &Value, label: &str) -> Option<String> {
+    if label.is_empty() {
+        return None;
+    }
+    let (path, items) = wrapped_array(String::new(), value)?;
+    let mut found = None;
+    for item in items {
+        let pair = item.as_object()?;
+        if pair.len() != 2 {
+            return None;
+        }
+        for (key, entry) in pair {
+            if entry.as_str() != Some(label) {
+                continue;
+            }
+            if found.is_some() || key.contains('=') || key.len() > MAX_FIELD_BYTES {
+                return None;
+            }
+            let other = pair.keys().find(|name| *name != key)?;
+            if other.len() > MAX_FIELD_BYTES {
+                return None;
+            }
+            found = Some(format!(
+                "{path}{}{}",
+                pointer(&format!("{key}={label}")),
+                pointer(other)
+            ));
+        }
+    }
+    found
 }
 
 fn check_field_size(path: &str) -> Result<()> {
@@ -632,6 +774,11 @@ impl EvidenceProjection {
                     && let Some(hint) = fields.as_object().and_then(|map| object_hint(map, ""))
                 {
                     row["field_hint"] = hint;
+                }
+                if crate::runtime::verified_payload(evidence)
+                    && let Some(args) = encoded_read_args(&fields, &row, evidence.record_id)
+                {
+                    row["field_hint"]["read_args"] = args;
                 }
                 row
             }

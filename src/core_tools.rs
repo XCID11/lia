@@ -371,7 +371,15 @@ impl Context<'_> {
             request.detail.is_some() || !options.contains_key("expected_detail_sha256"),
             "Omit expected_detail_sha256 except when paging one F or Q with detail. Use expected_sha256 for the draft."
         );
-        if options.contains_key("retry_decode") {
+        if options.contains_key("recheck") {
+            ensure!(
+                request.recheck
+                    && only(&["path", "snapshot", "expected_sha256", "recheck"])
+                    && request.expected_sha256.is_some()
+                    && request.snapshot.is_some(),
+                "Copy recheck_args alone to repeat previous successful checks on this revision. Send only path to refresh."
+            );
+        } else if options.contains_key("retry_decode") {
             ensure!(
                 only(&[
                     "path",

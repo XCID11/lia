@@ -15,6 +15,8 @@ static CANDIDATE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?-u)\b(?:[[:xdigit:]]{8}-(?:[[:xdigit:]]{4}-){3}[[:xdigit:]]{12}",
         r"|0[xX][[:xdigit:]]{3,16}|(?:[0-9]{1,3}\.){3}[0-9]{1,3})\b",
+        // A dotted name is a literal, not an assertion about DNS or ownership.
+        r"|\b(?:[A-Za-z][A-Za-z0-9-]*\.){2,}[A-Za-z]{2,63}\b",
         r"|(?:\b[[:xdigit:]]{1,4}:[[:xdigit:]]{0,4}:|::)[[:xdigit:]:.]*",
     ))
     .unwrap()
@@ -35,7 +37,14 @@ fn literals(text: &str) -> impl Iterator<Item = (usize, &str)> {
             let before = &text[..hit.start()];
             let after = &text[hit.start() + value.len()..];
             let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-            if value.parse::<IpAddr>().is_err()
+            let dotted = value.contains('.')
+                && !value.contains(':')
+                && value.as_bytes()[0].is_ascii_alphabetic()
+                && value.len() <= 253
+                && value
+                    .split('.')
+                    .all(|label| label.len() <= 63 && !label.ends_with('-'));
+            if (!dotted && value.parse::<IpAddr>().is_err())
                 || before.ends_with(word)
                 || before.ends_with('.')
                 || after.starts_with(word)
@@ -49,7 +58,9 @@ fn literals(text: &str) -> impl Iterator<Item = (usize, &str)> {
 }
 
 fn kind(value: &str) -> &'static str {
-    if value.starts_with("0x") {
+    if value.contains('.') && !value.contains(':') && value.as_bytes()[0].is_ascii_alphabetic() {
+        "dotted_name"
+    } else if value.starts_with("0x") {
         "hex"
     } else if value.contains('-') {
         "uuid"
@@ -376,6 +387,23 @@ mod tests {
         assert_eq!(items[3]["record_examples"], json!(["E4"]));
         assert_eq!(items[4]["field"], "title");
         assert_eq!(items[4]["example"], "E2");
+    }
+
+    #[test]
+    fn dotted_names_must_match_the_cited_record_not_a_suffix_or_a_neighbor() {
+        let draft =
+            "| Node | Ref |\n|---|---|\n| web-2.region.test | [E1] |\n| web-2.region.test | [E2] |";
+        let mut review = Identifiers::scan(draft, &Citations::scan(draft), &BTreeMap::new());
+        review.observe(1, "more.web-2.region.test");
+        review.observe(2, "WEB-2.REGION.TEST.");
+        let result = review
+            .finish(&BTreeSet::from([1, 2]), &BTreeMap::new())
+            .unwrap();
+        assert_eq!(result["kind"], "dotted_name");
+        assert_eq!(result["reviewed"], 2);
+        assert_eq!(result["not_found"], 1);
+        assert_eq!(result["items"][0]["line"], 3);
+        assert_eq!(result["items"][0]["example_elsewhere"], "E2");
     }
 
     #[test]

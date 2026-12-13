@@ -402,13 +402,14 @@ class CaseTrace {
 
 const RECEIPT_FIELDS = [
   "status", "operation_id", "tool", "code", "error", "started_at", "finished_at", "replayed",
-  "next_tool", "next_args", "restart_args", "retry_append_args",
+  "next_tool", "next_args", "restart_args", "retry_append_args", "finding_repair",
 ];
 const RESULT_FIELDS = [
   "id", "ref", "citation", "path", "query_id", "report_id", "finding_id", "todo_id", "inventory_id",
   "record_id", "record_ids", "source_id", "evidence", "query_ids", "sha256", "draft_sha256",
   "review_state", "before_publish", "rendered_changes", "snapshot", "next_tool", "next_args", "next_page_scope", "pagination_limit", "next_offset", "next_after_id",
   "next_before", "open_todos_next_offset", "offset", "offset_unit", "citation_warning_next_args",
+  "recheck_args", "recheck_summary", "finding_link_review", "field_literal_review",
   "field_check_args", "field_check_guidance", "timeline", "timeline_guidance", "no_field_checks_reason",
   "preview_next_args", "identifier_review", "query_scope", "review_progress", "unpassed_checks", "unresolved_citations", "finding_review", "detail_args",
   "publishable", "narrative_assessed_by_core", "missing_citations", "citation_warning_summary", "citation_warning_offset",
@@ -631,6 +632,7 @@ function observationAction(tool: string, request: ObjectValue): string {
     return Object.hasOwn(request, "start_line") ? "read_lines" : "read_page";
   }
   if (tool === "report_review") {
+    if (request.recheck === true) return "recheck";
     if (Object.hasOwn(request, "retry_decode")) return "retry_decode";
     if (request.add_checks === true || (Array.isArray(request.checks) && request.checks.length)) return "add_checks";
     if (Object.hasOwn(request, "resolve_checks")) return "resolve_checks";
@@ -668,6 +670,11 @@ class ProgressObserver {
   #drafts = new Map<string, { revision: string; progress: DraftProgress }>();
   #indexedRevision = 0;
 
+  restoreDraft(path: string, revision: string, progress: DraftProgress) {
+    // Keep live review advice when the context hook refreshes mid-turn.
+    if (!this.#drafts.has(path)) remember(this.#drafts, path, { revision, progress: progress.readsOnly() });
+  }
+
   reset() {
     this.leads.reset();
     this.comparisons.reset();
@@ -703,12 +710,22 @@ class ProgressObserver {
     if (path && observed) {
       const progress = draft?.revision === observed ? draft.progress : new DraftProgress();
       remember(this.#drafts, path, { revision: observed, progress });
-      if (reply.status === "completed" && (tool === "work_read" || tool === "report_review")
-        && progress.observe(data) && (tool === "work_read" || action === "read_warnings")) {
-        return {
-          code: "repeated_page", match: "same_revision_range", action,
-          next: progress.action() ?? "This range was already returned for this revision. Use it for a targeted edit or inspect the outstanding evidence.",
-        };
+      if (reply.status === "completed" && !reply.replayed && (tool === "report_review"
+        || (tool === "work_read" && Buffer.byteLength(JSON.stringify(reply)) <= MAX_MODEL_RESULT_BYTES))) {
+        const repeated = progress.observe(data);
+        if (repeated && (tool === "work_read" || action === "read_warnings")) {
+          return {
+            code: "repeated_page", match: "same_revision_range", action,
+            coverage: tool === "work_read" ? progress.excerpt() : undefined,
+            next: progress.action() ?? "Reuse this range and SHA-256 for a targeted edit. Reopen only missing details or a passage that needs verification.",
+          };
+        }
+        if (tool === "work_read" && path.endsWith(".md") && progress.complete()) {
+          return {
+            code: "draft_returned", action, coverage: progress.excerpt(),
+            next: progress.action() ?? "For reports, use lia_report_review with this path to compare the draft with its evidence.",
+          };
+        }
       }
     }
     if (reply.status === "completed" && !reply.replayed) {
@@ -1167,6 +1184,7 @@ export default async function lia(pi: ExtensionAPI) {
   registerCaseCompaction(pi, {
     caseId, automatic,
     reportProgress: () => progress.report,
+    restoreDraft: (path, revision, draft) => progress.restoreDraft(path, revision, draft),
     onReplay: (stats) => { replay = stats; },
     redact: (text) => credentials.text(text),
     unresolvedOperations: () => [...possible.values()],

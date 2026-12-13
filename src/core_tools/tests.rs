@@ -2712,6 +2712,115 @@ fn review_distinguishes_source_edges_matched_bounds_and_finding_times() -> Resul
 }
 
 #[test]
+fn recheck_verifies_current_claims_and_preserves_previous_attempts() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("case");
+    fs::create_dir(&root)?;
+    let source = fixture.path().join("samples.jsonl");
+    let row =
+        |data: Value| json!({"bundle":data.to_string(),"origin":"a.service.test","code":"red"});
+    let first = row(json!({"from":"lake","to":"ridge","tag":"t42","n":3,"ok":true}));
+    let second = row(json!({"id":"t42","stage":"arrived","n":3,"ok":true}));
+    fs::write(&source, format!("{first}\n{second}\n"))?;
+    let mut conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    crate::reference::register(&conn)?;
+    ingest::import(&mut conn, &[source], &ImportOptions::default())?;
+    let state = State::open(&root.join("investigation.sqlite"))?;
+    let files = CaseFiles::new(&root, None)?;
+    let mut context = Context {
+        conn: &conn,
+        state: &state,
+        session: "audit",
+        cancelled: &AtomicBool::new(false),
+        evidence: &mut EvidencePager::default(),
+        groups: &mut GroupPager::default(),
+        reviews: &mut Reviews::default(),
+        files: &files,
+        case_id: "fixture",
+    };
+    let path = "check.md";
+    context.execute(
+        "finding",
+        &json!({"kind":"fact","title":"Origin","body":"Red at source.","evidence":[1]}),
+    )?;
+    let text = "| Origin | Record |\n|---|---|\n| b.service.test | [E1] |\n\nVerified a.service.test red [E1].\n\nArrived [F1] [E2].";
+    let draft = context.execute("work_write", &json!({"path":path,"content":text}))?;
+    let checks = json!([
+        {"evidence_id":1,"field":"origin","equals":"a.service.test"},
+        {"evidence_id":1,"field":"code","equals":"red"}
+    ]);
+    let initial = context.execute("report_review", &json!({"path":path,"checks":checks}))?;
+    // A match in a later paragraph must not hide the conflicting table row.
+    let gap = &initial["field_literal_review"]["items"][0];
+    assert_eq!(gap["draft_line"], 3);
+    assert_eq!(gap["expected"], "a.service.test");
+    assert_eq!(initial["finding_link_review"]["items"][0]["finding"], "F1");
+    let other = context.execute(
+        "report_review",
+        &json!({"path":path,"add_checks":true,"decode_json":["/bundle"],"checks":[
+            {"evidence_id":1,"field":"/bundle/from","role":"actor","equals":"lake"},
+            {"evidence_id":1,"field":"/bundle/to","role":"target","equals":"ridge"},
+            {"evidence_id":1,"field":"/bundle/tag","equals":{"evidence_id":2,"field":"/bundle/id"}},
+            {"evidence_id":1,"field":"/bundle/n","equals":3},
+            {"evidence_id":1,"field":"/bundle/ok","equals":true},
+            {"evidence_id":2,"field":"/bundle/stage","role":"outcome","equals":"arrived"},
+            {"evidence_id":2,"field":"/bundle/ok","equals":true},
+            {"evidence_id":2,"field":"/bundle/n","equals":3}
+        ]}),
+    )?;
+    assert_eq!(other["unpassed_checks"], 0);
+    let updated = "lake to ridge at a.service.test red [F1] [E1].\n\narrived [E2].";
+    let draft = context.execute(
+        "work_write",
+        &json!({"path":path,"expected_sha256":draft["sha256"],"content":updated}),
+    )?;
+    *context.reviews = Reviews::default();
+    let fresh = context.execute("report_review", &json!({"path":path}))?;
+    assert_eq!(fresh["recheck_summary"]["available"], 10);
+    let args = &fresh["recheck_args"];
+    assert_eq!(args["expected_sha256"], draft["sha256"]);
+    let mut mixed = args.clone();
+    mixed["checks"] = checks;
+    assert!(context.execute("report_review", &mixed).is_err());
+    let replay = context.execute("report_review", args)?;
+    assert_eq!(
+        replay["recheck_summary"],
+        json!({"rechecked":10,"failed":0})
+    );
+    assert_eq!(
+        replay["review_progress"]["coverage"]["matches_at_review"]["cross_record_comparisons"],
+        1
+    );
+    for key in [
+        "field_literal_review",
+        "finding_link_review",
+        "recheck_args",
+    ] {
+        assert!(replay.get(key).is_none(), "{key}");
+    }
+    let repeated = context.execute("report_review", args)?;
+    assert_eq!(repeated["recheck_summary"]["rechecked"], 0);
+    context.execute("edit_node", &json!({"id":1,"title":"Confirmed origin"}))?;
+    let stale = context.execute("report_review", args)?;
+    assert_eq!(stale["review_state"], "restart_required");
+    let fresh = context.execute("report_review", &json!({"path":path}))?;
+    let replay = context.execute("report_review", &fresh["recheck_args"])?;
+    assert_eq!(replay["recheck_summary"]["rechecked"], 10);
+    context.execute("finalize_report", &json!({"path":path,"title":"Review"}))?;
+    let audit: Value =
+        serde_json::from_slice(&fs::read(root.join("reports/check.evidence.json"))?)?;
+    let journal = audit["mechanical_review"]["checks"].as_array().unwrap();
+    assert_eq!(journal.len(), 10);
+    assert!(
+        journal
+            .iter()
+            .all(|check| check["attempts"].as_array().unwrap().len() == 3)
+    );
+    Ok(())
+}
+
+#[test]
 fn retry_only_authorized_decoders_and_keep_unmatched_claims_blocking() -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().join("case");
