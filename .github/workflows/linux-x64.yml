@@ -1,6 +1,7 @@
 name: Linux x64 checks and ZIP
 
 on:
+  workflow_call:
   workflow_dispatch:
   pull_request:
     branches: [main]

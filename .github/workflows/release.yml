@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+      - name: Match the tag to the package version
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected v$version from Cargo.toml, got $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+  linux:
+    needs: version
+    uses: ./.github/workflows/linux-x64.yml
+
+  windows:
+    needs: version
+    uses: ./.github/workflows/windows-x64.yml
+
+  publish:
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          persist-credentials: false
+      - name: Download the two tested ZIP files without repacking
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lia-*-x64.zip
+          path: packages
+          merge-multiple: true
+          skip-decompress: true
+      - name: Publish the release with checksums
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          archives=("lia-$version-linux-x64.zip" "lia-$version-windows-x64.zip")
+          for archive in "${archives[@]}"; do
+            unzip -tq "$archive"
+          done
+          sha256sum "${archives[@]}" > SHA256SUMS
+          notes="../.github/releases/$GITHUB_REF_NAME.md"
+          args=(--generate-notes)
+          if [[ -s "$notes" ]]; then
+            args=(--notes-file "$notes")
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "LIA $GITHUB_REF_NAME" "${args[@]}" "${archives[@]}" SHA256SUMS

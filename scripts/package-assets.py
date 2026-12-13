@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -73,11 +74,14 @@ def prepare(app, target):
     if app == ROOT or modules.is_symlink() or not (modules / PI / "dist/bundle/cli.js").is_file():
         raise RuntimeError("Expected a staged LIA package with a bundled Pi runtime.")
     write_notices(app / "licenses", target)
-    # The sample reports live in the repository, outside the portable ZIP.
+    # Keep the sample and screenshots out of the ZIP. Link to this build's revision.
     readme = app / "README.md"
-    readme.write_bytes(readme.read_bytes().replace(
-        b"](samples/", b"](https://github.com/sumeshi/lia/blob/main/samples/"
-    ))
+    revision = os.environ.get("GITHUB_SHA", "main").encode()
+    readme.write_bytes(
+        readme.read_bytes()
+        .replace(b"](samples/images/", b"](https://raw.githubusercontent.com/sumeshi/lia/" + revision + b"/samples/images/")
+        .replace(b"](samples/", b"](https://github.com/sumeshi/lia/blob/" + revision + b"/samples/")
+    )
 
     # Keep runtime code, schemas, assets and all license files in node_modules.
     for name in ("docs", "examples"):

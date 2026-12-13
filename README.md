@@ -1,13 +1,15 @@
 # LIA: Log Investigation Agent
 
-![lia-logo](https://github.com/user-attachments/assets/b16558f2-347a-4a83-b7f4-92682a8fd1de)
-
 LIA is an **AI harness for investigating text-based logs and producing reports that can be verified against the original records**. With Skills tailored to log investigation and a graph structure that preserves investigation state, LIA combines statistical methods with reasoning to investigate even large, unfamiliar log files.
 
 LIA offers two modes: Automatic for initial triage and Manual for assisting investigators.
 
 - **Automatic Mode:** Specify files or directories to start an autonomous investigation following the default investigation policy (`SYSTEM.md`). You can also provide additional investigation instructions.
 - **Manual Mode:** Provide investigation instructions in natural language through an interactive UI. Review the results and request further investigation.
+
+![Case overview showing event volume, four Findings, and recent investigation activity](samples/images/overview.png)
+
+See the [sample report](samples/REPORT.md) from this investigation. It includes the prompt given to Qwen4, the model's conclusions, and a review against the original records.
 
 ## Investigation Features
 
@@ -20,10 +22,9 @@ LIA offers two modes: Automatic for initial triage and Manual for assisting inve
 
 ### 1. Installation
 
-Download the latest build for Windows or Linux from [Releases](https://github.com/sumeshi/lia/releases) and extract it to a directory of your choice.
+From the [latest release](https://github.com/sumeshi/lia/releases/latest), download the ZIP ending in `-windows-x64.zip` or `-linux-x64.zip`. Extract the entire ZIP and open a terminal in the extracted directory. Keep the bundled `pi/` and `config/` directories alongside the executable.
 
-LIA is developed with a strong focus on offline operation.
-When used with a local inference server, it can investigate logs without sending them outside your environment.
+The package includes Pi Coding Agent and Node.js. You supply the model and inference server. With a local server, you can investigate logs offline. On Windows, use `.\lia.exe` in PowerShell wherever the examples show `./lia`.
 
 ### 2. Model Configuration
 
@@ -125,6 +126,27 @@ The dashboard lets you review Assets discovered during the investigation, such a
 Open the displayed URL in your browser.
 
 The dashboard shows the files under investigation, the timeline, grouping results, Findings, and reports. An LLM is not required to use the dashboard.
+
+<details>
+<summary>Explore the dashboard in four screenshots</summary>
+
+**Events** · Select a time range to narrow the record list.
+
+![Events filtered to one hour with a per-minute histogram and matching records](samples/images/events.png)
+
+**Assets** · Select a node to see which records connect it to other identifiers. A shared record establishes co-occurrence only.
+
+![An asset graph with the selected domain's connections and evidence IDs](samples/images/assets.png)
+
+**Reports** · Check which records and fields LIA verified, then follow citations back to the evidence.
+
+![Report summary with the verification scope and links to the supporting records](samples/images/report.png)
+
+**Report timeline** · Compare the sequence of events with the records cited in each row.
+
+![A report timeline showing source-local times and clickable evidence references](samples/images/timeline.png)
+
+</details>
 
 ## Architecture
 
@@ -286,8 +308,6 @@ Stay tuned for humanity's future technological advances.
 | Model | Qwen4-35B-A3B, UD-IQ4_XS |
 | Context window | 65,536 tokens |
 
-For a sample report, see [samples/REPORT.md](samples/REPORT.md).
-
 ## Notice
 
 LIA is still under development.
@@ -295,6 +315,8 @@ LIA is still under development.
 Although it is designed to minimize errors, it may produce incorrect answers or insufficiently supported findings depending on the LLM and the logs provided.
 
 Do not take the output at face value. Use it appropriately by checking supporting evidence in the original logs and treating the results as input to your investigation decisions.
+
+**Treat the case directory and exports as sensitive.** Indexed data, Pi sessions, traces, reports, and evidence JSON can contain log excerpts, local paths, identifiers, prompts, and model responses. Restrict access and review copies before sharing them. If you use a remote model, investigation data may also be sent to that provider.
 
 ## References
 
