@@ -409,7 +409,7 @@ const RESULT_FIELDS = [
   "review_state", "before_publish", "snapshot", "next_tool", "next_args", "next_page_scope", "pagination_limit", "next_offset", "next_after_id",
   "next_before", "open_todos_next_offset", "offset", "offset_unit", "citation_warning_next_args",
   "field_check_args", "field_check_guidance", "timeline", "timeline_guidance", "no_field_checks_reason",
-  "preview_next_args", "review_progress", "query_scope", "unpassed_checks", "unresolved_citations", "finding_review", "detail_args",
+  "preview_next_args", "identifier_review", "query_scope", "review_progress", "unpassed_checks", "unresolved_citations", "finding_review", "detail_args",
   "publishable", "narrative_assessed_by_core", "missing_citations", "citation_warning_summary", "citation_warning_offset",
   "citation_warning_remaining", "citation_warnings", "citation_repair",
   "check_repair", "failed_checks_omitted", "failed_check_guidance", "failed_check_details_limited",

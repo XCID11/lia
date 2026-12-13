@@ -180,7 +180,7 @@ export class ReportProgress {
   // Only suggest a save once per turn, even if source replacement resets leads.
   observationHint(leads: InvestigationLeads, budget: number) {
     if (this.#observationClosed || this.#reporting || this.#draftStarted || !leads.unsavedReads) return;
-    const hint = "If a material observation is ready, save it now with lia_finding. Use checks on named fields to distinguish actor from target. Compare identifiers across records for claimed links. Leave uncertain links open.";
+    const hint = 'Save material observations with lia_finding. Cite each [E#] separately and list its numeric ID in evidence. For attribution add checks with evidence_id, field, role ("actor", "target" or "outcome") and equals from your claim. For shared identifiers compare equals:{evidence_id,field} without role. Leave uncertain links open.';
     if (Buffer.byteLength(JSON.stringify({ observation_hint: hint })) > budget) return;
     this.#observationClosed = true;
     return hint;

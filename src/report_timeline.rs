@@ -105,6 +105,25 @@ fn time_column(header: &str) -> Option<Clock> {
     }
 }
 
+fn time_cell(cell: &str, event_table: bool) -> Option<String> {
+    let text = cell.trim_matches('*');
+    if !text.contains('`') {
+        return Some(text.to_owned());
+    }
+    // In an explicit event table a timestamp can be typeset as code, with
+    // its clock annotation outside the span. Leave literal examples alone.
+    if !event_table {
+        return None;
+    }
+    let (stamp, suffix) = text.strip_prefix('`')?.split_once('`')?;
+    if stamp.is_empty() || suffix.contains('`') {
+        return None;
+    }
+    let reported = format!("{stamp}{suffix}");
+    parse_time(annotated(&reported).0)?;
+    Some(reported)
+}
+
 impl Clock {
     fn combine(self, other: Self) -> Self {
         match (self, other) {
@@ -116,6 +135,27 @@ impl Clock {
 }
 
 impl Row {
+    // A free-form annotation can obscure the clock basis. An offset in
+    // whole seconds cannot account for a different fractional second.
+    // A matching fraction alone never validates an ambiguous timestamp.
+    fn conflicting_fraction(&self, record: &Value) -> bool {
+        let (stamp, clock) = annotated(&self.reported);
+        if clock != Clock::Unknown
+            || !matches!(self.column_clock, Clock::Unspecified | Clock::Local)
+        {
+            return false;
+        }
+        let Some((time, digits, "local_timestamp")) = parse_time(stamp) else {
+            return false;
+        };
+        let Some((local, _, _)) = record["local_timestamp"].as_str().and_then(parse_time) else {
+            return false;
+        };
+        digits > 0
+            && time.trunc_subsecs(0) == local.trunc_subsecs(0)
+            && time != local.trunc_subsecs(digits)
+    }
+
     fn time(&self) -> Option<(NaiveDateTime, u16, &'static str)> {
         let (stamp, clock) = annotated(&self.reported);
         let (time, digits, key) = parse_time(stamp)?;
@@ -144,6 +184,10 @@ pub(crate) struct TimelineReview {
     pub(crate) matched: usize,
     pub(crate) mismatched: usize,
     pub(crate) unassessed: usize,
+    // Subset of unassessed rows. An indirect citation cannot establish
+    // which individual record supplies a displayed event time.
+    #[serde(default)]
+    pub(crate) missing_record_citations: usize,
     pub(crate) issues: Vec<Value>,
     pub(crate) issues_omitted: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -155,14 +199,14 @@ pub(crate) struct TimelineReview {
 impl Timeline {
     pub(crate) fn scan(markdown: &str, citations: &Citations) -> Self {
         let mut timeline = Self::default();
-        if citations.ids.evidence.is_empty() {
-            return timeline;
-        }
         // Reuse the citation scanner's visibility rules for escaped, linked,
         // and literal examples. Associate by byte span, never by ID proximity.
         let direct = narrative::references(markdown, citations);
+        let mut lines = None;
         let mut quoted = 0;
         let mut header = false;
+        let mut event_table = false;
+        let mut reference_table = false;
         let mut columns = Vec::new();
         let mut column = 0;
         let mut row = 0..0;
@@ -172,6 +216,8 @@ impl Timeline {
                 Event::End(TagEnd::BlockQuote(_)) => quoted -= 1,
                 Event::Start(Tag::TableHead) => {
                     header = true;
+                    event_table = false;
+                    reference_table = false;
                     columns.clear();
                     column = 0;
                 }
@@ -181,17 +227,28 @@ impl Timeline {
                     column = 0;
                 }
                 Event::Start(Tag::TableCell) if quoted == 0 => {
+                    let index = column;
+                    column += 1;
                     let cell = markdown[span].trim();
                     if header {
                         if let Some(clock) = time_column(cell) {
-                            columns.push((column, clock));
+                            columns.push((index, clock));
                         }
-                    } else if let &[(index, column_clock)] = columns.as_slice()
-                        && index == column
-                        && !cell.contains('`')
+                        let name = cell.trim_matches('*').to_ascii_lowercase();
+                        event_table |= matches!(
+                            name.as_str(),
+                            "event" | "event description" | "event time" | "event timestamp"
+                        );
+                        reference_table |= matches!(
+                            name.as_str(),
+                            "evidence" | "evidence reference" | "reference" | "ref"
+                        );
+                    } else if let &[(time_index, column_clock)] = columns.as_slice()
+                        && index == time_index
+                        && let Some(reported) = time_cell(cell, event_table)
                     {
                         let mut refs = direct.range(row.clone()).map(|(_, pair)| *pair);
-                        if let Some((line, first)) = refs.next() {
+                        let (line, ids) = if let Some((line, first)) = refs.next() {
                             let mut ids = vec![first];
                             ids.extend(refs.map(|(_, id)| id));
                             ids.sort_unstable();
@@ -199,15 +256,31 @@ impl Timeline {
                             for id in &ids {
                                 timeline.clocks.entry(*id).or_default();
                             }
-                            timeline.rows.push(Row {
-                                line,
-                                reported: cell.trim_matches('*').to_owned(),
-                                column_clock,
-                                ids,
-                            });
-                        }
+                            (line, ids)
+                        } else {
+                            // Do not infer a record from an arbitrary link or
+                            // from a Finding or query attached to this row.
+                            let source = &markdown[row.clone()];
+                            let example = source.contains('`') || source.contains("\\[");
+                            if !(event_table || (reference_table && !example))
+                                || parse_time(annotated(&reported).0).is_none()
+                            {
+                                continue;
+                            }
+                            let line = lines
+                                .get_or_insert_with(|| {
+                                    crate::report::physical_line_starts(markdown)
+                                })
+                                .partition_point(|&start| start <= row.start);
+                            (line, Vec::new())
+                        };
+                        timeline.rows.push(Row {
+                            line,
+                            reported,
+                            column_clock,
+                            ids,
+                        });
                     }
-                    column += 1;
                 }
                 _ => {}
             }
@@ -230,10 +303,22 @@ impl Timeline {
     pub(crate) fn finish(self) -> TimelineReview {
         let mut mismatched = 0;
         let mut unassessed = 0;
+        let mut missing_record_citations = 0;
         let mut failures = Vec::new();
         let mut skipped = Vec::new();
         let mut matched_rows = Vec::new();
         for row in &self.rows {
+            if row.ids.is_empty() {
+                missing_record_citations += 1;
+                unassessed += 1;
+                if skipped.len() < MAX_ISSUES {
+                    skipped.push(json!({
+                        "line":row.line, "reason":"missing_record_citation",
+                        "reported":timestamp_preview(&row.reported),
+                    }));
+                }
+                continue;
+            }
             let reported = row.time();
             let problem = row.ids.iter().find_map(|id| {
                 let record = &self.clocks[id];
@@ -272,26 +357,33 @@ impl Timeline {
             };
             // A group can legitimately cite context records at other times.
             // Only one unambiguous association can establish a mismatch.
-            let (issues, reason) = if row.ids.len() == 1 && comparison == Some(false) {
-                mismatched += 1;
-                (&mut failures, "timestamp_mismatch")
-            } else {
-                unassessed += 1;
-                let reason = if row.ids.len() > 1 {
-                    "multiple_references"
-                } else if reported.is_none() {
-                    "unsupported_timestamp"
+            let fraction_conflict =
+                reported.is_none() && row.ids.len() == 1 && row.conflicting_fraction(record);
+            let (issues, reason) =
+                if row.ids.len() == 1 && (comparison == Some(false) || fraction_conflict) {
+                    mismatched += 1;
+                    (&mut failures, "timestamp_mismatch")
                 } else {
-                    "clock_unavailable"
+                    unassessed += 1;
+                    let reason = if row.ids.len() > 1 {
+                        "multiple_references"
+                    } else if reported.is_none() {
+                        "unsupported_timestamp"
+                    } else {
+                        "clock_unavailable"
+                    };
+                    (&mut skipped, reason)
                 };
-                (&mut skipped, reason)
-            };
             if issues.len() < MAX_ISSUES {
-                issues.push(json!({
+                let mut issue = json!({
                     "line":row.line, "citation":format!("E{id}"), "reason":reason,
                     "reported":timestamp_preview(&row.reported),
                     "actual":record["original_timestamp"],
-                }));
+                });
+                if fraction_conflict {
+                    issue["comparison"] = json!("fraction_only");
+                }
+                issues.push(issue);
             }
         }
         failures.extend(skipped.into_iter().take(MAX_ISSUES - failures.len()));
@@ -301,6 +393,7 @@ impl Timeline {
             matched: rows - mismatched - unassessed,
             mismatched,
             unassessed,
+            missing_record_citations,
             issues_omitted: mismatched + unassessed - failures.len(),
             issues: failures,
             ..TimelineReview::default()
@@ -350,6 +443,76 @@ mod tests {
             }),
         );
         timeline.finish()
+    }
+
+    #[test]
+    fn event_rows_check_local_fragment_citations_at_displayed_precision() {
+        let result = check(concat!(
+            "## Timeline\n\n",
+            "Timestamp | Event | Evidence reference\n---|---|---\n",
+            "2025-02-03 04:05:06.789 | received | [E1](#evidence) [F4](#analysis)\n",
+            "`2025-02-03 04:05:06.7890124` (local) | posted | [E1](#records)\n",
+            "2025-02-03 04:05:07 | closed | [E2](#references)\n",
+            "`2025-02-03T03:05:06Z` | verified | [E2](#references)\n",
+            "2025-02-03 04:05:06 (unspecified basis) | changed | [E2](#references)\n",
+        ));
+        assert_eq!((result.rows, result.matched, result.mismatched), (5, 2, 2));
+        assert_eq!(result.missing_record_citations, 0);
+        assert_eq!(result.issues[0]["line"], 6);
+        assert_eq!(result.issues[0]["citation"], "E1");
+        assert_eq!(result.issues[1]["citation"], "E2");
+        assert_eq!(result.issues[2]["reason"], "unsupported_timestamp");
+    }
+
+    #[test]
+    fn prose_in_time_cells_cannot_hide_conflicting_fractions_or_establish_a_clock() {
+        let review = check(concat!(
+            "Time | Event | Ref\n---|---|---\n",
+            "2025-02-03 04:05:06.781 (next item) | posted | [E1](#details)\n",
+            "2025-02-03 04:05:06.789 (first item) | sent | [E1](#details)\n",
+            "2025-02-03 04:05:06 (another time) | edited | [E1](#details)\n",
+        ));
+        assert_eq!(
+            (review.mismatched, review.unassessed, review.matched),
+            (1, 2, 0)
+        );
+        assert_eq!(review.issues[0]["comparison"], "fraction_only");
+    }
+
+    #[test]
+    fn dated_rows_without_direct_citations_are_unassessed_even_without_any_records() {
+        let result = check(concat!(
+            "## Timeline\r\n\r\n",
+            "Event | Timestamp | Evidence reference\r\n---|---|---\r\n",
+            "received | 2025-02-03 04:05:06 | [E1](other.md#records)\r\n",
+            "posted | 2025-02-03 04:05:07 | [F2](#analysis)\r\n",
+            "closed | 2025-02-03 04:05:08 | [Q2]\r\n",
+            "verified | 2025-02-03 04:05:09 (local) | —\r\n",
+            "pending | unknown | [Q3]\r\n\r\n",
+            "Time | Evidence\r\n---|---\r\n",
+            "2025-02-03 04:05:10 | [record](#E1)\r\n",
+        ));
+        assert_eq!((result.rows, result.matched, result.mismatched), (5, 0, 0));
+        assert_eq!(result.missing_record_citations, 5);
+        assert_eq!(result.unassessed, 5);
+        for (issue, line) in result.issues.iter().zip([5, 6, 7, 8, 13]) {
+            assert_eq!(issue["line"], line);
+            assert_eq!(issue["reason"], "missing_record_citation");
+            assert!(issue.get("citation").is_none());
+        }
+        assert_eq!(result.issues[0]["reported"], "2025-02-03 04:05:06");
+    }
+
+    #[test]
+    fn missing_references_are_bounded_and_do_not_hide_a_later_conflict() {
+        let mut body = String::from("Timestamp | Event\n---|---\n");
+        body.push_str(&"2025-02-03 04:05:06 | changed\n".repeat(MAX_ISSUES + 2));
+        body.push_str("2025-02-03 04:05:11 | posted [E1]\n");
+        let result = check(&body);
+        assert_eq!(result.missing_record_citations, MAX_ISSUES + 2);
+        assert_eq!(result.mismatched, 1);
+        assert_eq!(result.issues[0]["reason"], "timestamp_mismatch");
+        assert_eq!(result.issues_omitted, 3);
     }
 
     #[test]
@@ -446,6 +609,9 @@ mod tests {
     #[test]
     fn ignores_non_event_columns_and_literal_examples() {
         let result = check(concat!(
+            "Time | Count\n---|---\n2025-02-03 04:05:11 | 4 [Q1]\n\n",
+            "Event time | Event\n---|---\nunknown | not observed\n\n",
+            "> Timestamp | Event\n> ---|---\n> 2025-02-03 04:05:11 | example\n\n",
             "Date due | Evidence\n---|---\n2025-02-03 04:05:11 | [E1]\n\n",
             "> Time | Evidence\n> ---|---\n> 2025-02-03 04:05:11 | [E1]\n\n",
             "```\nTime | Evidence\n---|---\n2025-02-03 04:05:11 | [E1]\n```\n\n",

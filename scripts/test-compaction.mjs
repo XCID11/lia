@@ -260,6 +260,7 @@ test("an observation suggestion waits for distinct verified reads, fits the resp
   assert.equal(hint(16), undefined);
   const message = hint();
   assert.match(message, /lia_finding.*actor.*target.*identifiers/);
+  assert.match(message, /evidence_id.*role.*outcome.*equals/);
   assert.doesNotMatch(message, /untrusted|E[1-9]/);
   leads.reset();
   leads.observe("read", batch);
@@ -450,7 +451,8 @@ test("a review preview cursor survives compaction only for its live draft", asyn
   const path = "draft.md", snapshot = "a".repeat(64), draft_sha256 = "b".repeat(64);
   const review = { ...result("review", {
     path, draft_sha256, snapshot, review_state: "publishable", review_progress: { current_check_count: 2 },
-    before_publish: { fields_except_original_time: { single_field_records: 2 } },
+    before_publish: { fields_except_original_time: { single_field_records: 2 },
+      identifiers: { not_found: 1 }, query_period_warnings: 2, unassessed_timeline_rows: 3 },
     preview_next_args: { path, snapshot, offset: 13 },
   }), toolName: "lia_report_review" };
   const runtime = fixture({ history: [user, review] });
@@ -458,6 +460,7 @@ test("a review preview cursor survives compaction only for its live draft", asyn
   const outline = async () => (await runtime.project()).messages.find(m => m.customType === "lia.case-context").content;
   assert.match(await outline(), /checks on this revision: 2/);
   assert.match(await outline(), /Check decisive roles.*lia_finalize_report/);
+  assert.match(await outline(), /identifiers, period warnings, unassessed timestamps/);
   assert.ok((await outline()).includes(`offset 13, snapshot ${snapshot}`));
   const edited = { ...result("edit", { path, sha256: "c".repeat(64) }), toolName: "lia_work_write" };
   runtime.branch.push({ type: "message", message: edited });

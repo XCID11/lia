@@ -2464,15 +2464,42 @@ pub(crate) fn read_citation_metadata(
     record_ids: &[i64],
     cancelled: &AtomicBool,
 ) -> Result<Vec<Evidence>> {
+    read_citation_spans(conn, record_ids, 0, cancelled)
+}
+
+/// Capture complete small records during the metadata authentication pass.
+/// A positive sample budget marks every unsampled payload as truncated.
+pub(crate) fn read_citation_spans(
+    conn: &Connection,
+    record_ids: &[i64],
+    sample_bytes: usize,
+    cancelled: &AtomicBool,
+) -> Result<Vec<Evidence>> {
     let mut results = BTreeMap::new();
+    let mut remaining = sample_bytes.min(MAX_EVIDENCE_BYTES / 3);
     let mut bytes = 0;
     for batch in record_ids.chunks(CITATION_METADATA_BATCH) {
         ensure!(
             !cancelled.load(Ordering::Relaxed),
             "Evidence verification cancelled"
         );
-        let rows = load_evidence_records(conn, batch, None, EvidenceMode::CitationMetadata)?;
-        for row in rows.values() {
+        let mut rows = load_evidence_records(conn, batch, None, EvidenceMode::CitationMetadata)?;
+        for row in rows.values_mut() {
+            if sample_bytes > 0
+                && let Some(span) = &mut row.span
+            {
+                // Only restore lengths validated by EvidenceSpan::from_record.
+                // The metadata query still requests at most one cached character.
+                if !row.evidence.truncated
+                    && row.evidence.byte_length <= MAX_CITATION_REVIEW_RECORD_BYTES
+                    && let Some(left) = remaining.checked_sub(row.evidence.byte_length as usize)
+                {
+                    span.captured_bytes = row.evidence.byte_length as usize;
+                    span.truncated = false;
+                    remaining = left;
+                }
+                row.evidence.truncated = span.truncated;
+            }
             bytes += std::mem::size_of::<EvidenceRead>()
                 + row.evidence.path.len()
                 + row.evidence.sha256.len()
@@ -5003,6 +5030,14 @@ mod tests {
         assert_eq!(review[0].raw_message, "second");
         let metadata = read_citation_metadata(&conn, &[2], &cancelled)?;
         assert_eq!(metadata[0].raw_message, "s");
+        let samples = read_citation_spans(&conn, &[1, 2], 6, &cancelled)?;
+        assert_eq!(samples[0].raw_message, "first");
+        assert!(!samples[0].truncated);
+        assert!(samples[1].truncated);
+        assert_eq!(samples[1].raw_message, "s");
+        let sampled = read_citation_spans(&conn, &[2], 128, &cancelled)?;
+        assert_eq!(sampled[0].raw_message, "second");
+        assert!(!sampled[0].truncated && !sampled[0].materialized);
         for item in [&review[0], &metadata[0]] {
             assert_eq!(item.original_status, "verified");
             assert!(!item.materialized);

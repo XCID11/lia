@@ -2620,7 +2620,13 @@ fn execute(
                 },
                 session,
             )?;
-            let mut saved = json!({"id": id, "review_status": "unreviewed"});
+            let mut saved = json!({"id": id, "review_status": "unreviewed",
+                "evidence":input.evidence, "narrative_assessed_by_core":false});
+            if verified.is_null() && !input.evidence.is_empty() {
+                saved["check_guidance"] = json!(
+                    "No field checks submitted. For an attribution, verify the actor, target and outcome separately. Check a shared identifier on both records for a link. Use checks in lia_edit_node when correcting this Finding or in lia_report_review before publication."
+                );
+            }
             attach_observation_checks(&mut saved, verified);
             Ok(saved)
         }

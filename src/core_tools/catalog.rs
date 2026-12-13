@@ -284,7 +284,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "fields":selected_fields,
             "decode_json":decode_json
         }), json!([])),
-        ("finding", "Save a material observation early. Include numeric evidence for each [E#] and query_ids or [Q#] for saved results. Use checks for important attributions and links.", json!({
+        ("finding", "Save a material observation. Cite each [E#] separately in body and include its numeric ID in evidence. Use [Q#] for saved results. Check attributions and links.", json!({
             "kind":{"type":"string","enum":["fact","hypothesis","finding","evidence"],
                 "description":"Use fact for direct observations, hypothesis for untested explanations, finding for supported interpretations, evidence for supporting details."},
             "title":{"type":"string"}, "body":{"type":"string"},

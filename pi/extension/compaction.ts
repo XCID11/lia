@@ -83,11 +83,18 @@ export class DraftProgress {
         case "checks_pending":
           this.#reviewAction = "Reconcile failed checks with the draft and originals. Use replace_check for a corrected comparison.";
           break;
-        case "publishable":
-          this.#reviewAction = object(data.before_publish) && object(data.before_publish.fields_except_original_time)
-            ? "Some records had one or no fields checked beyond time. Check decisive roles, links and effects or qualify them before lia_finalize_report."
+        case "publishable": {
+          const limits = object(data.before_publish) ? data.before_publish : {};
+          const alerts = [];
+          if (object(limits.identifiers)) alerts.push("unsupported or unchecked identifiers");
+          if (limits.query_period_warnings || limits.source_period_warning) alerts.push("period warnings");
+          if (limits.unassessed_timeline_rows) alerts.push("unassessed timestamps");
+          const assessment = object(limits.fields_except_original_time) || object(limits.additional_check_args)
+            ? "Check decisive roles, links and effects or qualify them before lia_finalize_report."
             : "Once claims and warnings are assessed, use lia_finalize_report. Reopen only specific unresolved points.";
+          this.#reviewAction = alerts.length ? `Review ${alerts.join(", ")}. ${assessment}` : assessment;
           break;
+        }
         default:
           this.#reviewAction = undefined;
       }

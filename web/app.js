@@ -487,11 +487,12 @@ function reportLine(line, start, refs, reportId, end = line.length) {
   const content = [];
   const text = line.slice(start, end);
   let previous = 0;
-  for (const match of text.matchAll(/\*\*([^*]+)\*\*|\x60([^\x60]+)\x60|\[[EFQ]\d+\]/gu)) {
-    const [label, bold, code] = match;
+  for (const match of text.matchAll(/\*\*([^*]+)\*\*|\x60([^\x60]+)\x60|(\[[EFQ]\d+\])(?:\(#[^()\s]+\))?/gu)) {
+    const [token, bold, code, reference] = match;
+    const label = reference ?? token;
     const position = start + match.index;
     content.push(text.slice(previous, match.index));
-    previous = match.index + label.length;
+    previous = match.index + token.length;
     if (bold) {
       // A bold span may contain citations. Keep their original UTF-16 offsets.
       content.push(element("strong", "", reportLine(line, position + 2, refs, reportId, position + label.length - 2)));
@@ -509,7 +510,7 @@ function reportLine(line, start, refs, reportId, end = line.length) {
     const citation = refs?.get(position);
     const prefix = { evidence: "E", finding: "F", query: "Q" }[citation?.kind];
     if (!prefix || label !== `[${prefix}${citation.id}]`) {
-      content.push(label);
+      content.push(token);
       continue;
     }
     if (citation.kind === "query") {

@@ -16,6 +16,7 @@ use crate::{
     projection::{self, EvidenceProjection, Selection},
     query,
     report::{self, CitationWarning, CitationWarningKind, Citations},
+    report_identifiers::Identifiers,
     report_measurement::{RenderedReport, ReportPosition},
     report_timeline::{Timeline, TimelineReview},
     runtime::evidence_excerpt,
@@ -235,6 +236,7 @@ pub(crate) struct MechanicalReview {
     pub(crate) timeline: TimelineReview,
     pub(crate) indexed_sources: Option<Value>,
     pub(crate) query_scope: Option<Value>,
+    pub(crate) identifier_review: Option<Value>,
     pub(crate) missing: Vec<String>,
     pub(crate) checks: Option<Value>,
 }
@@ -320,9 +322,13 @@ impl ReviewScope {
         &self,
         conn: &Connection,
         state: &State,
-        mut timeline: Timeline,
+        markdown: &str,
+        citations: &Citations,
         cancelled: &AtomicBool,
     ) -> Result<(MechanicalReview, Value)> {
+        let mut timeline = Timeline::scan(markdown, citations);
+        timeline.scan_findings(&self.findings);
+        let mut identifiers = Identifiers::scan(markdown, &self.findings);
         // A compact cross-check for citations outside the visible preview page.
         // Omit whole entries when full so a shortened selector cannot change its meaning.
         let mut entries = serde_json::Map::new();
@@ -379,9 +385,17 @@ impl ReviewScope {
                 }
             }
         }
-        for record in ingest::read_citation_metadata(conn, &known, cancelled)? {
+        let sample_bytes = identifiers.sample_bytes();
+        for record in ingest::read_citation_spans(conn, &known, sample_bytes, cancelled)? {
             source_ids.insert(record.source_id);
             let audit = evidence_audit(&record);
+            if sample_bytes > 0
+                && audit.is_verified()
+                && !record.truncated
+                && record.payload_available
+            {
+                identifiers.observe(record.record_id, &record.raw_message);
+            }
             budget.stored(&audit)?;
             evidence.insert(record.record_id, audit);
             include(
@@ -406,6 +420,7 @@ impl ReviewScope {
             }
         }
         let mut measures = serde_json::Map::new();
+        let mut selectors = BTreeMap::new();
         let mut zero_counts = 0;
         let mut time_bounded = 0;
         let mut measure_bytes = 1280usize;
@@ -464,20 +479,36 @@ impl ReviewScope {
                         measure_bytes = left;
                     }
                     include(label, summary, None)?;
+                    if citations.ids.queries.contains(&id) {
+                        let mut bounds = json!({});
+                        for key in ["within", "interval", "local_interval", "id"] {
+                            if !query["selector"][key].is_null() {
+                                bounds[key] = json!(true);
+                            }
+                        }
+                        for key in ["from", "to", "local_from", "local_to"] {
+                            if let Some(bound) = query["selector"][key].as_str() {
+                                bounds[key] = json!(bound);
+                            }
+                        }
+                        selectors.insert(id, bounds);
+                    }
                 }
                 Err(error) if error.is::<StateItemNotFound>() => missing.push(label),
                 Err(error) => return Err(error),
             }
         }
-        Ok((
+        let finding_records = self
+            .findings
+            .iter()
+            .map(|(&id, finding)| (id, ids(&finding["evidence"])))
+            .filter(|(_, records)| !records.is_empty())
+            .collect();
+        let mut review =
             MechanicalReview {
                 evidence,
-                finding_records: self
-                    .findings
-                    .iter()
-                    .map(|(&id, finding)| (id, ids(&finding["evidence"])))
-                    .filter(|(_, records)| !records.is_empty())
-                    .collect(),
+                identifier_review: identifiers.finish(&self.evidence, &finding_records),
+                finding_records,
                 timeline: timeline.finish(),
                 indexed_sources: review_source_bounds(conn, &source_ids)?,
                 query_scope: (!self.queries.is_empty()).then(|| json!({
@@ -492,9 +523,14 @@ impl ReviewScope {
                 })),
                 missing,
                 checks: None,
-            },
-            json!({"entries":entries, "omitted":omitted}),
-        ))
+            };
+        if let Some(scope) = &mut review.query_scope
+            && let Some(warnings) =
+                crate::report_period::query_warnings(markdown, citations, &selectors)
+        {
+            scope["period_warnings"] = warnings;
+        }
+        Ok((review, json!({"entries":entries, "omitted":omitted})))
     }
 }
 
@@ -743,9 +779,7 @@ pub(crate) fn read(
         result["investigation_review"] = investigation_review(state, markdown, &citations, &scope);
     }
     if request.verify_all {
-        let mut timeline = Timeline::scan(markdown, &citations);
-        timeline.scan_findings(&scope.findings);
-        let (mut checked, index) = scope.verify(conn, state, timeline, cancelled)?;
+        let (mut checked, index) = scope.verify(conn, state, markdown, &citations, cancelled)?;
         if let Some(sources) = &mut checked.indexed_sources
             && let Some(warning) = crate::report_period::review(markdown, sources)
         {
@@ -767,6 +801,23 @@ pub(crate) fn read(
             .issues
             .iter_mut()
             .chain(&mut checked.timeline.timestamp_warnings)
+            .chain(
+                checked
+                    .identifier_review
+                    .as_mut()
+                    .and_then(|review| review["items"].as_array_mut())
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(
+                checked
+                    .query_scope
+                    .as_mut()
+                    .and_then(|scope| scope.get_mut("period_warnings"))
+                    .and_then(|warnings| warnings["items"].as_array_mut())
+                    .into_iter()
+                    .flatten(),
+            )
             .chain(
                 checked
                     .indexed_sources
@@ -3084,11 +3135,13 @@ mod tests {
             query_card(&state, pattern_counts)?["measurement_basis"],
             "scope_records"
         );
-        let citations = Citations::scan(&format!("[Q{saved_page}] [Q{large}]"));
+        let body = format!("[Q{saved_page}] [Q{large}]");
+        let citations = Citations::scan(&body);
         let (_, index) = ReviewScope::read(&state, &citations)?.verify(
             &conn,
             &state,
-            Timeline::default(),
+            &body,
+            &citations,
             &AtomicBool::new(false),
         )?;
         let entry = &index["entries"][format!("Q{saved_page}")];

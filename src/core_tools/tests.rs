@@ -2148,11 +2148,14 @@ fn partial_review_surfaces_shared_records_query_scope_and_stale_clocks() -> Resu
             "source":1,"field":"category","local_to":"2025-01-02T10:00:03","save":true
         }),
     )?;
-    context.execute(
+    let saved = context.execute(
         "finding",
         &json!({"kind":"hypothesis","title":"Origin",
         "body":"Check the origin at 10:00:09 [E2] against [Q1].","evidence":[1,2]}),
     )?;
+    assert_eq!(saved["evidence"], json!([1, 2]));
+    assert_eq!(saved["narrative_assessed_by_core"], false);
+    assert!(saved["check_guidance"].is_string());
     context.execute(
         "finding",
         &json!({"kind":"fact","title":"Dispatch",
@@ -2164,7 +2167,9 @@ fn partial_review_surfaces_shared_records_query_scope_and_stale_clocks() -> Resu
         "| Investigation time range | 2025-01-02 10:00:01 through 2025-01-02 10:00:10 |\n\n",
         "Origin pending [F1]. Dispatches [F2]. A saved page [Q3]. A time window [Q4].\n\n",
         "{{lia:zero Q2}}\n\n",
-        "An entry at 10:00:04 [E3]."
+        "An entry at 10:00:04 [E3].\n\n",
+        "0 dispatches on 2025-01-01 [Q3].\n",
+        "Unconfirmed identifier `d9a4232c-7099-444f-94fb-609ca3ef1bc9`.\n"
     );
     context.execute("work_write", &json!({"path":path,"content":body}))?;
     let review = context.execute(
@@ -2175,6 +2180,17 @@ fn partial_review_surfaces_shared_records_query_scope_and_stale_clocks() -> Resu
         ]}),
     )?;
     let scope = &review["query_scope"];
+    assert_eq!(scope["period_warnings"]["items"][0]["draft_line"], 13);
+    assert_eq!(review["before_publish"]["query_period_warnings"], 1);
+    assert_eq!(
+        review["before_publish"]["source_period_warning"]["draft_line"],
+        5
+    );
+    assert_eq!(review["before_publish"]["identifiers"]["not_found"], 1);
+    let literal = &review["identifier_review"]["items"][0];
+    assert_eq!(literal["draft_line"], 14);
+    assert_eq!(literal["checked"], 3);
+    assert_eq!(literal["status"], "not_found_in_cited_records");
     // Q1 is linked by F1, Q2 is rendered from a zero-count marker,
     // Q3 is a search page and Q4 is a directly cited aggregation.
     assert_eq!(
@@ -2271,6 +2287,8 @@ fn partial_review_surfaces_shared_records_query_scope_and_stale_clocks() -> Resu
     let audit = &saved["mechanical_review"];
     assert_eq!(audit["coverage"], *coverage);
     assert_eq!(audit["query_scope"], *scope);
+    assert_eq!(audit["identifier_review"], review["identifier_review"]);
+    assert_eq!(audit["identifier_review"], checked["identifier_review"]);
     assert_eq!(audit["timeline"], checked["timeline"]);
     assert_eq!(audit["narrative_assessed_by_core"], false);
     Ok(())
@@ -2307,7 +2325,7 @@ fn timeline_and_original_fields_gate_publication_independently() -> Result<()> {
     let draft = concat!(
         "# Status\n\n{{lia:table Q1 rows=1}}\n\n",
         "| Timestamp | Phase | Ref |\n| --- | --- | --- |\n",
-        "| 2025-05-10 02:04:05.123456788 | held | [E1] |\n",
+        "| 2025-05-10 02:04:05.123456788 | held | [E1](#details) |\n",
         "| 2025-05-10 02:04:07 | ready | [E2] |\n",
     );
     let written = context.execute("work_write", &json!({"path":path,"content":draft}))?;
@@ -2605,6 +2623,7 @@ fn role_checks_guard_observations_and_review_links_independently() -> Result<()>
     assert_eq!(saved["id"], 1);
     assert_eq!(saved["review_status"], "unreviewed");
     assert_eq!(saved["verified_fields_at_save"]["checks"], checks);
+    assert!(saved.get("check_guidance").is_none());
     let edit =
         json!({"id":1,"body":"Reversed","checks":reversed["checks"],"decode_json":["/attributes"]});
     assert!(context.execute("edit_node", &edit).is_err());
@@ -2634,11 +2653,11 @@ fn role_checks_guard_observations_and_review_links_independently() -> Result<()>
         labels["before_publish"]["claim_checks"],
         json!({"actor":0,"target":0,"outcome":0,"compared_pairs":0})
     );
-    let failed = context.execute(
-        "report_review",
-        &json!({"path":path,
-        "checks":[reversed["checks"][0]],"decode_json":["/attributes"]}),
-    )?;
+    let mut additional = labels["before_publish"]["additional_check_args"].clone();
+    assert_eq!(additional["add_checks"], true);
+    additional["checks"] = json!([reversed["checks"][0]]);
+    additional["decode_json"] = json!(["/attributes"]);
+    let failed = context.execute("report_review", &additional)?;
     assert_eq!(failed["publishable"], false);
     assert!(context.execute("finalize_report", &publish).is_err());
     let mut repair = failed["failed_checks"][0]["replace_check"].clone();

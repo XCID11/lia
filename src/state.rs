@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::report::Citations;
+use crate::report::{CitationWarningKind, Citations, parse_reference};
 
 const SCHEMA_VERSION: i64 = 12;
 pub(crate) const MAX_EVIDENCE: usize = 100;
@@ -1030,15 +1031,14 @@ impl State {
         let evidence = evidence_json(citations.records, false)?;
         let explicit_queries =
             merge_citation_ids(&[], citations.queries, "saved query", MAX_QUERY_EVIDENCE)?;
-        let query_ids = if category == "finding" && session.is_some() {
+        let query_ids = if category == "finding" {
             let body_citations = finding_body_citations(body, citations.records)?;
-            effective_query_ids(&explicit_queries, &body_citations)?
+            let ids = effective_query_ids(&explicit_queries, &body_citations)?;
+            validate_finding_support(citations.records, &ids)?;
+            ids
         } else {
             explicit_queries.clone()
         };
-        if category == "finding" {
-            validate_finding_support(citations.records, &query_ids)?;
-        }
         self.with_write_transaction(|db| {
             validate_saved_query_ids(db, &query_ids)?;
             let query_ids = serde_json::to_string(&query_ids)?;
@@ -2869,12 +2869,46 @@ fn validate_finding_support(evidence: &[i64], queries: &[i64]) -> Result<()> {
 fn finding_body_citations(body: &str, evidence: &[i64]) -> Result<Citations> {
     const MAX_MISSING_REFS: usize = 20;
     let citations = Citations::parse_visible(body)?;
-    let missing = citations
+    let mut missing = citations
         .ids
         .evidence
         .iter()
         .filter(|id| !evidence.contains(id))
-        .collect::<Vec<_>>();
+        .copied()
+        .collect::<BTreeSet<_>>();
+    // A bare ID can be an ordinary label. Check explicit groups and
+    // parenthetical records without turning prose into new evidence links.
+    for warning in Citations::scan(body).warnings() {
+        let token = &body[warning.byte_start..warning.byte_end];
+        if !token.contains('E') {
+            continue;
+        }
+        let label = match warning.kind {
+            CitationWarningKind::Group | CitationWarningKind::Range => bail!(
+                "Invalid arguments: Finding body uses {} on line {}. Cite each selected record separately as [E#] and include its numeric ID in evidence.",
+                warning.candidate,
+                warning.line
+            ),
+            CitationWarningKind::Malformed => {
+                token.trim_matches(['(', ')', '\u{FF08}', '\u{FF09}', ' ', '\t'])
+            }
+            CitationWarningKind::Bare => {
+                let before = body[..warning.byte_start].trim_end_matches([' ', '\t']);
+                let after = body[warning.byte_end..].trim_start_matches([' ', '\t']);
+                if !before.ends_with(['(', '\u{FF08}'])
+                    || !after.starts_with([',', ';', '\u{3001}', '\u{FF0C}', '\u{FF1B}'])
+                {
+                    continue;
+                }
+                token
+            }
+        };
+        if let Some(('E', id)) = parse_reference(label)
+            && !evidence.contains(&id)
+        {
+            missing.insert(id);
+        }
+    }
     if !missing.is_empty() {
         // Give the caller one repair for a whole batch, without echoing the body.
         let refs = missing
@@ -3298,6 +3332,106 @@ mod tests {
             .to_string();
         assert!(error.contains("[E20] and 3 more"));
         assert!(!error.contains("[E21]"));
+    }
+
+    #[test]
+    fn finding_evidence_groups_require_individual_citations() -> Result<()> {
+        let state = in_memory()?;
+        for shorthand in [
+            "(E8/E9/E10, details)",
+            "E8-E10",
+            "[E8]–[E10]",
+            "E8..E9223372036854775807",
+            "(E8, E9)",
+            "E8, E9",
+            "[Q2/E8]",
+        ] {
+            let body = format!("Private observation {shorthand}.");
+            let error = state
+                .record_model_finding(
+                    "fact",
+                    "Observation",
+                    &body,
+                    NodeCitations::records(&[7]),
+                    "fixture",
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("[E#]") && error.contains("evidence"),
+                "{error}"
+            );
+            assert!(!error.contains("Private"));
+        }
+        assert_eq!(state.findings(None, 10, 0, None)?["items"], json!([]));
+        assert!(finding_body_citations("E8-E10", &[8, 9, 10]).is_err());
+        finding_body_citations("[E8] [E9] [E10]", &[8, 9, 10])?;
+        Ok(())
+    }
+
+    #[test]
+    fn finding_parenthetical_records_must_remain_linked_on_edit() -> Result<()> {
+        let state = in_memory()?;
+        let body = "Checked (E8, details), ( E9 ) and [E10](#record).";
+        let error = state
+            .record_model_finding(
+                "fact",
+                "Observation",
+                body,
+                NodeCitations::records(&[7]),
+                "fixture",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("[E8] [E9] [E10]"), "{error}");
+        let id = state.record_model_finding(
+            "fact",
+            "Observation",
+            body,
+            NodeCitations::records(&[8, 9, 10]),
+            "fixture",
+        )?;
+        state.review_finding(id, "confirm", "analyst", "Verified")?;
+        let before = state.finding_page_by_id(id)?;
+        let reviews = state.finding_reviews(id, 10, 0)?;
+        let history = state.activity_page(10, None)?;
+        for edit in [
+            NodeEdit {
+                records: CitationEdit {
+                    remove: &[8],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            NodeEdit {
+                body: Some("Checked E8/E11."),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                state
+                    .edit_node(id, "finding", edit, "analyst", |_| Ok(()))
+                    .is_err()
+            );
+            assert_eq!(state.finding_page_by_id(id)?, before);
+            assert_eq!(state.finding_reviews(id, 10, 0)?, reviews);
+            assert_eq!(state.activity_page(10, None)?, history);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finding_literals_and_uncertain_identifiers_are_not_evidence() -> Result<()> {
+        let body = concat!(
+            "Error E123. Codes CUST-E1-E2 and /tmp/E1/E2.\n",
+            "Examples `(E1, text) E2/E3`, \\(E4, literal), \\[E5, E6] and <code>E7-E8</code>.\n",
+            "External [E9/E10](https://example.test/) and [E11](https://example.test/).\n\n",
+            "> Original E12-E13 and (E14, raw).\n\n",
+            "~~~text\n(E15/E16, example)\n~~~\n\n",
+            "Supported by [E7](#record) and [Q2](#summary).",
+        );
+        let citations = finding_body_citations(body, &[7])?;
+        assert_eq!(citations.ids.queries, [2].into());
+        Ok(())
     }
 
     #[test]

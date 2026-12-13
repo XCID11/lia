@@ -373,6 +373,7 @@ struct Capture {
     timeline: TimelineReview,
     indexed_sources: Option<Value>,
     query_scope: Option<Value>,
+    identifier_review: Option<Value>,
     checked_at: Option<DateTime<Utc>>,
     invalidated: bool,
 }
@@ -392,6 +393,8 @@ pub(crate) struct Receipt<'a> {
     coverage: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     query_scope: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identifier_review: Option<&'a Value>,
     timeline: &'a TimelineReview,
     #[serde(skip_serializing_if = "Option::is_none")]
     no_field_checks_reason: Option<&'a str>,
@@ -626,6 +629,7 @@ impl Reviews {
             timeline: TimelineReview::default(),
             indexed_sources: None,
             query_scope: None,
+            identifier_review: None,
             checked_at: None,
             invalidated: false,
         };
@@ -728,6 +732,7 @@ impl Reviews {
             unverified_at_review: capture.unverified_at_review(),
             coverage: capture.coverage(&ledger, &matched),
             query_scope: capture.query_scope.as_ref(),
+            identifier_review: capture.identifier_review.as_ref(),
             timeline: &capture.timeline,
             no_field_checks_reason: capture.field_exception(&matched),
             resolved_unverified_checks: ledger
@@ -991,6 +996,7 @@ impl Capture {
             self.timeline = verified.timeline;
             self.indexed_sources = verified.indexed_sources;
             self.query_scope = verified.query_scope;
+            self.identifier_review = verified.identifier_review;
             self.missing_citations = verified.missing;
             self.checked_at = Some(Utc::now());
             verified.checks
@@ -1247,13 +1253,16 @@ impl Capture {
         if let Some(scope) = &self.query_scope {
             page["query_scope"] = scope.clone();
         }
+        if let Some(identifiers) = &self.identifier_review {
+            page["identifier_review"] = identifiers.clone();
+        }
         if self.timeline.mismatched > 0
             || self.timeline.unassessed > 0
             || !self.timeline.timestamp_warnings.is_empty()
             || self.timeline.timestamp_warnings_omitted > 0
         {
             page["timeline_guidance"] = json!(
-                "For timestamp_mismatch, verify the entire claim and citation against the original before changing a time. For out_of_order, check the row order and all claims about sequence or cause. For multiple_references, compare each cited timestamp and split distinct events into separate rows. Inspect unassessed rows and timestamp_warnings. Correct the draft and stale Findings, then review again."
+                "For timestamp_mismatch, verify the whole claim against the original. fraction_only means the fractional seconds disagree even with the clock unresolved. Move notes out of time cells. For missing_record_citation, cite the exact [E#] if available. Split distinct events. Inspect order, unassessed rows and timestamp_warnings before inferring a sequence. Correct the draft and stale Findings, then review again."
             );
         }
         if let Some(offset) = self.next_offset {
@@ -1306,6 +1315,35 @@ impl Capture {
         let missing = fields["verified_records_unchecked"].as_u64().unwrap_or(0);
         let mut limits = json!({});
         let mut guidance = Vec::new();
+        if self.timeline.unassessed > 0 {
+            limits["unassessed_timeline_rows"] = json!(self.timeline.unassessed);
+            limits["missing_record_citations"] = json!(self.timeline.missing_record_citations);
+            guidance.push("Check unassessed event times or state their limits.");
+        }
+        if let Some(warning) = self
+            .indexed_sources
+            .as_ref()
+            .and_then(|v| v.get("period_warning"))
+        {
+            limits["source_period_warning"] = warning.clone();
+            guidance.push("Compare the report interval with indexed extrema.");
+        }
+        if let Some(warnings) = self
+            .query_scope
+            .as_ref()
+            .and_then(|v| v.get("period_warnings"))
+        {
+            limits["query_period_warnings"] = warnings["total"].clone();
+            guidance.push("Inspect query_scope.period_warnings. Recount with the claimed bounds or correct the stated scope.");
+        }
+        if let Some(ids) = &self.identifier_review
+            && (ids["not_found"] != 0 || ids["incomplete"] != 0 || ids["unreviewed"] != 0)
+        {
+            limits["identifiers"] = json!({"not_found":ids["not_found"], "incomplete":ids["incomplete"], "unreviewed":ids["unreviewed"]});
+            guidance.push(
+                "See identifier_review. Trace each unsupported literal to a source or remove it.",
+            );
+        }
         if matched {
             let claims = &coverage["claim_checks_at_review"]["totals"];
             limits["claim_checks"] = claims.clone();
@@ -1317,6 +1355,15 @@ impl Capture {
             }
             if self.evidence.len() > 1 && claims["compared_pairs"] == 0 {
                 guidance.push("No record pairs compared beyond time. For claimed links compare scoped identifiers with equals:{evidence_id,field} or leave the link open.");
+            }
+            if claims["actor"] == 0
+                || claims["target"] == 0
+                || claims["outcome"] == 0
+                || (self.evidence.len() > 1 && claims["compared_pairs"] == 0)
+            {
+                limits["additional_check_args"] = json!({"path":self.request.path,
+                    "expected_sha256":self.revision.draft_sha256, "add_checks":true});
+                guidance.push("For material claims use lia_report_review with additional_check_args plus checks. Supply evidence_id, field, role and the claimed value as equals. Omit role for pairs.");
             }
         }
         if matched && (single > 0 || missing > 0) {
@@ -1550,6 +1597,7 @@ mod tests {
         let verified = MechanicalReview {
             indexed_sources: None,
             query_scope: None,
+            identifier_review: None,
             finding_records: BTreeMap::new(),
             timeline: TimelineReview::default(),
             evidence: reviewed_records(&page)?.into_iter().collect(),

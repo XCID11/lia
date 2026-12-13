@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -60,19 +60,20 @@ static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([EFQ])([+-]?[0
 static UNBRACKETED_MARKER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([EFQ])([+-]?[0-9]+)").unwrap());
 static COMPOUND_MARKER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?x)(?P<open>[\[(\x{FF08}\x{FF3B}][\x20\t]*)? (?P<first>[EFQ][0-9]+)",
-        r"(?P<tail>(?:(?:[\x20\t]*(?:\.{2,3}|[-–—−~\x{301C}\x{FF5E}…,\x{3001}\x{FF0C};\x{FF1B}/\x{FF0F}])[\x20\t]*|[\x20\t]+)[EFQ]?[0-9]+)+)",
-        r"(?P<close>[\x20\t]*[\])\x{FF09}\x{FF3D}])?",
-    )).unwrap()
-});
-static COMPOUND_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[EFQ]?[0-9]+").unwrap());
-static BRACKETED_RANGE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"\[[EFQ][0-9]+\](?:[ \t]*(?:\.{2,3}|[-–—−~\x{301C}\x{FF5E}…])[ \t]*\[[EFQ][0-9]+\])+",
-    )
+    let open = r"(?P<open>[\[(\x{FF08}\x{FF3B}])[\x20\t]*";
+    let close = r"[\x20\t]*(?P<close>[\])\x{FF09}\x{FF3D}])";
+    let sep = r"(?:[\x20\t]*(?:\.{2,3}|[-–—−~\x{301C}\x{FF5E}…,\x{3001}\x{FF0C};\x{FF1B}/\x{FF0F}])[\x20\t]*|[\x20\t]+)";
+    // Only enclosed groups can use shorthand. In "(E1/E2, 10 records)"
+    // the opening parenthesis and count are outside the citation span.
+    Regex::new(&format!(
+        r"(?x) {open} [EFQ][0-9]+ (?:{sep}[EFQ]?[0-9]+)+ {close}
+             |        [EFQ][0-9]+ (?:{sep}[EFQ][0-9]+)+"
+    ))
     .unwrap()
 });
+static COMPOUND_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[EFQ]?[0-9]+").unwrap());
+static RANGE_SEPARATOR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[ \t]*(?:\.{2,3}|[-–—−~\x{301C}\x{FF5E}…])[ \t]*$").unwrap());
 
 #[derive(Debug, Serialize)]
 pub(crate) struct InvalidCitation {
@@ -310,6 +311,8 @@ struct Marker {
     kind: Kind,
     id: i64,
     start: usize,
+    // Includes the fragment suffix in prose. Quoted samples cannot form ranges.
+    prose_end: Option<usize>,
 }
 
 fn escaped(markdown: &str, start: usize) -> bool {
@@ -405,24 +408,36 @@ fn compound_syntax(candidate: &regex::Captures<'_>) -> Option<(CitationWarningKi
         (None, None) => false,
         _ => return None,
     };
-    let tail = &candidate["tail"];
+    let text = &candidate[0];
     if !wrapped
-        && (tail.contains(['/', '\u{FF0F}'])
-            || parse_reference(&candidate["first"]).is_none()
-            || !COMPOUND_ID
-                .find_iter(tail)
-                .all(|part| parse_reference(part.as_str()).is_some()))
+        && !COMPOUND_ID
+            .find_iter(text)
+            .all(|part| parse_reference(part.as_str()).is_some())
     {
         return None;
     }
-    let kind = if tail.contains("..")
-        || tail.contains(['-', '–', '—', '−', '~', '\u{301C}', '\u{FF5E}', '…'])
+    let dash = text.contains(['-', '–', '—', '−']);
+    let kind = if dash || text.contains("..") || text.contains(['~', '\u{301C}', '\u{FF5E}', '…'])
     {
         CitationWarningKind::Range
     } else {
         CitationWarningKind::Group
     };
-    Some((kind, wrapped))
+    // Bare quarters and function keys can also look like typed groups.
+    let blocking = wrapped || (text.contains('E') && (dash || text.contains(['/', '\u{FF0F}'])));
+    Some((kind, blocking))
+}
+
+// A fragment may decorate a citation. Only accept the entire literal
+// bracketed label, preserving the same offsets as a plain citation.
+fn fragment_label(markdown: &str, span: Range<usize>) -> Option<Range<usize>> {
+    let start = span.start;
+    let link = &markdown[span];
+    let label = &link[..=link.find("](")?];
+    [&*MARKER, &*COMPOUND_MARKER]
+        .into_iter()
+        .any(|re| re.find(label).is_some_and(|m| m.as_str() == label))
+        .then_some(start..start + label.len())
 }
 
 #[derive(Default)]
@@ -487,11 +502,33 @@ impl Citations {
             }
             if visible {
                 text = Some(range);
+                continue;
             }
             match event {
-                Event::Start(
-                    Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. } | Tag::HtmlBlock,
-                ) => hidden += 1,
+                Event::Start(Tag::Link {
+                    link_type,
+                    dest_url,
+                    ..
+                }) => {
+                    if hidden == 0
+                        && inline_literal == 0
+                        && link_type == LinkType::Inline
+                        && dest_url.starts_with('#')
+                        && dest_url.len() > 1
+                        && let Some(label) = fragment_label(markdown, range.clone())
+                    {
+                        let start = label.start;
+                        result.scan_text(markdown, label, mode, quoted == 0);
+                        if let Some(marker) = result.markers.last_mut()
+                            && marker.start == start
+                            && quoted == 0
+                        {
+                            marker.prose_end = Some(range.end);
+                        }
+                    }
+                    hidden += 1;
+                }
+                Event::Start(Tag::CodeBlock(_) | Tag::Image { .. } | Tag::HtmlBlock) => hidden += 1,
                 Event::End(
                     TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image | TagEnd::HtmlBlock,
                 ) => hidden -= 1,
@@ -507,6 +544,30 @@ impl Citations {
         }
         if let Some(range) = text {
             result.scan_text(markdown, range, mode, quoted == 0);
+        }
+        if matches!(mode, ParseMode::Draft) {
+            // Markdown separates links and text into distinct parser events.
+            // Check the delimiters between real markers across those boundaries.
+            let mut first = 0;
+            while first < result.markers.len() {
+                let mut last = first;
+                while let Some(next) = result.markers.get(last + 1)
+                    && next.prose_end.is_some()
+                    && let Some(end) = result.markers[last].prose_end
+                    && RANGE_SEPARATOR.is_match(&markdown[end..next.start])
+                {
+                    last += 1;
+                }
+                if last > first
+                    && let Some(end) = result.markers[last].prose_end
+                {
+                    let span = result.markers[first].start..end;
+                    if prose_citation(markdown, span.clone()).is_some() {
+                        result.warning(markdown, span, CitationWarningKind::Range, None, true);
+                    }
+                }
+                first = last + 1;
+            }
         }
         result
             .warnings
@@ -585,16 +646,15 @@ impl Citations {
                     Kind::Query
                 }
             };
-            self.markers.push(Marker { kind, id, start });
+            self.markers.push(Marker {
+                kind,
+                id,
+                start,
+                prose_end: unquoted.then_some(range.start + matched.end()),
+            });
         }
         // Quoted original text can contain standalone identifiers. Bracketed citations remain selectable there.
         if matches!(mode, ParseMode::Draft) && unquoted {
-            for candidate in BRACKETED_RANGE.find_iter(&markdown[range.clone()]) {
-                let span = range.start + candidate.start()..range.start + candidate.end();
-                if prose_citation(markdown, span.clone()).is_some() {
-                    self.warning(markdown, span, CitationWarningKind::Range, None, true);
-                }
-            }
             let mut compounds = Vec::new();
             for candidate in COMPOUND_MARKER.captures_iter(&markdown[range.clone()]) {
                 let matched = candidate.get(0).expect("compound regex has a full match");
@@ -1050,21 +1110,109 @@ mod tests {
     }
 
     #[test]
-    fn separate_bracketed_ids_only_warn_when_connected_as_a_range() -> Result<()> {
-        let range = "[E1]–[E4]";
-        let body = format!("Range {range}. Separate [F1], [Q2].");
-        let scan = Citations::scan(&body);
-        assert_eq!(scan.warnings().len(), 1);
-        let warning = &scan.warnings()[0];
-        assert!(matches!(warning.kind, CitationWarningKind::Range));
-        assert!(warning.blocking);
-        assert_eq!(&body[warning.byte_start..warning.byte_end], range);
-        assert_eq!(scan.ids.evidence, BTreeSet::from([1, 4]));
-        assert!(Citations::parse(&body).is_err());
-        assert_eq!(
-            Citations::parse_visible(&body)?.ids.evidence,
-            scan.ids.evidence
+    fn typed_prose_lists_and_ranges_require_individual_citations() -> Result<()> {
+        let body = concat!(
+            "Grouped (E1/E2, 10 records), later E3/E4/E5.\n",
+            "Check E6-E7 and E12 / F2, with (E8–E9, details).\n",
+            "Other IDs are E10, F11 and Q12. Q1-Q4 and F1/F2 are ordinary prose.\n",
+            "Paths /a/E1/E2, E2/E3.txt and CUST-E4-E5.\n",
+            "Original \"E1/E2\", `E3-E4`, \\(E5/E6) and [E7/E8](https://example.invalid/).\n\n",
+            "> E9/E10\n",
         );
+        let scan = Citations::scan(body);
+        assert!(Citations::parse(body).is_err());
+        assert!(scan.ids == CitationIds::default());
+        let warnings = scan.warnings();
+        assert_eq!(warnings.len(), 9, "{}", serde_json::to_string(warnings)?);
+        for (warning, candidate) in warnings.iter().zip([
+            "E1/E2", "E3/E4/E5", "E6-E7", "E12 / F2", "E8–E9", "E10, F11", "Q12", "Q1-Q4", "F1/F2",
+        ]) {
+            assert_eq!(warning.candidate, candidate);
+            assert_eq!(&body[warning.byte_start..warning.byte_end], candidate);
+            assert_eq!(warning.blocking, warning.line < 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_fragment_links_keep_citation_spans_and_identity() -> Result<()> {
+        let body = concat!(
+            "😀 [F1](#findings)\r\n",
+            "| Time | Records |\r\n| --- | --- |\r\n",
+            "| 12:34 | [E2](#evidence) and [Q3](#counts) |\r\n",
+            "Again [E2](#other)."
+        );
+        let citations = Citations::parse(body)?;
+        assert_eq!(citations.ids.evidence, BTreeSet::from([2]));
+        assert_eq!(citations.ids.findings, BTreeSet::from([1]));
+        assert_eq!(citations.ids.queries, BTreeSet::from([3]));
+        assert!(citations.warnings().is_empty());
+        let occurrences = citations.review_occurrences(body).collect::<Vec<_>>();
+        assert_eq!(occurrences.len(), 4);
+        for ((label, at), line) in occurrences.iter().zip([1, 4, 4, 5]) {
+            assert_eq!(at.line, line);
+            assert_eq!(&body[at.byte_start..at.byte_end], format!("[{label}]"));
+        }
+        let footer = json!({"version":FOOTER_VERSION,"citations":citations.ids});
+        let report = format!("{body}{FOOTER_PREFIX}{footer}{FOOTER_SUFFIX}");
+        let links = serde_json::to_value(view_links(&report))?;
+        assert_eq!(
+            links,
+            json!([
+                {"line":0, "start":3, "kind":"finding", "id":"1"},
+                {"line":3, "start":10, "kind":"evidence", "id":"2"},
+                {"line":3, "start":30, "kind":"query", "id":"3"},
+                {"line":4, "start":6, "kind":"evidence", "id":"2"}
+            ])
+        );
+        assert!(view_links(&report.replace("[Q3]", "[Q4]")).is_empty());
+        for invalid in ["[E0]", "[Q+5]", "[F03]", "[E2-E9]", "[E1/Q3]"] {
+            let draft = format!("Check {invalid}(#details).");
+            let warnings = Citations::scan(&draft);
+            assert!(Citations::parse(&draft).is_err(), "{draft}");
+            assert_eq!(warnings.warnings()[0].candidate, invalid);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fragment_citations_exclude_other_links_and_literal_contents() -> Result<()> {
+        let body = concat!(
+            "[E1](https://example.invalid/#evidence) [F2](other#findings) [Q3][ref]\n",
+            "![E4](#image) ![alt [E5](#nested)](image) \\[F6](#escaped)\n",
+            "[See E7](#anchor) [`F8`](#anchor) [**Q9**](#anchor) [info](#E10)\n",
+            "<code>[E11](#literal)</code> and `[E12](#code)`.\n\n",
+            "```\n[E13](#fenced)\n```\n\n",
+            "[ref]: #internal\n"
+        );
+        let citations = Citations::parse(body)?;
+        assert!(citations.ids == CitationIds::default());
+        assert!(citations.warnings().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn separate_bracketed_ids_only_warn_when_connected_as_a_range() -> Result<()> {
+        for range in [
+            "[E1]–[E4]",
+            "[E1](#a)–[E4](#b)",
+            "[E1]-[E4](#b)",
+            "[E1](#a)..[E4]",
+        ] {
+            let body = format!("Range {range}. Separate [F1], [Q2].");
+            let scan = Citations::scan(&body);
+            assert_eq!(scan.warnings().len(), 1);
+            let warning = &scan.warnings()[0];
+            assert!(matches!(warning.kind, CitationWarningKind::Range));
+            assert!(warning.blocking);
+            assert_eq!(&body[warning.byte_start..warning.byte_end], range);
+            assert_eq!(scan.ids.evidence, BTreeSet::from([1, 4]));
+            assert!(Citations::parse(&body).is_err());
+            assert_eq!(
+                Citations::parse_visible(&body)?.ids.evidence,
+                scan.ids.evidence
+            );
+        }
         Ok(())
     }
 
