@@ -6,6 +6,9 @@ import { pathToFileURL } from "node:url";
 const { budgetReplay, registerCaseCompaction, restoreLeads, DraftProgress } = await import(
   pathToFileURL(resolve(process.argv[2] ?? "pi/extension/compaction.ts"))
 );
+const { ReportProgress } = await import(
+  new URL("leads.ts", pathToFileURL(resolve(process.argv[2] ?? "pi/extension/compaction.ts")))
+);
 const model = { contextWindow: 10_000, provider: "fixture", id: "small" };
 const user = { role: "user", content: "Keep this scope." };
 const text = value => ({ type: "text", text: value });
@@ -98,7 +101,7 @@ test("only complete retrievable batches can be omitted and references remain rec
 });
 
 // Pi omits the failed response from its projection before trying native recovery.
-function fixture({ enabled = true, unresolved = [], saved = 0, history, failure = {}, state = { findings: { items: [] }, open_todos: [] } } = {}) {
+function fixture({ automatic = false, report, enabled = true, unresolved = [], saved = 0, history, failure = {}, state = { findings: { items: [] }, open_todos: [] } } = {}) {
   const messages = history ?? [user, assistant(reasoning, call("old")), result("old"), ...latest];
   const branch = [
     ...messages.map((message, id) => ({ type: "message", message, id: String(id) })),
@@ -117,12 +120,17 @@ function fixture({ enabled = true, unresolved = [], saved = 0, history, failure 
   registerCaseCompaction({
     on: (name, fn) => { hooks[name] = fn; }, getSettings: () => ({ compaction: { enabled } }),
   }, {
-    caseId: "test", redact: value => value, unresolvedOperations: () => unresolved,
+    caseId: "test", automatic, reportProgress: () => report, redact: value => value, unresolvedOperations: () => unresolved,
     readCase: async () => state, onReplay: stats => replays.push(stats),
   });
   return {
     replays, branch,
     project: () => hooks.context({ messages }, ctx),
+    afterCut: async () => {
+      branch.push({ type: "compaction", id: "cut" });
+      hooks.session_compact();
+      return (await hooks.context({ messages }, ctx)).messages.find(m => m.customType === "lia.case-context").content;
+    },
     compact: (reason, prefix) => hooks.session_before_compact({
       signal: new AbortController().signal, reason, branchEntries: branch, preparation: {
         firstKeptEntryId: "tail", tokensBefore: 9650, messagesToSummarize: [],
@@ -209,6 +217,54 @@ test("a saved finding and task do not hide independent observations after a cut"
   assert.doesNotMatch(line, /E4|E6|untrusted label/);
   assert.match(message.content, /F1/);
   assert.match(message.content, /T1/);
+});
+
+test("cuts keep the current deliverable without restarting discovery or inheriting an old automatic request", async () => {
+  const report = new ReportProgress();
+  const history = [user, group("E3", "E4"), result("a")];
+  const runtime = fixture({ history, automatic: true, report });
+  assert.match(await runtime.afterCut(), /Retrieved examples: E3/);
+  const again = await runtime.afterCut();
+  assert.doesNotMatch(again, /Retrieved examples/);
+  assert.match(again, /Automatic mode requires a reviewed, published report/);
+  report.startReporting();
+  report.observe("query", {}, JSON.stringify);
+  report.rejectedFinding(["title", "kind", "unsafe_text"]);
+  runtime.branch.push({ type: "message", message: result("b", { ref: "E4" }) });
+  const drafting = await runtime.afterCut();
+  assert.match(drafting, /rejected before saving .*kind, title/);
+  assert.match(drafting, /Reporting skill loaded.*1 further lookup.*lia_work_write/);
+  assert.doesNotMatch(drafting, /unsafe_text|Retrieved examples/);
+  assert.doesNotMatch(await runtime.afterCut(), /rejected before saving/);
+  report.observe("work_write", { path: "report.md" }, JSON.stringify);
+  assert.doesNotMatch(await runtime.afterCut(), /Reporting skill loaded/);
+  const old = { role: "user", content: "<lia-investigation-objective>\nEarlier investigation\n</lia-investigation-objective>" };
+  const chat = fixture({ history: [old, user] });
+  assert.doesNotMatch(await chat.afterCut(), /Automatic mode requires|Reporting skill loaded/);
+});
+
+test("aggregate reuse needs matching measurements and leaves new pages or scopes alone", () => {
+  const report = new ReportProgress();
+  const full = { items: [{ key: "sample", count: 2 }], total_groups: 1, complete: true, matching_records: 2,
+    bucket_scope: { scope: { source: 1 } }, capture_range: { start_offset: 0, captured_buckets: 1 } };
+  const observe = data => report.observe("group", data, JSON.stringify);
+  assert.equal(observe({ ...full, query_id: 5 }), undefined);
+  for (const patch of [
+    { next_offset: 1 }, { complete: false }, { truncated: true }, { total_groups: 2 }, { matching_records: 3 },
+    { items: [{ key: "other", count: 2 }] }, { bucket_scope: { scope: { source: 2 } } },
+    { capture_range: { start_offset: 1 } },
+  ]) assert.equal(observe({ ...full, ...patch }), undefined);
+  assert.doesNotMatch(observe({ ...full, capture_range: undefined }).next, /lia_work_write/);
+  report.startReporting();
+  const reuse = observe({ ...full, captured_at: "later", snapshot: "new" });
+  assert.equal(reuse.query_id, 5);
+  assert.equal(reuse.occurrences, 3);
+  assert.match(reuse.next, /Q5.*lia_work_write/);
+  assert.equal(observe({ ...full, query_id: 8 }), undefined);
+  assert.equal(report.observe("count", { query_id: 9 }, JSON.stringify), undefined);
+  assert.equal(report.observe("count", { query_id: 9 }, JSON.stringify).query_id, 9);
+  report.observe("index_source", {}, JSON.stringify);
+  assert.equal(observe(full), undefined);
 });
 
 test("lead reminders separate retrieval, accepted edits and direct or linked draft references", () => {

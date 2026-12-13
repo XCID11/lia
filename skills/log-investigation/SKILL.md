@@ -12,4 +12,4 @@ description: Investigate an objective through observations, competing explanatio
 5. Update the explanation as new evidence arrives. Identify what was observed, what the records support about its outcome, and what remains a hypothesis.
 6. Save useful progress in the case. Record material observations and their citations as Findings, measurements that support conclusions as saved results, and unresolved checks worth resuming as ToDos. When links matter, save each identifier as a separate Entity and cite the evidence for each Relation. Label inferences. Sharing a record does not establish identity or causation.
 
-On resume, compare the objective with saved evidence, open checks and retrieved examples. Check whether a separate observation could change the conclusion. Reuse existing results and refine saved Findings as their evidence changes.
+On resume, pick up the current task from saved work. If the objective is answered, deliver the requested result with explicit limits. Otherwise identify the claim still in doubt and the new evidence that could settle it. Refine saved Findings when their evidence changes.

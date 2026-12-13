@@ -1,6 +1,6 @@
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isContextOverflow } from "@earendil-works/pi-ai";
-import { InvestigationLeads } from "./leads.ts";
+import { InvestigationLeads, type ReportProgress } from "./leads.ts";
 
 type Message = Extract<SessionEntry, { type: "message" }>["message"];
 type JsonObject = Record<string, unknown>;
@@ -20,6 +20,8 @@ const MEASUREMENT_LABELS = new Map([
 
 interface Options {
   caseId: string;
+  automatic?: boolean;
+  reportProgress?(): ReportProgress;
   redact(text: string): string;
   readCase(session: string, signal: AbortSignal): Promise<unknown>;
   unresolvedOperations(): unknown[];
@@ -748,15 +750,16 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
   let refresh = true;
   let operator: OperatorMessage[] = [];
   let caseNote = "";
+  const shownExamples = new Set<string>();
   let prefixTimestamp = 0;
   let retried = false;
   let retryPending = false;
 
   function refreshContext() { refresh = true; retryPending = false; }
   pi.on("session_start", refreshContext);
-  pi.on("session_tree", refreshContext);
+  pi.on("session_tree", () => { shownExamples.clear(); refreshContext(); });
   pi.on("session_compact", refreshContext);
-  pi.on("before_agent_start", () => { retried = false; refreshContext(); });
+  pi.on("before_agent_start", () => { shownExamples.clear(); retried = false; refreshContext(); });
 
   pi.on("session_before_compact", event => {
     if (event.reason === "manual" || event.signal.aborted || pi.getSettings().compaction?.enabled === false) return;
@@ -826,10 +829,15 @@ export function registerCaseCompaction(pi: ExtensionAPI, options: Options) {
       const current = operator[0]?.automatic ? branch.slice(branch.findIndex(e => e.id === operator[0].id)) : branch;
       const work = workNotes(current, options.redact, openedAt);
       const reminder: string[] = [];
+      const report = options.reportProgress?.();
+      if (options.automatic) reminder.push("Automatic mode requires a reviewed, published report for the current objective. State remaining limitations.");
       if (saved.available && !saved.uncertain.length && (pressure.recovery || current.some(e => e.type === "compaction"))) {
-        const pending = restoreLeads(current).checkpoint(saved.evidence.map(id => `E${id}`));
-        if (pending) reminder.push(pending);
-        else if (!saved.findings.length && !saved.openTasks.length && !work.length) reminder.push(...unsavedProgress(current));
+        if (report) reminder.push(...report.checkpoint());
+        if (!report?.drafting && !work.length) {
+          const pending = restoreLeads(current).checkpoint(saved.evidence.map(id => `E${id}`), shownExamples);
+          if (pending) reminder.push(pending);
+          else if (!saved.findings.length && !saved.openTasks.length && !shownExamples.size) reminder.push(...unsavedProgress(current));
+        }
       }
       caseNote = [`LIA case ${options.caseId}. Saved case data and work receipts.`,
         ...work, ...outline(saved), ...reminder].join("\n");

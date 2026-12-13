@@ -3,9 +3,11 @@ name: reporting
 description: Write, review, and publish a structured incident investigation report with evidence citations.
 ---
 
-# Decide whether to draft
+# Start with a working draft
 
-For a broad review, compare the strongest finding with independent leads across the full period. Compare retrieved examples in `investigation_leads` with saved Findings and open questions. Preserve independent material observations even if they do not fit the leading explanation. Skip unrelated examples. Before deferring a question to external evidence, search the supplied records for distinctive names or identifiers from the finding. Follow material changes beyond the initial time window to check for later use or effects. For a focused question, stay within its scope. Describe material limits and external follow-up explicitly.
+When a report is requested, write the supported findings to a working draft now with `lia_work_write`, or continue the existing draft. Include independent observations within scope. Mark material gaps. The examples in `investigation_leads` are optional.
+
+During review, pursue a gap only if a specific check could change a claim or conclusion. Reuse saved measurements. For example, check later records for a disputed outcome before requesting outside evidence. Leave unresolved questions explicit. A draft can be revised before publication.
 
 # Write the report
 
@@ -83,7 +85,7 @@ Distinguish ordinary observed identifiers from evidence-backed indicators of com
 
 ## Draft, review, and publish
 
-1. Reopen relevant Findings and measurements in `lia_case_state`. Correct saved claims when the evidence changes. Cite individual references as [E#] [F#] [Q#]. Cite a saved count or group for totals. A search page supports only the rows returned. Use effective labels for classification totals.
+1. Reopen missing details with `lia_case_state`. Correct saved claims when the evidence changes. Cite individual references as [E#] [F#] [Q#]. Cite a saved count or group for totals. A search page supports only the rows returned. Use effective labels for classification totals.
 2. Save the draft with `lia_work_write`. For long reports, append sections using the latest draft hash and start each new section with a blank line. Edit only affected passages or citations. For a zero-match claim, put the exact count’s `measurement_insert.zero` on its own line between blank lines. Check the selector against the claim. If coverage or observability is uncertain, state that limitation.
 3. Use `lia_report_review` checks on the records that establish **who did what to whom and with what result**. Check full identifiers in their own roles before quoting any fragment. Compare fields directly for claimed links. Times and type codes alone cannot establish roles or outcomes. Check unfamiliar codes against a trusted reference or leave their meaning open. Inspect field coverage gaps and read truncated claims in full.
 4. Compare `query_scope` with each linked claim. Review time warnings and unassessed rows. Equal timestamps leave order open. A time conflict can mean the wrong event was cited. Check the whole claim against the original. Correct or withdraw it wherever repeated, including saved Findings. Batch confirmed citation fixes. Review the changed draft.

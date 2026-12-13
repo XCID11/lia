@@ -1151,6 +1151,15 @@ fn aggregate_revision(conn: &Connection, state: &State, classified: bool) -> Res
     Ok(revision)
 }
 
+// Keep display guidance out of the measurement and its deduplication key.
+fn explain_count_scope(result: &mut Value, id: Option<i64>) {
+    if let Some(id) = id {
+        result["count_guidance"] = json!(format!(
+            "The id filter limits this count to E{id} alone. For a whole file, omit id and set source to the indexed source ID."
+        ));
+    }
+}
+
 fn saved_query(conn: &Connection, state: &State, id: i64, offset: Option<usize>) -> Result<Value> {
     let mut saved = state.saved_query(id)?;
     let payload = saved
@@ -1214,6 +1223,10 @@ fn saved_query(conn: &Connection, state: &State, id: i64, offset: Option<usize>)
         .as_object_mut()
         .expect("saved query is an object")
         .extend(payload);
+    if saved["kind"] == "count" {
+        let record = saved["selector"]["id"].as_i64();
+        explain_count_scope(&mut saved["measurement"], record);
+    }
     Ok(json!({"saved_query":saved}))
 }
 
@@ -2554,6 +2567,7 @@ fn execute(
             if !details {
                 compact_model_coverage(&mut result);
             }
+            explain_count_scope(&mut result, search.id);
             if !exact_no_matches {
                 explain_fields(
                     conn,

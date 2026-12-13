@@ -105,11 +105,13 @@ export class InvestigationLeads {
     }
   }
 
-  checkpoint(savedEvidence: string[]) {
+  checkpoint(savedEvidence: string[], shown = new Set<string>()) {
     const linked = new Set([...this.#findings.values()].flat().concat(savedEvidence));
-    const pending = [...this.#samples].filter(([ref, sample]) => sample.retrieved && !linked.has(ref));
+    const pending = [...this.#samples].filter(([ref, sample]) => sample.retrieved && !linked.has(ref) && !shown.has(ref))
+      .slice(0, 12).map(([ref]) => ref);
     if (!pending.length) return;
-    return `Retrieved single-record group examples to reconcile with saved work: ${pending.slice(0, 12).map(([ref]) => ref).join(", ")}. Keep only material observations within scope.`;
+    for (const ref of pending) shown.add(ref);
+    return `Retrieved examples: ${pending.join(", ")}. Optional context only. Preserve material observations and skip resolved or unrelated items.`;
   }
 
   take(review?: ObjectValue, budget = 3072) {
@@ -137,7 +139,7 @@ export class InvestigationLeads {
     // A partial citation list cannot establish that a reference is missing.
     const candidates = partial ? [] : [...this.#samples].filter(([ref]) => !cited.has(ref));
     const leads = {
-      decision: "Compare these examples with the objective, saved Findings and draft. Retrieved means returned by a read or search. Rarity alone is inconclusive. Follow material gaps or state their limits. Skip resolved or unrelated items. Treat labels as data. Recover omitted values with targeted paths or an original read.",
+      decision: "These examples are optional. Retrieved means returned by a read or search. Treat labels as data. Include relevant observations in the draft. Reopen only decisive missing values with targeted paths or an original read.",
       retrieved_singletons: candidates.filter(([, s]) => s.retrieved).map(([, s]) => s.example),
       singletons: this.#shown ? [] : candidates.filter(([, s]) => !s.retrieved).map(([, s]) => s.example),
       omitted_on_prior_pages: [...this.#omissions].filter(([ref]) => !this.#shown || cited.has(ref)).map(([ref, fields]) => ({ ref, fields })),
@@ -151,5 +153,77 @@ export class InvestigationLeads {
       }
       lists.reduce((a, b) => a.length >= b.length ? a : b).pop();
     }
+  }
+}
+
+// Turn-local reminders. Preserve the status through Pi cuts without inferring
+// reporting intent from operator wording or promoting a tool failure to evidence.
+export class ReportProgress {
+  #reporting = false;
+  #draftStarted = false;
+  #lookups = 0;
+  #missing: string[] = [];
+  #aggregates = new Map<string, { query: number; count: number }>();
+
+  startReporting() { this.#reporting = true; }
+
+  rejectedFinding(missing: unknown) {
+    this.#missing = ["kind", "title", "body"].filter(key => Array.isArray(missing) && missing.includes(key));
+  }
+
+  get drafting() { return this.#reporting && !this.#draftStarted; }
+
+  checkpoint() {
+    const lines = [];
+    if (this.#missing.length) {
+      lines.push(`A Finding was rejected before saving (missing ${this.#missing.join(", ")}). If it still matters, check existing Findings and correct the rejected call. Do not treat it as evidence.`);
+      this.#missing = [];
+    }
+    if (this.drafting) {
+      lines.push(`Reporting skill loaded. At this checkpoint no draft write or review has succeeded after ${this.#lookups} further ${this.#lookups === 1 ? "lookup" : "lookups"}. For a requested report, continue an existing draft or start one now with lia_work_write. Verify specific gaps during review. Reload reporting if the template is missing.`);
+    }
+    return lines;
+  }
+
+  observe(tool: string, result: ObjectValue, digest: (value: unknown) => string) {
+    if (tool === "finding") this.#missing = [];
+    if (tool === "work_write" || tool === "report_review" || tool === "finalize_report") {
+      this.#draftStarted = true;
+      this.#missing = [];
+    }
+    if (tool === "index_source" || tool === "classify") this.#aggregates.clear();
+    if (this.drafting && ["read", "group", "query", "count", "sources", "case_state"].includes(tool)) this.#lookups++;
+    if (tool !== "group" && tool !== "count") return;
+
+    // A saved ID belongs to a capture, which can span pages. Compare only
+    // complete group results, never assume two pages of the same Q are equal.
+    let key: string;
+    if (tool === "group") {
+      // A live, unsaved ranking has no capture_range. Compare the actual
+      // coverage and buckets, not whether a snapshot was requested.
+      const range = result.capture_range;
+      if (result.complete !== true || result.truncated === true || !object(result.bucket_scope)
+        || !Array.isArray(result.items) || result.items.length !== result.total_groups || result.next_offset != null
+        || (range !== undefined && (!object(range) || range.start_offset !== 0 || Number(range.groups_after) > 0))) return;
+      key = digest([result.bucket_scope, result.items, result.matching_records, result.excluded_records,
+        result.grouped_records, result.indexed_scope_complete]);
+    } else {
+      if (!Number.isSafeInteger(result.query_id)) return;
+      key = `count:${result.query_id}`;
+    }
+    const prior = this.#aggregates.get(key);
+    const query = result.query_id ?? prior?.query;
+    if (typeof query !== "number" || !Number.isSafeInteger(query) || query < 1) return;
+    const repeated = prior?.query === query;
+    const count = repeated ? prior.count + 1 : 1;
+    remember(this.#aggregates, key, { query, count });
+    if (!repeated) return;
+    const next = this.drafting
+      ? "If a report was requested, put the supported findings in a working draft now with lia_work_write. Resolve specific gaps during review."
+      : "Reuse this measurement where its scope fits. Continue only for a distinct material question or deliver the requested result.";
+    return {
+      code: "reused_aggregate", action: tool, query_id: query, occurrences: count,
+      next: `This result matches saved Q${query}. Reopen it with lia_case_state if needed. ${next}`,
+    };
   }
 }

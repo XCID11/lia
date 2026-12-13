@@ -80,7 +80,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         "where":{"type":"object","description":"As in lia_query. For multiple conditions use op=and with terms containing one op=field predicate per typed field or path and value."},
         "within":{"type":"object"},
         "classification":classification,
-        "source":{"type":"integer","minimum":1},
+        "source":{"type":"integer","minimum":1,"description":"Indexed source ID from lia_sources. Use this to search a file."},
         "from":{"type":"string","description":"Inclusive RFC3339 start with known offset or Z."},
         "to":{"type":"string","description":"Exclusive RFC3339 end with known offset or Z."},
         "local_from":{"type":"string","description":"Inclusive offsetless YYYY-MM-DDTHH:MM:SS[.fraction]. Requires source and no UTC bounds."},
@@ -129,20 +129,21 @@ pub(crate) fn tools() -> Vec<Tool> {
         }
     });
     let selector = json!({"type":"object","description":"Use lia_query filters only. Omit order, paging and output options."});
+    let record_id = json!({"type":"integer","minimum":1,
+        "description":"Restrict to one evidence record by numeric ID. Omit id for a source-wide search."});
     let mut count_properties = search_filters.clone();
-    count_properties["id"] = json!({"type":"integer","minimum":1});
+    count_properties["id"] = record_id.clone();
     count_properties["patterns"] = json!({"type":"array","minItems":1,"maxItems":crate::reference::MAX_LITERAL_PATTERNS,
         "items":{"type":"string","minLength":1,"maxLength":crate::reference::MAX_LITERAL_PATTERN_BYTES},
         "description":"Case-insensitive literals. Return each record count and a representative ref; matches can overlap."});
     count_properties["details"] = details.clone();
     count_properties["save"] = automatic_save;
     let mut query_properties = search_filters;
-    query_properties["id"] = json!({"type":"integer","minimum":1});
+    query_properties["id"] = record_id;
     query_properties["text"]["description"] =
         json!("Case-insensitive literal substring. Use where for structured predicates.");
     query_properties["where"] = compound;
     query_properties["within"] = within;
-    query_properties["source"]["description"] = json!("Indexed source ID.");
     query_properties["classification"]["description"] =
         json!("Match any listed effective review state.");
     let cache_window = json!({

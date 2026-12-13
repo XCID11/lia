@@ -6,7 +6,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { StopReason } from "@earendil-works/pi-ai";
 import { CustomEditor, type CompactionEntry, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { InvestigationLeads } from "./leads.ts";
+import { InvestigationLeads, ReportProgress } from "./leads.ts";
 import { DraftProgress, restoreLeads, operatorMessages, registerCaseCompaction, type ReplayStats } from "./compaction.ts";
 
 type ObjectValue = Record<string, unknown>;
@@ -656,6 +656,7 @@ function leadCounts(leads: ReturnType<InvestigationLeads["take"]>) {
 
 class ProgressObserver {
   readonly leads = new InvestigationLeads();
+  report = new ReportProgress();
   #calls = new Map<string, RepeatedCall>();
   #failures = new Map<string, RepeatedCall>();
   #drafts = new Map<string, { revision: string; progress: DraftProgress }>();
@@ -663,6 +664,7 @@ class ProgressObserver {
 
   reset() {
     this.leads.reset();
+    this.report = new ReportProgress();
     this.#calls.clear();
     this.#failures.clear();
     this.#drafts.clear();
@@ -702,6 +704,8 @@ class ProgressObserver {
       }
     }
     if (reply.status === "completed" && !reply.replayed) {
+      const reuse = this.report.observe(tool, data, canonicalDigest);
+      if (reuse) return reuse;
       if (mutating && ["index_source", "materialize", "unmaterialize", "classify"].includes(tool)
         && data.changed !== false && !(tool === "classify" && request.action === "preview")
         && !(tool === "index_source" && data.sources === 0 && data.skipped_sources === 1)) {
@@ -765,7 +769,7 @@ function repeatedNext(tool: string, reply: ObjectValue, data: ObjectValue, cause
 function repetitionTrace(advisory?: ObjectValue): ObjectValue | undefined {
   if (advisory) return { code: advisory.code, occurrences: advisory.occurrences,
     previous_operation_id: advisory.previous_operation_id, match: advisory.match, action: advisory.action,
-    failure_code: advisory.failure_code };
+    failure_code: advisory.failure_code, query_id: advisory.query_id };
 }
 
 function rejectedCallArguments(ctx: ExtensionContext, callId: string): ObjectValue | undefined {
@@ -1135,7 +1139,8 @@ export default async function lia(pi: ExtensionAPI) {
 
   let replay: ReplayStats | undefined;
   registerCaseCompaction(pi, {
-    caseId,
+    caseId, automatic,
+    reportProgress: () => progress.report,
     onReplay: (stats) => { replay = stats; },
     redact: (text) => credentials.text(text),
     unresolvedOperations: () => [...possible.values()],
@@ -1460,6 +1465,7 @@ export default async function lia(pi: ExtensionAPI) {
         error.retry_content = rejectedDraft.key;
         error.fix = "To save the rejected content unchanged, call lia_work_write with only a new work-relative path and this retry_content value in this turn.";
       }
+      if (tool === "finding") progress.report.rejectedFinding(error.missing);
       advisory = progress.observe(tool, args, error, false);
       validationReplies.set(event.toolCallId, advisory ? { ...error, progress_advisory: advisory } : error);
       if (validationReplies.size > REPEAT_WINDOW) validationReplies.delete(validationReplies.keys().next().value!);
@@ -1689,9 +1695,10 @@ export default async function lia(pi: ExtensionAPI) {
           return modelResult({ code: "skill_changed", error: "Skill content changed. Read it again from the beginning." }, true);
         }
         const metadata = { ...skillDescription(skill), sha256: digest };
-        const leads = name === "reporting" && metadata.origin === "bundled" && offset === 0
-          ? progress.leads.take() : undefined;
+        const reporting = name === "reporting" && metadata.origin === "bundled" && offset === 0;
+        const leads = reporting ? progress.leads.take() : undefined;
         const page = skillPage(document, leads ? { ...metadata, investigation_leads: leads } : metadata, offset);
+        if (reporting && !page.isError) progress.report.startReporting();
         if (!page.isError) traceEvent("skill.read", {
           ...metadata, offset, total_bytes: document.length,
           investigation_leads: leadCounts(leads),

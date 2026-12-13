@@ -25,6 +25,59 @@ fn complete_report_review(context: &mut Context<'_>, path: &str) -> Result<Value
 }
 
 #[test]
+fn count_distinguishes_one_record_from_the_source_with_the_same_number() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    let input = root.join("sample.log");
+    fs::write(&input, "first entry\nsecond entry\n")?;
+    let mut conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    crate::reference::register(&conn)?;
+    ingest::import(&mut conn, &[input], &ImportOptions::default())?;
+    let state = State::open(&root.join("case.sqlite"))?;
+    let mut context = Context {
+        conn: &conn,
+        state: &state,
+        session: "fixture",
+        cancelled: &AtomicBool::new(false),
+        evidence: &mut EvidencePager::default(),
+        groups: &mut GroupPager::default(),
+        reviews: &mut Reviews::default(),
+        files: &CaseFiles::new(root, None)?,
+        case_id: "fixture",
+    };
+    let file = context.execute("count", &json!({"source":1,"patterns":["second"]}))?;
+    assert_eq!(file["records"], 2);
+    assert_eq!(file["patterns"][0]["records"], 1);
+    assert!(file.get("count_guidance").is_none());
+
+    let record = context.execute("count", &json!({"id":1,"save":false}))?;
+    assert_eq!(record["records"], 1);
+    let note = record["count_guidance"].as_str().unwrap();
+    assert!(note.contains("E1") && note.contains("source"));
+    let patterns = context.execute("count", &json!({"id":1,"patterns":["second"]}))?;
+    assert_eq!(patterns["records"], 1);
+    assert_eq!(patterns["patterns"][0]["records"], 0);
+    assert_eq!(patterns["count_guidance"], note);
+
+    let zero = context.execute(
+        "count",
+        &json!({"id":1,"source":1,"text":"second","details":true}),
+    )?;
+    assert_eq!(zero["records"], 0);
+    assert_eq!(zero["count_guidance"], note);
+    let replay = context.execute("case_state", &json!({"query_id":zero["query_id"]}))?;
+    let saved = &replay["saved_query"];
+    assert_eq!(
+        saved["selector"],
+        json!({"id":1,"source":1,"text":"second"})
+    );
+    assert_eq!(saved["measurement"]["count_guidance"], note);
+    assert_eq!(saved["measurement"]["records"], 0);
+    Ok(())
+}
+
+#[test]
 fn field_diagnostics_follow_count_query_group_and_classification_condition_semantics() -> Result<()>
 {
     let fixture = tempfile::tempdir()?;

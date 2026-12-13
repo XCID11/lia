@@ -778,6 +778,8 @@ def verify_case_compaction(binary, root, source, env, server):
     requests = [request[2] for request in server.fixture_requests[before:]]
     assert any(new_objective in text for text in message_texts(requests[0], "user"))
     assert len(requests) == len(server.tool_steps), len(requests)
+    assert all("Automatic mode requires a reviewed, published report" in "\n".join(message_texts(request, "user"))
+               for request in requests)
     [session] = (case / "pi-sessions").glob("*.jsonl")
     compaction = [entry for entry in map(json.loads, session.read_text(encoding="utf-8").splitlines())
                   if entry.get("type") == "compaction"][-1]
@@ -787,6 +789,7 @@ def verify_case_compaction(binary, root, source, env, server):
     _, first, _ = run_steps([*args, "chat"], context_env, server, (), EXPLICIT_TOKEN, input_text=followup + "\n")
     messages = "\n".join(message_texts(first, "user"))
     assert CHECKPOINT in messages and followup in messages, messages
+    assert "Automatic mode requires" not in messages and "Reporting skill loaded" not in messages
     assert "Original fixture record" in messages and "E1" in messages, messages
     assert tail in messages and old_objective not in messages, messages
     # Force another checkpoint so the earlier clarification falls out of Pi's
@@ -1111,11 +1114,16 @@ def verify_default_investigation(binary, root, env, server):
     manual = [str(binary), "-w", str(root / "manual leads case"), "chat"]
     run_steps([*manual, str(source)], env, server, steps=(
         ("manual-index", "lia_index_source", {"id": 1}),
-        ("manual-group", "lia_group", {"source": 1, "field": "action"}),
+        ("manual-group", "lia_group", {"source": 1, "field": "action", "save": True}),
         *LEAD_STEPS,
     ), token=EXPLICIT_TOKEN, input_text="Examine the available actions.\n")
-    _, _, last = run_steps(manual, env, server, (LOAD_REPORTING, *DEFAULT_REPORT_STEPS), EXPLICIT_TOKEN,
-                           input_text="Resume and report the results.\n")
+    saved = ("resume-group", "lia_group", {"source": 1, "field": "action", "save": True})
+    repeated = ("resume-repeat", "lia_group", {"source": 1, "field": "action", "limit": 3, "save": False})
+    _, _, last = run_steps(manual, env, server, (saved, LOAD_REPORTING, repeated, *DEFAULT_REPORT_STEPS),
+                           EXPLICIT_TOKEN, input_text="Resume and report the results.\n")
+    reuse = read_tool_reply(last, "resume-repeat")["progress_advisory"]
+    assert reuse["code"] == "reused_aggregate" and "lia_work_write" in reuse["next"], reuse
+    assert reuse["query_id"] == read_result(last, "resume-group")["query_id"]
     verify_investigation_leads(last, REPORTING_CALL, "action")
     leads = read_tool_reply(last, REVIEW_CALL)["investigation_leads"]
     assert [sample["ref"] for sample in leads["retrieved_singletons"]] == ["E3"], leads
