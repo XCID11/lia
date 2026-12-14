@@ -1,15 +1,15 @@
 # LIA: Log Investigation Agent
 
-LIA is an **AI harness for investigating text-based logs and producing reports that can be verified against the original records**. With Skills tailored to log investigation and a graph structure that preserves investigation state, LIA combines statistical methods with reasoning to investigate even large, unfamiliar log files.
+LIA is an AI agent that investigates log files and produces reports with citations to the original records. It can run entirely offline with a local LLM.
 
-LIA offers two modes: Automatic for initial triage and Manual for assisting investigators.
+**[Sample investigation report](samples/REPORT.md)** : LIA investigated 62,031 Windows Security events in **19m 09s** using Qwen4-35B-A3B on an RTX 2070 SUPER (8 GB).
 
 - **Automatic Mode:** Specify files or directories to start an autonomous investigation following the default investigation policy (`SYSTEM.md`). You can also provide additional investigation instructions.
 - **Manual Mode:** Provide investigation instructions in natural language through an interactive UI. Review the results and request further investigation.
 
 ![Case overview showing event volume, four Findings, and recent investigation activity](samples/images/overview.png)
 
-See the [sample report](samples/REPORT.md) from this investigation. It includes the prompt given to Qwen4, the model's conclusions, and a review against the original records.
+![LIA reviewing log records and summarizing findings in the terminal](samples/images/lia-investigation.gif)
 
 ## Investigation Features
 
@@ -69,6 +69,8 @@ In the TUI, check that the correct model is selected, then enter an investigatio
 Investigate these logs and save a Markdown report. Summarize what happened, cite the supporting records, and explain any gaps or unresolved questions.
 ```
 
+![Starting LIA in Manual Mode from Windows PowerShell](samples/images/lia-quickstart.gif)
+
 If you already know something about the incident, provide that information first. For example: "I have found signs of a brute-force attack. Were any accounts successfully logged into?"
 
 If you know the relevant time range, hosts, or accounts, providing that information can help narrow the scope of the investigation.
@@ -90,8 +92,6 @@ Use `--prompt` to provide specific investigation instructions.
 ### 4. Reviewing Reports
 
 Generated reports are saved to `./case/reports/`.
-
-The reporting Skill uses a structured incident investigation report by default, including for preliminary or inconclusive cases. Ask for a shorter report when you need one.
 
 The Markdown file is the main report for reading. The accompanying `.evidence.json` records the cited evidence, verification status, saved aggregation results, and field comparisons performed.
 
@@ -117,19 +117,15 @@ Use Pi's `/resume` command to select another conversation within the case. Previ
 
 ### 6. Opening the Case Dashboard (Optional)
 
-The dashboard lets you review Assets discovered during the investigation, such as hosts, IP addresses, and domains, along with findings, hypotheses, and their relationships.
-
 ```sh
 ./lia -w ./case view
 ```
 
-Open the displayed URL in your browser.
-
-The dashboard shows the files under investigation, the timeline, grouping results, Findings, and reports. An LLM is not required to use the dashboard.
+Open the displayed URL in your browser. The dashboard works without an LLM.
 
 **Events** · Select a time range to narrow the record list.
 
-![Events filtered to one hour with a per-minute histogram and matching records](samples/images/events.png)
+![Hourly event counts and timestamped records from Security.csv](samples/images/events.png)
 
 **Assets** · Select a node to see which records connect it to other identifiers. A shared record establishes co-occurrence only.
 
@@ -137,7 +133,7 @@ The dashboard shows the files under investigation, the timeline, grouping result
 
 **Reports** · Check which records and fields LIA verified, then follow citations back to the evidence.
 
-![Report summary with the verification scope and links to the supporting records](samples/images/report.png)
+![Executive summary with links to the cited log records](samples/images/report.png)
 
 **Report timeline** · Compare the sequence of events with the records cited in each row.
 
@@ -275,7 +271,7 @@ For logs that require custom parsing, create a `parser.json` file such as:
 }
 ```
 
-Give Pi the parser JSON and name the log file it applies to. Pi passes the configuration as `options.parser` to `lia_preview_import` and reuses it in `lia_index_source` after a successful preview. In Manual Mode, paste the configuration into the conversation. In Automatic Mode, include it in the investigation prompt.
+Specify the log file the parser applies to. In Manual Mode, paste the configuration into the conversation. In Automatic Mode, include it in the investigation prompt.
 
 ```sh
 ./lia -w ./case investigate ./logs --prompt "Preview this parser for ./logs/access.log. If the preview is valid, use the same parser when indexing that file. Investigate the logs and save a report.
@@ -287,21 +283,11 @@ To supply a known source clock, tell Pi which file it applies to and give the fi
 
 ## Tested Environment
 
-The maintainer has tested LIA in the following environment.
+We design LIA for local investigations on PCs that cost **about $1,000 or less**. We aim to keep new features usable without requiring larger models.
 
-LIA is designed to support investigations with limited computing resources and budgets, using hardware configurations costing roughly USD 1,000 or less. As a rule, we will not make design changes that assume the use of larger models.
+On the [test system described in the sample report](samples/REPORT.md), Qwen4-35B-A3B typically generated **50–100 tok/s**. Investigating all 62,031 records took **about 20–60 minutes**, depending on the model’s thinking level.
 
 Stay tuned for humanity's future technological advances.
-
-| Component | Configuration |
-| --- | --- |
-| CPU | Intel Core i7-8700 |
-| GPU | NVIDIA GeForce RTX 2070 SUPER, 8 GB VRAM |
-| RAM | 40 GB DDR4 |
-| OS | Arch Linux |
-| Inference server | PolyStrata |
-| Model | Qwen4-35B-A3B, UD-IQ4_XS |
-| Context window | 65,536 tokens |
 
 ## Notice
 
