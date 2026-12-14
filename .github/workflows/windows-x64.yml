@@ -3,24 +3,8 @@ name: Windows x64 ZIP
 on:
   workflow_call:
   workflow_dispatch:
-  pull_request:
-    branches: [main]
   push:
-    branches: [main]
-    paths:
-      - .github/workflows/windows-x64.yml
-      - Cargo.toml
-      - Cargo.lock
-      - LICENSE
-      - README.md
-      - pi/**
-      - prompts/**
-      - scripts/package-assets.py
-      - scripts/package-lia-windows.ps1
-      - scripts/smoke-package.py
-      - skills/**
-      - src/**
-      - web/**
+    branches: [develop]
 
 permissions:
   contents: read
