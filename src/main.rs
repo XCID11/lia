@@ -11,6 +11,7 @@ mod projection;
 mod query;
 mod reference;
 mod report;
+mod report_claims;
 mod report_counts;
 mod report_identifiers;
 mod report_links;

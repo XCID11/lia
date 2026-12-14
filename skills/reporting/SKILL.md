@@ -7,15 +7,23 @@ description: Write, review, and publish a structured incident investigation repo
 
 When a report is requested, write the supported findings to a working draft now with `lia_work_write`, or continue the existing draft. Include independent observations within scope. Mark material gaps. The examples in `investigation_leads` are optional.
 
-During review, pursue a gap only if a specific check could change a claim or conclusion. Reuse saved measurements. For example, check later records for a disputed outcome before requesting outside evidence. Leave unresolved questions explicit. A draft can be revised before publication.
+During review, pursue a gap only if a specific check could change a claim or conclusion. Reuse saved measurements. Check for conflicting records and later outcomes within scope. When time is limited, finish a concise preliminary report with verified answers, gaps and uncertainty. Never bypass a failed check.
 
 # Write the report
 
 Write the saved report in plain English unless the operator explicitly requests another report language. Copy identifiers and timestamps from records or saved results. A conversation summary cannot establish either. Bracket every citation separately, including in tables and the appendix. A number alone establishes no unit or currency. Preserve bare values and state when units are unknown.
 
+## Focused answers and specified formats
+
+For targeted questions or a single phase, omit the incident template. Answer each item once, in order. Include the decisive observation, its adjacent citations, any counterevidence and the limit on the conclusion. State the examined population, material coverage gaps and unresolved questions briefly. Avoid speculative causes, impact and recommendations outside the request.
+
+Preserve any required machine-readable block exactly, including delimiters, field names, order, types and the specified unknown value. Keep citations and explanatory prose outside the block unless the schema calls for them. For a data-only body supply exactly that structure. LIA appends its own audit footer on publication.
+
+Write one checkable claim per sentence and place each [E#], [Q#] or [F#] beside that claim. For direct observations use literal field=value with exact spelling. Cite both records of a link. Say “same session” or “same process” only after matching the scoped key and checking for reuse. Use “before” and “after” only for ordered events on comparable clocks. Separate observed outcomes from hypotheses.
+
 ## Default report template
 
-Use the full structure in order, including for preliminary, benign, no-finding, and incomplete investigations. Shorten only on explicit request. The outcome describes incident evidence. For a factual question alone, answer it directly in the summary and use **Undetermined** if incident assessment is outside scope. A verified count alone cannot confirm an incident. Limit negative outcomes to observable scope. Report status and incident status are independent.
+Use the full structure for broad incident reviews unless the operator specifies another format. The outcome describes incident evidence. A verified count alone cannot confirm an incident. Limit negative outcomes to observable scope. Report status and incident status are independent.
 
 In the opening English table, keep `{{lia:range}}` for one full indexed source. For a specific source use `{{lia:range S2}}`. For a subset use `{{lia:range Q3}}` with a complete saved count without patterns. Substitute actual IDs. Review the rendered endpoints. For other scopes or translated headers, write the supported range and clock yourself or use Unknown.
 
@@ -100,6 +108,6 @@ Distinguish ordinary observed identifiers from evidence-backed indicators of com
      {"evidence_id":2,"field":"state","role":"outcome","equals":"accepted"}
    ]}
    ```
-4. Compare counts and absence claims across the summary, findings and limitations. Use `query_scope` to confirm the exact subject and period. Equal counts alone cannot identify a query. Compare `identifier_review`, `field_literal_review` and `finding_link_review` with the cited lines. Allow faithful paraphrases. Inspect time warnings and unassessed rows. Equal times leave order open.
+4. Inspect `claim_review` issues against the originals. For `claims_pending`, use `lia_work_read` on the indicated lines, correct or withdraw contradictory claims with `lia_work_write`, then review the new revision. Check `query_scope` for subject, selector and period. A zero requires a complete count of that exact scope. Check identifiers, field literals, Finding links, time warnings and unassessed rows. Equal times leave order open.
 5. Follow `next_args` for repairs. When correcting a field name, keep the original expected value. Add unrelated comparisons separately. Correct or qualify unsupported claims wherever repeated. Review each revision. Copy `recheck_args` alone to repeat prior matches. Compare the methodology with `verification_scope`. Inspect `investigation_review` and `before_publish`. Reopen only specific unresolved claims. If blocked, save the draft path and open questions.
 6. Call `lia_finalize_report` alone as the last action. Successful publication ends the turn and LIA shows the saved location. If publication fails, resolve the reported issue before retrying.

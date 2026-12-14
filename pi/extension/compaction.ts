@@ -127,6 +127,9 @@ export class DraftProgress {
         ? "To repeat earlier checks, send lia_report_review with current recheck_args alone. Refresh by path if needed."
         : undefined;
       switch (data.review_state) {
+        case "claims_pending":
+          this.#reviewAction = "Inspect claim_review issues and the cited originals. Use lia_work_read for the affected lines, correct the claims and review the revision.";
+          break;
         case "field_review_needed":
           this.#reviewAction = recheck ?? "Send lia_report_review with path and checks for decisive fields. Citation previews are optional.";
           break;

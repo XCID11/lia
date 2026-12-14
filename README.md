@@ -1,5 +1,7 @@
 # LIA: Log Investigation Agent
 
+This fork of [sumeshi/lia](https://github.com/sumeshi/lia) adds a deterministic claim review, source-clock validation and recovery from stalled searches. See [reviewing reports](#4-reviewing-reports) for the limits of the checks. The sample investigation below comes from upstream.
+
 LIA is an AI agent that investigates log files and produces reports with citations to the original records. It can run entirely offline with a local LLM.
 
 **[Sample investigation report](samples/REPORT.md)** — LIA investigated 62,031 Windows Security events in **19m 09s** using Qwen4-35B-A3B on an RTX 2070 SUPER (8 GB).
@@ -22,7 +24,7 @@ LIA is an AI agent that investigates log files and produces reports with citatio
 
 ### 1. Installation
 
-From the [latest release](https://github.com/sumeshi/lia/releases/latest), download the ZIP ending in `-windows-x64.zip` or `-linux-x64.zip`. Extract the entire ZIP and open a terminal in the extracted directory. Keep the bundled `pi/` and `config/` directories alongside the executable.
+Build this fork from its checkout. On macOS or Linux with Rust, Python 3.10+, curl, tar, xz and zip installed, run `bash scripts/package-lia.sh`. On Windows use `scripts/package-lia-windows.ps1`. Extract the resulting ZIP, open a terminal in the extracted directory and keep the bundled `pi/` and `config/` directories alongside the executable. The [upstream releases](https://github.com/sumeshi/lia/releases/latest) predate these changes.
 
 The package includes Pi Coding Agent and Node.js. You supply the model and inference server. With a local server, you can investigate logs offline. On Windows, use `.\lia.exe` in PowerShell wherever the examples show `./lia`.
 
@@ -77,7 +79,7 @@ If you know the relevant time range, hosts, or accounts, providing that informat
 
 #### Automatic Mode
 
-Going out with friends? Run this command before you leave and let LIA investigate while you’re out.
+To start an automatic investigation, run the following command.
 
 ```sh
 ./lia -w ./case investigate ./logs
@@ -88,6 +90,8 @@ Use `--prompt` to provide specific investigation instructions.
 ```sh
 ./lia -w ./case investigate ./logs --prompt "Investigate these logs and save a Markdown report with evidence citations and any gaps in coverage."
 ```
+
+If an external runner limits the investigation time, set `LIA_INVESTIGATION_BUDGET_SECONDS` to the time available for each automatic invocation. For example, `LIA_INVESTIGATION_BUDGET_SECONDS=300 ./lia -w ./case investigate ./logs` gives the agent a five-minute planning budget on macOS and Linux. LIA signals when to reserve time for review and publication. The runner still enforces the deadline. Repeated failures or identical results can pause an unproductive tool and eventually stop the investigation. Check whether a final report exists before relying on a run. Drafts can contain incomplete or incorrect conclusions.
 
 ### 4. Reviewing Reports
 
@@ -104,6 +108,23 @@ Reports use the following citation formats:
 | `[Q3]` | A saved search or aggregation result |
 
 If you have questions about a statement in the report, follow these citations to review the supporting information.
+
+#### Checking an individual claim
+
+Open **Reports**, select a report and expand **Claim review**. Filter by status and select a line number to find the corresponding statement. Open its record, finding or saved query to inspect the evidence. The companion JSON stores the same review under `claim_ledger`. Older reports retain their original evidence details.
+
+| Status | What to do |
+| --- | --- |
+| Supported | Inspect the predicate that matched. A field match alone cannot establish causation or intent. |
+| Contradicted | Compare the assertion with the record values and chronology. Correct or withdraw a conflicting statement. |
+| Unresolved | Check source coverage, missing identifiers, clock basis and possible alternative explanations. |
+| Not assessed | Review the statement manually. The deterministic checks have limited coverage. |
+
+The reviewer runs independently of the investigator's confidence labels. It checks a bounded set of visible statements and cited data. It can miss uncited counterexamples, complex wording or omissions. Check the omitted count when reviewing long reports. A matched claim does not certify the surrounding narrative.
+
+For precise checks, state one fact per sentence, put its citation beside it and use the original field names. For example, write `result=denied [E8]` for a recorded denial. A report of zero matches should specify the examined source, filter, time interval and gaps. A shared identifier can have a different meaning in a different tenant, domain or host.
+
+For decimal timestamps, compare the original values with the preview before indexing. In a custom Chrono format, `%.f` consumes the decimal point and its fractional digits. A literal dot followed by `%f` reads an integer count of nanoseconds and can change the order of events. Check clock offsets separately.
 
 ### 5. Resuming a Case (Optional)
 

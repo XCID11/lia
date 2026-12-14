@@ -2128,6 +2128,7 @@ fn publication_rechecks_both_sources_of_a_field_comparison() -> Result<()> {
         json!({
             "cited_records":2,"originals_verified":2,"matched_field_checks":1,
             "records_with_field_matches":2,"matched_selectors":["/parent","/request"],
+            "claims":{"supported":0,"contradicted":0,"unresolved":0,"not_assessed":1,"omitted":0},
             "selectors_omitted":0,"narrative_assessed_by_core":false
         })
     );
@@ -5007,5 +5008,90 @@ fn saved_groups_keep_the_source_local_range_and_missing_count() -> Result<()> {
             assert_eq!(row["last_seen"], "2026-04-12T09:42:00.000000");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn claim_review_blocks_only_direct_contradictions_and_resamples_on_publication() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path().join("case");
+    fs::create_dir(&root)?;
+    let input = fixture.path().join("observations.jsonl");
+    fs::write(
+        &input,
+        concat!(
+            "{\"timestamp\":\"2025-02-01T01:00:00Z\",\"user\":\"alice\",\"status\":\"denied\"}\n",
+            "{\"timestamp\":\"2025-02-01T02:00:00Z\",\"event\":\"collector_offline\"}\n"
+        ),
+    )?;
+    let mut conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    crate::reference::register(&conn)?;
+    ingest::import(
+        &mut conn,
+        std::slice::from_ref(&input),
+        &ImportOptions::default(),
+    )?;
+    let state = State::open(&root.join("case.sqlite"))?;
+    let mut context = Context {
+        conn: &conn,
+        state: &state,
+        session: "fixture",
+        cancelled: &AtomicBool::new(false),
+        evidence: &mut EvidencePager::default(),
+        groups: &mut GroupPager::default(),
+        reviews: &mut Reviews::default(),
+        files: &CaseFiles::new(&root, None)?,
+        case_id: "fixture",
+    };
+    let count = context.execute("count", &json!({"source":1,"text":"exported"}))?;
+    assert_eq!(count["records"], 0);
+    let path = "review.md";
+    let draft = "# Review\n\n{{lia:zero Q1}}\n\nuser=bob [E1].\n";
+    let file = context.execute("work_write", &json!({"path":path,"content":draft}))?;
+    let args = json!({"path":path,"checks":[{"evidence_id":1,"field":"status","equals":"denied"}]});
+    let page = context.execute("report_review", &args)?;
+    assert_eq!(page["review_state"], "claims_pending", "{page}");
+    assert_eq!(page["next_args"]["start_line"], 5);
+    assert_eq!(page["claim_review"]["summary"]["supported"], 1, "{page}");
+    let publish = json!({"path":path,"title":"Review"});
+    assert!(context.execute("finalize_report", &publish).is_err());
+    let changed = draft.replace("user=bob", "user=alice");
+    let file = context.execute(
+        "work_write",
+        &json!({"path":path,"content":changed,"expected_sha256":file["sha256"]}),
+    )?;
+    let page = context.execute("report_review", &args)?;
+    assert_eq!(page["claim_review"]["summary"]["supported"], 2, "{page}");
+    let extended = format!("{changed}\nCollection interrupted [E2].\n\n[E1] before [E2].\n");
+    context.execute(
+        "work_write",
+        &json!({"path":path,"content":extended,"expected_sha256":file["sha256"]}),
+    )?;
+    let page = context.execute("report_review", &args)?;
+    assert_eq!(page["publishable"], true, "{page}");
+    assert_eq!(page["claim_review"]["summary"]["supported"], 2, "{page}");
+    assert_eq!(page["claim_review"]["summary"]["unresolved"], 1, "{page}");
+    assert!(
+        page["claim_review"]["issues"][0]["reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("collection gap")
+    );
+    fs::remove_file(&input)?;
+    let receipt = context.execute("finalize_report", &publish)?;
+    let details: Value =
+        serde_json::from_slice(&fs::read(root.join("reports/review.evidence.json"))?)?;
+    let ledger = &details["claim_ledger"];
+    assert_eq!(ledger["summary"], receipt["verification_scope"]["claims"]);
+    assert_eq!(ledger["summary"]["supported"], 0, "{ledger}");
+    assert_eq!(ledger["summary"]["unresolved"], 3, "{ledger}");
+    assert_eq!(
+        ledger["claims"][0]["checks"][0]["inventory_complete"],
+        false
+    );
+    let saved = state.report_by_id(receipt["id"].as_i64().unwrap())?;
+    let recovered = report::report_evidence(&state, saved["markdown"].as_str().unwrap())?.unwrap();
+    assert_eq!(recovered["claim_ledger"], *ledger);
     Ok(())
 }

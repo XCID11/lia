@@ -220,6 +220,14 @@ impl Launch {
             command.arg("--skill").arg(skill);
         }
         if automatic {
+            // A reporting reserve for externally timed investigations. Keep
+            // operator chat and unrelated ambient variables out of this path.
+            if let Ok(seconds) = env::var("LIA_INVESTIGATION_BUDGET_SECONDS")
+                && let Ok(budget) = seconds.parse::<u32>()
+                && budget > 0
+            {
+                command.env("LIA_INVESTIGATION_BUDGET_SECONDS", budget.to_string());
+            }
             // CLI selection takes priority over a resumed session. Pi's CLI also
             // accepts fuzzy names, so the extension verifies the resolved pair.
             let (provider, model) = automatic_model(self.profile_dir())?;
@@ -916,6 +924,7 @@ mod tests {
             "PI_PACKAGE_DIR",
             "PI_CODING_AGENT_DIR",
             "LIA_CORE_TOKEN",
+            "LIA_INVESTIGATION_BUDGET_SECONDS",
         ] {
             assert!(!inherit_env(ambient), "inherited {ambient}");
         }

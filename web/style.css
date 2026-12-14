@@ -288,6 +288,19 @@ details { margin-top: 8px; color: var(--muted); font-size: 13px; }
 .report-content .link-button { white-space: nowrap; }
 .report-content code { font-size: .9em; background: var(--surface); }
 .report-content details { margin-top: 28px; }
+.report-content .claim-review { margin: 16px 0; border-block: 1px solid var(--border); }
+.claim-review > summary { padding: 12px 0; font-size: 14px; }
+.claim-review > summary span { display: inline-block; margin-left: 14px; font-size: 13px; }
+.claim-review .claim-contradicted { color: #a02d25; }
+.claim-review .claim-unresolved { color: var(--warning); }
+.claim-review .claim-not_assessed { color: var(--muted); }
+.claim-review .claim-supported { color: var(--accent); }
+.claim-body select { margin: 12px 0; }
+.claim-list { padding: 0; margin: 0; list-style: none; font-size: 14px; }
+.claim-list li { padding: 12px 0; border-top: 1px solid var(--border); }
+.claim-links { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; margin-bottom: 4px; }
+.claim-list details { margin-top: 6px; font-size: 13px; }
+.report-content [data-report-line]:focus { background: var(--accent-soft); outline: 2px solid var(--accent); }
 .report-finding .item-list > li { padding: 0 0 20px; }
 @media (max-width: 1024px) {
   .report-reader { display: block; padding-block: 16px; }

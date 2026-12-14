@@ -309,6 +309,8 @@ def verify_archive(archive, root):
     assert (app / "pi" / "extension" / "compaction.ts").is_file()
     assert (app / "pi" / "extension" / "leads.ts").is_file()
     assert (app / "pi" / "extension" / "comparisons.ts").is_file()
+    assert (app / "pi" / "extension" / "recovery.ts").is_file()
+    assert (app / "pi" / "extension" / "report-format.ts").is_file()
     assert (app / "pi" / "prompts" / "SYSTEM.md").is_file()
     assert (app / "pi" / "skills" / "log-discovery" / "SKILL.md").is_file()
     assert not (app / "pi" / "skills" / "evtxecmd").exists()
@@ -321,7 +323,7 @@ def verify_archive(archive, root):
     if os.name != "nt":
         binary.chmod(0o700)
         (app / "pi" / "node" / "bin" / "node").chmod(0o700)
-    for module in ("compaction", "comparisons"):
+    for module in ("compaction", "comparisons", "recovery"):
         subprocess.run([str(app / "pi" / "node" / "bin" / f"node{suffix}"), "--no-warnings",
                         str(Path(__file__).with_name(f"test-{module}.mjs")),
                         str(app / "pi" / "extension" / f"{module}.ts")], check=True)
@@ -529,6 +531,12 @@ def run_investigation(args, source, case, original_sha, env, server):
     assert metadata["direct_evidence"] == [1], metadata
     scope = metadata["verification_scope"]
     assert references["verification_scope"] == review["result"]["verification_scope"] == scope
+    ledger = metadata["claim_ledger"]
+    assert ledger["version"] == 1 and ledger["limitations"]
+    assert ledger["summary"] == scope["claims"] == review["result"]["claim_review"]["summary"]
+    assert ledger["claims"] and all(0 < entry["line"] <= len(body.splitlines()) for entry in ledger["claims"])
+    for verdict in ("supported", "unresolved", "contradicted", "not_assessed"):
+        assert ledger["summary"][verdict] == sum(entry["status"] == verdict for entry in ledger["claims"])
     assert scope["cited_records"] == scope["originals_verified"] == 1
     assert scope["records_with_field_matches"] == scope["matched_field_checks"] == 0
     assert scope["matched_selectors"] == [] and scope["narrative_assessed_by_core"] is False
@@ -1525,6 +1533,7 @@ def main():
     with TemporaryDirectory(prefix="lia zip smoke ") as temp:
         root = Path(temp)
         binary = verify_archive(archive, root)
+        subprocess.run([sys.executable, str(Path(__file__).with_name("test-recovery.py")), str(binary)], check=True)
         case = root / "investigation – case"
         source = root / "audit – evidence.log"
         raw = b"2026-10-01T06:00:00Z fixture original line\n"

@@ -48,6 +48,7 @@ const GROUP_CAPTURE_TTL: Duration = Duration::from_secs(300);
 mod catalog;
 mod import;
 mod read_guidance;
+mod report_format;
 
 pub(crate) use catalog::{sqlite_mutation, tools};
 use import::{import_tool, source_schema};
@@ -513,6 +514,9 @@ impl Context<'_> {
                 page["next_args"] = Value::Object(retry);
             }
         }
+        if page["publishable"] == true {
+            page["fenced_blocks"] = report_format::fences(markdown);
+        }
         Ok(page)
     }
 
@@ -793,14 +797,14 @@ impl Context<'_> {
             .unwrap_or_default();
         let mut budget = report::CitationBudget::default();
         let mut findings = Vec::new();
-        for (id, found) in scope.findings {
+        for (&id, found) in &scope.findings {
             ensure!(!found.is_null(), "Finding {id} does not exist");
-            let snapshot = report::finding_snapshot(id, &found);
+            let snapshot = report::finding_snapshot(id, found);
             budget.stored(&snapshot)?;
             findings.push(snapshot);
         }
         let mut queries = Vec::new();
-        for id in scope.queries {
+        for &id in &scope.queries {
             let query = report::saved_query_evidence(self.state, id)?;
             budget.capture(&query)?;
             queries.push(query);
@@ -812,10 +816,20 @@ impl Context<'_> {
         let mut unchanged_originals = BTreeSet::new();
         let mut changed_evidence_ids = Vec::new();
         let mut unverified_evidence_ids = Vec::new();
-        let ids = scope.evidence.into_iter().collect::<Vec<_>>();
-        for citation in ingest::read_citation_metadata(self.conn, &ids, self.cancelled)? {
+        let ids = scope.evidence.iter().copied().collect::<Vec<_>>();
+        let samples = if crate::report_claims::needs_samples(markdown) {
+            ingest::read_citation_spans(
+                self.conn,
+                &ids,
+                crate::report_claims::SAMPLE_BYTES,
+                self.cancelled,
+            )?
+        } else {
+            ingest::read_citation_metadata(self.conn, &ids, self.cancelled)?
+        };
+        for citation in &samples {
             let reviewed = review.reviewed_original(citation.record_id)?;
-            let current = crate::report_review::evidence_audit(&citation);
+            let current = crate::report_review::evidence_audit(citation);
             let changed = reviewed != &current;
             if changed {
                 changed_evidence_ids.push(citation.record_id);
@@ -897,6 +911,17 @@ impl Context<'_> {
         }
         audit["evidence_state_changes"] = json!(changed_evidence_ids.len());
         details["verification_scope"] = matched.summary(ids.len(), verified);
+        let claims = crate::report_claims::Ledger::inspect(
+            self.conn,
+            self.state,
+            markdown,
+            &citations,
+            &scope,
+            &samples,
+            &changed_evidence_ids.iter().copied().collect(),
+        )?;
+        details["claim_ledger"] = serde_json::to_value(claims)?;
+        details["verification_scope"]["claims"] = details["claim_ledger"]["summary"].clone();
         audit["unverified_at_publication"] = json!(unverified_evidence_ids.len());
         details["mechanical_review"] = audit;
         let evidence_json = report::encode_evidence(&details)?;
@@ -1182,7 +1207,11 @@ impl GroupCapture {
     }
 }
 
-fn aggregate_revision(conn: &Connection, state: &State, classified: bool) -> Result<Value> {
+pub(crate) fn aggregate_revision(
+    conn: &Connection,
+    state: &State,
+    classified: bool,
+) -> Result<Value> {
     let batch: i64 = conn.query_row(
         "SELECT coalesce(max(id),0) FROM import_batches",
         [],

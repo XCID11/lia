@@ -4156,7 +4156,7 @@ impl Parser {
                 .context("Invalid filter regular expression")?,
             rule,
             text_timestamp: Regex::new(
-                r"^\s*\[?(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)",
+                r"^\s*\[?(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:(?:[Zz]|[+-]\d{2}:?\d{2})(?: UTC\b)?)?)",
             )?,
             variable: Regex::new(
                 r"(?i)[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|0x[a-f0-9]+|[0-9]+",
@@ -4408,6 +4408,14 @@ fn resolve_timestamp(
     format: Option<&str>,
     offset: Option<FixedOffset>,
 ) -> ClockResolution {
+    // A redundant UTC label is safe only when the embedded offset agrees.
+    // Do not let a custom layout consume a contradictory label as a literal.
+    let iso = timestamp.trim();
+    let tagged = iso.strip_suffix(" UTC");
+    let source_time = native_explicit_clock(tagged.unwrap_or(iso));
+    if tagged.is_some() && source_time.is_some_and(|time| time.offset().local_minus_utc() != 0) {
+        return ClockResolution::default();
+    }
     let components = format.and_then(|format| {
         let mut parsed = chrono_format::Parsed::new();
         chrono_format::parse(
@@ -4416,6 +4424,17 @@ fn resolve_timestamp(
             chrono_format::StrftimeItems::new(format),
         )
         .ok()?;
+        // A layout may consume the zone as literal text. Keep the embedded
+        // offset but compare the layout's own wall clock against the source.
+        // Falling back to the entire source time would hide a misread %f.
+        if parsed.offset().is_none()
+            && parsed.timestamp().is_none()
+            && let Some(source) = source_time
+        {
+            parsed
+                .set_offset(i64::from(source.offset().local_minus_utc()))
+                .ok()?;
+        }
         Some(parsed)
     });
     if let Some(components) = &components
@@ -4431,7 +4450,7 @@ fn resolve_timestamp(
             basis: TimestampBasis::Source,
         };
     }
-    if let Ok(explicit) = DateTime::parse_from_rfc3339(timestamp) {
+    if let Some(explicit) = source_time {
         return ClockResolution {
             local: Some(explicit.naive_local()),
             normalized: Some(explicit.to_utc()),
@@ -4472,26 +4491,24 @@ fn native_local_clock(timestamp: &str) -> Option<NaiveDateTime> {
         .ok()
 }
 
-fn standard_comparison_clock(timestamp: &str) -> Option<ClockResolution> {
-    let timestamp = timestamp.trim();
-    let standard = resolve_timestamp(timestamp, None, None);
-    if standard.local.is_some() || standard.normalized.is_some() {
-        return Some(standard);
-    }
-    let bytes = timestamp.as_bytes();
-    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
-        return None;
-    }
-    // Recognize conventional ISO-like numeric offsets that RFC3339 parsing
-    // does not cover, without guessing an offset for a bare timestamp.
-    let explicit = ["%Y-%m-%dT%H:%M:%S%.f %z", "%Y-%m-%d %H:%M:%S%.f %z"]
-        .into_iter()
-        .find_map(|format| DateTime::parse_from_str(timestamp, format).ok())?;
-    Some(ClockResolution {
-        local: Some(explicit.naive_local()),
-        normalized: Some(explicit.to_utc()),
-        basis: TimestampBasis::Source,
+fn native_explicit_clock(iso: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(iso).ok().or_else(|| {
+        // Also accept ISO offsets without a colon or separated by a space.
+        // Chrono's %z alone permits malformed separators such as +01::00.
+        let (clock, zone) = iso.rsplit_once(['+', '-'])?;
+        if clock.len() < 19 || !(zone.len() == 4 || (zone.len() == 5 && zone.as_bytes()[2] == b':'))
+        {
+            return None;
+        }
+        ["%Y-%m-%dT%H:%M:%S%.f %z", "%Y-%m-%d %H:%M:%S%.f %z"]
+            .into_iter()
+            .find_map(|format| DateTime::parse_from_str(iso, format).ok())
     })
+}
+
+fn standard_comparison_clock(timestamp: &str) -> Option<ClockResolution> {
+    let standard = resolve_timestamp(timestamp.trim(), None, None);
+    (standard.local.is_some() || standard.normalized.is_some()).then_some(standard)
 }
 
 fn submicro_ns(timestamp: DateTime<Utc>) -> i16 {
@@ -5307,6 +5324,155 @@ mod tests {
                     ("2026-01-02 12:04:05.123456".to_owned(), 789),
                 ]
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_iso_exports_preserve_source_clocks_and_submicrosecond_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("events.jsonl");
+        let times = [
+            "2025-07-08T22:33:44.1234567Z UTC",
+            "2025-07-08T22:33:44.123456699Z UTC",
+            "2025-07-09T04:03:44.1234567+0530",
+            "2025-07-08T18:33:44.1234567-04:00",
+            "2025-07-08T22:33:44",
+        ];
+        let mut file = File::create(&path)?;
+        for time in times {
+            writeln!(file, "{}", json!({"timestamp":time}))?;
+        }
+        let options = ImportOptions::default();
+        let preview = preview_import(&path, &options, &AtomicBool::new(false))?;
+        assert_eq!(preview["timestamp_basis_counts"]["source"], 4);
+        assert_eq!(preview["timestamp_status_counts"]["timezone_unknown"], 1);
+        assert_eq!(preview["samples"][0]["original_timestamp"], times[0]);
+        assert_eq!(preview["samples"][4]["timestamp"], Value::Null);
+        for index in [0, 2, 3] {
+            assert_eq!(
+                preview["samples"][index]["timestamp"],
+                "2025-07-08T22:33:44.123456700Z"
+            );
+        }
+        assert_eq!(
+            preview["samples"][2]["local_timestamp"],
+            "2025-07-09T04:03:44.123456700"
+        );
+        let mut conn = database()?;
+        let result = import(&mut conn, &[path], &options)?;
+        assert_eq!(result.timestamp_status_counts.normalized, 4);
+        let mut statement = conn.prepare(
+            "SELECT original_timestamp, normalized_submicro_ns, local_submicro_ns
+             FROM records WHERE normalized_timestamp IS NOT NULL
+             ORDER BY normalized_timestamp, normalized_submicro_ns, start_line",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i16>(1)?,
+                    row.get::<_, i16>(2)?,
+                ))
+            })?
+            .collect::<duckdb::Result<Vec<_>>>()?;
+        assert_eq!(
+            rows,
+            [
+                (times[1].to_owned(), 699, 699),
+                (times[0].to_owned(), 700, 700),
+                (times[2].to_owned(), 700, 700),
+                (times[3].to_owned(), 700, 700),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn literal_zone_formats_cannot_hide_distorted_decimal_seconds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("clock.jsonl");
+        let cancelled = AtomicBool::new(false);
+        for zone in ["Z UTC", "Z", "+05:30"] {
+            let mut file = File::create(&path)?;
+            for fraction in ["123456789", "0000001", "5812345", "4"] {
+                let time = format!("2025-07-08T22:33:44.{fraction}{zone}");
+                writeln!(file, "{}", json!({"timestamp":time}))?;
+            }
+            let options = |fraction| {
+                serde_json::from_value::<ImportOptions>(json!({"parser":{
+                    "type":"native","timestamp_format":format!("%Y-%m-%dT%H:%M:%S{fraction}{zone}")
+                }}))
+            };
+            let bad = options(".%f")?;
+            let preview = preview_import(&path, &bad, &cancelled)?;
+            let check = &preview["timestamp_validation"];
+            assert_eq!(check["blocking"], true, "{zone}");
+            assert_eq!(check["native_recommended"], true);
+            assert_eq!(check["comparable_records"], 4);
+            assert_eq!(check["conflicting_records"], 3);
+            let first = &check["examples"][0];
+            assert_eq!(first["start_line"], 2);
+            assert_eq!(first["reason"], "fractional_seconds");
+            assert_eq!(
+                first["standard"]["local_timestamp"],
+                "2025-07-08T22:33:44.000000100"
+            );
+            assert_eq!(
+                first["proposed"]["local_timestamp"],
+                "2025-07-08T22:33:44.000000001"
+            );
+
+            let mut conn = database()?;
+            let error = import(&mut conn, std::slice::from_ref(&path), &bad).unwrap_err();
+            assert!(error.is::<TimestampValidationError>());
+            assert!(error.to_string().contains("Use %.f for decimal seconds"));
+            let records: i64 =
+                conn.query_row("SELECT count(*) FROM records", [], |row| row.get(0))?;
+            assert_eq!(records, 0);
+
+            let mut good = options("%.f")?;
+            good.parser.as_mut().unwrap().timestamp_offset = Some("-09:00".to_owned());
+            let preview = preview_import(&path, &good, &cancelled)?;
+            assert_eq!(preview["timestamp_validation"]["blocking"], false);
+            assert_eq!(preview["timestamp_basis_counts"]["source"], 4);
+            let result = import(&mut conn, std::slice::from_ref(&path), &good)?;
+            assert_eq!(result.timestamp_status_counts.normalized, 4);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn utc_annotations_must_agree_with_the_embedded_offset() -> Result<()> {
+        let configured = Some(timestamp_offset("-03:00")?);
+        let parser = Parser::new(&ImportOptions::default())?;
+        for zone in ["Z UTC", "+00:00 UTC", "+0000 UTC"] {
+            let time = format!("2025-07-08T22:33:44{zone}");
+            let clock = resolve_timestamp(&time, None, configured);
+            assert_eq!(clock.basis, TimestampBasis::Source);
+            assert_eq!(clock.normalized, Some("2025-07-08T22:33:44Z".parse()?));
+            let text = parser.parse(&format!("[{time}] sample"), LogFormat::Text, None, false);
+            assert_eq!(text.original_timestamp.as_deref(), Some(time.as_str()));
+            assert_eq!(text.normalized_timestamp, clock.normalized);
+        }
+        for zone in [
+            "+02:00 UTC",
+            "+24:00",
+            "-1260",
+            "+02::00",
+            "Z UTC+3",
+            "Z PST",
+        ] {
+            let time = format!("2025-07-08T22:33:44{zone}");
+            let clock = resolve_timestamp(&time, None, configured);
+            assert_eq!(clock.basis, TimestampBasis::Unknown, "{time}");
+            assert_eq!(clock.normalized, None, "{time}");
+        }
+        for format in ["%Y-%m-%dT%H:%M:%S%:z UTC", "%Y-%m-%dT%H:%M:%S+02:00 UTC"] {
+            let clock =
+                resolve_timestamp("2025-07-08T22:33:44+02:00 UTC", Some(format), configured);
+            assert_eq!(clock.basis, TimestampBasis::Unknown);
+            assert_eq!(clock.normalized, None);
         }
         Ok(())
     }
@@ -6621,7 +6787,7 @@ mod tests {
         archive_source(&conn, 2)?;
         assert!(restore_source(&conn, 2).is_err());
         assert_eq!(
-            latest_source(&conn, destination.to_str().unwrap())?
+            latest_source(&conn, destination.canonicalize()?.to_str().unwrap())?
                 .unwrap()
                 .id,
             1
@@ -6663,7 +6829,7 @@ mod tests {
 
         let outcome = import(&mut conn, std::slice::from_ref(&destination), &options)?;
         assert_eq!((outcome.relocated_sources, outcome.records), (1, 1));
-        let latest = latest_source(&conn, destination.to_str().unwrap())?.unwrap();
+        let latest = latest_source(&conn, destination.canonicalize()?.to_str().unwrap())?.unwrap();
         assert_eq!(latest.id, 3);
         assert!(latest.active);
         assert_eq!(latest.format, "jsonl");

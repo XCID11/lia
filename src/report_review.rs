@@ -263,6 +263,7 @@ pub(crate) struct MechanicalReview {
     pub(crate) indexed_sources: Option<Value>,
     pub(crate) query_scope: Option<Value>,
     pub(crate) identifier_review: Option<Value>,
+    pub(crate) claim_review: Value,
     pub(crate) finding_link_review: Option<Value>,
     pub(crate) missing: Vec<String>,
     pub(crate) checks: Option<Value>,
@@ -412,8 +413,21 @@ impl ReviewScope {
                 }
             }
         }
-        let sample_bytes = identifiers.sample_bytes();
-        for record in ingest::read_citation_spans(conn, &known, sample_bytes, cancelled)? {
+        let sample_bytes = identifiers
+            .sample_bytes()
+            .max(crate::report_claims::SAMPLE_BYTES);
+        let samples = ingest::read_citation_spans(conn, &known, sample_bytes, cancelled)?;
+        let claim_review = crate::report_claims::Ledger::inspect(
+            conn,
+            state,
+            markdown,
+            citations,
+            self,
+            &samples,
+            &BTreeSet::new(),
+        )?
+        .preview();
+        for record in samples {
             source_ids.insert(record.source_id);
             let audit = evidence_audit(&record);
             if sample_bytes > 0
@@ -535,6 +549,7 @@ impl ReviewScope {
         let mut review =
             MechanicalReview {
                 evidence,
+                claim_review,
                 identifier_review: identifiers.finish(&self.evidence, &finding_records),
                 finding_link_review: crate::report_links::review(markdown, citations, &self.findings),
                 finding_records,
@@ -852,6 +867,12 @@ pub(crate) fn read(
             .issues
             .iter_mut()
             .chain(&mut checked.timeline.timestamp_warnings)
+            .chain(
+                checked.claim_review["issues"]
+                    .as_array_mut()
+                    .into_iter()
+                    .flatten(),
+            )
             .chain(
                 checked
                     .identifier_review

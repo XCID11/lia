@@ -528,6 +528,7 @@ struct Capture {
     indexed_sources: Option<Value>,
     query_scope: Option<Value>,
     identifier_review: Option<Value>,
+    claim_review: Value,
     finding_link_review: Option<Value>,
     checked_at: Option<DateTime<Utc>>,
     invalidated: bool,
@@ -826,6 +827,7 @@ impl Reviews {
             indexed_sources: None,
             query_scope: None,
             identifier_review: None,
+            claim_review: Value::Null,
             finding_link_review: None,
             checked_at: None,
             invalidated: false,
@@ -1300,6 +1302,7 @@ impl Capture {
             self.indexed_sources = verified.indexed_sources;
             self.query_scope = verified.query_scope;
             self.identifier_review = verified.identifier_review;
+            self.claim_review = verified.claim_review;
             self.finding_link_review = verified.finding_link_review;
             self.missing_citations = verified.missing;
             self.checked_at = Some(Utc::now());
@@ -1376,6 +1379,11 @@ impl Capture {
         if self.timeline.mismatched > 0 {
             return Some(
                 "Timeline timestamps disagree with cited records. Verify the entire claim against each record, correct or withdraw unsupported claims and review again.",
+            );
+        }
+        if self.claim_review["blocking"].as_u64().unwrap_or(0) > 0 {
+            return Some(
+                "A direct claim conflicts with its cited original or clock. Correct the statement or its citation and review the draft again.",
             );
         }
         if matched.is_empty()
@@ -1477,6 +1485,7 @@ impl Capture {
             self.evidence.len(),
             self.evidence.values().filter(|v| v.is_verified()).count(),
         );
+        page["verification_scope"]["claims"] = self.claim_review["summary"].clone();
         let matched_records = matched.records;
         if let Some(audit) = self.citation_warnings.as_ref() {
             if page.get("citation_warning_summary").is_none() {
@@ -1533,6 +1542,13 @@ impl Capture {
                 }
                 ("timeline_pending", "lia_work_read", args)
             }
+        } else if self.claim_review["blocking"].as_u64().unwrap_or(0) > 0 {
+            let mut args = json!({"path":path,"expected_sha256":revision.draft_sha256});
+            if let Some(line) = self.claim_review["issues"][0]["draft_line"].as_u64() {
+                args["start_line"] = json!(line);
+                args["line_count"] = json!(1);
+            }
+            ("claims_pending", "lia_work_read", args)
         } else {
             // The caller has to supply a claim or an explanation. A bare
             // path here would just return this same review again.
@@ -1550,6 +1566,7 @@ impl Capture {
         page["unpassed_checks"] = json!(failed.len());
         page["narrative_assessed_by_core"] = json!(false);
         page["timeline"] = json!(self.timeline);
+        page["claim_review"] = self.claim_review.clone();
         if let Some(scope) = &self.query_scope {
             page["query_scope"] = scope.clone();
         }
@@ -1965,6 +1982,7 @@ mod tests {
             "reviewed_markdown_sha256":draft.trim_end(),"next_offset":next,
             "unresolved_citations":unresolved,"unpassed_checks":unpassed,"items":items});
         let verified = MechanicalReview {
+            claim_review: Value::Null,
             indexed_sources: None,
             query_scope: None,
             identifier_review: None,

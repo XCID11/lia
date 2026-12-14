@@ -100,3 +100,23 @@ test("bounds the suggestions and expires old reads on eviction or a changed inde
     assert.equal(state.suggest(), undefined);
   }
 });
+
+test("a reusable session key needs matching host and boot with no conflicting scope", () => {
+  const session = { session_id: "session-1956", host: "node", boot_id: 4, user_id: 61, tenant_id: "west" };
+  const compare = changed => observe(read("E1", session), read("E2", { ...session, ...changed })).suggest();
+  assert.deepEqual(compare({}).checks.map(check => check.field), ["session_id", "host", "boot_id"]);
+  for (const change of [{ host: "other" }, { boot_id: 5 }, { boot_id: null }, { host: "unknown" },
+    { user_id: 62 }, { tenant_id: "east" }]) {
+    assert.ok(!compare(change)?.checks.some(check => check.field === "session_id"));
+  }
+  assert.ok(!JSON.stringify(compare({})).includes("session-1956"));
+});
+
+test("a local process suggestion includes a start boundary and never aliases a parent PID", () => {
+  const process = { pid: 284751, host: "node", boot_id: 4, process_start: "10:41" };
+  const compare = changed => observe(read("E1", process), read("E2", { ...process, ...changed })).suggest();
+  assert.deepEqual(compare({}).checks.map(check => check.field), ["pid", "host", "boot_id", "process_start"]);
+  assert.equal(compare({ process_start: "11:42" }), undefined);
+  assert.equal(compare({ process_start: null }), undefined);
+  assert.equal(compare({ pid: null, parent_pid: process.pid }), undefined);
+});

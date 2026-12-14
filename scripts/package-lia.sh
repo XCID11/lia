@@ -22,6 +22,9 @@ if (( $# > 1 )); then
 fi
 
 staging=$(mktemp -d "${TMPDIR:-/tmp}/lia-package.XXXXXXXX")
+# npm compares the prefix with its physical path. A symlinked TMPDIR
+# (such as /var on macOS) can make it treat the package as a missing link.
+staging=$(cd -- "$staging" && pwd -P)
 trap 'rm -rf -- "$staging"' EXIT
 
 archive="node-$node_version-$platform-$architecture.tar.xz"

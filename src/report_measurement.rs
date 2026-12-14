@@ -472,7 +472,7 @@ fn markdown_literal(value: &Value) -> String {
     inline_literal(&value.to_string().replace('|', "\\|"))
 }
 
-fn inline_literal(label: &str) -> String {
+pub(crate) fn inline_literal(label: &str) -> String {
     let ticks = "`".repeat(
         label
             .split(|character| character != '`')

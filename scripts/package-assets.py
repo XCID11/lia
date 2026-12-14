@@ -13,6 +13,16 @@ ROOT = Path(__file__).resolve().parents[1]
 PI = Path("@earendil-works/pi-coding-agent")
 NOTICE_NAMES = ("license", "licence", "copying", "copyright", "notice")
 
+# These Darwin crates omit the workspace license from their registry tarballs.
+# Each listed revision of https://github.com/madsmtm/objc2 has the identical
+# LICENSE.md archived under scripts/notices. Recheck on dependency upgrades.
+OBJC2_NOTICES = {
+    "objc2 0.6.5": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df",
+    "objc2-encode 4.1.0": "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
+    "block2 0.6.2": "b4167b582b2f75f9a1be75495c41b765344fd03c",
+    "dispatch2 0.3.1": "8852b424193ca41602281b3d7540d7c8ed51e49a",
+}
+
 
 def command(*args):
     return subprocess.check_output(args, cwd=ROOT, encoding="utf-8").strip()
@@ -52,6 +62,13 @@ def write_notices(destination, target):
         if pkg["license_file"]:
             paths.append(root / pkg["license_file"])
         label = f"{pkg['name']} {pkg['version']}"
+        if not paths and label in OBJC2_NOTICES:
+            license_file = ROOT / "scripts/notices/objc2-LICENSE.md"
+            text = license_file.read_text(encoding="utf-8").strip()
+            if "Permission is hereby granted" not in text or "MIT" not in pkg["license"].split():
+                raise RuntimeError(f"Review MIT notice for {label}.")
+            documents[text].append(f"{label} / {pkg['repository']}/blob/{OBJC2_NOTICES[label]}/LICENSE.md")
+            continue
         if not paths:
             raise RuntimeError(f"No license files found for {label}. Review redistribution before packaging.")
         for path in dict.fromkeys(paths):
@@ -77,10 +94,11 @@ def prepare(app, target):
     # Keep the sample and screenshots out of the ZIP. Link to this build's revision.
     readme = app / "README.md"
     revision = os.environ.get("GITHUB_SHA", "main").encode()
+    repo = os.environ.get("GITHUB_REPOSITORY", "XCID11/lia").encode()
     readme.write_bytes(
         readme.read_bytes()
-        .replace(b"](samples/images/", b"](https://raw.githubusercontent.com/sumeshi/lia/" + revision + b"/samples/images/")
-        .replace(b"](samples/", b"](https://github.com/sumeshi/lia/blob/" + revision + b"/samples/")
+        .replace(b"](samples/images/", b"](https://raw.githubusercontent.com/" + repo + b"/" + revision + b"/samples/images/")
+        .replace(b"](samples/", b"](https://github.com/" + repo + b"/blob/" + revision + b"/samples/")
     )
 
     # Keep runtime code, schemas, assets and all license files in node_modules.

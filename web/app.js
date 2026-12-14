@@ -543,6 +543,72 @@ function reportTableRow(line, refs, reportId, tag) {
   return row;
 }
 
+// Use only receipt IDs for links. Never parse a destination or HTML out of a claim.
+function claimLink(ref, reportId) {
+  const match = /^([EFQ])([1-9]\d*)$/.exec(ref);
+  if (!match) return String(ref);
+  const [, kind, id] = match;
+  if (kind === "Q") return savedQueryButton(id, "link-button", reportId);
+  return button("[" + ref + "]", () => kind === "E"
+    ? void showEvidence(id) : void showReportEvidence(reportId, id), "link-button");
+}
+
+function claimReview(id, summary, article) {
+  const labels = new Map([
+    ["contradicted", "Contradicted"], ["unresolved", "Unresolved"],
+    ["not_assessed", "Not assessed"], ["supported", "Supported"],
+  ]);
+  const totals = [...labels].filter(([key]) => summary[key] > 0);
+  const header = element("summary", "", element("strong", "", "Claim review"),
+    totals.map(([key, label]) => element("span", "claim-" + key, label + " " + count(summary[key]))));
+  const body = element("div", "claim-body");
+  const panel = element("details", "claim-review", header, body);
+  async function load() {
+    body.replaceChildren(empty("Loading checks…"));
+    try {
+      const ledger = (await fetchJson("/api/case/report-evidence", { id }))?.claim_ledger;
+      if (ledger?.version !== 1) {
+        body.replaceChildren(empty("No compatible claim review is available."));
+        return;
+      }
+      const filter = element("select", "", new Option("All claims", ""),
+        totals.map(([key, label]) => new Option(label, key)));
+      filter.setAttribute("aria-label", "Filter by claim status");
+      const results = element("ol", "claim-list");
+      const claims = list(ledger.claims);
+      function renderClaims() {
+        const selected = claims.filter(c => !filter.value || c.status === filter.value);
+        results.replaceChildren(...selected.map(c => {
+          const status = labels.has(c.status) ? c.status : "not_assessed";
+          const target = Number.isSafeInteger(c.line) && article.querySelector('[data-report-line="' + c.line + '"]');
+          const jump = target ? button("Line " + c.line, () => {
+            target.tabIndex = -1;
+            target.focus({ preventScroll: true });
+            target.scrollIntoView({ block: "center" });
+          }, "link-button") : null;
+          return element("li", "",
+            element("div", "claim-links", element("strong", "claim-" + status, labels.get(status)),
+              jump, list(c.citations).map(ref => claimLink(ref, id))),
+            element("p", "", c.text),
+            list(c.reasons).map(reason => element("p", "hint", reason)),
+            list(c.checks).length ? description("Check details", c.checks) : null);
+        }));
+      }
+      filter.addEventListener("change", renderClaims);
+      body.replaceChildren(element("p", "hint", ledger.limitations),
+        summary.omitted > 0 ? element("p", "hint", count(summary.omitted) + " additional claims omitted.") : "",
+        filter, results);
+      renderClaims();
+    } catch (error) {
+      body.replaceChildren(empty(error.message, true), button("Retry", load));
+    }
+  }
+  panel.addEventListener("toggle", () => {
+    if (panel.open && !body.childElementCount) void load();
+  });
+  return panel;
+}
+
 function reportView({ id, markdown, citations, title, created_at, evidence_available, verification_scope: scope }) {
   const article = element("article", "report-content");
   const byLine = new Map();
@@ -574,7 +640,9 @@ function reportView({ id, markdown, citations, title, created_at, evidence_avail
     const tableLine = /^\s*\|.*\|\s*$/.test(line);
     if (!tableLine) rows = null;
     if (rows) {
-      rows.append(reportTableRow(line, refs, id, "td"));
+      const row = reportTableRow(line, refs, id, "td");
+      row.dataset.reportLine = lineNumber + 1;
+      rows.append(row);
       continue;
     }
     if (tableLine && /^\s*\|(?:\s*:?-+:?\s*\|)+\s*$/.test(lines[lineNumber + 1])) {
@@ -600,9 +668,15 @@ function reportView({ id, markdown, citations, title, created_at, evidence_avail
         bullets = element("ul");
         article.append(bullets);
       }
-      bullets.append(element("li", "", reportLine(line, 2, refs, id)));
+      const item = element("li", "", reportLine(line, 2, refs, id));
+      item.dataset.reportLine = lineNumber + 1;
+      bullets.append(item);
     } else {
-      if (line.trim()) article.append(element("p", "", reportLine(line, 0, refs, id)));
+      if (line.trim()) {
+        const paragraph = element("p", "", reportLine(line, 0, refs, id));
+        paragraph.dataset.reportLine = lineNumber + 1;
+        article.append(paragraph);
+      }
       bullets = null;
     }
   }
@@ -618,6 +692,7 @@ function reportView({ id, markdown, citations, title, created_at, evidence_avail
       `Field comparisons matched on ${count(scope.records_with_field_matches)} of ${total} records${fields}. ` +
       "These checks cover only the compared values. The conclusions require analyst review."));
   }
+  if (scope?.claims) article.firstElementChild.after(claimReview(id, scope.claims, article));
   const aside = element("nav", "report-index", link("All reports", "reports"),
     element("p", "hint", String(created_at).replace("T", " ").replace(/\.\d+Z$/, " UTC")));
   // On narrow screens keep every column, including evidence links, in view.
