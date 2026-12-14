@@ -292,6 +292,72 @@ fn model_import_options(
     Ok(None)
 }
 
+// Restrict automatic recovery to a model-supplied parser with a missing
+// layout or a different format dialect. Respect stored settings and explicit
+// strftime directives, including a requirement for an embedded offset.
+fn recoverable_layout(options: &ImportOptions) -> bool {
+    options.parser.as_ref().is_some_and(|parser| {
+        !matches!(parser.rule, ParserRule::WebAccess)
+            && parser
+                .timestamp_format
+                .as_deref()
+                .is_none_or(|s| !s.contains('%'))
+    })
+}
+
+fn preview_clock(
+    path: &Path,
+    options: &mut ImportOptions,
+    supplied: bool,
+    cancelled: &AtomicBool,
+) -> Result<Value> {
+    let mut preview = ingest::preview_import(path, options, cancelled)?;
+    if supplied
+        && recoverable_layout(options)
+        && let Some(layout) = preview["timestamp_validation"]["round_trip_layout"].as_str()
+        && let Some(parser) = options.parser.as_mut()
+    {
+        let previous = parser.timestamp_format.replace(layout.to_owned());
+        let mut corrected = ingest::preview_import(path, options, cancelled)?;
+        ensure!(
+            corrected["sampled_records"] == preview["sampled_records"]
+                && corrected["sampled_local_timestamps"] == preview["sampled_records"]
+                && corrected["timestamp_validation"]["blocking"] == false,
+            "The inferred timestamp layout could not be verified. Preview the current file again."
+        );
+        corrected["clock_recovery"] = json!({
+            "previous_layout":previous,
+            "previous_status_counts":preview["timestamp_status_counts"],
+            "timestamp_format":layout,
+            "round_trip_records":preview["sampled_records"],
+            "guidance":"One layout reproduced every sampled clock. Check local and UTC coverage after indexing."
+        });
+        preview = corrected;
+    }
+    if preview["sampled_records"].as_u64().is_some_and(|n| n > 0)
+        && preview["sampled_local_timestamps"] == 0
+        && preview["timestamp_status_counts"]["normalized"] == 0
+    {
+        let native = &preview["timestamp_validation"];
+        if native["native_recommended"] == true
+            && native["native_local_timestamps"] == preview["sampled_records"]
+            && preview["parser_rule"] == "native"
+        {
+            // A slash-prefixed key is always literal. Recommend removing
+            // the override explicitly, never reinterpret it as a pointer.
+            preview["suggested_parser"] = json!({"type":"native"});
+            preview["clock_guidance"] = json!(
+                "The selected clock is unavailable. Native extraction recovered the sample. Preview suggested_parser without timestamp_field."
+            );
+        } else {
+            preview["clock_guidance"] = json!(
+                "No sampled clock was resolved. Raw indexing is possible. Temporal conclusions require a verified clock field and layout."
+            );
+        }
+    }
+    Ok(preview)
+}
+
 pub(super) fn import_tool(
     conn: &Connection,
     tool: &str,
@@ -301,7 +367,7 @@ pub(super) fn import_tool(
     cancelled: &AtomicBool,
 ) -> Result<Value> {
     let input: ImportArgs = tool_arguments(args.clone())?;
-    let options =
+    let mut options =
         model_import_options(conn, input.id, input.options, session, operator_message_id)?;
     match tool {
         "preview_import" => {
@@ -310,8 +376,9 @@ pub(super) fn import_tool(
                 "replace_scope applies only to index_source"
             );
             let (path, stored) = inventory::file_entry(conn, input.id)?;
-            let options = options.map_or_else(|| serde_json::from_str(&stored), Ok)?;
-            let mut preview = ingest::preview_import(&path, &options, cancelled)?;
+            let supplied = options.is_some();
+            let mut options = options.map_or_else(|| serde_json::from_str(&stored), Ok)?;
+            let mut preview = preview_clock(&path, &mut options, supplied, cancelled)?;
             if let Some(samples) = preview["samples"].as_array_mut() {
                 for sample in samples {
                     preserve_model_integers(sample, "fields", "fields_json");
@@ -323,6 +390,7 @@ pub(super) fn import_tool(
             if preview["sampled_records"].as_u64().is_some_and(|n| n > 0)
                 && preview["sampled_parse_failures"] == 0
                 && preview["sampled_oversized_records"] == 0
+                && preview["timestamp_validation"]["blocking"] == false
                 && preview.get("suggested_parser").is_none()
                 && serde_json::to_vec(args)?.len() <= 2048
             {
@@ -330,12 +398,51 @@ pub(super) fn import_tool(
                 if let Some(options) = args.get("options") {
                     index_args["options"] = options.clone();
                 }
+                if let Some(recovery) = preview.get("clock_recovery") {
+                    index_args["options"]["parser"]["timestamp_format"] =
+                        recovery["timestamp_format"].clone();
+                }
                 preview["index_args"] = index_args;
             }
             Ok(preview)
         }
         "index_source" => {
-            inventory::index_with_options(conn, input.id, options, input.replace_scope, cancelled)
+            let mut recovery = None;
+            if let Some(options) = options.as_mut().filter(|opts| recoverable_layout(opts)) {
+                let (path, _) = inventory::file_entry(conn, input.id)?;
+                let preview = preview_clock(&path, options, true, cancelled)?;
+                recovery = preview.get("clock_recovery").cloned();
+            }
+            let mut result = inventory::index_with_options(
+                conn,
+                input.id,
+                options,
+                input.replace_scope,
+                cancelled,
+            )?;
+            if let Some(recovery) = recovery {
+                result["clock_recovery"] = recovery;
+            }
+            let utc = result["timestamp_status_counts"]["normalized"]
+                .as_u64()
+                .unwrap_or_default();
+            let local = result["local_timestamps"].as_u64().unwrap_or_default();
+            let scanned = utc + result["unknown_timestamps"].as_u64().unwrap_or_default();
+            if scanned > 0 {
+                result["clock_coverage"] = json!({
+                    "scope":"records_scanned_before_filters", "records":scanned,
+                    "local":local, "utc":utc,
+                    "local_complete":local == scanned, "utc_complete":utc == scanned
+                });
+                if utc == 0 {
+                    result["clock_guidance"] = json!(if local == 0 {
+                        "No clocks resolved. Temporal conclusions are unavailable. Preview a corrected parser before relying on time filters."
+                    } else {
+                        "Only source-local time is available. Use local bounds on this source. UTC needs a verified offset."
+                    });
+                }
+            }
+            Ok(result)
         }
         _ => bail!("Operator clock provenance applies only to import tools."),
     }
@@ -393,9 +500,21 @@ pub(super) fn source_schema(
         .take(SOURCE_SCHEMA_PAGE_SIZE)
         .collect();
     for field in &mut page {
+        let selector = field["selector"].clone();
         if let Some(values) = field.get_mut("sample_values").and_then(Value::as_array_mut) {
             for value in values {
                 preserve_model_integers(value, "value", "value_json");
+                if value["truncated"] == false {
+                    let mut example = selector.clone();
+                    example["op"] = json!("field");
+                    let key = if value.get("value_json").is_some() {
+                        "value_json"
+                    } else {
+                        "value"
+                    };
+                    example[key] = value[key].clone();
+                    value["where_example"] = example;
+                }
             }
         }
     }
@@ -403,4 +522,131 @@ pub(super) fn source_schema(
     sample["fields"] = Value::Array(page);
     sample["next_offset"] = json!((next < total).then_some(next));
     Ok(sample)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovered_layout_persists_and_only_an_operator_clock_produces_utc() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("meter.log");
+        let records = (0..45)
+            .map(|second| format!("28*03*2025@17.35.{second:02}.0000007 reading=2\n"))
+            .collect::<String>();
+        std::fs::write(&path, records)?;
+        for offset in [false, true] {
+            let conn = Connection::open_in_memory()?;
+            ingest::init(&conn)?;
+            let cancelled = AtomicBool::new(false);
+            inventory::refresh(
+                &conn,
+                std::slice::from_ref(&path),
+                &ImportOptions::default(),
+                &cancelled,
+            )?;
+            let mut args = json!({"id":1,"options":{"parser":{
+                "type":"regex","pattern":"^(?P<observed>[^ ]+) reading=(?P<value>[0-9]+)$",
+                "timestamp_field":"observed"
+            }}});
+            if offset {
+                let parser = &mut args["options"]["parser"];
+                parser["timestamp_format"] = json!("dd*MM*yyyy@HH.mm.ss.SSSSSSS");
+                parser["timestamp_offset"] = json!("Z");
+                parser["timestamp_offset_quote"] = json!("The meter clock is UTC.");
+            }
+            let run = |tool, input: &Value| {
+                import_tool(&conn, tool, input, "session", Some("operator"), &cancelled)
+            };
+            let preview = run("preview_import", &args)?;
+            let layout = "%d*%m*%Y@%H.%M.%S%.f";
+            assert_eq!(preview["clock_recovery"]["round_trip_records"], 20);
+            assert_eq!(
+                preview["index_args"]["options"]["parser"]["timestamp_format"],
+                layout
+            );
+            assert_eq!(preview["sampled_local_timestamps"], 20);
+            assert_eq!(
+                preview["sampled_unknown_timestamps"],
+                if offset { 0 } else { 20 }
+            );
+            // Both the original request and an explicit corrected layout
+            // must select the same persisted interpretation.
+            let indexed = run("index_source", &args)?;
+            assert_eq!(indexed["clock_coverage"]["local"], 45);
+            assert_eq!(
+                indexed["clock_coverage"]["utc"],
+                if offset { 45 } else { 0 }
+            );
+            assert_eq!(indexed["options"]["parser"]["timestamp_format"], layout);
+            let exact: i64 = conn.query_row(
+                "SELECT count(*) FROM records WHERE local_submicro_ns=700",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(exact, 45);
+            assert_eq!(
+                run("index_source", &preview["index_args"])?["skipped_sources"],
+                1
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_literal_clock_suggests_native_without_rewriting_slash_keys() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().canonicalize()?.join("clock.jsonl");
+        let cancelled = AtomicBool::new(false);
+        let mut options: ImportOptions = serde_json::from_value(json!({"parser":{
+            "type":"native", "timestamp_field":"/time"
+        }}))?;
+        let mut record = json!({"time":"2025-01-01T00:00:00.1234567Z"});
+        std::fs::write(&path, format!("{record}\n"))?;
+        let missing = preview_clock(&path, &mut options, true, &cancelled)?;
+        assert_eq!(missing["timestamp_validation"]["native_utc_timestamps"], 1);
+        assert_eq!(missing["sampled_local_timestamps"], 0);
+        assert_eq!(missing["suggested_parser"]["type"], "native");
+        record["/time"] = json!("2025-01-01T00:00:01Z");
+        std::fs::write(&path, format!("{record}\n"))?;
+        let both = preview_clock(&path, &mut options, true, &cancelled)?;
+        assert!(both.get("suggested_parser").is_none());
+        assert_eq!(both["samples"][0]["original_timestamp"], record["/time"]);
+        assert_eq!(both["timestamp_validation"]["native_utc_disagreements"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_sample_and_unparsed_tail_keep_temporal_coverage_honest() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().canonicalize()?.join("clock.csv");
+        let cancelled = AtomicBool::new(false);
+        let mut options: ImportOptions =
+            serde_json::from_value(json!({"parser":{"type":"native"}}))?;
+        std::fs::write(&path, "ts,label\n03/04/2025 12:01:02,start\n")?;
+        let ambiguous = preview_clock(&path, &mut options, true, &cancelled)?;
+        assert!(ambiguous.get("clock_recovery").is_none());
+        assert!(ambiguous.get("clock_guidance").is_some());
+        let rows = "25/04/2025 12:01:02,row\n".repeat(20);
+        std::fs::write(&path, format!("ts,label\n{rows}unknown,missing\n"))?;
+        let conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        inventory::refresh(&conn, &[path], &ImportOptions::default(), &cancelled)?;
+        let indexed = import_tool(
+            &conn,
+            "index_source",
+            &json!({
+                "id":1,"options":{"parser":{"type":"native"}}
+            }),
+            "session",
+            None,
+            &cancelled,
+        )?;
+        assert_eq!(indexed["clock_coverage"]["records"], 21);
+        assert_eq!(indexed["clock_coverage"]["local"], 20);
+        assert_eq!(indexed["clock_coverage"]["local_complete"], false);
+        assert_eq!(indexed["timestamp_status_counts"]["parse_failed"], 1);
+        Ok(())
+    }
 }

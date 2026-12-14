@@ -297,3 +297,186 @@ fn separated_inline_code_fields_remain_bound_to_their_own_statement() {
     assert_eq!(result["claims"][1]["status"], "supported");
     assert_eq!(result["claims"][2]["status"], "unresolved");
 }
+
+#[test]
+fn matching_examples_replay_typed_selector_and_bounds_even_for_equal_totals() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let path = fixture.path().join("events.jsonl");
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"timestamp\":\"2024-02-03T00:00:01Z\",\"meta\":{\"rank\":7}}\n",
+            "{\"timestamp\":\"2024-02-03T00:00:02Z\",\"/meta/rank\":7}\n",
+            "{\"timestamp\":\"2024-02-03T00:00:03Z\",\"meta\":{\"rank\":\"7\"}}\n",
+            "{\"timestamp\":\"2024-02-03T00:00:04Z\",\"meta\":{\"rank\":7}}\n"
+        ),
+    )?;
+    let mut conn = Connection::open_in_memory()?;
+    crate::ingest::init(&conn)?;
+    crate::reference::register(&conn)?;
+    crate::ingest::import(&mut conn, &[path], &Default::default())?;
+    let state = State::open(&fixture.path().join("case.sqlite"))?;
+    let revision = crate::core_tools::aggregate_revision(&conn, &state, false)?;
+    for predicate in [
+        json!({"op":"field","path":"/meta/rank","value":7}),
+        json!({"op":"field","field":"/meta/rank","value":7}),
+        json!({"op":"field","path":"/meta/rank","value":"7"}),
+        json!({"op":"field","path":"/meta/rank","value":9}),
+    ] {
+        let selector = json!({"source":1,"to":"2024-02-03T00:00:04Z","where":predicate});
+        let (search, _, _) = crate::core_tools::count_args(selector.clone())?;
+        let measured = query::count_records(&conn, &search)?;
+        state.save_query(
+            "count",
+            chrono::Utc::now(),
+            measured["records"].as_i64().unwrap(),
+            true,
+            &json!({"selector":selector,"revision":revision,"measurement":measured}),
+        )?;
+    }
+    let text = concat!(
+        "1 matching record [Q1] [E1].\n",
+        "1 matching record [Q2] [E1].\n",
+        "1 matching record [Q3] [E1].\n",
+        "1 matching record [Q1] [E4].\n",
+        "Matching records: 1 [Q2]. Matching record [E1].\n",
+        "2 matching records [Q1].\n",
+        "0 matching records [Q1].\n",
+        "0 matching records [Q4].\n",
+        "0 successful logins [Q4].\n",
+        "Exactly 1 of 4 records matched.\n",
+        "Excluded example [E2] does not match [Q1].\n",
+        "There may be 0 matching records.\n"
+    );
+    let citations = Citations::scan(text);
+    let scope = ReviewScope::read(&state, &citations)?;
+    let samples = crate::ingest::read_citation_spans(
+        &conn,
+        &[1, 2, 3, 4],
+        SAMPLE_BYTES,
+        &std::sync::atomic::AtomicBool::new(false),
+    )?;
+    let ledger = Ledger::inspect(
+        &conn,
+        &state,
+        text,
+        &citations,
+        &scope,
+        &samples,
+        &Default::default(),
+    )?;
+    let rows = &ledger.claims;
+    assert_eq!(rows.len(), 13);
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row.blocking,
+            matches!(index, 1 | 2 | 3 | 5 | 6 | 7 | 9 | 10),
+            "{}",
+            json!(row)
+        );
+    }
+    assert_eq!(rows[0].checks[1]["status"], "match");
+    for index in [1, 2, 3, 5] {
+        assert_eq!(rows[index].checks[1]["status"], "conflict");
+    }
+    Ok(())
+}
+
+#[test]
+fn approvals_require_matching_identity_action_and_time_including_summaries() {
+    let event = json!({"account":"u7","run":"r456","event":"login","ts":"2024-01-01T13:00:01Z"});
+    let policy = json!({"account":"u7","run":"r456","purpose":"authentication drill","decision":"approved",
+        "window":"13:00–13:10 UTC","ts":"2024-01-01T13:00:00Z"});
+    let text = concat!(
+        "The activity was authorized [E1] [E2].\n",
+        "Run r456 was **authorized**.\n",
+        "The matching order describes an activity, but authorization is unknown [E2].\n",
+        "The work order might have authorized the activity.\n"
+    );
+    let allowed = check(text, vec![event.clone(), policy.clone()]);
+    assert!(
+        allowed["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["blocking"] == false),
+        "{allowed}"
+    );
+    for (field, value) in [
+        ("decision", "pending"),
+        ("account", "u8"),
+        ("purpose", "backup"),
+        ("window", "13:10–13:20 UTC"),
+    ] {
+        let mut other = policy.clone();
+        other[field] = json!(value);
+        let rows = check(text, vec![event.clone(), other]);
+        for (index, row) in rows["claims"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(row["blocking"], index < 2, "{rows}");
+        }
+    }
+}
+
+#[test]
+fn causation_needs_more_than_a_shared_key_and_compatible_order() {
+    let login = json!({"account":"u7","session":"s1","event":"login","result":"success","event_id":45,
+        "ts":"2024-01-01T13:00:00Z"});
+    let action = json!({"account":"u7","session":"s1","event":"archive","cause_id":45,
+        "ts":"2024-01-01T13:00:01Z"});
+    let text = concat!(
+        "The login [E1] caused the archive [E2].\n",
+        "The login [E1] may have caused the archive [E2].\n"
+    );
+    let allowed = check(text, vec![login.clone(), action.clone()]);
+    assert_eq!(allowed["claims"][0]["blocking"], false, "{allowed}");
+    for (key, value) in [
+        ("ts", json!("2024-01-01T12:59:59Z")),
+        ("cause_id", Value::Null),
+        ("account", json!("u8")),
+    ] {
+        let mut other = action.clone();
+        other[key] = value;
+        let rows = check(text, vec![login.clone(), other]);
+        assert_eq!(rows["claims"][0]["blocking"], true, "{rows}");
+        assert_eq!(rows["claims"][1]["blocking"], false, "{rows}");
+        if key == "ts" {
+            assert_eq!(rows["claims"][0]["status"], "contradicted");
+        }
+    }
+}
+
+#[test]
+fn a_gap_qualifies_the_summary_independently_of_observed_counts() -> Result<()> {
+    let conn = Connection::open_in_memory()?;
+    let state = State::open(std::path::Path::new(":memory:"))?;
+    let text = concat!(
+        "## Summary\n\nThe parcel was never picked up.\n",
+        "No additional collection occurred.\n",
+        "One collection was recorded. A second cannot be excluded.\n",
+        "No additional collection was observed.\n",
+        "The collector reported a coverage gap.\n"
+    );
+    for (draft, gap) in [
+        (text.to_owned(), true),
+        (text.replace("a coverage gap", "continuous coverage"), false),
+    ] {
+        let citations = Citations::scan(&draft);
+        let scope = ReviewScope::read(&state, &citations)?;
+        let ledger = Ledger::inspect(
+            &conn,
+            &state,
+            &draft,
+            &citations,
+            &scope,
+            &[],
+            &Default::default(),
+        )?;
+        assert_eq!(
+            ledger.preview()["blocking"],
+            if gap { 2 } else { 0 },
+            "{}",
+            json!(ledger)
+        );
+    }
+    Ok(())
+}

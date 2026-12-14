@@ -20,6 +20,8 @@ use std::str::FromStr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod clock_layout;
+
 const INPUT_BUFFER: usize = 128 * 1024;
 const SAMPLE_RECORDS: usize = 5;
 const PREVIEW_INPUT_BYTES: usize = 64 * 1024;
@@ -376,6 +378,7 @@ pub struct ImportSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     parse_recovery: Option<Value>,
     pub unknown_timestamps: i64,
+    pub local_timestamps: i64,
     timestamp_status_counts: TimestampStatusCounts,
     pub oversized_records: i64,
 }
@@ -619,6 +622,7 @@ fn parser_sample(
     let mut clock_bases = [0; 4];
     let mut timestamp_status_counts = TimestampStatusCounts::default();
     let mut timestamp_validation = TimestampValidation::default();
+    let mut layouts = clock_layout::Candidates::default();
     let configured_clock = options
         .parser
         .as_ref()
@@ -673,6 +677,9 @@ fn parser_sample(
             timestamp_status_counts.observe(timestamp_status);
             if preview {
                 timestamp_validation.observe(&parser, &parsed, frame.start_line);
+                if !failed && let Some(raw) = parsed.original_timestamp.as_deref() {
+                    layouts.observe(raw);
+                }
             }
             if let Some(native_parser) = &native_parser {
                 let native = native_parser.parse(
@@ -766,6 +773,15 @@ fn parser_sample(
     });
     let fields = schema.finish(records - failures);
     if preview {
+        // Only replace a completely unusable layout on the same selected
+        // clock. A partially working parser may describe multiple formats.
+        if local_times == 0
+            && unknown == records
+            && clock_fields.len() == 1
+            && let Some(layout) = layouts.unique(records)
+        {
+            timestamp_validation.round_trip_layout = Some(layout);
+        }
         timestamp_validation.native_recommended = native_parser.is_some()
             && records > 0
             && timestamp_validation.native_sufficient_records == records
@@ -790,6 +806,8 @@ fn parser_sample(
 
 #[derive(Default, Serialize)]
 struct FieldObservation {
+    #[serde(skip)]
+    literal: Option<String>,
     types: BTreeSet<&'static str>,
     sampled_present: usize,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -850,6 +868,7 @@ impl FieldSchema {
             }
             if let Some(field) = self.field(append_pointer("", name)) {
                 field.declared = true;
+                field.literal = Some(name.clone());
                 field.types.insert("string");
                 declared.push(name.clone());
             }
@@ -867,14 +886,14 @@ impl FieldSchema {
         match value {
             Value::Object(fields) => {
                 for (key, value) in fields {
-                    if !self.observe(parent, key, value, depth, budget) {
+                    if !self.observe(parent, key, value, depth, budget, depth == 0) {
                         break;
                     }
                 }
             }
             Value::Array(values) => {
                 for (index, value) in values.iter().enumerate() {
-                    if !self.observe(parent, &index.to_string(), value, depth, budget) {
+                    if !self.observe(parent, &index.to_string(), value, depth, budget, false) {
                         break;
                     }
                 }
@@ -890,6 +909,7 @@ impl FieldSchema {
         value: &Value,
         depth: usize,
         budget: &mut usize,
+        literal: bool,
     ) -> bool {
         if depth == SCHEMA_DEPTH {
             self.truncated = true;
@@ -908,6 +928,9 @@ impl FieldSchema {
         let path = append_pointer(parent, key);
         let examples = self.examples;
         if let Some(field) = self.field(path.clone()) {
+            if literal {
+                field.literal = Some(key.to_owned());
+            }
             field.types.insert(field_type(value));
             field.sampled_present += 1;
             if examples
@@ -926,6 +949,16 @@ impl FieldSchema {
     }
 
     fn finish(self, parsed_records: usize) -> Map<String, Value> {
+        // Resolve names before paging so the two meanings of a slash key
+        // stay visible even when their schema entries are on separate pages.
+        let mut collisions = BTreeMap::new();
+        for path in self.fields.keys() {
+            let literal = append_pointer("", path);
+            if self.fields.contains_key(&literal) {
+                collisions.insert(literal, json!({"path": path}));
+                collisions.insert(path.clone(), json!({"field": path}));
+            }
+        }
         let fields = self
             .fields
             .into_iter()
@@ -934,8 +967,15 @@ impl FieldSchema {
                     .presence_complete
                     .then_some(parsed_records - field.sampled_present);
                 let mut value =
-                    serde_json::to_value(field).expect("field observation is serializable");
+                    serde_json::to_value(&field).expect("field observation is serializable");
                 value["path"] = json!(path);
+                value["selector"] = match field.literal.as_deref() {
+                    Some(key) if !key.is_empty() => json!({"field":key}),
+                    _ => json!({"path":path}),
+                };
+                if let Some(other) = collisions.get(&path) {
+                    value["distinct_selector"] = other.clone();
+                }
                 value["sampled_missing"] = json!(missing);
                 value
             })
@@ -1660,6 +1700,7 @@ fn import_selected(
         summary.filtered += counts.filtered;
         summary.parse_failures += counts.parse_failures;
         summary.unknown_timestamps += counts.unknown_timestamps;
+        summary.local_timestamps += counts.local_timestamps;
         summary
             .timestamp_status_counts
             .add(&counts.timestamp_status_counts);
@@ -2261,6 +2302,7 @@ impl ParsedSource {
             parsed.failed |= matches!(message, Cow::Owned(_));
             counts.parse_failures += i64::from(parsed.failed);
             counts.unknown_timestamps += i64::from(parsed.normalized_timestamp.is_none());
+            counts.local_timestamps += i64::from(parsed.local_timestamp.is_some());
             counts
                 .timestamp_status_counts
                 .observe(parsed.timestamp_status());
@@ -4060,6 +4102,12 @@ struct TimestampValidation {
     native_timestamp_status_counts: TimestampStatusCounts,
     native_sampled_parse_failures: usize,
     native_sufficient_records: usize,
+    native_local_timestamps: usize,
+    native_utc_timestamps: usize,
+    native_local_disagreements: usize,
+    native_utc_disagreements: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    round_trip_layout: Option<String>,
     examples: Vec<TimestampValidationError>,
 }
 
@@ -4084,6 +4132,20 @@ impl TimestampValidation {
         self.native_timestamp_status_counts
             .observe(native.timestamp_status());
         self.native_sampled_parse_failures += usize::from(native.failed || invalid_utf8);
+        self.native_local_timestamps += usize::from(native.local_timestamp.is_some());
+        self.native_utc_timestamps += usize::from(native.normalized_timestamp.is_some());
+        self.native_local_disagreements += usize::from(
+            native
+                .local_timestamp
+                .zip(proposed.local_timestamp)
+                .is_some_and(|(a, b)| a != b),
+        );
+        self.native_utc_disagreements += usize::from(
+            native
+                .normalized_timestamp
+                .zip(proposed.normalized_timestamp)
+                .is_some_and(|(a, b)| a != b),
+        );
         let native_has_clock = (native.normalized_timestamp.is_some()
             || proposed.normalized_timestamp.is_none())
             && (native.local_timestamp.is_some() || proposed.local_timestamp.is_none());
@@ -4091,7 +4153,8 @@ impl TimestampValidation {
             !invalid_utf8
                 && !native.failed
                 && native.fields == proposed.fields
-                && native.original_timestamp == proposed.original_timestamp
+                && (native.original_timestamp == proposed.original_timestamp
+                    || (proposed.original_timestamp.is_none() && native.local_timestamp.is_some()))
                 && native_has_clock,
         );
     }
@@ -5728,6 +5791,29 @@ mod tests {
         let format: String = conn.query_row("SELECT format FROM sources", [], |row| row.get(0))?;
         assert_eq!(format, "csv");
         Ok(())
+    }
+
+    #[test]
+    fn schema_distinguishes_literal_slash_keys_and_escaped_nested_paths() {
+        let mut schema = FieldSchema::new(false);
+        schema.add_record(&json!({"obj":{"key/name":13},"/obj/key~1name":"13"}));
+        let fields = schema.finish(1);
+        let field = |path| {
+            fields["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["path"] == path)
+                .unwrap()
+        };
+        let nested = field("/obj/key~1name");
+        let literal = field("/~1obj~1key~01name");
+        assert_eq!(nested["selector"], json!({"path":"/obj/key~1name"}));
+        assert_eq!(literal["selector"], json!({"field":"/obj/key~1name"}));
+        assert_eq!(nested["distinct_selector"], literal["selector"]);
+        assert_eq!(literal["distinct_selector"], nested["selector"]);
+        assert_eq!(nested["types"], json!(["integer"]));
+        assert_eq!(literal["types"], json!(["string"]));
     }
 
     #[test]

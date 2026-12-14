@@ -148,3 +148,124 @@ test("repeated skill pages lead to targeted guidance without treating continuati
   guard.observe("skill", {}, { ...skill, offset: 4000 });
   assert.equal(guard.guidance(false), undefined);
 });
+
+const hash = text => createHash("sha256").update(text).digest("hex");
+const path = "investigation.md";
+const draft = hash("reviewed");
+const write = { path, expected_sha256: draft };
+const ready = {
+  path, draft_sha256: draft, reviewed_markdown_sha256: hash("rendered"), review_scope_sha256: hash("scope"),
+  review_state: "publishable", publishable: true, next_tool: "lia_finalize_report", next_args: write,
+};
+
+test("a verified no-op retains the live review and directs the model to one separate publication", () => {
+  const guard = new InvestigationRecovery(true, digest);
+  guard.observe("report_review", { path }, ready);
+  assert.match(guard.guidance(false), /next_args.*title.*selector object/);
+  for (let i = 0; i < 4; i++) {
+    guard.observe("work_write", write, { path, sha256: draft });
+    assert.equal(guard.unchangedReview().next_tool, "lia_finalize_report");
+    assert.deepEqual(guard.unchangedReview().next_args, write);
+    assert.match(guard.guidance(false), /no bytes.*lia_finalize_report alone/);
+    assert.doesNotMatch(guard.guidance(false), /lia_work_read|replace_lines/);
+    assert.doesNotMatch(guard.guidance(true), /lia_finalize_report/);
+  }
+  guard.observe("report_review", { path }, { ...ready, review_scope_sha256: hash("changed"),
+    publishable: false, review_state: "field_review_needed", recheck_args: { path } });
+  guard.observe("work_write", write, { path, sha256: draft });
+  assert.equal(guard.unchangedReview().next_tool, undefined);
+  assert.match(guard.guidance(false), /recheck_args/);
+  assert.doesNotMatch(guard.guidance(false), /lia_finalize_report/);
+});
+
+test("different, stale, incomplete and replayed receipts never restore review eligibility", () => {
+  for (const action of [
+    guard => guard.observe("edit_node", {}, { id: 4 }),
+    guard => guard.observe("work_write", write, { path, sha256: hash("changed") }),
+    guard => guard.observe("work_read", { path }, { path, sha256: hash("changed") }),
+    guard => guard.observe("work_write", { ...write, path: "other.md" }, { path: "other.md", sha256: draft }),
+    guard => guard.observe("work_write", write, { path, sha256: draft }, true),
+    guard => guard.observe("work_write", write),
+    guard => guard.observe("report_review", { path }, { ...ready, reviewed_markdown_sha256: undefined }),
+    guard => guard.observe("report_review", { path }, { ...ready, review_scope_sha256: undefined }),
+    guard => guard.observe("report_review", { path }, { ...ready, next_args: { ...write, path: "other.md" } }),
+    guard => guard.observe("report_review", { path }, ready, true),
+  ]) {
+    const guard = new InvestigationRecovery(true, digest);
+    guard.observe("report_review", { path }, ready);
+    action(guard);
+    guard.observe("work_write", write, { path, sha256: draft });
+    assert.equal(guard.unchangedReview(), undefined);
+  }
+  assert.equal(new InvestigationRecovery(true, digest).unchangedReview(), undefined);
+});
+
+const request = 'Include a fenced block tagged metrics containing a JSON object. Use these fields and types: actor (string), visits (integer), start and end (UTC strings), status ("open" or "closed").';
+const body = '{"actor":"008", "visits":9007199254740993, "start":"12:30:11.1234567", "end":"12:31", "status":"open"}';
+const example = '```json\n{"sample":true}\n```\n';
+const block = (tag, json = body) => '```' + tag + '\n' + json + '\n```\n';
+const content = "Report [E1]\n" + example + block("metrics");
+const revision = hash(content);
+const edit = { path, expected_sha256: revision };
+function track() {
+  const format = new OutputFormat(request);
+  format.prepare({ path, content }).commit({ path, sha256: revision });
+  return format;
+}
+function rendered(text, bodyText) {
+  return { ...ready, draft_sha256: hash(text), fenced_blocks: { items: [
+    { tag_sha256: hash("metrics"), valid_json: true, body_sha256: hash(bodyText) },
+  ] } };
+}
+
+test("use operator field names and types to select only the requested JSON object", () => {
+  const format = new OutputFormat(request);
+  for (const tag of ["json", "json-metrics", "json metrics"]) {
+    assert.equal(format.draft({ path, content: content.replace(block("metrics"), block(tag)) }).content, content);
+  }
+  for (const text of [block("json").repeat(2), block("metrics", "{}") + block("json"),
+    block("json", body.replace('"008"', "8")), block("json", body.replace("open", "other")),
+    block("json", body.replace("9007199254740993", '"100"')), block("json", body.replace("end", "other"))]) {
+    assert.equal(format.draft({ path, content: text }), undefined);
+  }
+  assert.equal(new OutputFormat("> " + request).draft({ path, content: example + block("json") }), undefined);
+});
+
+test("prevent malformed answer edits before writing and permit genuine corrections with a new review", () => {
+  const format = track();
+  for (const change of [
+    { replace_lines: [{ start_line: 6, end_line: 7, content: "Notes [F1]" }] },
+    { replace: { old: "metrics", new: "json" } },
+    { replace: { old: '"008"', new: "8" } },
+    { append: true, content: block("metrics") },
+    { content: content.replace('}', '').replace('}\n```\n', '') },
+  ]) assert.match(format.prepare({ ...edit, ...change }).error, /No edit applied/);
+  assert.equal(format.prepare({ ...edit, expected_sha256: draft, replace: { old: "metrics", new: "" } }), undefined);
+  const updated = content.replace("[E1]", "[E2]").replace("008", "009");
+  const attempt = format.prepare({ ...edit, replace_lines: [
+    { start_line: 1, end_line: 1, content: "Report [E2]" },
+    { start_line: 6, end_line: 6, content: body.replace("008", "009") },
+  ] });
+  assert.equal(attempt.changed, true);
+  attempt.commit({ path, sha256: hash(updated) });
+  const result = rendered(updated, body.replace("008", "009"));
+  format.review(result);
+  assert.equal(result.output_format, undefined);
+  assert.equal(format.blocked(path), false);
+});
+
+test("rendered content protects answers across opaque citation fixes without leaking private values", () => {
+  const format = track();
+  const updated = content.replace("E1", "E27");
+  const attempt = format.prepare({ ...edit, citation_fixes: [{ byte_offset: 7, references: ["E27"] }] });
+  attempt.commit({ path, sha256: hash(updated) });
+  const changed = rendered(updated, body.replace("1234567", "123"));
+  format.review(changed);
+  assert.equal(changed.output_format.issue, "changed_json");
+  assert.equal(format.blocked(path), true);
+  assert.doesNotMatch(JSON.stringify(changed), /008|12:30|body_sha256/);
+  const fixed = rendered(updated, body);
+  format.review(fixed);
+  assert.equal(format.blocked(path), false);
+  assert.equal(fixed.output_format, undefined);
+});

@@ -293,6 +293,7 @@ def verify_archive(archive, root):
     binary = app / f"lia{suffix}"
     assert binary.is_file()
     assert not (app / "samples").exists()
+    assert (app / "review-local.py").read_bytes() == Path(__file__).with_name("review-local.py").read_bytes()
     assert "](samples/" not in (app / "README.md").read_text(encoding="utf-8")
     assert (app / "LICENSE").is_file()
     notices = (app / "licenses" / "rust-dependencies.txt").read_text(encoding="utf-8")

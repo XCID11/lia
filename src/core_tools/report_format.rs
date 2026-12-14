@@ -18,10 +18,12 @@ pub(super) fn fences(markdown: &str) -> Value {
         let block = &markdown[span];
         let marker = block.chars().next().unwrap_or_default();
         let width = block.chars().take_while(|c| *c == marker).count();
+        let mut body_sha256 = None;
         let valid = block.split_once('\n').is_some_and(|(_, text)| {
             text.trim_end()
                 .rsplit_once('\n')
                 .is_some_and(|(body, close)| {
+                    body_sha256 = Some(crate::report_review::draft_sha256(body.trim()));
                     let close = close.trim();
                     close.len() >= width
                         && close.chars().all(|c| c == marker)
@@ -30,7 +32,7 @@ pub(super) fn fences(markdown: &str) -> Value {
         });
         entries.push(json!({
             "tag_sha256": crate::report_review::draft_sha256(tag.trim()),
-            "valid_json": valid
+            "body_sha256": body_sha256, "valid_json": valid
         }));
     }
     json!({"items":entries,"omitted":omitted})
@@ -51,6 +53,10 @@ mod tests {
         let items = blocks["items"].as_array().unwrap();
         assert_eq!(items.len(), 4);
         assert_eq!(items[0]["valid_json"], true);
+        assert_eq!(
+            items[0]["body_sha256"],
+            crate::report_review::draft_sha256(r#"{"private": 12345678901234567890}"#)
+        );
         assert!(items[1..].iter().all(|item| item["valid_json"] == false));
         assert!(!blocks.to_string().contains("private"));
         assert!(!blocks.to_string().contains("internal"));

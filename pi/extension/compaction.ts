@@ -1,6 +1,7 @@
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isContextOverflow } from "@earendil-works/pi-ai";
 import { InvestigationLeads, type ReportProgress, verifiedRead } from "./leads.ts";
+import { affectsPublication } from "./recovery.ts";
 
 type Message = Extract<SessionEntry, { type: "message" }>["message"];
 type JsonObject = Record<string, unknown>;
@@ -78,13 +79,13 @@ export class DraftProgress {
   #rereads = 0;
 
   // A case edit can change the review scope without changing a draft byte.
-  static affectsPublication(tool: string, args?: JsonObject) {
-    return (tool === "classify" && args?.action !== "preview")
-      || ["edit_node", "index_source", "materialize", "unmaterialize", "finalize_report"].includes(tool);
-  }
+  static affectsPublication = affectsPublication;
 
   invalidatePublication() {
-    if (!this.#publicationAction) return false;
+    if (!this.#reviewAction && !this.#publicationAction && !this.#blocking && !this.#conflict) return false;
+    this.#blocking = this.#total = 0;
+    this.#warnings = [];
+    this.#conflict = undefined;
     this.#publicationAction = undefined;
     this.#reviewAction = "Refresh lia_report_review with path alone for current status.";
     return true;
@@ -123,6 +124,10 @@ export class DraftProgress {
     }
     if (typeof data.review_state === "string") {
       this.#publicationAction = undefined;
+      if (data.review_state === "publishable" || data.review_state === "restart_required") {
+        this.#blocking = this.#total = 0;
+        this.#warnings = [];
+      }
       const recheck = object(data.recheck_args)
         ? "To repeat earlier checks, send lia_report_review with current recheck_args alone. Refresh by path if needed."
         : undefined;
@@ -139,6 +144,10 @@ export class DraftProgress {
             : "Reconcile failed checks with the draft and originals. Use replace_check for a corrected comparison.";
           break;
         case "publishable": {
+          if (object(data.output_format) && data.output_format.blocking === true) {
+            this.#reviewAction = "Repair the requested JSON block and review the corrected draft.";
+            break;
+          }
           const limits = object(data.before_publish) ? data.before_publish : {};
           const alerts = [];
           if (object(data.field_literal_review) && id(data.field_literal_review.total)) alerts.push("field values on cited lines");
@@ -610,7 +619,9 @@ function workNotes(branch: SessionEntry[], redact: Options["redact"], openedAt: 
     const review = tool === "lia_report_review";
     if (DraftProgress.affectsPublication(tool.slice(4), args) || (review && message.isError)) {
       for (const draft of drafts.values()) {
-        if (draft.progress.invalidatePublication()) draft.continuation = undefined;
+        if (draft.progress.invalidatePublication()) {
+          draft.continuation = draft.review = draft.currentChecks = draft.unresolvedChecks = draft.unresolvedCitations = undefined;
+        }
       }
     }
     if (!review && !["lia_work_write", "lia_work_read", "lia_finalize_report"].includes(tool)) continue;

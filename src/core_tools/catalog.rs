@@ -55,7 +55,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         "properties":{
             "op":{"type":"string","enum":["text","regex","field","and","or","not"]},
             "text":{"type":"string"},"pattern":{"type":"string"},
-            "field":{"type":"string","description":"Literal top-level field name, including any dots or slashes."},
+            "field":{"type":"string","description":"Literal top-level field name, including any dots or slashes. For nested fields use path instead."},
             "path":{"type":"string","description":"JSON Pointer to a field or array element, e.g. /event/action or /entries/0/id. Use a tilde followed by 0 for tilde and 1 for slash inside a key."},
             "value":{"description":"Typed JSON. Null matches an explicit null, while a missing value does not match."},
             "value_json":{"type":"string","maxLength":4096,"description":"JSON text preserves large integers, including inside arrays and objects."},
@@ -77,7 +77,7 @@ pub(crate) fn tools() -> Vec<Tool> {
     // Rust validates those same nested objects for every receiving tool.
     let search_filters = json!({
         "text":{"type":"string","minLength":1},
-        "where":{"type":"object","description":"As in lia_query. For multiple conditions use op=and with terms containing one op=field predicate per typed field or path and value."},
+        "where":{"type":"object","description":"As in lia_query. Use op=and with terms of op=field and typed value. Copy field (literal key) or path (nested JSON Pointer) from the schema selector."},
         "within":{"type":"object"},
         "classification":classification,
         "source":{"type":"integer","minimum":1,"description":"Indexed source ID from lia_sources. Use this to search a file."},
@@ -120,8 +120,8 @@ pub(crate) fn tools() -> Vec<Tool> {
                 "pattern":{"type":"string","description":"Regex with named captures for a regex parser."},
                 "delimiter":{"type":"string","minLength":1,"maxLength":1,"description":"ASCII delimiter for a delimited parser."},
                 "fields":{"type":"array","items":{"type":"string"},"description":"Column names for a delimited parser."},
-                "timestamp_field":{"type":"string"},
-                "timestamp_format":{"type":"string","description":"Chrono strftime layout. Use an offset directive when present in the source. Local times without a trusted offset remain unknown."},
+                "timestamp_field":{"type":"string","description":"Literal top-level name or regex capture. Omit for native detection. A leading slash is literal."},
+                "timestamp_format":{"type":"string","description":"Chrono strftime layout, e.g. %Y-%m-%d %H:%M:%S%.f. Include an offset directive for embedded offsets. Check clock_recovery if omitted."},
                 "timestamp_offset":{"type":"string","description":"Operator-stated UTC (Z) or a fixed offset such as +09:00 for this source. Requires timestamp_offset_quote. Embedded offsets take precedence."},
                 "timestamp_offset_quote":{"type":"string","maxLength":512,"description":"Copy the operator's complete sentence or configuration line assigning this source's offset."},
                 "record_start":{"type":"string","description":"Text-only regex for the first physical line of a multiline record."}
@@ -223,7 +223,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         ("preview_import", "Test structure and clock on a bounded prefix. If suggested_parser fits, preview it in options.parser. Check timestamp_validation before using index_args. Verify coverage after indexing.", json!({
             "id":{"type":"integer","minimum":1}, "options":options
         }), json!(["id"])),
-        ("index_source", "Index or refresh a registered file. Check parse_recovery and timestamp_status_counts. Preview corrections before reindexing and verify the new coverage.", json!({
+        ("index_source", "Index or refresh a registered file. Check parse_recovery, timestamp_status_counts and clock_coverage. Use local time only when UTC is unavailable.", json!({
             "id":{"type":"integer","minimum":1},
             "options":{"type":"object","description":"Copy index_args after verifying the preview. Set optional group_index directly under options."},
             "replace_scope":{"type":"boolean","description":"Replace the current index scope and retain the previous one for exact historical citations."}
@@ -233,7 +233,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         }), json!(["id","objective","sha256","note"])),
         ("sources", "List indexed revisions and import scopes, sample parsed fields, or summarize source clocks.", json!({
             "source":{"type":"integer","minimum":1,"description":"Select one indexed source ID."},
-            "schema":{"type":"boolean","description":"Get paths and types from a bounded live parser sample. Without source, list choices with detail_args."},
+            "schema":{"type":"boolean","description":"Get paths, types and selectors from a bounded live sample. Copy where_example for a matching value. distinct_selector addresses a different key."},
             "timeline":{"type":"boolean","description":"Summarize UTC and local clocks for source. May be combined with schema on its first page. Inversions follow source byte order."},
             "offset":{"type":"integer","minimum":0,"description":"Use next_offset to page the current source list, import scopes or schema fields."}
         }), json!([])),
@@ -278,7 +278,7 @@ pub(crate) fn tools() -> Vec<Tool> {
             "expected_sha256":{"type":"string","description":"Optional raw draft revision guard. Required when paging warnings past offset zero."}
         }), json!(["path"])),
         ("query", "Search indexed records. Returns evidence refs, excerpts or selected fields, and coverage omissions.", query_properties, json!([])),
-        ("count", "Count with lia_query filters. Include every requested condition. Check complete and omitted. Without patterns, time_bounds gives min/max known times and E refs for UTC and single-source local clocks.", count_properties, json!([])),
+        ("count", "Count with every requested condition and time bound. Check complete and omitted. Without patterns, see time_bounds and matching_refs for up to 10 matches. Field diagnostics sample individual terms. Cite the saved Q.", count_properties, json!([])),
         ("group", "Pick one grouping key (field, fields, paths, pattern, interval, local_interval or exact) with lia_query filters. Check time_basis and local_only_records before comparing group times. Check total_groups and capture_range. tail_preview samples outside the capture. Copy next_args alone for pages. Use within to regroup a bucket.", group_properties, json!([])),
         ("read", "Read one original or up to 16 E refs. Batch reads omit offset and snapshot. Check original_status. Prefer fields for typed values. Adapt field_hint.read_args for long records. Use next_args for raw continuation.", json!({
             "id":read_id,

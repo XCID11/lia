@@ -1380,7 +1380,7 @@ impl Capture {
         }
         if self.claim_review["blocking"].as_u64().unwrap_or(0) > 0 {
             return Some(
-                "A direct claim conflicts with its cited original or clock. Correct the statement or its citation and review the draft again.",
+                "A claim conflicts with its evidence or lacks required support. Check claim_review, correct the citations or qualify the conclusion and review again.",
             );
         }
         if matched.is_empty()

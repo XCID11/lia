@@ -126,11 +126,11 @@ impl Context<'_> {
                 let input: FinalizeReportArgs = tool_arguments(args.clone())?;
                 let draft = self.files.read_report_draft(&input.path, &protected)?;
                 report::validate_summary_table(&draft)?;
-                let markdown =
-                    report_measurement::render_case(self.conn, self.state, &draft)?.markdown;
-                let citations = Citations::parse(&markdown)?;
+                let rendered = report_measurement::render_case(self.conn, self.state, &draft)?;
+                let markdown = rendered.markdown.as_ref();
+                let citations = Citations::parse(markdown)?;
                 let draft_sha256 = crate::report_review::draft_sha256(&draft);
-                let rendered_sha256 = crate::report_review::draft_sha256(&markdown);
+                let rendered_sha256 = crate::report_review::draft_sha256(markdown);
                 let scope = ReviewScope::read(self.state, &citations)?;
                 let scope_sha256 = scope.sha256()?;
                 if let Some(expected) = input.expected_sha256.as_deref() {
@@ -147,11 +147,11 @@ impl Context<'_> {
                         draft_sha256: &draft_sha256,
                         scope_sha256: &scope_sha256,
                         rendered_sha256: &rendered_sha256,
-                        content_sha256: &citations.content_sha256(&markdown),
+                        content_sha256: &citations.content_sha256(markdown),
                     },
                 )?;
                 return self
-                    .publish_report(input, &markdown, citations, scope, receipt, &protected);
+                    .publish_report(input, &rendered, citations, scope, receipt, &protected);
             }
             "report_review" => return self.review_report(args, &protected),
             "export_records" => {
@@ -773,12 +773,13 @@ impl Context<'_> {
     fn publish_report(
         &self,
         args: FinalizeReportArgs,
-        draft: &str,
+        rendered: &report_measurement::RenderedReport<'_>,
         citations: Citations,
         scope: ReviewScope,
         review: Receipt<'_>,
         protected: &impl Fn(&Path, bool) -> Result<bool>,
     ) -> Result<Value> {
+        let draft = rendered.markdown.as_ref();
         ensure!(
             !args.title.trim().is_empty() && args.title.len() <= 512,
             "Report title must be 1–512 bytes"
@@ -920,6 +921,22 @@ impl Context<'_> {
             &samples,
             &changed_evidence_ids.iter().copied().collect(),
         )?;
+        ensure!(
+            claims.preview()["blocking"] == 0,
+            "A material conflict remains at publication. Review the latest draft against the current evidence and qualify or correct the conflicting statement."
+        );
+        if !rendered.original_fields.is_empty() {
+            ensure!(
+                rendered
+                    .original_fields
+                    .iter()
+                    .all(|binding| binding["record_id"]
+                        .as_i64()
+                        .is_some_and(|id| unchanged_originals.contains(&id))),
+                "A bound original is no longer verified. Review the current evidence."
+            );
+            details["original_fields"] = json!(rendered.original_fields);
+        }
         details["claim_ledger"] = serde_json::to_value(claims)?;
         details["verification_scope"]["claims"] = details["claim_ledger"]["summary"].clone();
         audit["unverified_at_publication"] = json!(unverified_evidence_ids.len());
@@ -2086,7 +2103,7 @@ struct FinalizeReportArgs {
     no_findings: bool,
 }
 
-fn count_args(mut input: Value) -> Result<(Search, bool, Option<Vec<String>>)> {
+pub(crate) fn count_args(mut input: Value) -> Result<(Search, bool, Option<Vec<String>>)> {
     let patterns = input
         .as_object_mut()
         .context("Count arguments must be an object")?
@@ -2606,20 +2623,18 @@ fn execute(
                 None => query::count_records(conn, &search)?,
             };
             let mut result = with_inventory_coverage(conn, &search, measured)?;
-            // Keep the field diagnostics that informed a zero count with its
-            // saved selector. A missing column can also return no matches.
+            // Save the same selector diagnostics for all counts. A positive
+            // total can also come from a look-alike literal key.
             let exact_no_matches = result["records"] == 0 && result["complete"] == true;
-            if exact_no_matches {
-                explain_fields(
-                    conn,
-                    &search,
-                    None,
-                    RecordOrder::Id,
-                    true,
-                    cancelled,
-                    &mut result,
-                );
-            }
+            explain_fields(
+                conn,
+                &search,
+                None,
+                RecordOrder::Id,
+                exact_no_matches,
+                cancelled,
+                &mut result,
+            );
             if save {
                 ensure!(
                     !cancelled.load(Ordering::Relaxed),
@@ -2647,17 +2662,6 @@ fn execute(
                 compact_model_coverage(&mut result);
             }
             explain_count_scope(&mut result, search.id);
-            if !exact_no_matches {
-                explain_fields(
-                    conn,
-                    &search,
-                    None,
-                    RecordOrder::Id,
-                    false,
-                    cancelled,
-                    &mut result,
-                );
-            }
             Ok(result)
         }
         "read" => {

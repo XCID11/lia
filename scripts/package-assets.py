@@ -91,6 +91,7 @@ def prepare(app, target):
     if app == ROOT or modules.is_symlink() or not (modules / PI / "dist/bundle/cli.js").is_file():
         raise RuntimeError("Expected a staged LIA package with a bundled Pi runtime.")
     write_notices(app / "licenses", target)
+    shutil.copyfile(ROOT / "scripts/review-local.py", app / "review-local.py")
     # Keep the sample and screenshots out of the ZIP. Link to this build's revision.
     readme = app / "README.md"
     revision = os.environ.get("GITHUB_SHA", "main").encode()

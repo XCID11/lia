@@ -5095,3 +5095,53 @@ fn claim_review_blocks_only_direct_contradictions_and_resamples_on_publication()
     assert_eq!(recovered["claim_ledger"], *ledger);
     Ok(())
 }
+
+#[test]
+fn bound_fields_require_verified_literals_and_survive_only_as_data() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let input = fixture.path().join("events.jsonl");
+    fs::write(
+        &input,
+        concat!(
+            r#"{"timestamp":"2025-01-01T00:00:00.0000001Z","id":"002","raw":{"x":"[E8] | `\n[E7]"},"list":[]}"#,
+            "\n"
+        ),
+    )?;
+    let mut conn = Connection::open_in_memory()?;
+    ingest::init(&conn)?;
+    crate::reference::register(&conn)?;
+    ingest::import(
+        &mut conn,
+        std::slice::from_ref(&input),
+        &ImportOptions::default(),
+    )?;
+    let state = State::open(&fixture.path().join("state.db"))?;
+    let render = |text: &str| {
+        report_measurement::render_case(&conn, &state, text).map(|r| r.markdown.into_owned())
+    };
+    let insert = "{{lia:fields E1 /id /timestamp /raw/x}}";
+    let bound = report_measurement::render_case(&conn, &state, insert)?;
+    assert_eq!(
+        bound.original_fields[0],
+        json!({"record_id":1,"pointer":"/id","value":"002"})
+    );
+    let report = render(insert)?;
+    assert!(report.contains("\"002\"") && report.contains(".0000001Z") && report.contains("[E8]"));
+    assert_eq!(report.lines().count(), 1);
+    assert_eq!(
+        Citations::scan(&report).review_occurrences(&report).count(),
+        1
+    );
+    assert_eq!(render(&format!("`{insert}`"))?, format!("`{insert}`"));
+    for invalid in [
+        "{{lia:fields E1 /none}}",
+        "{{lia:fields E1 /list}}",
+        "{{lia:fields E1 id}}",
+        "{{lia:fields E1}}",
+    ] {
+        assert!(render(invalid).is_err());
+    }
+    fs::write(input, "{}\n")?;
+    assert!(render(insert).is_err());
+    Ok(())
+}

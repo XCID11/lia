@@ -100,6 +100,7 @@ pub(crate) struct RenderedReport<'a> {
     draft: &'a str,
     draft_lines: Vec<usize>,
     inserts: Vec<MeasurementInsert>,
+    pub(crate) original_fields: Vec<Value>,
 }
 
 struct MeasurementInsert {
@@ -192,7 +193,7 @@ pub(crate) fn render_case<'a>(
     draft: &'a str,
 ) -> Result<RenderedReport<'a>> {
     let period = crate::report_period::range_insert(conn, state, draft)?;
-    let mut report = expand(state, draft, period)?;
+    let mut report = expand(state, draft, period, Some(conn))?;
     report.section_numbers_corrected = report_sections::correct_numbering(&mut report.markdown);
     Ok(report)
 }
@@ -204,13 +205,14 @@ pub(crate) fn render<'a>(state: &State, draft: &'a str) -> Result<Cow<'a, str>> 
 
 #[cfg(test)]
 pub(crate) fn render_with_map<'a>(state: &State, draft: &'a str) -> Result<RenderedReport<'a>> {
-    expand(state, draft, None)
+    expand(state, draft, None, None)
 }
 
 fn expand<'a>(
     state: &State,
     draft: &'a str,
     period: Option<(Range<usize>, String)>,
+    conn: Option<&duckdb::Connection>,
 ) -> Result<RenderedReport<'a>> {
     let body = draft.trim_end();
     let mut result = RenderedReport {
@@ -223,6 +225,7 @@ fn expand<'a>(
             .chain(draft.match_indices('\n').map(|(offset, _)| offset + 1))
             .collect(),
         inserts: Vec::new(),
+        original_fields: Vec::new(),
     };
     if !body.contains(DIRECTIVE_PREFIX) {
         return Ok(result);
@@ -259,7 +262,16 @@ fn expand<'a>(
                 let start = range.start + leading;
                 let end = range.start + paragraph.trim_end().len();
                 let line = result.draft_lines.partition_point(|&index| index <= start);
-                let block = render_insert(state, directive).with_context(|| {
+                let block = if let Some(spec) = directive.strip_prefix("fields ") {
+                    render_fields(
+                        conn.context("Field inserts require an open case")?,
+                        spec,
+                        &mut result.original_fields,
+                    )
+                } else {
+                    render_insert(state, directive)
+                }
+                .with_context(|| {
                     format!("Invalid saved measurement insert on draft line {line}")
                 })?;
                 rendered.push_str(&body[copied..start]);
@@ -327,6 +339,68 @@ pub(crate) fn zero_for_selector(saved: &Value) -> bool {
         && saved["selector"].is_object()
         && saved["selector"]["patterns"].is_null()
         && complete_zero(&saved["measurement"])
+}
+
+/// Render explicit scalar bindings from verified original bytes. Use the
+/// same parser and review path as evidence reads. A draft holds only the
+/// binding, so publication cannot silently diverge from a reviewed value.
+fn render_fields(
+    conn: &duckdb::Connection,
+    spec: &str,
+    bindings: &mut Vec<Value>,
+) -> Result<String> {
+    let mut words = spec
+        .strip_suffix("}}")
+        .context("Close the fields insert with }}")?
+        .split_ascii_whitespace();
+    let id = words
+        .next()
+        .and_then(|s| s.strip_prefix('E'))
+        .and_then(canonical_number)
+        .and_then(|n| i64::try_from(n).ok())
+        .filter(|id| *id > 0)
+        .context("Use fields E<number> followed by JSON pointers")?;
+    let paths: Vec<_> = words.collect();
+    ensure!(
+        (1..=8).contains(&paths.len()),
+        "Select one to eight original fields"
+    );
+    let record = crate::ingest::read_evidence_with_cancel(
+        conn,
+        id,
+        &std::sync::atomic::AtomicBool::new(false),
+    )?;
+    ensure!(
+        record.original_status == "verified" && record.payload_available && !record.truncated,
+        "Field insert requires a complete verified original for E{id}"
+    );
+    let fields = crate::projection::EvidenceProjection::default()
+        .fields(conn, &record)?
+        .map_err(|reason| anyhow::anyhow!("Cannot extract fields from E{id}: {reason}"))?;
+    let mut line = format!("[E{id}]");
+    for path in paths {
+        ensure!(
+            path.len() <= 256 && path.starts_with('/') && !path.chars().any(char::is_control),
+            "Expected a JSON Pointer"
+        );
+        crate::reference::parse_pointer(path)?;
+        let value = fields
+            .pointer(path)
+            .with_context(|| format!("Requested field absent on E{id}"))?;
+        ensure!(
+            !value.is_array() && !value.is_object() && value.to_string().len() <= 512,
+            "Select a short scalar on E{id}"
+        );
+        bindings.push(json!({"record_id":id,"pointer":path,"value":value}));
+        // JSON escapes controls, Markdown code isolates brackets and links.
+        write!(
+            line,
+            " {} = {}",
+            inline_literal(path),
+            markdown_literal(value)
+        )?;
+    }
+    Ok(line)
 }
 
 fn render_insert(state: &State, directive: &str) -> Result<String> {

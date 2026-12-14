@@ -40,7 +40,7 @@ static UNCERTAIN: LazyLock<Regex> = LazyLock::new(|| {
     r"(?i)\b(?:uncertain|unclear|unknown|unconfirmed|unresolved|possible|possibly|likely|suspected|may|might|cannot|could|would|if|not|insufficient|whether|hypothesis|tentative|inconclusive|unverified|consistent with|unobservable|unobserved|unavailable|missing|undetermined|unrecorded|indeterminate|unproven|incomplete|partial(?:ly)?|ambiguous|gap|unseen|outside coverage|lack(?:s|ing)?|unable|without|cannot determine|isn['’]t|wasn['’]t|didn['’]t|can['’]t)\b"
 ).unwrap()
 });
-static QUOTE: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static QUOTE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#""[^"]*"|“[^”]*”|‘[^’]*’|\x60[^\x60]*\x60|(?:^|\W)'[^']*'"#).unwrap()
 });
 static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[EFQ][0-9]+\]").unwrap());
@@ -348,7 +348,7 @@ const PID: &[&str] = &[
 const REQUEST: &[&str] = &["request_id", "RequestId", "/http/request/id"];
 const TRACE: &[&str] = &["trace_id", "/trace/id", "TraceId"];
 
-fn scalar<'a>(row: &'a Record, path: &str) -> Option<&'a Value> {
+pub(super) fn scalar<'a>(row: &'a Record, path: &str) -> Option<&'a Value> {
     let v = if path.starts_with('/') {
         row.fields.pointer(path)
     } else {
@@ -499,7 +499,7 @@ const RESULTS: &[&str] = &[
     "Status",
 ];
 
-fn polarity(value: &Value) -> Option<bool> {
+pub(super) fn polarity(value: &Value) -> Option<bool> {
     if let Some(flag) = value.as_bool() {
         return Some(flag);
     }
@@ -634,7 +634,7 @@ pub(super) fn scalar_mentions(claim: &mut Claim<'_>, originals: &Originals) {
     }
 }
 
-fn whole_literal(text: &str, literal: &str) -> bool {
+pub(super) fn whole_literal(text: &str, literal: &str) -> bool {
     let word = |ch: char| ch.is_alphanumeric() || "_@-/".contains(ch);
     text.match_indices(literal).any(|(i, _)| {
         let before = &text[..i];

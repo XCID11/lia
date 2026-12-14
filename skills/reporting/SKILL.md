@@ -21,6 +21,10 @@ Preserve any required machine-readable block exactly, including delimiters, fiel
 
 Write one checkable claim per sentence and place each [E#], [Q#] or [F#] beside that claim. For direct observations use literal field=value with exact spelling. Cite both records of a link. Say “same session” or “same process” only after matching the scoped key and checking for reuse. Use “before” and “after” only for ordered events on comparable clocks. Separate observed outcomes from hypotheses.
 
+For exact values in structured logs, put a standalone paragraph such as `{{lia:fields E7 /timestamp /id}}` between blank lines. Use a real E number and one to eight existing scalar JSON Pointers. LIA substitutes the verified fields and citation during review and publication. Keep this outside tables, code and the operator’s JSON answer. When continuing a prior Finding cite its actual [F#] as well as originals.
+
+Before submission, check each requested field against the current draft. Include the precise original timestamps for every requested event. State which identities are joined, any missing period, what was actually observed and what remains unknown. If the evidence cannot establish approval, cause or absence, omit the unsupported conclusion and explain that limit.
+
 ## Draft, review, and publish
 
 1. Check prior reads for material observations missing from the draft. Reuse available values and reopen missing details with `lia_case_state` or `lia_read`. Correct saved claims when the evidence changes. Use separate plain [E#] [F#] [Q#] citations. Avoid ranges. Cite a saved count or group for totals. A search page supports only the rows returned. Use effective labels for classification totals.

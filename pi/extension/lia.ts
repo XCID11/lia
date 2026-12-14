@@ -872,6 +872,9 @@ function argumentDiagnostic(field: string, reason: string, schema: ObjectValue |
 }
 
 function argumentRepair(toolName: string, missing: Set<string>, unknown: Set<string>, invalid: ObjectValue[], parameters?: ObjectValue): string {
+  if (toolName === "lia_finalize_report") {
+    return "Call lia_finalize_report alone. Copy path and expected_sha256 from the current publishable review's next_args and add title. Omit scope for the full case. A limited scope must be a selector object, never a description.";
+  }
   if (["lia_query", "lia_count", "lia_group"].includes(toolName) && unknown.has("source_id")) {
     return "Use source for the indexed source ID. Omit source_id.";
   }
@@ -1657,9 +1660,15 @@ export default async function lia(pi: ExtensionAPI) {
           toolReceipts.set(toolCallId, { status: "not_executed", code });
           return modelResult({ code, error: "Report not published. Check the other results, then call lia_finalize_report alone." }, true);
         }
+        if (tool.name === "finalize_report" && (possible.size || outputFormat.blocked(args.path))) {
+          const code = possible.size ? "unsettled_operation" : "output_format_changed";
+          toolReceipts.set(toolCallId, { status: "not_executed", code });
+          return modelResult({ code, error: possible.size
+            ? "Check unfinished writes with lia_operation before publishing."
+            : "Repair the requested JSON block and review the updated report before publishing." }, true);
+        }
         const refresh = tool.name === "report_review" ? reviewRefresh(args) : undefined;
-        const formatted = tool.name === "work_write" ? outputFormat.draft(args) : undefined;
-        args = refresh ?? formatted ?? args;
+        args = refresh ?? args;
         if (tool.name === "work_write" && Object.hasOwn(args, "retry_content")) {
           if (!rejectedDraft || args.retry_content !== rejectedDraft.key || typeof args.path !== "string"
             || credentials.inValue(rejectedDraft.content)) {
@@ -1678,6 +1687,14 @@ export default async function lia(pi: ExtensionAPI) {
             }
             args = { path: args.path, content: rejectedDraft.content };
           }
+        }
+        const formatted = tool.name === "work_write" ? outputFormat.draft(args) : undefined;
+        args = formatted ?? args;
+        const answer = tool.name === "work_write" ? outputFormat.prepare(args) : undefined;
+        if (answer?.error) {
+          const code = "output_format_changed";
+          toolReceipts.set(toolCallId, { status: "not_executed", code });
+          return modelResult({ code, error: answer.error }, true);
         }
         const readOnly = tool.readOnlyIfString !== undefined && typeof args[tool.readOnlyIfString] === "string";
         const mutating = !readOnly && (tool.mutating
@@ -1719,7 +1736,11 @@ export default async function lia(pi: ExtensionAPI) {
         if (mutating) saveOperation({ ...operation, status });
         const value: ObjectValue = { ...reply, status, operation_id: id };
         if (tool.name === "work_write" && status === "failed") editAdvice(args, value);
-        if (formatted && status === "completed") value.format_notice = "Used the operator's requested fence tag for the single JSON block. The JSON bytes are unchanged.";
+        if (answer && status === "completed" && !value.replayed && object(value.result)) {
+          answer.commit?.(value.result);
+          if (answer.changed) value.format_notice = "The requested answer block changed. Check the revised values against their evidence and review this revision.";
+        }
+        if (formatted && status === "completed") value.format_notice = "Applied the operator's requested tag to the matching JSON block. All JSON bytes are unchanged.";
         if (tool.name === "report_review" && status === "completed" && object(value.result)) {
           reviewAdvice(value.result, !!refresh);
           outputFormat.review(value.result);
@@ -1750,11 +1771,18 @@ export default async function lia(pi: ExtensionAPI) {
           const result = { ...value.result, citation_index: { entries: {}, omitted } };
           if (Buffer.byteLength(JSON.stringify({ ...value, result })) <= MAX_MODEL_RESULT_BYTES) value.result = result;
         }
-        const advisory = progress.observe(tool.name, args, value, mutating, id);
+        let advisory = progress.observe(tool.name, args, value, mutating, id);
         if (status === "completed") {
           const observed = repeatedObservation(tool.name, value);
           const reused = advisory?.code === "reused_read" || advisory?.code === "repeated_page" || value.replayed === true;
           recovery.observe(tool.name, args, object(observed) ? observed : {}, reused);
+          if (tool.name === "work_write" && !possible.size) {
+            const unchanged = recovery.unchangedReview();
+            if (unchanged) {
+              advisory = undefined;
+              value.review = unchanged;
+            }
+          }
         }
         if (tool.name === "work_write" && status === "failed" && value.code === "work_revision_required"
           && lastResponse?.stop_reason === "toolUse" && args.append === true && typeof args.path === "string"

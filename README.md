@@ -109,6 +109,24 @@ Reports use the following citation formats:
 
 If you have questions about a statement in the report, follow these citations to review the supporting information.
 
+#### Preserving answers during review
+
+For exact values from structured records, put a field insert in a standalone paragraph of a work draft. For example, `{{lia:fields E7 /timestamp /request/id}}` selects two JSON pointers from record E7. The review and publication paths render the same original values and attach the reference. The evidence receipt retains these scalar bindings in `original_fields`. Each insert accepts up to eight short scalar values. Missing, truncated or changed originals require a fresh review. An exact value alone cannot establish an inference.
+
+A literal key named `/user/id` and a nested `id` inside `user` have different meanings. Use `field` for the former and `path` for the latter in query predicates. Check the matching records, even when the total is as expected. Compare source-local clock coverage and UTC coverage independently. Preview may recover an unambiguous wall-clock format. Only supply a fixed zone when the operator states it.
+
+Automatic investigation preserves a recognizable requested JSON block across edits and can repair its label when there is one unambiguous object. Check the report for missing answers, particularly after partial edits. Repeating an identical write can reuse the current review guidance. Finalization still checks the revision, evidence and open operations.
+
+#### Optional second opinion
+
+Use Python 3.11 or newer with a trusted model server listening on loopback. Run the following from an extracted ZIP, replacing the filenames and served model ID. From a source checkout the script lives in `scripts/`.
+
+```sh
+python3 review-local.py case/reports/report.md case/reports/report.evidence.json question.txt logs/events.jsonl --model MODEL_ID --port 1234
+```
+
+Supply the original question and each cited uncompressed source with a distinct filename. The script checks file hashes against the trusted receipt and sends the question, report and cited excerpts to the local server. It ignores paths outside the explicitly supplied inputs. The reviewer has no tools or access to the remaining records. It returns a separate JSON list of potential issues and never edits the case. A clean review cannot establish coverage, completeness or truth. The script rejects oversized, missing or unverifiable evidence and malformed responses. It is separate from investigation timing.
+
 #### Checking an individual claim
 
 Open **Reports**, select a report and expand **Claim review**. Filter by status and select a line number to find the corresponding statement. Open its record, finding or saved query to inspect the evidence. The companion JSON stores the same review under `claim_ledger`. Older reports retain their original evidence details.

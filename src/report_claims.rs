@@ -23,7 +23,9 @@ use crate::{
 };
 
 mod coverage;
+mod material;
 mod predicates;
+mod quantity;
 #[cfg(test)]
 mod tests;
 
@@ -75,6 +77,8 @@ struct Claim<'a> {
     queries: BTreeSet<i64>,
     #[serde(skip)]
     direct: Vec<(usize, i64)>,
+    #[serde(skip)]
+    quantity: Option<quantity::Assertion>,
 }
 
 impl Claim<'_> {
@@ -189,7 +193,11 @@ fn statements<'a>(
                     _ => {}
                 }
             }
-            let kind = predicates::kind(text, !queries.is_empty());
+            let quantity = quantity::detect(text, !queries.is_empty(), !direct.is_empty());
+            let mut kind = predicates::kind(text, !queries.is_empty());
+            if kind == "observation" && quantity.is_some() {
+                kind = "measurement";
+            }
             if labels.is_empty()
                 && kind == "observation"
                 && (text.trim_start().starts_with('#') || text.split_whitespace().count() < 4)
@@ -213,6 +221,7 @@ fn statements<'a>(
                 records: records.into_iter().collect(),
                 queries,
                 direct,
+                quantity,
                 status: Status::NotAssessed,
                 reasons: vec![],
                 checks: vec![],
@@ -220,6 +229,7 @@ fn statements<'a>(
             });
         }
     }
+    quantity::link_examples(&mut claims);
     (claims, omitted)
 }
 
@@ -281,7 +291,8 @@ impl<'a> Ledger<'a> {
             });
             originals.insert(id, Record { fields, clock });
         }
-        let counts = coverage::Counts::read(conn, state, &claims, &scope.queries, samples)?;
+        let counts =
+            coverage::Counts::read(conn, state, &claims, &scope.queries, samples, &originals)?;
         Ok(Self::evaluate(claims, omitted, &originals, &counts))
     }
 
@@ -304,9 +315,11 @@ impl<'a> Ledger<'a> {
         for mut claim in claims {
             if claim.kind == "negative" {
                 counts.assess(&mut claim);
-            } else {
+            } else if claim.kind != "measurement" {
                 predicates::assess(&mut claim, originals);
             }
+            counts.assess_quantity(&mut claim);
+            material::assess(&mut claim, originals, counts);
             predicates::scalar_mentions(&mut claim, originals);
             let size = serde_json::to_vec(&claim).map_or(usize::MAX, |v| v.len() + 1);
             if size > remaining {
@@ -339,6 +352,6 @@ impl<'a> Ledger<'a> {
         ).collect();
         json!({"summary":self.summary,"blocking":issues.iter().filter(|c| c.blocking).count(),
             "issues":preview,"issues_omitted":issues.len()-preview.len(),
-            "guidance":"Correct direct contradictions. Check the cited values and competing explanations. Split combined claims, scope zero counts to the recorded selector and qualify unresolved links or effects. Supported applies only to tested predicates."})
+            "guidance":"Correct contradictions. Put the complete [Q#] total and its matching [E#] examples together. Separate excluded examples. Qualify unsupported approvals, causes or absence, including in the summary. Supported applies only to tested predicates."})
     }
 }

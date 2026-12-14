@@ -15,7 +15,10 @@ use crate::{report::physical_line_starts, state::State};
 const PREVIEW: usize = 4;
 const INSPECT: usize = 8;
 static INTEGER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]+)\b").unwrap());
+    LazyLock::new(|| Regex::new(r"\b(?:[1-9][0-9]{0,2}(?:,[0-9]{3})+|[1-9][0-9]*|0)\b").unwrap());
+static SMALL_QUANTITY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:(?:matching|indexed|successful|failed|accepted|denied|recorded)\s+)?(?:records?|matches|entries|rows?|events?|hits?|sign[ -]?ins?|logins?|requests?)\b").unwrap()
+});
 
 pub(crate) fn review(
     state: &State,
@@ -30,7 +33,7 @@ pub(crate) fn review(
         if row["kind"] == "count"
             && row["complete"] == true
             && let (Some(id), Some(count)) = (row["id"].as_i64(), row["result_count"].as_i64())
-            && count >= 10
+            && count >= 0
             && !(1900..=2199).contains(&count)
         {
             // Repeated totals with different filters are ambiguous, even if
@@ -127,6 +130,7 @@ fn prose_hits(
                 continue;
             }
             if let Ok(count) = token.as_str().replace(',', "").parse::<i64>()
+                && (count >= 10 || SMALL_QUANTITY.is_match(after.trim_start()))
                 && let Some(Some(id)) = candidates.remove(&count)
             {
                 hits.push((start, count, id));
@@ -154,6 +158,22 @@ mod tests {
             &json!({"selector":{"text":"private selector"},
                 "measurement":{"complete":true,"records":count}}),
         )
+    }
+
+    #[test]
+    fn zero_and_single_digits_require_a_count_context() -> Result<()> {
+        let state = State::open(Path::new(":memory:"))?;
+        save(&state, "count", 0)?;
+        save(&state, "count", 1)?;
+        let draft = "0 hours and 1 second.\n0 successful logins and **1** matching record.";
+        assert_eq!(
+            review(&state, draft, &BTreeSet::new())?.unwrap()["items"],
+            json!([
+                {"line":2,"count":0,"candidate":"Q1"},
+                {"line":2,"count":1,"candidate":"Q2"}
+            ])
+        );
+        Ok(())
     }
 
     #[test]

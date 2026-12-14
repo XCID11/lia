@@ -1,6 +1,6 @@
 //! A zero is a property of one selector and capture, never evidence of a
 //! real-world absence. Look for competing counts even outside the citations.
-use super::{Claim, Status::*};
+use super::{Claim, Originals, Status::*, quantity};
 use crate::{
     core_tools::aggregate_revision,
     inventory, query, report, report_measurement,
@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 static GAP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
     r"(?i)(?:collection|coverage|visibility|logging|ingest(?:ion)?|telemetry|data|audit|log|sensor|collector|capture)",
-    r"[ _-]+(?:gap|outage|offline|loss|unavailable|interrupted|paused|disabled|stopped|missing)",
+    r"[ _-]+(?:(?:was|is|has been) )?(?:gap|outage|offline|loss|unavailable|interrupted|paused|disabled|stopped|missing)",
     r"|(?:dropped|lost|missing)[ _-]+(?:events|logs|records|telemetry|interval|period)",
     r"|(?:gap|outage)[ _-]+(?:start|end|in (?:collection|logging|coverage|telemetry))"
 )).unwrap()
@@ -37,6 +37,9 @@ struct Count {
     exact: String,
     gap: Option<&'static str>,
     positive: bool,
+    total: Option<u64>,
+    examples: BTreeMap<i64, bool>,
+    selector: Value,
 }
 
 fn inherited_scope(selector: &Value) -> &Value {
@@ -115,24 +118,28 @@ impl Counts {
         claims: &[Claim<'_>],
         cited: &BTreeSet<i64>,
         samples: &[Evidence],
+        originals: &Originals,
     ) -> Result<Self> {
         let ids: BTreeSet<_> = claims
             .iter()
-            .filter(|c| c.kind == "negative")
+            .filter(|c| c.kind == "negative" || c.quantity.is_some())
             .flat_map(|c| c.queries.iter().copied())
-            .take(64)
             .collect();
-        let mut results = Self::default();
-        if !claims.iter().any(|c| c.kind == "negative") {
-            return Ok(results);
-        }
-        results.gap_lines = claims
+        let gap_lines = claims
             .iter()
-            .filter(|c| GAP.is_match(c.text))
+            .filter(|c| {
+                GAP.find_iter(c.text).any(|m| {
+                    let prefix = c.text[..m.start()].trim_end().to_ascii_lowercase();
+                    !matches!(
+                        prefix.split_whitespace().next_back(),
+                        Some("no" | "without")
+                    )
+                })
+            })
             .map(|c| c.line)
             .take(5)
             .collect();
-        results.gap_records = samples
+        let gap_records = samples
             .iter()
             .filter(|r| {
                 !r.truncated
@@ -143,12 +150,17 @@ impl Counts {
             .map(|r| format!("E{}", r.record_id))
             .take(5)
             .collect();
+        let mut results = Self {
+            gap_lines,
+            gap_records,
+            ..Default::default()
+        };
         if ids.is_empty() {
             return Ok(results);
         }
         let mut saved = BTreeMap::new();
         let mut sources = BTreeSet::new();
-        for &id in &ids {
+        for &id in ids.iter().take(64) {
             match report::saved_query_evidence(state, id) {
                 Ok(q) => {
                     if bounded(&q["selector"])
@@ -217,6 +229,25 @@ impl Counts {
             let positive_count = q["kind"] == "count"
                 && q["measurement"]["patterns"].is_null()
                 && q["measurement"]["records"].as_u64().is_some_and(|n| n > 0);
+            let total = q["measurement"]["records"].as_u64().filter(|&n| {
+                fresh
+                    && q["kind"] == "count"
+                    && q["complete"] == true
+                    && selector.is_object()
+                    && selector["patterns"].is_null()
+                    && q["measurement"]["patterns"].is_null()
+                    && q["result_count"] == n
+                    && q["measurement"]["complete"] == true
+                    && q["omitted"]
+                        .as_object()
+                        .is_some_and(|m| m.values().all(|v| v == 0))
+                    && (n > 0 || exact_zero)
+            });
+            let examples = if fresh && q["kind"] == "count" {
+                quantity::replay(conn, state, selector, id, claims, originals).unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
             let period_gap = bounded(selector)
                 && (source.is_none()
                     || outside_period(
@@ -254,8 +285,9 @@ impl Counts {
                 report_measurement::inline_literal(&selector.to_string())
             );
             results.measurements.insert(id, Count {
-                exact,gap,positive:positive_count,
+                exact,gap,positive:positive_count,total,examples,selector:selector.clone(),
                 check:json!({"test":"coverage","query":format!("Q{id}"),"complete_zero":exact_zero,
+                    "capture_sha256":q["capture_sha256"],"complete_current_total":total,
                     "inventory_complete":inventory_ok,"index_revision_matches":fresh,"time_bounded":bounded(selector),
                     "period_gap_or_unknown":period_gap,"continuity_verified":false,
                     "competing_count":competing.map(|other|format!("Q{other}")),
@@ -265,6 +297,80 @@ impl Counts {
             });
         }
         Ok(results)
+    }
+
+    pub(super) fn possible_gap(&self) -> bool {
+        !self.gap_lines.is_empty() || !self.gap_records.is_empty()
+    }
+
+    pub(super) fn assess_quantity(&self, claim: &mut Claim<'_>) {
+        let Some(assertion) = claim.quantity else {
+            return;
+        };
+        let Some((&id, count)) = claim
+            .queries
+            .first()
+            .and_then(|id| self.measurements.get_key_value(id))
+            .filter(|_| claim.queries.len() == 1)
+        else {
+            if assertion.number.is_some() && assertion.explicit && claim.queries.len() <= 1 {
+                claim.issue(Unresolved,"Cite one saved [Q#] from lia_count next to the total, including zero. Use the exact fields, source and time window.");
+                claim.blocking = true;
+            }
+            return;
+        };
+        if assertion.number.is_some()
+            && assertion.explicit
+            && !claim.citations.iter().any(|c| c.starts_with('Q'))
+        {
+            claim.issue(Unresolved,"Cite the complete [Q#] directly beside this total. A Finding alone can refer to a different scope.");
+            claim.blocking = true;
+            return;
+        }
+        if claim.kind != "negative" {
+            claim.checks.push(count.check.clone());
+        }
+        if assertion.example {
+            for &(_, record) in &claim.direct {
+                let matched = count.examples.get(&record);
+                claim.checks.push(
+                    json!({"test":"selector_membership","query":format!("Q{id}"),
+                    "record":format!("E{record}"),"status":match matched {
+                        Some(true) => "match", Some(false) => "conflict", None => "unavailable"
+                    }}),
+                );
+                if matched != Some(&true) {
+                    if matched == Some(&false) {
+                        claim.issue(Contradicted,"The cited example fails the saved selector. Check the record ID, field vs path, value types and time bounds. Rerun lia_count or correct the example.");
+                    } else {
+                        claim.issue(Unresolved,"A matching example needs a complete verified original and a current, replayable count.");
+                    }
+                    claim.blocking = true;
+                    return;
+                }
+            }
+        }
+        if let Some(number) = assertion.number {
+            if let Some(total) = count.total {
+                if total != number {
+                    claim.issue(Contradicted,"The reported total differs from the cited count. Check the selector and correct the quantity or citation.");
+                    claim.blocking = true;
+                    return;
+                }
+                if let Some(reason) = quantity::scope_conflict(claim.text, &count.selector) {
+                    claim.issue(Unresolved, reason);
+                    claim.blocking = true;
+                    return;
+                }
+            } else {
+                claim.issue(Unresolved,"This citation does not establish a complete, current total. Save a complete lia_count for the exact selector or state the limitation.");
+                claim.blocking |= assertion.explicit;
+                return;
+            }
+        }
+        if claim.status == NotAssessed {
+            claim.status = Supported;
+        }
     }
 
     pub(super) fn assess(&self, claim: &mut Claim<'_>) {
@@ -281,7 +387,7 @@ impl Counts {
             exact |= count.exact == claim.text.trim();
             positive |= count.positive;
         }
-        let continuity_unknown = !self.gap_lines.is_empty() || !self.gap_records.is_empty();
+        let continuity_unknown = self.possible_gap();
         if continuity_unknown {
             claim.checks.push(
                 json!({"test":"collection_continuity","status":"possible_gap",
@@ -293,6 +399,7 @@ impl Counts {
             claim.issue(Unresolved,"Absence needs a complete saved zero count for the subject, event, sources and period. State coverage gaps.");
         } else if positive && exact && claim.queries.len() == 1 {
             claim.issue(Contradicted,"The cited selector returned records. Narrow the claim or cite the exact zero count.");
+            claim.blocking = true;
         } else if let Some(reason) = gap {
             claim.issue(Unresolved, reason);
         } else if exact && claim.queries.len() == 1 && !continuity_unknown {

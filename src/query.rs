@@ -25,6 +25,7 @@ const FIELD_PREVIEW_BYTES: usize = 8192;
 const DIAGNOSTIC_SOURCES: usize = 4;
 const DIAGNOSTIC_RECORDS: usize = 8;
 const DIAGNOSTIC_FIELDS: usize = 24;
+const COUNT_REF_LIMIT: i64 = 10;
 const KNOWN_UNPARSED: &str = "(records.malformed OR records.parse_failed)";
 pub(crate) const CURRENT_SOURCE: &str = "sources.active AND NOT sources.archived";
 pub(crate) const RECORDS_FROM: &str = "records JOIN sources ON sources.id = records.source_id";
@@ -1257,6 +1258,7 @@ struct DiagnosticObservations {
     present: usize,
     equal: usize,
     types: BTreeSet<&'static str>,
+    matches: Vec<i64>,
 }
 
 struct DiagnosticSample {
@@ -1339,7 +1341,7 @@ fn diagnostic_sample(
                 {KNOWN_UNPARSED},
                 records.raw_message IS NOT NULL,
                 CASE WHEN strlen(records.raw_message)<={FIELD_SAMPLE_BYTES}
-                     THEN records.raw_message END
+                     THEN records.raw_message END, records.id
          FROM sampled_ids JOIN records ON records.id=sampled_ids.id
          JOIN sources ON sources.id=records.source_id ORDER BY records.id",
         DIAGNOSTIC_RECORDS + 1,
@@ -1365,6 +1367,7 @@ fn diagnostic_sample(
     };
     let mut cached = Vec::new();
     let mut originals = Vec::new();
+    let mut original_ids = Vec::new();
     let mut rows = statement.query(params_from_iter(params))?;
     while let Some(row) = rows.next()? {
         if sample.examined == DIAGNOSTIC_RECORDS {
@@ -1376,6 +1379,7 @@ fn diagnostic_sample(
         let failed = row.get::<_, bool>(3)?;
         let has_cache = row.get::<_, bool>(4)?;
         let raw: Option<String> = row.get(5)?;
+        let id: i64 = row.get(6)?;
         let observation = if truncated {
             FieldSample::Limited
         } else if failed {
@@ -1388,27 +1392,32 @@ fn diagnostic_sample(
             FieldSample::Limited
         } else {
             originals.push((row.get(0)?, row.get(1)?));
+            original_ids.push(id);
             continue;
         };
-        cached.push(observation);
+        cached.push((id, observation));
     }
     if let Some(parser) = &parser {
-        cached.extend(reference::sample_original_fields(
-            reference::FieldSampleSource {
-                path: &source.path,
-                size: source.size,
-                mtime: source.mtime,
-                compressed: source.compressed,
-                sha256: &source.sha256,
-                identity: &source.identity,
-            },
-            parser,
-            &originals,
-        )?);
+        cached.extend(
+            original_ids
+                .into_iter()
+                .zip(reference::sample_original_fields(
+                    reference::FieldSampleSource {
+                        path: &source.path,
+                        size: source.size,
+                        mtime: source.mtime,
+                        compressed: source.compressed,
+                        sha256: &source.sha256,
+                        identity: &source.identity,
+                    },
+                    parser,
+                    &originals,
+                )?),
+        );
     } else {
         sample.parse_failed += originals.len();
     }
-    for record in cached {
+    for (id, record) in cached {
         match record {
             FieldSample::ParseFailed => sample.parse_failed += 1,
             FieldSample::OriginalUnavailable => sample.unavailable += 1,
@@ -1420,6 +1429,9 @@ fn diagnostic_sample(
                     if let Some(observed) = observed {
                         data.present += 1;
                         data.equal += usize::from(observed.equal);
+                        if observed.equal {
+                            data.matches.push(id);
+                        }
                         data.types.insert(observed.kind);
                     }
                 }
@@ -1484,9 +1496,39 @@ fn diagnostic_item(
     } else {
         "schema_unknown"
     };
-    json!({"field":field.target.name,"field_path":field.target.path.is_some(),"role":target.role,"term":target.term,
+    let mut item = json!({"field":field.target.name,"field_path":field.target.path.is_some(),"role":target.role,"term":target.term,
            "status":status,"expected_type":expected,"observed_types":observed,"declared_types":declared,
-           "sampled_present_records":present,"sampled_matching_records":equal})
+           "sampled_present_records":present,"sampled_matching_records":equal});
+    if equal > 0 {
+        let refs = sources
+            .iter()
+            .flat_map(|source| &source.fields[index].matches)
+            .take(3)
+            .map(|id| format!("E{id}"))
+            .collect::<Vec<_>>();
+        item["sampled_matching_refs"] = json!(refs);
+    }
+    item
+}
+
+// A key such as "/a/b" may itself be stored at the top level. Observe
+// both interpretations against the same sample without changing the query.
+fn alternate_target(target: &DiagnosticTarget) -> Option<DiagnosticTarget> {
+    let name = target.field.target.name.as_str();
+    if !name.starts_with('/') {
+        return None;
+    }
+    let is_path = target.field.target.path.is_some();
+    let alternative =
+        reference::FieldTarget::new(is_path.then_some(name), (!is_path).then_some(name)).ok()?;
+    Some(DiagnosticTarget {
+        field: reference::DiagnosticField {
+            target: alternative,
+            expected: target.field.expected.clone(),
+        },
+        role: target.role,
+        term: target.term.clone(),
+    })
 }
 
 pub(crate) fn field_diagnostics(
@@ -1521,8 +1563,14 @@ pub(crate) fn field_diagnostics(
     }
     let more_fields = targets.len() > DIAGNOSTIC_FIELDS;
     targets.truncate(DIAGNOSTIC_FIELDS);
+    let alternatives = targets
+        .iter()
+        .enumerate()
+        .filter_map(|(i, target)| Some((i, alternate_target(target)?)))
+        .collect::<Vec<_>>();
     let fields = targets
         .iter()
+        .chain(alternatives.iter().map(|(_, target)| target))
         .map(|target| &target.field)
         .collect::<Vec<_>>();
     let candidates = diagnostic_sources(conn, search)?;
@@ -1541,13 +1589,39 @@ pub(crate) fn field_diagnostics(
         && matches!(&search.predicate, Some(Predicate::Field { .. }))
         && search.group_scope_count() == 0
         && search.text.is_none();
-    let items = targets
+    let mut items = targets
         .iter()
         .enumerate()
         .map(|(index, target)| {
             diagnostic_item(target, index, &samples, more_sources, exact_no_matches)
         })
         .collect::<Vec<_>>();
+    for (offset, (index, target)) in alternatives.iter().enumerate() {
+        let mut other = diagnostic_item(
+            target,
+            targets.len() + offset,
+            &samples,
+            more_sources,
+            false,
+        );
+        if other["sampled_present_records"] == 0 && target.field.target.path.is_none() {
+            continue;
+        }
+        let name = &target.field.target.name;
+        let item = &mut items[*index];
+        let (literal, pointer) = (json!({"field":name}), json!({"path":name}));
+        let (selected, alternative) = if target.field.target.path.is_some() {
+            (literal, pointer)
+        } else {
+            (pointer, literal)
+        };
+        item["selector"] = selected;
+        other["selector"] = alternative;
+        item["alternative"] = other;
+        item["guidance"] = json!(
+            "field uses the literal top-level key. path follows a JSON Pointer. Only the selected interpretation was used. Check the matching records before citing the count."
+        );
+    }
     let sources = samples
         .iter()
         .map(DiagnosticSample::description)
@@ -2083,6 +2157,7 @@ fn clock_bounds_sql(filter: &str, per_source: bool) -> String {
     let from = if per_source { "records" } else { RECORDS_FROM };
     let label =
         |clock: &str, local| clock_label(&format!("{clock}[1]"), &format!("{clock}[2]"), local);
+    let matches = format!(", array_to_string(min(id, {COUNT_REF_LIMIT}), ',') AS match_ids");
     let (endpoints, group, physical) = if per_source {
         (
             ", min(row(byte_offset, id, utc_clock, local_clock)) AS head,
@@ -2097,7 +2172,7 @@ fn clock_bounds_sql(filter: &str, per_source: bool) -> String {
             ),
         )
     } else {
-        ("", "", String::new())
+        (matches.as_str(), "", ", match_ids".to_owned())
     };
     format!(
         "WITH matches AS (
@@ -2257,6 +2332,12 @@ fn count_with_literals(
                 let bounds = read_clock_bounds(row, false)?;
                 if bounds != json!({}) {
                     result["time_bounds"] = bounds;
+                }
+                // Unlike a field sample, these IDs satisfy the entire
+                // selector, including time bounds and compound predicates.
+                if count <= COUNT_REF_LIMIT {
+                    let ids = row.get::<_, Option<String>>(12)?.unwrap_or_default();
+                    result["matching_refs"] = json!(ids.split_terminator(',').map(|id| format!("E{id}")).collect::<Vec<_>>());
                 }
             }
             Ok((result, omissions.0, omissions.1))
@@ -3149,6 +3230,50 @@ mod tests {
             &AtomicBool::new(false),
         )?;
         Ok(conn)
+    }
+
+    #[test]
+    fn typed_slash_selectors_show_both_samples_but_count_the_selected_records() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("shapes.jsonl");
+        fs::write(
+            &source,
+            concat!(
+                "{\"a\":{\"b\":8},\"ok\":true}\n",
+                "{\"a\":{\"b\":\"8\"},\"ok\":true}\n",
+                "{\"/a/b\":8,\"ok\":true}\n",
+                "{\"/a/b\":8,\"ok\":false}\n",
+            ),
+        )?;
+        let conn = import(&source, ingest::ImportOptions::default())?;
+        for (kind, value, matching) in [
+            ("field", json!(8), json!(["E3"])),
+            ("path", json!(8), json!(["E1"])),
+            ("path", json!("8"), json!(["E2"])),
+            ("field", json!("8"), json!([])),
+        ] {
+            let search: Search = serde_json::from_value(json!({
+                "where":{"op":"and","terms":[
+                    {"op":"field", (kind):"/a/b","value":value},
+                    {"op":"field","field":"ok","value":true}
+                ]}
+            }))?;
+            let count = count_records(&conn, &search)?;
+            assert_eq!(count["matching_refs"], matching);
+            let sample = field_diagnostics(&conn, &search, None, RecordOrder::Id, false)?.unwrap();
+            let item = &sample["items"][0];
+            assert_eq!(item["selector"][kind], "/a/b");
+            if kind == "field" && value == 8 {
+                assert_eq!(item["sampled_matching_refs"], json!(["E3", "E4"]));
+                assert_eq!(item["alternative"]["selector"]["path"], "/a/b");
+                assert_eq!(
+                    item["alternative"]["observed_types"],
+                    json!(["integer", "string"])
+                );
+                assert_eq!(item["alternative"]["sampled_matching_refs"], json!(["E1"]));
+            }
+        }
+        Ok(())
     }
 
     #[test]
