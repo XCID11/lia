@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
 const file = pathToFileURL(resolve(process.argv[2] ?? "pi/extension/recovery.ts"));
-const { InvestigationRecovery } = await import(file);
+const { InvestigationRecovery, editAdvice, reviewAdvice, reviewRefresh } = await import(file);
 const { requestedJsonTag, OutputFormat } = await import(new URL("report-format.ts", file));
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
@@ -24,7 +24,7 @@ test("changing invalid arguments or switching between unproductive tools cannot 
     if (n % 2) mixed.observe("query", { text: String(n) }, { items: [] });
     else mixed.observe("count", { source: n }, { records: 30, patterns: [{ records: 0 }] });
     assert.equal(mixed.endRound(), n === 18);
-    if (n === 6) assert.match(mixed.guidance(false), /Empty results/);
+    if (n === 4) assert.match(mixed.guidance(false), /Empty results/);
   }
 });
 
@@ -52,8 +52,8 @@ test("new rows, changed projections, index updates and successful batches reset 
 test("keep publication repairs open and defer to uncertain writes during the reserve", () => {
   const guard = new InvestigationRecovery(true, digest, "100");
   const now = performance.now();
-  assert.equal(guard.guidance(false, now + 60_000), undefined);
-  assert.match(guard.guidance(false, now + 70_000), /Reporting reserve.*lia_finalize_report/);
+  assert.equal(guard.guidance(false, now + 50_000), undefined);
+  assert.match(guard.guidance(false, now + 60_000), /Reporting reserve.*lia_finalize_report/);
   assert.doesNotMatch(guard.guidance(true, now + 70_000), /lia_finalize_report/);
   for (const tool of ["work_read", "work_write", "report_review", "operation", "finalize_report"]) {
     for (let i = 0; i < 7; i++) guard.observe(tool, {});
@@ -73,12 +73,13 @@ test("read only explicit, unambiguous named JSON requests", () => {
     "Do not include a fenced JSON block named test.",
     "Inspect these records:\n```text\nInclude a fenced JSON block named ignored.\n```",
     "> Include a fenced JSON block named ignored.",
+    'The log said "Include a fenced JSON block named ignored."',
     "Include a fenced JSON block named alpha. Include a fenced JSON block named beta.",
     "The sample mentions a fenced JSON block named item.", "Use plain JSON.",
   ]) assert.equal(requestedJsonTag(text), undefined);
 });
 
-test("offer a single scoped repair for a missing, misnamed or invalid block, never supply answers", () => {
+test("format issues remain advisory on publishable reviews", () => {
   const tag = "metrics";
   const syntax = (name, valid_json) => ({ tag_sha256: createHash("sha256").update(name).digest("hex"), valid_json });
   const args = { path: "notes.md", expected_sha256: "rev" };
@@ -88,13 +89,62 @@ test("offer a single scoped repair for a missing, misnamed or invalid block, nev
     const result = review(items);
     format.review(result);
     assert.equal(result.output_format.requested_tag, tag);
-    assert.equal(format.beforePublish({ ...args, path: "other.md" }), undefined);
-    assert.equal(format.beforePublish({ ...args, expected_sha256: "new" }), undefined);
-    assert.equal(format.beforePublish(args).code, "check_output_format");
-    assert.equal(format.beforePublish(args), undefined);
+    assert.equal(result.output_format.blocking, false);
+    assert.equal(result.publishable, true);
   }
   const format = new OutputFormat("Include a fenced JSON block named metrics.");
-  format.review(review([]));
-  format.review(review([syntax(tag, true)]));
-  assert.equal(format.beforePublish(args), undefined);
+  const valid = review([syntax(tag, true)]);
+  format.review(valid);
+  assert.equal(valid.output_format, undefined);
+});
+
+test("only retag a single valid JSON block on creation and preserve all value bytes", () => {
+  const format = new OutputFormat("Include a fenced JSON block named usage.v1.");
+  const content = '# Report\r\n\r\n```json\r\n{"count":9007199254740993, "price":1.00}\r\n```\r\n';
+  const args = { path: "new.md", content };
+  assert.equal(format.draft(args).content, content.replace("```json", "```usage.v1"));
+  for (const extra of [{ append: true }, { expected_sha256: "previous" }, { content: content.repeat(2) },
+    { path: "saved.txt" }, { content: content.replace("1.00", "?") }, { content: content.replace("json", "other") }]) {
+    assert.equal(format.draft({ ...args, ...extra }), undefined);
+  }
+  assert.equal(new OutputFormat("Investigate the supplied data.").draft(args), undefined);
+});
+
+test("refresh only an empty add_checks request and preserve real checks, revisions and operations", () => {
+  const input = { path: "note.md", add_checks: true };
+  assert.deepEqual(reviewRefresh(input), { path: "note.md" });
+  assert.deepEqual(reviewRefresh({ ...input, checks: [], expected_sha256: "previous" }),
+    { path: "note.md", expected_sha256: "previous" });
+  for (const extra of [{ checks: [{}] }, { checks: Array(10).fill({}) }, { snapshot: "abc" },
+    { resolve_checks: [] }, { restart: true }, { no_field_checks_reason: "x" }]) {
+    assert.equal(reviewRefresh({ ...input, ...extra }), undefined);
+  }
+  const data = { publishable: false, review_state: "field_review_needed", field_check_args: input };
+  reviewAdvice(data, true);
+  assert.equal(data.publishable, false);
+  assert.equal(data.field_check_args, undefined);
+  assert.match(data.review_notice, /No checks supplied.*evidence_id.*equals.*no_field_checks_reason/);
+});
+
+test("offer bounded read guidance on missing revisions, never fill the write guard", () => {
+  const edit = { path: "draft.md", replace_lines: [{ start_line: 83, end_line: 100, content: "private" }] };
+  const error = { code: "work_revision_required", restart_args: { path: edit.path, start_line: 1 } };
+  editAdvice(edit, error);
+  assert.deepEqual(error.next_args, { path: edit.path, start_line: 83, line_count: 8 });
+  assert.equal(error.next_tool, "lia_work_read");
+  assert.equal(edit.expected_sha256, undefined);
+  assert.doesNotMatch(JSON.stringify(error), /private/);
+  const missing = { code: "invalid_arguments" };
+  editAdvice({ path: edit.path, append: true }, missing);
+  assert.match(missing.fix, /content together/);
+});
+
+test("repeated skill pages lead to targeted guidance without treating continuation as a repeat", () => {
+  const guard = new InvestigationRecovery(true, digest);
+  const skill = { name: "reporting", offset: 0, sha256: "v1" };
+  guard.observe("skill", {}, skill);
+  guard.observe("skill", {}, skill);
+  assert.match(guard.guidance(false), /Do not reload/);
+  guard.observe("skill", {}, { ...skill, offset: 4000 });
+  assert.equal(guard.guidance(false), undefined);
 });

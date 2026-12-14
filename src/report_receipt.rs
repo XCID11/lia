@@ -683,10 +683,7 @@ impl Reviews {
                 return Ok(page);
             }
             if request.add_checks {
-                ensure!(
-                    (1..=MAX_CHECKS).contains(&request.checks.len()),
-                    "Add or replace 1–{MAX_CHECKS} checks per request"
-                );
+                crate::report_review::validate_check_batch(request.checks.len(), true)?;
                 let mut replacements = BTreeSet::new();
                 let mut changed = Vec::new();
                 for check in &request.checks {
@@ -1637,7 +1634,7 @@ impl Capture {
             page["field_check_args"] =
                 json!({"path":path,"expected_sha256":revision.draft_sha256,"add_checks":true});
             page["field_check_guidance"] = json!(format!(
-                "No fields matched verified originals on this revision. Copy the keys inside field_check_args to the top level and add checks (up to {MAX_CHECKS}). For actor, target and outcome, set role and set equals to the value asserted in the draft. Compare linked IDs in a separate check with equals set to {{evidence_id,field}}. If no field applies, send path and no_field_checks_reason explaining why."
+                "No field match on this revision. field_check_args is incomplete until you add checks at the top level. Start with one cited original. Set evidence_id to its number, field to its exact key and equals to the value asserted in the draft. Use up to {MAX_CHECKS} checks per call. If no field applies, send only path and no_field_checks_reason explaining why."
             ));
         }
         self.offer_recheck(page, ledger);
@@ -2646,6 +2643,30 @@ mod tests {
         let receipt = reviews.completed(&state, SESSION, PATH, current)?;
         assert_eq!(receipt.current_passed_checks, 24);
         assert_eq!(receipt.checks[23]["attempts"].as_array().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_batches_leave_the_review_pending_with_distinct_repairs() -> Result<()> {
+        let (_temp, state) = state()?;
+        let mut reviews = Reviews::default();
+        let current = revision("draft");
+        let first = reviews.page(&state, SESSION, start(), current, |_| {
+            page("draft", None, vec![card(1, None)])
+        })?;
+        for (n, help) in [
+            (0, "evidence_id, field and equals"),
+            (MAX_CHECKS + 1, "None applied"),
+        ] {
+            let batch = vec![json!({"evidence_id":1,"field":"count","equals":5}); n];
+            let input = request(json!({"path":PATH,"snapshot":first["snapshot"],
+                "add_checks":true,"checks":batch}));
+            let error = reviews
+                .page(&state, SESSION, input, current, |_| panic!())
+                .unwrap_err();
+            assert!(error.to_string().contains(help), "{error}");
+            assert!(reviews.completed(&state, SESSION, PATH, current).is_err());
+        }
         Ok(())
     }
 

@@ -232,3 +232,68 @@ fn saved_counts_test_the_exact_selector_and_check_competing_results() -> Result<
     assert_eq!(claims[3]["checks"][0]["period_gap_or_unknown"], true);
     Ok(())
 }
+
+#[test]
+fn qualified_mentions_questions_and_quotations_are_not_outcome_assertions() {
+    let body = concat!(
+        "Successful delivery is partially unobservable [E1].\n",
+        "The outcome is unknown [E1].\n",
+        "Whether the task succeeded remains unresolved [E1].\n",
+        "A successful payment record is missing [E1].\n",
+        "Did the upload succeed [E1]?\n",
+        "The label “succeeded” occurs in the schema [E1].\n",
+        "Search for `accepted` in the next batch [E1].\n",
+        "The field 'granted' is an option [E1].\n",
+        "The status was either accepted or rejected [E1].\n",
+        "The task succeeded [E1].\n"
+    );
+    let rows = check(body, vec![json!({"status":"denied"})]);
+    let claims = rows["claims"].as_array().unwrap();
+    assert_eq!(claims.len(), 10);
+    for c in &claims[..9] {
+        assert_eq!(c["status"], "unresolved", "{c}");
+        assert_eq!(c["blocking"], false);
+    }
+    assert_eq!(claims[9]["status"], "contradicted");
+}
+
+#[test]
+fn mixed_prose_discloses_whole_scalar_matches_without_upgrading_attribution() {
+    let body = concat!(
+        "The worker \"north-team\" opened ticket TK-8129 [E1].\n",
+        "The same worker opened ticket TK-8129 [E2].\n",
+        "The worker north-team-west opened ticket TK-81299 [E1].\n",
+        "The worker had ticket=TK-8129 and a second action [E1].\n",
+        "The count of completed tasks is **0** [Q7].\n"
+    );
+    let rows = check(
+        body,
+        vec![
+            json!({"actor":{"name":"north-team"},"ticket":"TK-8129","private":"do not export"}),
+            json!({"ticket":"TK-9001"}),
+        ],
+    );
+    let claims = &rows["claims"];
+    assert_eq!(claims[0]["status"], "not_assessed");
+    assert_eq!(claims[0]["checks"][0]["test"], "scalar_mention");
+    assert_eq!(claims[0]["checks"][0]["field"], "/actor/name");
+    assert_eq!(claims[0]["checks"][1]["field"], "/ticket");
+    assert_eq!(claims[1]["checks"], json!([]));
+    assert_eq!(claims[2]["checks"], json!([]));
+    assert_eq!(claims[3]["checks"].as_array().unwrap().len(), 1);
+    assert_eq!(claims[3]["checks"][0]["test"], "field");
+    assert_eq!(claims[3]["status"], "unresolved");
+    assert_eq!(claims[4]["kind"], "negative");
+    assert!(!rows.to_string().contains("do not export"));
+}
+
+#[test]
+fn separated_inline_code_fields_remain_bound_to_their_own_statement() {
+    let result = check(
+        "`actor` = `west team` [E1]. `count`=`27` [E1].\nThe actor=`west team` was responsible [E1].",
+        vec![json!({"actor":"west team","count":27})],
+    );
+    assert_eq!(result["claims"][0]["status"], "supported", "{result}");
+    assert_eq!(result["claims"][1]["status"], "supported");
+    assert_eq!(result["claims"][2]["status"], "unresolved");
+}

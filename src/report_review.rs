@@ -41,6 +41,18 @@ const OBSERVED_NODES: usize = 32;
 const OBSERVED_VALUE_BYTES: usize = 160;
 const MAX_FIELDS: usize = 8;
 pub(crate) const MAX_CHECKS: usize = 8;
+
+pub(crate) fn validate_check_batch(count: usize, adding: bool) -> Result<()> {
+    ensure!(
+        !adding || count > 0,
+        "No checks supplied. Include checks alongside add_checks:true, with evidence_id, field and equals for each assertion. To inspect the draft without adding checks, send path alone."
+    );
+    ensure!(
+        count <= MAX_CHECKS,
+        "Received {count} checks. None applied. Submit the first {MAX_CHECKS} in checks, then submit the rest in batches of up to {MAX_CHECKS} using add_checks:true against the same draft."
+    );
+    Ok(())
+}
 const MAX_EXPECTED_BYTES: usize = 256;
 const REVIEW_SOURCES: usize = 2;
 const FINDING_TIME_BYTES: usize = 1024;
@@ -636,10 +648,7 @@ pub(crate) fn read(
             request.fields.is_none() && request.offset.is_none(),
             "Supply checks to add without fields or an offset"
         );
-        ensure!(
-            (1..=MAX_CHECKS).contains(&request.checks.len()),
-            "Add 1–{MAX_CHECKS} checks per request"
-        );
+        validate_check_batch(request.checks.len(), true)?;
     }
     let fields = request.fields.unwrap_or_default();
     ensure!(
@@ -1539,10 +1548,7 @@ fn plan_checks(
             .any(|field| decoder_applies(field, path))),
         "Every JSON-string decode path must be a selected preview or check field or its ancestor"
     );
-    ensure!(
-        checks.len() <= MAX_CHECKS,
-        "Report review accepts up to {MAX_CHECKS} field checks"
-    );
+    validate_check_batch(checks.len(), false)?;
     let mut by_record: BTreeMap<i64, Vec<FieldCheck>> = BTreeMap::new();
     let mut selected = BTreeMap::<i64, Vec<String>>::new();
     for check in checks {

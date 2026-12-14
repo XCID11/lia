@@ -122,9 +122,13 @@ Open **Reports**, select a report and expand **Claim review**. Filter by status 
 
 The reviewer runs independently of the investigator's confidence labels. It checks a bounded set of visible statements and cited data. It can miss uncited counterexamples, complex wording or omissions. Check the omitted count when reviewing long reports. A matched claim does not certify the surrounding narrative.
 
+The checks use English cues. They consider up to 256 statements within a 128 KiB ledger, up to 12 links per statement and up to 192 verified records from a 2 MiB sample. A matching scalar in a sentence is only a field-level observation. The remaining assertion may still require review. A missing check never proves a negative.
+
+If you explicitly request a named JSON fence, Pi can change the generic `json` tag on a single valid object or array in a new Markdown draft. It preserves the JSON bytes and records the change in the tool trace. Other formatting issues are advisory. Check the response against your own schema before automating decisions.
+
 For precise checks, state one fact per sentence, put its citation beside it and use the original field names. For example, write `result=denied [E8]` for a recorded denial. A report of zero matches should specify the examined source, filter, time interval and gaps. A shared identifier can have a different meaning in a different tenant, domain or host.
 
-For decimal timestamps, compare the original values with the preview before indexing. In a custom Chrono format, `%.f` consumes the decimal point and its fractional digits. A literal dot followed by `%f` reads an integer count of nanoseconds and can change the order of events. Check clock offsets separately.
+For decimal timestamps, compare the original values with the preview before indexing. In a custom Chrono format, `%.f` consumes the decimal point and its fractional digits. A literal dot followed by `%f` reads an integer count of nanoseconds and can change the order of events. Check clock offsets separately. The improved parser applies during import. Reindex earlier sources in a fresh case to compare timelines without changing historical evidence.
 
 ### 5. Resuming a Case (Optional)
 

@@ -31,15 +31,14 @@ mod tests;
 // Bound extraction, joins, query reads, and the serialized ledger separately.
 pub(crate) const SAMPLE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) fn needs_samples(markdown: &str) -> bool {
-    markdown
-        .lines()
-        .any(|line| !matches!(predicates::kind(line), "observation"))
+    // A narrative with no recognized predicate may still quote exact fields.
+    markdown.contains("[E") || markdown.contains("[F")
 }
 const MAX_CLAIMS: usize = 256;
 const MAX_RECORDS: usize = 192;
 const MAX_LINKS: usize = 12;
 const LEDGER_BYTES: usize = 128 * 1024;
-const LIMITATIONS: &str = "Only tested predicates are supported. English cues, exact field paths, selected identifier scopes, normalized clocks and saved counts are checked within limits. Review attribution, causation, collection continuity, other schemas and uncited counterexamples separately. No check proves real-world absence.";
+const LIMITATIONS: &str = "Only tested predicates are supported. Scalar mentions show exact values present in a cited original, without verifying their meaning or role. English cues, field paths, selected identifier scopes, normalized clocks and saved counts are checked within limits. Review attribution, causation, collection continuity, other schemas and uncited counterexamples separately. No check proves real-world absence.";
 
 #[derive(Default, Serialize)]
 struct Summary {
@@ -190,7 +189,7 @@ fn statements<'a>(
                     _ => {}
                 }
             }
-            let kind = predicates::kind(text);
+            let kind = predicates::kind(text, !queries.is_empty());
             if labels.is_empty()
                 && kind == "observation"
                 && (text.trim_start().starts_with('#') || text.split_whitespace().count() < 4)
@@ -235,15 +234,20 @@ impl<'a> Ledger<'a> {
         changed: &BTreeSet<i64>,
     ) -> Result<Self> {
         let (claims, omitted) = statements(markdown, citations, &scope.findings);
-        let needed: BTreeSet<_> = claims
+        // Give explicit predicates first use of the bounded record budget.
+        let mut needed = BTreeSet::new();
+        for claim in claims
             .iter()
             .filter(|c| !matches!(c.kind, "observation" | "negative"))
-            .flat_map(|c| c.records.iter().copied())
-            .take(MAX_RECORDS * MAX_LINKS)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .take(MAX_RECORDS)
-            .collect();
+            .chain(&claims)
+        {
+            for &id in &claim.records {
+                if needed.len() == MAX_RECORDS {
+                    break;
+                }
+                needed.insert(id);
+            }
+        }
         let times = query::citation_times(conn, &needed.iter().copied().collect::<Vec<_>>())?;
         let mut projector = EvidenceProjection::default();
         let mut originals = Originals::new();
@@ -303,6 +307,7 @@ impl<'a> Ledger<'a> {
             } else {
                 predicates::assess(&mut claim, originals);
             }
+            predicates::scalar_mentions(&mut claim, originals);
             let size = serde_json::to_vec(&claim).map_or(usize::MAX, |v| v.len() + 1);
             if size > remaining {
                 ledger.summary.omitted += 1;

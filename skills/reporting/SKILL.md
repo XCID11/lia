@@ -1,25 +1,46 @@
 ---
 name: reporting
-description: Write, review, and publish a structured incident investigation report with evidence citations.
+description: Answer focused questions briefly with evidence and any required structured output. Review and publish the report. A full incident template is optional for broad reviews.
 ---
 
-# Start with a working draft
+# Answer the current request first
 
-When a report is requested, write the supported findings to a working draft now with `lia_work_write`, or continue the existing draft. Include independent observations within scope. Mark material gaps. The examples in `investigation_leads` are optional.
+For focused questions, write one short answer per requested item with adjacent citations. Aim for 150–350 words plus any required data block, unless the operator asks for more detail. Save a single complete Markdown draft now with `lia_work_write`. Continue an existing draft only when asked or when correcting a material issue.
 
-During review, pursue a gap only if a specific check could change a claim or conclusion. Reuse saved measurements. Check for conflicting records and later outcomes within scope. When time is limited, finish a concise preliminary report with verified answers, gaps and uncertainty. Never bypass a failed check.
+This page contains the complete review and publication procedure. Skip the optional next page unless the operator wants a broad incident report. Reuse saved measurements. If time is limited, publish a concise preliminary report with explicit gaps. Preserve unresolved conflicts. Never bypass a failed check.
 
 # Write the report
 
 Write the saved report in plain English unless the operator explicitly requests another report language. Copy identifiers and timestamps from records or saved results. A conversation summary cannot establish either. Bracket every citation separately, including in tables and the appendix. A number alone establishes no unit or currency. Preserve bare values and state when units are unknown.
 
-## Focused answers and specified formats
+## Scope and format
 
-For targeted questions or a single phase, omit the incident template. Answer each item once, in order. Include the decisive observation, its adjacent citations, any counterevidence and the limit on the conclusion. State the examined population, material coverage gaps and unresolved questions briefly. Avoid speculative causes, impact and recommendations outside the request.
+Stay within this phase. Omit the incident template for targeted work. Include the decisive observation, its adjacent citations, any counterevidence and the limit on the conclusion. State the examined population, material coverage gaps and unresolved questions briefly. Avoid speculative causes, impact and recommendations outside the request.
 
 Preserve any required machine-readable block exactly, including delimiters, field names, order, types and the specified unknown value. Keep citations and explanatory prose outside the block unless the schema calls for them. For a data-only body supply exactly that structure. LIA appends its own audit footer on publication.
 
 Write one checkable claim per sentence and place each [E#], [Q#] or [F#] beside that claim. For direct observations use literal field=value with exact spelling. Cite both records of a link. Say “same session” or “same process” only after matching the scoped key and checking for reuse. Use “before” and “after” only for ordered events on comparable clocks. Separate observed outcomes from hypotheses.
+
+## Draft, review, and publish
+
+1. Check prior reads for material observations missing from the draft. Reuse available values and reopen missing details with `lia_case_state` or `lia_read`. Correct saved claims when the evidence changes. Use separate plain [E#] [F#] [Q#] citations. Avoid ranges. Cite a saved count or group for totals. A search page supports only the rows returned. Use effective labels for classification totals.
+2. Save the draft with `lia_work_write`. For long reports, append sections using the latest draft hash and start each new section with a blank line. Edit only affected passages or citations. For a zero-match claim, put the exact count’s `measurement_insert.zero` on its own line between blank lines. Check the selector against the claim. If coverage or observability is uncertain, state that limitation.
+3. Send `path` with 1–8 real `checks` together. Omit `add_checks` on a fresh review. Never submit `add_checks` alone. When no field applies to the cited records, explain why in `no_field_checks_reason` with the path. This cannot waive mismatches. Check the central claim first. In `lia_report_review`, compare each asserted actor, target and outcome with its own field. Set `role` and take the expected value from the **draft**. For a link, compare the full identifier fields across records. Use suggested comparisons only when the fields share meaning and scope. Reuse applicable checks from saved observations. A type or description alone cannot establish who acted or what changed. Verify each link on its own record. Never borrow a value from an adjacent event. Leave unfamiliar meanings open without a trusted reference.
+
+   Example for two records with different field names. Use the actual selectors, values and evidence IDs for this investigation.
+   ```json
+   {"path":"report.md","checks":[
+     {"evidence_id":1,"field":"sender","role":"actor","equals":"A"},
+     {"evidence_id":1,"field":"recipient","role":"target","equals":"B"},
+     {"evidence_id":1,"field":"transfer","equals":{"evidence_id":2,"field":"reference"}},
+     {"evidence_id":2,"field":"state","role":"outcome","equals":"accepted"}
+   ]}
+   ```
+4. Inspect `claim_review` issues against the originals. For `claims_pending`, use `lia_work_read` on the indicated lines, correct or withdraw contradictory claims with `lia_work_write`, then review the new revision. Check `query_scope` for subject, selector and period. A zero requires a complete count of that exact scope. Check identifiers, field literals, Finding links, time warnings and unassessed rows. Equal times leave order open.
+5. Follow `next_args` for repairs. When correcting a field name, keep the original expected value. Add unrelated comparisons separately. Correct or qualify unsupported claims wherever repeated. Review each revision. Copy `recheck_args` alone to repeat prior matches. Compare the methodology with `verification_scope`. Inspect `investigation_review` and `before_publish`. Reopen only specific unresolved claims. If blocked, save the draft path and open questions.
+6. Call `lia_finalize_report` alone as the last action. Successful publication ends the turn and LIA shows the saved location. If publication fails, resolve the reported issue before retrying.
+
+<!-- optional-reference -->
 
 ## Default report template
 
@@ -92,22 +113,3 @@ Summarize key [E#], [F#], and [Q#] references. The companion `.evidence.json` is
 
 Distinguish ordinary observed identifiers from evidence-backed indicators of compromise. State when no relevant indicators were established.
 ```
-
-## Draft, review, and publish
-
-1. Check prior reads for material observations missing from the draft. Reuse available values and reopen missing details with `lia_case_state` or `lia_read`. Correct saved claims when the evidence changes. Use separate plain [E#] [F#] [Q#] citations. Avoid ranges. Cite a saved count or group for totals. A search page supports only the rows returned. Use effective labels for classification totals.
-2. Save the draft with `lia_work_write`. For long reports, append sections using the latest draft hash and start each new section with a blank line. Edit only affected passages or citations. For a zero-match claim, put the exact count’s `measurement_insert.zero` on its own line between blank lines. Check the selector against the claim. If coverage or observability is uncertain, state that limitation.
-3. Check the central claim first. In `lia_report_review`, compare each asserted actor, target and outcome with its own field. Set `role` and take the expected value from the **draft**. For a link, compare the full identifier fields across records. Use suggested comparisons only when the fields share meaning and scope. Reuse applicable checks from saved observations. A type or description alone cannot establish who acted or what changed. Verify each link on its own record. Never borrow a value from an adjacent event. Leave unfamiliar meanings open without a trusted reference.
-
-   Example for two records with different field names. Use the actual selectors, values and evidence IDs for this investigation.
-   ```json
-   {"checks":[
-     {"evidence_id":1,"field":"sender","role":"actor","equals":"A"},
-     {"evidence_id":1,"field":"recipient","role":"target","equals":"B"},
-     {"evidence_id":1,"field":"transfer","equals":{"evidence_id":2,"field":"reference"}},
-     {"evidence_id":2,"field":"state","role":"outcome","equals":"accepted"}
-   ]}
-   ```
-4. Inspect `claim_review` issues against the originals. For `claims_pending`, use `lia_work_read` on the indicated lines, correct or withdraw contradictory claims with `lia_work_write`, then review the new revision. Check `query_scope` for subject, selector and period. A zero requires a complete count of that exact scope. Check identifiers, field literals, Finding links, time warnings and unassessed rows. Equal times leave order open.
-5. Follow `next_args` for repairs. When correcting a field name, keep the original expected value. Add unrelated comparisons separately. Correct or qualify unsupported claims wherever repeated. Review each revision. Copy `recheck_args` alone to repeat prior matches. Compare the methodology with `verification_scope`. Inspect `investigation_review` and `before_publish`. Reopen only specific unresolved claims. If blocked, save the draft path and open questions.
-6. Call `lia_finalize_report` alone as the last action. Successful publication ends the turn and LIA shows the saved location. If publication fails, resolve the reported issue before retrying.

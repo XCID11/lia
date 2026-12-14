@@ -23,6 +23,7 @@ export function requestedJsonTag(prompt: string) {
     preceding = open ? "" : line.slice(-360);
     for (const clause of text.split(/(?<=[.?!])\s+/)) {
       if (!/\b(?:include|append|add|end|finish|return|output|provide|emit|give|put|write|produce|use|place|must|required)\b/i.test(clause)
+        || /(?:["“‘]|\b(?:said|says|contains|stated|message|logged|wrote)\s*:?)\s*(?:please\s+)?(?:include|append|add|end|finish|return|output|provide|emit|give|put|write|produce|use|place)\b/i.test(clause)
         || /\b(?:no|not|never|optional|optionally|example|ignore|avoid|sample|instead|without|if|may|could|can)\b|n't\b/i.test(clause)
         || !/\bjson\b/i.test(clause)) continue;
       const literal = /(?:`{3,}|~{3,})([\w.+:-]{1,64})(?=\s|`|$)/g;
@@ -41,11 +42,28 @@ export function requestedJsonTag(prompt: string) {
 
 export class OutputFormat {
   #tag?: string;
-  #pending?: { path: string; revision: string; issue: string };
-  #reminded = false;
 
   constructor(operator: string) {
     this.#tag = requestedJsonTag(operator);
+  }
+
+  // Only a new, complete Markdown draft with a single standalone JSON block.
+  // Leave append, retries, edits and ambiguous fences byte-for-byte unchanged.
+  // Validate syntax without reserializing numbers, strings or whitespace.
+  draft(args: Fields) {
+    if (!this.#tag || this.#tag === "json" || typeof args.path !== "string" || !args.path.endsWith(".md")
+      || typeof args.content !== "string" || Buffer.byteLength(args.content) > 256 * 1024
+      || Object.keys(args).some(k => k !== "path" && k !== "content")) return;
+    const content = args.content;
+    const fences = [...content.matchAll(/^[ \t]*(?:`{3,}|~{3,})[^\r\n]*/gm)];
+    if (fences.length !== 2 || !/^```json[ \t]*$/i.test(fences[0][0]) || !/^```[ \t]*$/.test(fences[1][0])) return;
+    const start = fences[0].index + 3;
+    const json = content.slice(start + 4, fences[1].index);
+    try {
+      const value: unknown = JSON.parse(json);
+      if (typeof value !== "object" || value === null) return;
+    } catch { return; }
+    return { ...args, content: content.slice(0, start) + this.#tag + content.slice(start + 4) };
   }
 
   // Only compare the hash of the requested tag. Never echo tags, content
@@ -54,7 +72,6 @@ export class OutputFormat {
     const blocks = result.fenced_blocks;
     if (blocks === undefined) return;
     delete result.fenced_blocks;
-    this.#pending = undefined;
     if (!this.#tag || result.publishable !== true || typeof result.path !== "string"
       || typeof result.draft_sha256 !== "string" || !blocks || typeof blocks !== "object"
       || !("items" in blocks) || !Array.isArray(blocks.items)) return;
@@ -62,25 +79,9 @@ export class OutputFormat {
     const matching = blocks.items.filter(item => item?.tag_sha256 === hash);
     if (matching.some(item => item.valid_json === true) || ("omitted" in blocks && blocks.omitted)) return;
     const issue = matching.length ? "invalid_json" : "missing_fence";
-    this.#pending = { path: result.path, revision: result.draft_sha256, issue };
-    result.output_format = this.#repair(issue);
-  }
-
-  #repair(issue: string) {
-    return {
-      issue, requested_tag: this.#tag,
-      fix: "Check the operator's output instructions. Use lia_work_write with the current expected_sha256 to supply the exact fenced tag, valid JSON and closing fence. Use supported values only. Review the edit again before publication.",
+    result.output_format = {
+      issue, requested_tag: this.#tag, blocking: false,
+      guidance: "Format advisory only. Preserve supported answers. If time permits, correct the requested JSON block and review the edit. Otherwise publish the reviewed draft now.",
     };
-  }
-
-  // A single repair opportunity. Natural-language detection must not make
-  // publication impossible or override a Core verification failure.
-  beforePublish(args: Fields) {
-    const pending = this.#pending;
-    if (this.#reminded || !pending || args.path !== pending.path
-      || (args.expected_sha256 !== undefined && args.expected_sha256 !== pending.revision)) return;
-    this.#reminded = true;
-    return { code: "check_output_format", error: "Report not published. Check the requested JSON block.",
-      ...this.#repair(pending.issue), expected_sha256: pending.revision };
   }
 }

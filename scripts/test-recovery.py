@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import runpy
 import sys
-from hashlib import sha256
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from http.server import ThreadingHTTPServer
@@ -63,20 +62,39 @@ def exercise(root, server):
     assert (case / "reports" / fixture["DEFAULT_REPORT_PATH"]).exists()
 
     create, review, publish = fixture["DEFAULT_REPORT_STEPS"]
-    content = create[2]["content"]
+    path = create[2]["path"]
+    prompt = "Report the recorded action. Include a fenced JSON block named event-list."
     block = '\n```event-list\n[{"action":"ordinary"}]\n```\n'
-    repair = ("append-json", "lia_work_write", {
-        "path": create[2]["path"], "append": True,
-        "expected_sha256": sha256(content.encode()).hexdigest(), "content": block,
-    })
+    generic = dict(create[2], content=create[2]["content"] + block.replace("event-list", "json"))
     case, requests = run("formatted", [
         steps[0], ("inspect", "lia_read", {"id": "E1"}), fixture["LOAD_REPORTING"],
-        create, review, ("early", *publish[1:]), repair, ("rechecked", *review[1:]), publish,
-    ], True, "Report the recorded action. Include a fenced JSON block named event-list.")
-    early = fixture["read_tool_reply"](requests[-1], "early")
-    assert early["code"] == "check_output_format" and early["requested_tag"] == "event-list", early
-    assert "output_format" not in fixture["read_result"](requests[-1], "rechecked")
+        ("reload", "lia_skill", {"name": "reporting"}),
+        ("generic", "lia_work_write", generic),
+        ("empty-checks", "lia_report_review", {"path": path, "add_checks": True}),
+        review, publish,
+    ], True, prompt)
+    pending = fixture["read_result"](requests[-1], "empty-checks")
+    assert not pending["publishable"] and "No checks supplied" in pending["review_notice"], pending
+    assert "output_format" not in fixture["read_result"](requests[-1], review[0])
     assert block in (case / "reports" / fixture["DEFAULT_REPORT_PATH"]).read_text()
+    first_page = fixture["read_tool_reply"](requests[-1], fixture["REPORTING_CALL"])
+    repeated = fixture["read_tool_reply"](requests[-1], "reload")
+    assert repeated["already_loaded"] and repeated["next_offset"] == first_page["next_offset"]
+    assert first_page["next_offset"] and "## Default report template" not in first_page["markdown"]
+    assert "lia_finalize_report" in first_page["markdown"]
+
+    case, requests = run("advisory", [
+        steps[0], create,
+        ("no-revision", "lia_work_write", {"path": path, "replace_lines": [
+            {"start_line": 3, "end_line": 3, "content": "must never replace"}
+        ]}),
+        review, publish,
+    ], True, prompt)
+    refusal = fixture["read_tool_reply"](requests[-1], "no-revision")
+    assert refusal["code"] == "work_revision_required" and refusal["next_args"]["start_line"] == 3
+    checked = fixture["read_result"](requests[-1], review[0])
+    assert checked["publishable"] and checked["output_format"]["blocking"] is False
+    assert (case / "work" / path).read_text() == create[2]["content"]
 
 
 if __name__ == "__main__":
@@ -93,4 +111,4 @@ if __name__ == "__main__":
             exercise(Path(temp), server)
         finally:
             server.shutdown()
-    print("Recovery terminated varying invalid calls and published a reviewed report after empty searches.")
+    print("Recovery handled malformed calls, repeated searches, review refresh, revision guards and JSON format advisories.")

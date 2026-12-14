@@ -1,6 +1,6 @@
 //! Deliberately narrow predicates. A path must exist in a complete verified
-//! record. In particular, no string search, case folding of IDs, or matching
-//! one claim's values across an arbitrary union of events.
+//! record. Scalar mentions are advisory only. Never match a predicate by
+//! substring, folding IDs, or combining fields from unrelated events.
 use super::{Claim, Originals, Record, Status::*};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -8,12 +8,19 @@ use std::sync::LazyLock;
 
 static FIELD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r#"(?:^|[\s`|,(])([A-Za-z_/][A-Za-z0-9_./~-]{0,119})\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*'|[^\s`,;|()\[\]"'=]+)"#
+    r#"(?:^|[\s`|,(])([A-Za-z_/][A-Za-z0-9_./~-]{0,119})`?\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*'|`[^`]+`|[^\s`,;|()\[\]"'=]+)"#
 ).unwrap()
 });
 static NEGATIVE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
     r"(?i)\b(?:no|none|never|zero|0 (?:matching )?(?:records|matches|events)|(?:did|was|were|has|have|could) not (?:find|observe|detect|show|occur|found|seen|observed|detected)|not (?:seen|observed|found|detected)|ruled out|absence of)\b"
+).unwrap()
+});
+// A number elsewhere in a report can be a status, time, identifier or
+// percentage. Only recognize additional numeric zeros next to a saved query.
+static ZERO_COUNT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?i)(?:\b(?:count|total|matches|records)\b[^.!?]{0,150}(?:\bis|\bwas|:|=)\s*[*\x60]*0\b(?:\*|\x60|\s|$|\.(?:\s|$))|(?:^|[\s|])[*\x60]*0[*\x60]*\s+[[:alpha:]])"
 ).unwrap()
 });
 static JOIN: LazyLock<Regex> = LazyLock::new(|| {
@@ -25,19 +32,22 @@ static ORDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(before|after|preceded|followed by)\b").unwrap());
 static EFFECT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r"(?i)\b(?:caused|causation|led to|resulted in|proves?|confirmed|compromised|exfiltrat(?:ion|ed)|stole|stolen|breached|executed|gained access|took over|successful(?:ly)?|succeeded|failed|denied|blocked|granted|allowed|completed)\b"
+    r"(?i)\b(?:caused|causation|led to|resulted in|proves?|confirmed|compromised|exfiltrat(?:ion|ed)|stole|stolen|breached|executed|gained access|took over|success(?:ful(?:ly)?)?|succeed(?:ed)?|failure|outcome|failed|denied|blocked|granted|allowed|accepted|completed)\b"
 ).unwrap()
 });
 static UNCERTAIN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r"(?i)\b(?:uncertain|unclear|unknown|unconfirmed|unresolved|possible|possibly|likely|suspected|may|might|cannot|could|would|if|not|insufficient|whether|hypothesis|tentative|inconclusive|unverified|consistent with)\b"
+    r"(?i)\b(?:uncertain|unclear|unknown|unconfirmed|unresolved|possible|possibly|likely|suspected|may|might|cannot|could|would|if|not|insufficient|whether|hypothesis|tentative|inconclusive|unverified|consistent with|unobservable|unobserved|unavailable|missing|undetermined|unrecorded|indeterminate|unproven|incomplete|partial(?:ly)?|ambiguous|gap|unseen|outside coverage|lack(?:s|ing)?|unable|without|cannot determine|isn['’]t|wasn['’]t|didn['’]t|can['’]t)\b"
 ).unwrap()
+});
+static QUOTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""[^"]*"|“[^”]*”|‘[^’]*’|\x60[^\x60]*\x60|(?:^|\W)'[^']*'"#).unwrap()
 });
 static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[[EFQ][0-9]+\]").unwrap());
 
-pub(super) fn kind(text: &str) -> &'static str {
+pub(super) fn kind(text: &str, has_query: bool) -> &'static str {
     let fields = FIELD.replace_all(text, " ");
-    if NEGATIVE.is_match(&fields) {
+    if NEGATIVE.is_match(&fields) || (has_query && ZERO_COUNT.is_match(&fields)) {
         "negative"
     } else if JOIN.is_match(&fields) {
         "correlation"
@@ -87,7 +97,12 @@ pub(super) fn assess(claim: &mut Claim<'_>, originals: &Originals) {
         return;
     }
     let body = FIELD.replace_all(claim.text, " ");
-    if UNCERTAIN.is_match(&body) || body.contains('?') {
+    if UNCERTAIN.is_match(&body)
+        || body.contains(['?', '？'])
+        || QUOTE.find_iter(&body).any(|m| {
+            EFFECT.is_match(m.as_str()) || JOIN.is_match(m.as_str()) || ORDER.is_match(m.as_str())
+        })
+    {
         claim.issue(
             Unresolved,
             "Qualified or ambiguous statement. Verify the observations independently.",
@@ -107,7 +122,7 @@ pub(super) fn assess(claim: &mut Claim<'_>, originals: &Originals) {
             }
         }
         "chronology" => order(claim, originals),
-        "outcome" => outcome(claim, originals),
+        "outcome" => outcome(claim, originals, &body),
         _ => {}
     }
     if claim.status == Supported && (EFFECT.is_match(&body) || !claim.reasons.is_empty()) {
@@ -136,6 +151,8 @@ fn fields(claim: &mut Claim<'_>, originals: &Originals) {
         let quoted = literal.starts_with(['"', '\'']);
         let expected = if literal.starts_with('"') {
             serde_json::from_str::<String>(literal).ok()
+        } else if literal.starts_with('`') {
+            Some(literal.trim_matches('`').to_owned())
         } else {
             Some(literal.trim_matches('\'').to_owned())
         };
@@ -487,13 +504,14 @@ fn polarity(value: &Value) -> Option<bool> {
         return Some(flag);
     }
     match value.as_str()?.to_ascii_lowercase().as_str() {
-        "success" | "successful" | "succeeded" | "allowed" | "granted" | "completed" => Some(true),
+        "success" | "successful" | "succeeded" | "allowed" | "granted" | "completed"
+        | "accepted" => Some(true),
         "failure" | "failed" | "error" | "denied" | "blocked" | "rejected" => Some(false),
         _ => None,
     }
 }
 
-fn outcome(claim: &mut Claim<'_>, originals: &Originals) {
+fn outcome(claim: &mut Claim<'_>, originals: &Originals, body: &str) {
     let mut outcomes = Vec::new();
     for id in &claim.records {
         let row = &originals[id];
@@ -512,14 +530,24 @@ fn outcome(claim: &mut Claim<'_>, originals: &Originals) {
             }
         }
     }
-    let effect = EFFECT
-        .find(claim.text)
+    // A single descriptive adjective ("successful requests") can name
+    // a category under investigation. A conflicting result is actionable
+    // only for one direct event and an unambiguous affirmative statement.
+    let mut effects = EFFECT.find_iter(body);
+    let effect = effects
+        .next()
+        .filter(|_| {
+            effects.next().is_none()
+                && claim.direct.len() == 1
+                && claim.records.len() == 1
+                && !body
+                    .split_whitespace()
+                    .any(|s| s.eq_ignore_ascii_case("or"))
+        })
         .map(|m| m.as_str().to_ascii_lowercase());
     let expected = match effect.as_deref() {
         Some("failed" | "denied" | "blocked") => Some(false),
-        Some("successful" | "successfully" | "succeeded" | "granted" | "allowed" | "completed") => {
-            Some(true)
-        }
+        Some("succeeded" | "granted" | "allowed" | "accepted" | "completed") => Some(true),
         _ => None,
     };
     if outcomes.contains(&true) && outcomes.contains(&false) {
@@ -534,4 +562,86 @@ fn outcome(claim: &mut Claim<'_>, originals: &Originals) {
     } else {
         claim.issue(Unresolved, "An attempt, sequence or status alone cannot establish the claimed effect or cause. Cite a direct outcome and consider alternatives.");
     }
+}
+
+// Statements often mix attributed facts with interpretations. Record a small
+// number of literal, whole-value matches without promoting a sentence or
+// joining values from different records. Never export an unmatched value.
+pub(super) fn scalar_mentions(claim: &mut Claim<'_>, originals: &Originals) {
+    if claim.status == Supported || claim.text.contains(['<', '>']) || claim.text.contains("](") {
+        return;
+    }
+    let mut remaining = 4;
+    let mut visits = 128;
+    // A named assertion belongs to its named path alone, even if the same
+    // value happens to occur under another key or in a message string.
+    let prose = MARKER.replace_all(claim.text, "\n");
+    let prose = FIELD.replace_all(&prose, "\n");
+    for id in &claim.records {
+        let Some(row) = originals.get(id) else {
+            continue;
+        };
+        let record = format!("E{id}");
+        let mut stack = vec![(String::new(), &row.fields, 0)];
+        while let Some((path, value, depth)) = stack.pop() {
+            if visits == 0 || remaining == 0 {
+                return;
+            }
+            visits -= 1;
+            if let Some(map) = value.as_object() {
+                if depth < 4 {
+                    for (key, v) in map.iter().take(64).rev() {
+                        if key.len() <= 64
+                            && !key.is_empty()
+                            && key
+                                .chars()
+                                .all(|ch| ch.is_alphanumeric() || "_.-".contains(ch))
+                        {
+                            stack.push((format!("{path}/{key}"), v, depth + 1));
+                        }
+                    }
+                }
+                continue;
+            }
+            let scalar = match value {
+                Value::String(s)
+                    if (4..=128).contains(&s.len())
+                        && s.trim() == s
+                        && !s.chars().any(char::is_control) =>
+                {
+                    s.to_owned()
+                }
+                Value::Number(n) if n.as_u64().is_some_and(|n| n >= 1000) => n.to_string(),
+                _ => continue,
+            };
+            if path.is_empty() || !whole_literal(&prose, &scalar) {
+                continue;
+            }
+            if claim.checks.iter().any(|check| {
+                check["record"] == record
+                    && check["field"]
+                        .as_str()
+                        .is_some_and(|field| crate::report_review::field_pointer(field) == path)
+            }) {
+                continue;
+            }
+            claim
+                .checks
+                .push(json!({"test":"scalar_mention","status":"match",
+                "record":record,"field":path,"value":scalar}));
+            remaining -= 1;
+        }
+    }
+}
+
+fn whole_literal(text: &str, literal: &str) -> bool {
+    let word = |ch: char| ch.is_alphanumeric() || "_@-/".contains(ch);
+    text.match_indices(literal).any(|(i, _)| {
+        let before = &text[..i];
+        let after = &text[i + literal.len()..];
+        !before.ends_with(word)
+            && !before.ends_with('.')
+            && !after.starts_with(word)
+            && !after.strip_prefix('.').is_some_and(|s| s.starts_with(word))
+    })
 }

@@ -39,6 +39,20 @@ struct Count {
     positive: bool,
 }
 
+fn inherited_scope(selector: &Value) -> &Value {
+    if selector["within"]["scope"].is_object() {
+        &selector["within"]["scope"]
+    } else {
+        selector
+    }
+}
+
+fn scoped_source(selector: &Value) -> Option<i64> {
+    selector["source"]
+        .as_i64()
+        .or_else(|| inherited_scope(selector)["source"].as_i64())
+}
+
 fn bounded(selector: &Value) -> bool {
     [
         "from",
@@ -54,6 +68,17 @@ fn bounded(selector: &Value) -> bool {
 }
 
 fn outside_period(selector: &Value, bounds: Option<&Value>) -> bool {
+    // A bucket digest alone cannot reconstruct its time interval.
+    if matches!(
+        selector["within"]["grouping"]["mode"].as_str(),
+        Some("time" | "local_time")
+    ) || !selector["interval"].is_null()
+        || !selector["local_interval"].is_null()
+        || (!selector["within"].is_null() && !selector["within"]["scope"].is_object())
+    {
+        return true;
+    }
+    let selector = inherited_scope(selector);
     [("from", "to", "utc"), ("local_from", "local_to", "local")]
         .into_iter()
         .any(|(start, end, clock)| {
@@ -62,18 +87,24 @@ fn outside_period(selector: &Value, bounds: Option<&Value>) -> bool {
                 if clock == "utc" {
                     Some(chrono::DateTime::parse_from_rfc3339(raw).ok()?.naive_utc())
                 } else {
-                    raw.parse::<chrono::NaiveDateTime>().ok()
+                    query::parse_local_bound(raw).ok()
                 }
             };
-            let range = bounds.map(|v| &v[clock]);
+            if selector[start].is_null() && selector[end].is_null() {
+                return false;
+            }
+            let Some((min, max)) =
+                bounds.and_then(|v| parse(&v[clock]["min"]).zip(parse(&v[clock]["max"])))
+            else {
+                return true;
+            };
+            // The search includes the lower bound and excludes the upper
+            // bound at nanosecond precision. Check one-sided ranges too.
             (!selector[start].is_null()
-                && parse(&selector[start])
-                    .zip(range.and_then(|r| parse(&r["min"])))
-                    .is_none_or(|(a, b)| a < b))
+                && parse(&selector[start]).is_none_or(|t| t < min || t > max))
                 || (!selector[end].is_null()
                     && parse(&selector[end])
-                        .zip(range.and_then(|r| parse(&r["max"])))
-                        .is_none_or(|(a, b)| a > b))
+                        .is_none_or(|t| t <= min || t - max > chrono::TimeDelta::nanoseconds(1)))
         })
 }
 
@@ -121,7 +152,7 @@ impl Counts {
             match report::saved_query_evidence(state, id) {
                 Ok(q) => {
                     if bounded(&q["selector"])
-                        && let Some(source) = q["selector"]["source"].as_i64()
+                        && let Some(source) = scoped_source(&q["selector"])
                     {
                         sources.insert(source);
                     }
@@ -160,7 +191,7 @@ impl Counts {
         }
         for (id, q) in saved {
             let selector = &q["selector"];
-            let source = selector["source"].as_i64();
+            let source = scoped_source(selector);
             let classified = !q["revision"]["classifications"].is_null();
             if let std::collections::btree_map::Entry::Vacant(entry) = current.entry(classified) {
                 entry.insert(aggregate_revision(conn, state, classified)?);
@@ -192,7 +223,7 @@ impl Counts {
                         selector,
                         bounds
                             .iter()
-                            .find(|row| row["source_id"] == selector["source"]),
+                            .find(|row| row["source_id"].as_i64() == source),
                     ));
             let competing = positive
                 .get(&selector.to_string())
@@ -229,7 +260,8 @@ impl Counts {
                     "period_gap_or_unknown":period_gap,"continuity_verified":false,
                     "competing_count":competing.map(|other|format!("Q{other}")),
                     "competing_count_cited":competing.is_some_and(|other|cited.contains(other)),
-                    "positive_count":positive_count})
+                    "positive_count":positive_count,
+                    "matching_records":if q["kind"]=="count" && q["measurement"]["patterns"].is_null() {q["measurement"]["records"].as_u64()} else {None}})
             });
         }
         Ok(results)
@@ -268,5 +300,34 @@ impl Counts {
         } else {
             claim.issue(Unresolved,"A selector zero cannot establish broader absence or continuity. Use the exact saved zero insert and describe blind spots.");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_extrema_cover_half_open_ranges_at_nanosecond_precision() {
+        let bounds = json!({
+            "utc":{"min":"2023-01-02T00:00:00Z", "max":"2023-01-02T01:00:00Z"},
+            "local":{"min":"2023-01-02T08:00:00","max":"2023-01-02T09:00:00"}
+        });
+        let gap = |scope: Value| outside_period(&scope, Some(&bounds));
+        assert!(!gap(
+            json!({"from":"2023-01-02T01:00:00+01:00","to":"2023-01-02T01:00:00.000000001Z"})
+        ));
+        assert!(gap(json!({"to":"2023-01-02T01:00:00.000000002Z"})));
+        assert!(gap(json!({"from":"2023-01-02T01:00:00.000000001Z"})));
+        assert!(gap(json!({"to":"2023-01-02T00:00:00Z"})));
+        assert!(!gap(
+            json!({"local_from":"2023-01-02T08:00:00","local_to":"2023-01-02T09:00:00"})
+        ));
+        let bucket = json!({"within":{"scope":{"source":17,"local_from":"2023-01-02T07:00:00"},"grouping":{"mode":"field"}}});
+        assert_eq!(scoped_source(&bucket), Some(17));
+        assert!(gap(bucket));
+        assert!(gap(
+            json!({"within":{"scope":{"source":17},"grouping":{"mode":"time"}}})
+        ));
     }
 }

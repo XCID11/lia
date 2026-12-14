@@ -7,7 +7,7 @@ import type { StopReason } from "@earendil-works/pi-ai";
 import { CustomEditor, type CompactionEntry, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { RecordComparisons } from "./comparisons.ts";
-import { InvestigationRecovery } from "./recovery.ts";
+import { InvestigationRecovery, editAdvice, reviewAdvice, reviewRefresh } from "./recovery.ts";
 import { OutputFormat } from "./report-format.ts";
 import { InvestigationLeads, ReportProgress } from "./leads.ts";
 import { DraftProgress, restoreLeads, operatorMessages, registerCaseCompaction, type ReplayStats } from "./compaction.ts";
@@ -409,7 +409,7 @@ const RECEIPT_FIELDS = [
 const RESULT_FIELDS = [
   "id", "ref", "citation", "path", "query_id", "report_id", "finding_id", "todo_id", "inventory_id",
   "record_id", "record_ids", "source_id", "evidence", "query_ids", "sha256", "draft_sha256",
-  "review_state", "before_publish", "rendered_changes", "snapshot", "next_tool", "next_args", "claim_review", "output_format", "next_page_scope", "pagination_limit", "next_offset", "next_after_id",
+  "review_state", "review_notice", "before_publish", "rendered_changes", "snapshot", "next_tool", "next_args", "claim_review", "output_format", "next_page_scope", "pagination_limit", "next_offset", "next_after_id",
   "next_before", "open_todos_next_offset", "offset", "offset_unit", "citation_warning_next_args",
   "verification_scope", "recheck_args", "recheck_summary", "finding_link_review", "field_literal_review",
   "field_check_args", "field_check_guidance", "timeline", "timeline_guidance", "no_field_checks_reason",
@@ -899,6 +899,12 @@ function argumentRepair(toolName: string, missing: Set<string>, unknown: Set<str
   if (toolName === "lia_work_write" && missing.has("path")) {
     return "Supply a work-relative path and omit unknown fields.";
   }
+  if (toolName === "lia_work_read" && unknown.has("end_line")) {
+    return "Use start_line and line_count. For an inclusive range, line_count is end_line minus start_line plus one. Omit end_line.";
+  }
+  if (toolName === "lia_report_review" && invalid.some(({ field }) => field === "checks")) {
+    return "Supply 1–8 checks per call in an array. Send additional batches with the same path and their checks. Resolve every failed comparison.";
+  }
   if (toolName === "lia_read" && unknown.has("text")) {
     return "Search text with lia_query, then copy a returned E ref to lia_read.id.";
   }
@@ -1054,6 +1060,12 @@ function skillPage(document: Buffer, metadata: ObjectValue, offset: number) {
     return modelResult({ error: "Use the byte offset returned by the previous skill page." }, true);
   }
   let end = Math.min(document.length, offset + MAX_SKILL_PAGE_BYTES);
+  // Keep optional references on their own page. The digest and UTF-8 byte
+  // offsets still cover the exact bundled document, including its marker.
+  if (metadata.origin === "bundled") {
+    const optional = document.indexOf("<!-- optional-reference -->", offset);
+    if (optional > offset) end = Math.min(end, optional);
+  }
   for (;;) {
     while (continuation(end)) end -= 1;
     const page = {
@@ -1198,6 +1210,7 @@ export default async function lia(pi: ExtensionAPI) {
   const progress = new ProgressObserver();
   let recovery = new InvestigationRecovery(automatic, canonicalDigest);
   let outputFormat = new OutputFormat("");
+  let lastSkillPage: { key: string; request: number; next_offset: unknown } | undefined;
   let loopStopped = false;
 
   function noVisibleResponse() {
@@ -1256,6 +1269,7 @@ export default async function lia(pi: ExtensionAPI) {
   }
 
   pi.on("session_compact", (event) => {
+    lastSkillPage = undefined;
     const metadata = {
       ...compactionMetadata(event.compactionEntry), reason: event.reason,
       from_extension: event.fromExtension, will_retry: event.willRetry,
@@ -1347,6 +1361,7 @@ export default async function lia(pi: ExtensionAPI) {
     if (trace) await finishTurn("cancelled");
     recovery = new InvestigationRecovery(automatic, canonicalDigest, process.env.LIA_INVESTIGATION_BUDGET_SECONDS);
     outputFormat = new OutputFormat(event.messageType === "user" ? credentials.text(event.prompt) : "");
+    lastSkillPage = undefined;
     loopStopped = false;
     const session = ctx.sessionManager.getSessionId();
     traceOutcome = "completed";
@@ -1642,13 +1657,9 @@ export default async function lia(pi: ExtensionAPI) {
           toolReceipts.set(toolCallId, { status: "not_executed", code });
           return modelResult({ code, error: "Report not published. Check the other results, then call lia_finalize_report alone." }, true);
         }
-        if (tool.name === "finalize_report") {
-          const repair = outputFormat.beforePublish(args);
-          if (repair) {
-            toolReceipts.set(toolCallId, { status: "not_executed", code: repair.code });
-            return modelResult(repair, true);
-          }
-        }
+        const refresh = tool.name === "report_review" ? reviewRefresh(args) : undefined;
+        const formatted = tool.name === "work_write" ? outputFormat.draft(args) : undefined;
+        args = refresh ?? formatted ?? args;
         if (tool.name === "work_write" && Object.hasOwn(args, "retry_content")) {
           if (!rejectedDraft || args.retry_content !== rejectedDraft.key || typeof args.path !== "string"
             || credentials.inValue(rejectedDraft.content)) {
@@ -1707,7 +1718,10 @@ export default async function lia(pi: ExtensionAPI) {
         if (tool.name === "work_write" && status !== "failed") rejectedDraft = undefined;
         if (mutating) saveOperation({ ...operation, status });
         const value: ObjectValue = { ...reply, status, operation_id: id };
+        if (tool.name === "work_write" && status === "failed") editAdvice(args, value);
+        if (formatted && status === "completed") value.format_notice = "Used the operator's requested fence tag for the single JSON block. The JSON bytes are unchanged.";
         if (tool.name === "report_review" && status === "completed" && object(value.result)) {
+          reviewAdvice(value.result, !!refresh);
           outputFormat.review(value.result);
         }
         // Optional context must never crowd out evidence, checks or pagination.
@@ -1785,6 +1799,8 @@ export default async function lia(pi: ExtensionAPI) {
           && typeof reply.result.path === "string" ? reply.result : undefined;
         toolReceipts.set(toolCallId, {
           operation_id: id, status, code: reply.code, repetition: repetitionTrace(advisory),
+          refreshed_empty_checks: refresh ? true : undefined,
+          normalized_json_tag: formatted ? true : undefined,
           ...(published && { ends_turn: true, report_id: published.id }),
           investigation_leads: leadCounts(leads),
           comparison_candidates: presented.comparison_candidates ? pairs?.checks.length : undefined,
@@ -1838,6 +1854,15 @@ export default async function lia(pi: ExtensionAPI) {
           return modelResult({ code: "skill_changed", error: "Skill content changed. Read it again from the beginning." }, true);
         }
         const metadata = { ...skillDescription(skill), sha256: digest };
+        // A consecutive reload in the same context adds no new instructions.
+        // Keep continuation available and allow a fresh read after compaction.
+        const key = canonicalDigest([name, digest, offset]);
+        if (metadata.origin === "bundled" && lastSkillPage?.key === key && providerRequests - lastSkillPage.request <= 1) {
+          recovery.observe("skill", {}, { ...metadata, offset }, true);
+          return modelResult({ ...metadata, offset, next_offset: lastSkillPage.next_offset,
+            total_bytes: document.length, already_loaded: true,
+            guidance: "Reuse the skill page immediately above. Continue the investigation or return to the current draft." });
+        }
         const reporting = name === "reporting" && metadata.origin === "bundled" && offset === 0;
         const leads = reporting ? progress.leads.take() : undefined;
         const pairs = reporting && !progress.suggestedAtSkill ? progress.comparisons.suggest() : undefined;
@@ -1848,7 +1873,10 @@ export default async function lia(pi: ExtensionAPI) {
           progress.report.startReporting();
           if (pairs) progress.suggestedAtSkill = true;
         }
-        if (!page.isError) recovery.observe("skill", {}, { ...metadata, offset });
+        if (!page.isError) {
+          lastSkillPage = { key, request: providerRequests, next_offset: JSON.parse(page.content[0].text).next_offset };
+          recovery.observe("skill", {}, { ...metadata, offset });
+        }
         if (!page.isError) traceEvent("skill.read", {
           ...metadata, offset, total_bytes: document.length, comparison_candidates: pairs?.checks.length,
           investigation_leads: leadCounts(leads),

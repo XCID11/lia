@@ -7,13 +7,53 @@ type Digest = (value: unknown) => string;
 
 const SEARCH = new Set(["query", "count", "group"]);
 const REUSABLE = new Set([
-  ...SEARCH, "read", "sources", "case_state", "inventory", "work_read", "work_list",
+  ...SEARCH, "read", "sources", "case_state", "inventory", "work_read", "work_list", "work_write",
   "sample_source", "preview_import", "report_review", "skill", "operation",
 ]);
 const REPAIR = new Set(["skill", "operation", "work_read", "work_write", "report_review", "finalize_report"]);
 
 function object(value: unknown): value is Fields {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// The empty add_checks flag is a copied argument stub, not an instruction
+// to waive checks. Fetch the current review instead. Never discard a check,
+// revision, resolution, decoder or other operation.
+export function reviewRefresh(args: Fields) {
+  if (args.add_checks !== true || typeof args.path !== "string"
+    || Object.keys(args).some(k => !["path", "expected_sha256", "add_checks", "checks"].includes(k))
+    || ("checks" in args && !(Array.isArray(args.checks) && !args.checks.length))) return;
+  return { path: args.path, ...("expected_sha256" in args && { expected_sha256: args.expected_sha256 }) };
+}
+
+const FIELD_REPAIR = "Send path and 1–8 checks together. Start with one cited original. Each check needs a numeric evidence_id, the exact field or clock, and equals from the draft. Omit add_checks. Only if no cited field is checkable, send path and a specific no_field_checks_reason instead. This cannot waive a mismatch.";
+
+export function reviewAdvice(result: Fields, refreshed: boolean) {
+  if (result.review_state === "field_review_needed") {
+    // The Core prefix is incomplete until the operator supplies real checks.
+    if (object(result.field_check_args) && !result.field_check_args.checks) delete result.field_check_args;
+    result.field_check_guidance = FIELD_REPAIR;
+  }
+  if (refreshed) {
+    result.review_notice = "No checks supplied. Refreshed the review without adding any checks. "
+      + (result.publishable === true ? "If the review is complete, call lia_finalize_report alone now."
+        : result.review_state === "field_review_needed" ? FIELD_REPAIR : "Resolve the indicated review issue. Do not repeat empty add_checks.");
+  }
+}
+
+export function editAdvice(args: Fields, error: Fields) {
+  if (error.code === "invalid_arguments" && args.append === true && typeof args.content !== "string") {
+    error.fix = "Nothing was appended. To append send path, expected_sha256, append:true and content together. To review an existing draft use lia_report_review with path.";
+  }
+  if (!["work_revision_required", "work_revision_changed", "work_revision_invalid"].includes(String(error.code))
+    || !object(error.restart_args)) return;
+  const first = Array.isArray(args.replace_lines) ? args.replace_lines[0] : undefined;
+  if (object(first) && typeof first.start_line === "number" && Number.isSafeInteger(first.start_line) && first.start_line > 0) {
+    error.restart_args = { ...error.restart_args, start_line: first.start_line, line_count: 8 };
+  }
+  error.next_tool = "lia_work_read";
+  error.next_args = error.restart_args;
+  error.fix = "No edit applied. Read next_args with lia_work_read. Verify the affected lines, then send path, expected_sha256 copied from that read's sha256 and one edit together. Never retry without the revision. Skip optional edits and review the existing draft if time is short.";
 }
 
 function empty(tool: string, result: Fields) {
@@ -43,6 +83,8 @@ function observation(tool: string, result: Fields, args: Fields) {
         result.failed_checks, result.claim_review, result.review_progress, result.detail];
     case "skill":
       return [result.name, result.sha256, result.offset];
+    case "work_write":
+      return [result.path, result.sha256];
     default:
       return result;
   }
@@ -82,6 +124,7 @@ export class InvestigationRecovery {
   #digest: Digest;
   #draft = false;
   #published = false;
+  #reviewState?: string;
 
   constructor(automatic: boolean, digest: Digest, seconds?: string) {
     this.#automatic = automatic;
@@ -115,7 +158,13 @@ export class InvestigationRecovery {
       else if (tool !== "classify" || args.action !== "preview") this.#seen.clear();
     }
 
-    if (data && (tool === "work_write" || tool === "report_review")) this.#draft = true;
+    if (["index_source", "materialize", "unmaterialize", "classify", "edit_node", "finalize_report", "report_review"].includes(tool)) {
+      this.#reviewState = undefined;
+    }
+    if (data && (tool === "work_write" || tool === "report_review")) {
+      this.#draft = true;
+      this.#reviewState = typeof data.review_state === "string" ? data.review_state : undefined;
+    }
     if (data && tool === "finalize_report") this.#published = true;
     this.#issue = issue;
     this.#stalled = issue ? this.#stalled + 1 : 0;
@@ -133,10 +182,11 @@ export class InvestigationRecovery {
   status(now = performance.now()) {
     if (this.#published) return;
     const elapsed = now - this.#started;
-    const reserve = this.#budgetMs !== undefined && elapsed >= this.#budgetMs * 0.65;
-    const checkpoint = this.#automatic && !this.#draft && this.#calls >= 20 && this.#calls % 10 === 0;
-    if (this.#stalled < 3 && !reserve && !checkpoint) return;
-    const stage = reserve || this.#stalled >= 7 ? "finish" : this.paused(this.#lastTool) ? "switch" : "check";
+    const reserve = this.#budgetMs !== undefined && elapsed >= this.#budgetMs * 0.55;
+    const checkpoint = this.#automatic && !this.#draft && this.#calls >= 14 && this.#calls % 7 === 0;
+    const repeat = this.#issue === "unchanged" && ["read", "work_read", "skill", "report_review"].includes(this.#lastTool);
+    if (this.#stalled < 3 && !repeat && !reserve && !checkpoint) return;
+    const stage = reserve || this.#stalled >= 6 ? "finish" : this.paused(this.#lastTool) ? "switch" : "check";
     return {
       stage, consecutive: this.#stalled, issue: this.#issue, same_tool: this.#sameTool,
       ...(reserve && { remaining_seconds: Math.max(0, Math.floor((this.#budgetMs! - elapsed) / 1000)) }),
@@ -148,18 +198,27 @@ export class InvestigationRecovery {
     if (!status) return;
     if (unsettled) return "Use lia_operation to establish the status of unfinished writes before further changes or publication. Never repeat an uncertain write.";
     const parts: string[] = [];
+    if (this.#issue === "unchanged") {
+      if (this.#lastTool === "skill") parts.push("This skill page was already loaded. Reuse it. Do not reload it.");
+      if (this.#lastTool === "read" || this.#lastTool === "work_read") parts.push("Reuse this earlier read. Skip another pass through the same records or draft.");
+    }
     if (status.remaining_seconds !== undefined) parts.push(`Reporting reserve, about ${status.remaining_seconds} seconds left in the investigation budget.`);
     if (this.#issue && this.#stalled >= 3) {
       parts.push(`${this.#stalled} consecutive failed, empty or repeated results. Stop repeating this approach.`);
       if (this.paused(this.#lastTool)) parts.push("The last tool is paused. Switch tools.");
-      if (status.stage !== "finish" || REPAIR.has(this.#lastTool)) parts.push(nextCheck(this.#lastTool, this.#issue));
+      if (this.#reviewState !== "field_review_needed" && (status.stage !== "finish" || REPAIR.has(this.#lastTool))) {
+        parts.push(nextCheck(this.#lastTool, this.#issue));
+      }
     }
     if (status.stage === "finish") {
       parts.push("End exploration now. Deliver only supported results for this phase. Mark unanswered questions and coverage gaps explicitly. Preserve the requested output format.");
-      if (this.#automatic) parts.push("Use the reporting skill, save a concise preliminary draft with citations using lia_work_write, check it with lia_report_review and publish with lia_finalize_report alone. Reuse existing drafts and reviews. Never bypass a failed check.");
+      if (this.#automatic && !this.#draft) parts.push("Reuse the reporting skill if loaded. Save a concise preliminary draft with citations using lia_work_write. Check it with lia_report_review, then publish with lia_finalize_report alone.");
+      if (this.#automatic && this.#draft && !this.#reviewState) parts.push("Review the existing draft now with lia_report_review. Skip optional edits and extra reads.");
     } else if (this.#automatic && !this.#draft) {
       parts.push("Draft the supported answers now if the main evidence is in hand. Resolve only material gaps during review.");
     }
+    if (this.#reviewState === "field_review_needed") parts.push(FIELD_REPAIR);
+    if (this.#reviewState === "publishable" && this.#automatic) parts.push("If the claims are checked, call lia_finalize_report alone now. Do not reload a skill or rewrite a publishable report for optional formatting.");
     return parts.join(" ");
   }
 }
