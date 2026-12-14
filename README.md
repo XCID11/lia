@@ -2,7 +2,7 @@
 
 LIA is an AI agent that investigates log files and produces reports with citations to the original records. It can run entirely offline with a local LLM.
 
-**[Sample investigation report](samples/REPORT.md)** : LIA investigated 62,031 Windows Security events in **19m 09s** using Qwen4-35B-A3B on an RTX 2070 SUPER (8 GB).
+**[Sample investigation report](samples/REPORT.md)** — LIA investigated 62,031 Windows Security events in **19m 09s** using Qwen4-35B-A3B on an RTX 2070 SUPER (8 GB).
 
 - **Automatic Mode:** Specify files or directories to start an autonomous investigation following the default investigation policy (`SYSTEM.md`). You can also provide additional investigation instructions.
 - **Manual Mode:** Provide investigation instructions in natural language through an interactive UI. Review the results and request further investigation.
@@ -77,7 +77,7 @@ If you know the relevant time range, hosts, or accounts, providing that informat
 
 #### Automatic Mode
 
-To let the AI investigate while you go out and have some fun, run:
+Going out with friends? Run this command before you leave and let LIA investigate while you’re out.
 
 ```sh
 ./lia -w ./case investigate ./logs
@@ -161,7 +161,6 @@ config:
 flowchart TD
     User["User"] <-->|Request / Response| Pi
     LLM["LLM"] <-->|Reasoning| Pi
-    Logs["Logs"] -->|Read| Core
 
     subgraph LIA["LIA"]
         Pi["Pi Coding Agent"]
@@ -171,12 +170,13 @@ flowchart TD
             direction TB
             A["Log Discovery & Indexing"]
             B["Search & Aggregation"]
-            C["Investigation State Management"]
-            D["Report Publication & Evidence Verification"]
+            C["State Management"]
+            D["Report Publication"]
         end
     end
 
-    Core --> Reports["Markdown Report"]
+    Core -->|Reads| Logs["Logs"]
+    Core -->|Publishes| Reports["Report"]
 ```
 
 ## Case Directory and Traces
@@ -283,11 +283,11 @@ To supply a known source clock, tell Pi which file it applies to and give the fi
 
 ## Tested Environment
 
-We design LIA for local investigations on PCs that cost **about $1,000 or less**. We aim to keep new features usable without requiring larger models.
-
 On the [test system described in the sample report](samples/REPORT.md), Qwen4-35B-A3B typically generated **50–100 tok/s**. Investigating all 62,031 records took **about 20–60 minutes**, depending on the model’s thinking level.
 
-Stay tuned for humanity's future technological advances.
+LIA is designed to run locally on hardware costing **$1,000 or less**. We do not plan to require larger language models than this budget allows.
+
+The rest is up to humanity’s technological progress.
 
 ## Notice
 
