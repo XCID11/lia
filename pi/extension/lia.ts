@@ -1296,7 +1296,7 @@ export default async function lia(pi: ExtensionAPI) {
     const outcome = {
       status, ...lastResponse,
       provider_requests: providerRequests, stream_events: streamEvents, response_retries: responseRetries,
-      termination_reason: loopStopped ? "tool_loop" : stalled ? "no_visible_response" : undefined,
+      termination_reason: loopStopped ? recovery.limit() ?? "tool_loop" : stalled ? "no_visible_response" : undefined,
       response_retry_blocked_by: stalled && possible.size > 0 ? "unsettled_operation" : undefined,
     };
     if (automatic) {
@@ -1370,7 +1370,7 @@ export default async function lia(pi: ExtensionAPI) {
         + JSON.stringify([...skills.values()].map(skillDescription));
     }
     if (trace) await finishTurn("cancelled");
-    recovery = new InvestigationRecovery(automatic, canonicalDigest, process.env.LIA_INVESTIGATION_BUDGET_SECONDS);
+    recovery = new InvestigationRecovery(automatic, canonicalDigest, process.env.LIA_INVESTIGATION_BUDGET_SECONDS, enabled("bounds"));
     outputFormat = new OutputFormat(event.messageType === "user" ? credentials.text(event.prompt) : "", finish);
     lastSkillPage = undefined;
     loopStopped = false;
@@ -1608,7 +1608,8 @@ export default async function lia(pi: ExtensionAPI) {
     // End even those loops, after all receipts from this batch have settled.
     if (!event.toolResults.length || event.outcome !== "completed" || !recovery.endRound()) return;
     loopStopped = true;
-    const message = "LIA stopped a repeated tool loop. Work is saved in the case. Check the last tool results before resuming.";
+    const message = recovery.handoff(possible.size > 0)
+      ?? "LIA stopped a repeated tool loop. Work is saved in the case. Check the last tool results before resuming.";
     if (ctx.hasUI) ctx.ui.notify(message, "warning");
     else console.error(message);
     ctx.abort();

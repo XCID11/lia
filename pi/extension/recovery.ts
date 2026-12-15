@@ -8,9 +8,10 @@ type Digest = (value: unknown) => string;
 const SEARCH = new Set(["query", "count", "group"]);
 const REUSABLE = new Set([
   ...SEARCH, "read", "sources", "case_state", "inventory", "work_read", "work_list", "work_write",
-  "sample_source", "preview_import", "report_review", "skill", "operation",
+  "sample_source", "preview_import", "report_review", "skill", "operation", "clock",
 ]);
 const REPAIR = new Set(["skill", "operation", "work_read", "work_write", "report_review", "finalize_report"]);
+const MAX_STALLED_ATTEMPTS = 4;
 
 function object(value: unknown): value is Fields {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -109,6 +110,58 @@ function nextCheck(tool: string, issue: Issue) {
   return "Read the error and tool schema. Try a different supported action. Check the status of any interrupted write before retrying.";
 }
 
+// Separate automatic report retries from exploration. An unrelated fresh
+// search or a new draft hash does not establish that a blocker was resolved.
+class ReportAttempts {
+  verification = 0;
+  repair = 0;
+  #checked = false;
+  #advanced = false;
+  #attemptedEdit = false;
+  #edited = false;
+  #best = new Map<string, { blockers: number; covered: number }>();
+
+  observe(tool: string, args: Fields, data: Fields | undefined, issue?: Issue) {
+    if (tool === "work_write" || (tool === "work_read" && issue)) {
+      this.#attemptedEdit = true;
+      if (tool === "work_write" && !issue) this.#edited = true;
+    }
+    if (tool !== "report_review" && tool !== "finalize_report") return;
+    // Distinct pages of a preview, warning list or F/Q detail are reads.
+    if (data && !issue && !args.checks && ("detail" in args || "warning_offset" in args
+      || ("snapshot" in args && "offset" in args))) return;
+    this.#checked = true;
+    if (!data || typeof data.review_state !== "string" || data.review_state === "restart_required") return;
+    const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : 0;
+    const progress = object(data.review_progress) ? data.review_progress : {};
+    const failures = count(data.unpassed_checks);
+    const blockers = failures + count(data.unresolved_citations) + count(progress.blocking_citation_warnings)
+      + count(object(data.timeline) && data.timeline.mismatched) + count(object(data.claim_review) && data.claim_review.blocking);
+    const scope = object(data.verification_scope) ? data.verification_scope : {};
+    const covered = count(scope.records_with_field_matches) + count(scope.selectors_omitted)
+      + (Array.isArray(scope.matched_selectors) ? scope.matched_selectors.length : 0);
+    // Compare like stages. Before checks are supplied, zero mismatches says
+    // nothing about progress resolving later failures. Cycling stages alone
+    // cannot reset this guard once each Core state has been seen.
+    const best = this.#best.get(data.review_state);
+    if (!best || blockers < best.blockers || (blockers === best.blockers && covered > best.covered)) {
+      this.#best.set(data.review_state, { blockers, covered });
+      this.#advanced = true;
+    }
+  }
+
+  endRound() {
+    if (this.#checked) this.verification = this.#advanced ? 0 : this.verification + 1;
+    if (this.#attemptedEdit) this.repair = this.#edited ? 0 : this.repair + 1;
+    this.#checked = this.#advanced = this.#attemptedEdit = this.#edited = false;
+  }
+
+  limit() {
+    if (this.verification >= MAX_STALLED_ATTEMPTS) return "verification_limit";
+    if (this.repair >= MAX_STALLED_ATTEMPTS) return "repair_limit";
+  }
+}
+
 export class InvestigationRecovery {
   #seen = new Set<string>();
   #stalled = 0;
@@ -125,10 +178,12 @@ export class InvestigationRecovery {
   #draft = false;
   #published = false;
   #reviewState?: string;
+  #attempts?: ReportAttempts;
 
-  constructor(automatic: boolean, digest: Digest, seconds?: string) {
+  constructor(automatic: boolean, digest: Digest, seconds?: string, bounds = false) {
     this.#automatic = automatic;
     this.#digest = digest;
+    if (automatic && bounds) this.#attempts = new ReportAttempts();
     if (automatic && seconds && /^\d{1,9}$/.test(seconds) && Number(seconds) > 0) {
       this.#budgetMs = Number(seconds) * 1000;
     }
@@ -139,7 +194,22 @@ export class InvestigationRecovery {
   endRound() {
     this.#rounds = this.#productive ? 0 : this.#rounds + 1;
     this.#productive = false;
-    return !this.#published && (this.#rounds >= 18 || (this.#rounds >= 10 && this.#sameTool >= 10));
+    this.#attempts?.endRound();
+    return !this.#published && (!!this.limit() || this.#rounds >= 18 || (this.#rounds >= 10 && this.#sameTool >= 10));
+  }
+
+  limit() {
+    if (!this.#published) return this.#attempts?.limit();
+  }
+
+  handoff(unsettled: boolean) {
+    const limit = this.limit();
+    if (!limit) return;
+    const reason = limit === "repair_limit" ? "Repeated draft repairs stalled." : "Repeated verification attempts stalled.";
+    const next = unsettled ? "Check unfinished writes with lia_operation first."
+      : limit === "repair_limit" ? "Read the affected lines with lia_work_read and use that revision for the edit."
+      : "Refresh lia_report_review by path and reconcile open checks with the originals.";
+    return `${reason} ${next} Check work/ for a saved draft. Any snapshot in partials/ is unverified. Check reports/ for publication.`;
   }
 
   observe(tool: string, args: Fields, data?: Fields, reused = false) {
@@ -158,12 +228,14 @@ export class InvestigationRecovery {
       else if (tool !== "classify" || args.action !== "preview") this.#seen.clear();
     }
 
+    this.#attempts?.observe(tool, args, data, issue);
     if (["index_source", "materialize", "unmaterialize", "classify", "edit_node", "finalize_report", "report_review"].includes(tool)) {
       this.#reviewState = undefined;
     }
     if (data && (tool === "work_write" || tool === "report_review")) {
       this.#draft = true;
-      this.#reviewState = typeof data.review_state === "string" ? data.review_state : undefined;
+      this.#reviewState = data.unchanged_since_review === true ? "publishable"
+        : typeof data.review_state === "string" ? data.review_state : undefined;
     }
     if (data && tool === "finalize_report") this.#published = true;
     this.#issue = issue;
@@ -185,10 +257,13 @@ export class InvestigationRecovery {
     const reserve = this.#budgetMs !== undefined && elapsed >= this.#budgetMs * 0.55;
     const checkpoint = this.#automatic && !this.#draft && this.#calls >= 14 && this.#calls % 7 === 0;
     const repeat = this.#issue === "unchanged" && ["read", "work_read", "skill", "report_review"].includes(this.#lastTool);
-    if (this.#stalled < 3 && !repeat && !reserve && !checkpoint) return;
+    const attempts = this.#attempts;
+    const retry = attempts && (attempts.verification >= 2 || attempts.repair >= 2);
+    if (this.#stalled < 3 && !repeat && !reserve && !checkpoint && !retry) return;
     const stage = reserve || this.#stalled >= 6 ? "finish" : this.paused(this.#lastTool) ? "switch" : "check";
     return {
       stage, consecutive: this.#stalled, issue: this.#issue, same_tool: this.#sameTool,
+      ...(retry && { stalled_verifications: attempts.verification, stalled_repairs: attempts.repair }),
       ...(reserve && { remaining_seconds: Math.max(0, Math.floor((this.#budgetMs! - elapsed) / 1000)) }),
     };
   }
@@ -198,6 +273,16 @@ export class InvestigationRecovery {
     if (!status) return;
     if (unsettled) return "Use lia_operation to establish the status of unfinished writes before further changes or publication. Never repeat an uncertain write.";
     const parts: string[] = [];
+    const remaining = (kind: string, stalled: number) => {
+      const n = MAX_STALLED_ATTEMPTS - stalled;
+      return `${n} ${kind} ${n === 1 ? "round remains" : "rounds remain"} without progress.`;
+    };
+    if (status.stalled_verifications) {
+      parts.push(remaining("verification", status.stalled_verifications), "Resolve any reported blocker before retrying. Correct or withdraw unsupported claims.");
+    }
+    if (status.stalled_repairs) {
+      parts.push(remaining("repair", status.stalled_repairs), "Use the current SHA-256 and a targeted edit or review the existing draft.");
+    }
     if (this.#issue === "unchanged") {
       if (this.#lastTool === "skill") parts.push("This skill page was already loaded. Reuse it. Do not reload it.");
       if (this.#lastTool === "read" || this.#lastTool === "work_read") parts.push("Reuse this earlier read. Skip another pass through the same records or draft.");

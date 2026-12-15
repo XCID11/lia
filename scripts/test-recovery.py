@@ -119,6 +119,13 @@ def exercise(root, server):
     assert fixture["read_tool_reply"](requests[-1], final[0])["missing"] == ["title"]
     assert not (case / "reports" / path).exists()
 
+    case, requests = run("bounded", [steps[0], create, *[
+        (f"repeat-{n}", "lia_report_review", {"path": path}) for n in range(8)
+    ]], features="bounds")
+    assert len(requests) == 7, len(requests)
+    assert fixture["last_settlement"](case)["termination_reason"] == "verification_limit"
+    assert (case / "work" / path).exists() and not (case / "reports" / path).exists()
+
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="lia recovery ") as temp, ThreadingHTTPServer(("127.0.0.1", 0), fixture["Provider"]) as server:

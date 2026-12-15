@@ -245,3 +245,69 @@ test("only a guarded byte-identical no-op can retain the publication action", ()
   format.review({ ...ready, review_state: "checks_pending", publishable: false });
   assert.equal(format.written(edit, saved), undefined);
 });
+
+test("bounds count stalled verification rounds despite new digests, duplicate checks and unrelated reads", () => {
+  const pending = n => ({ review_state: "checks_pending", unpassed_checks: 1,
+    draft_sha256: sha(String(n)), review_progress: { current_check_count: n } });
+  for (const [automatic, bounds] of [[true, false], [false, true], [true, true]]) {
+    const guard = new InvestigationRecovery(automatic, digest, undefined, bounds);
+    for (let n = 0; n <= 4; n++) {
+      guard.observe("report_review", {}, pending(n));
+      guard.observe("report_review", {}, pending(n));
+      guard.observe("read", {}, { id: n + 1 });
+      assert.equal(guard.endRound(), automatic && bounds && n === 4);
+      if (n === 2 && automatic && bounds) {
+        assert.match(guard.guidance(false), /2 verification rounds/);
+        assert.match(guard.guidance(true), /lia_operation/);
+      }
+    }
+    if (automatic && bounds) {
+      assert.equal(guard.limit(), "verification_limit");
+      assert.match(guard.handoff(false), /lia_report_review.*partials\/.*unverified/);
+    } else assert.equal(guard.handoff(false), undefined);
+  }
+});
+
+test("fewer blockers, broader verification and real pagination are productive", () => {
+  const guard = new InvestigationRecovery(true, digest, undefined, true);
+  guard.observe("report_review", {}, { review_state: "field_review_needed", unpassed_checks: 0 });
+  assert.equal(guard.endRound(), false);
+  for (let i = 4; i > 0; i--) {
+    guard.observe("report_review", {}, { review_state: "checks_pending", unpassed_checks: i });
+    assert.equal(guard.endRound(), false);
+  }
+  for (let i = 8; i >= 0; i--) {
+    guard.observe("report_review", {}, { review_state: "claims_pending", claim_review: { blocking: i } });
+    assert.equal(guard.endRound(), false);
+  }
+  for (let i = 0; i < 9; i++) {
+    guard.observe("report_review", {}, { ...ready, verification_scope: { records_with_field_matches: i } });
+    assert.equal(guard.endRound(), false);
+    guard.observe("report_review", { snapshot: "s", offset: i }, { ...ready, offset: i });
+    assert.equal(guard.endRound(), false);
+  }
+  guard.observe("finalize_report", finalArgs, { path: "reports/report.md", id: 1 });
+  assert.equal(guard.endRound(), false);
+  assert.equal(guard.limit(), undefined);
+});
+
+test("cycling between unchanged Core stages cannot reset verification attempts", () => {
+  const guard = new InvestigationRecovery(true, digest, undefined, true);
+  for (let i = 1; i <= 6; i++) {
+    guard.observe("report_review", {}, { review_state: i % 2 ? "field_review_needed" : "checks_pending", unpassed_checks: i % 2 ? 0 : 1 });
+    assert.equal(guard.endRound(), i === 6);
+  }
+});
+
+test("failed edits survive alternating reads and reset after a successful edit", () => {
+  const guard = new InvestigationRecovery(true, digest, undefined, true);
+  for (let n = 1; n <= 8; n++) {
+    guard.observe("work_write", {}, n === 4 ? saved : undefined);
+    guard.observe("work_read", {}, { start_line: n });
+    assert.equal(guard.endRound(), n === 8);
+    if (n === 6) assert.match(guard.guidance(false), /2 repair rounds/);
+  }
+  assert.equal(guard.limit(), "repair_limit");
+  assert.match(guard.handoff(false), /lia_work_read/);
+  assert.match(guard.handoff(true), /lia_operation/);
+});
