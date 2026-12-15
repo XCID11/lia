@@ -122,7 +122,10 @@ class ReportAttempts {
   #best = new Map<string, { blockers: number; covered: number }>();
 
   observe(tool: string, args: Fields, data: Fields | undefined, issue?: Issue) {
-    if (tool === "work_write" || (tool === "work_read" && issue)) {
+    // A successful subset read can repeat material from a larger page.
+    // The general loop guard covers repeated reads. Only failed reads
+    // consume a repair attempt.
+    if (tool === "work_write" || (tool === "work_read" && issue === "failure")) {
       this.#attemptedEdit = true;
       if (tool === "work_write" && !issue) this.#edited = true;
     }

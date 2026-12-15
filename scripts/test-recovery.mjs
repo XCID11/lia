@@ -314,3 +314,16 @@ test("failed edits survive alternating reads and reset after a successful edit",
   assert.match(guard.handoff(false), /lia_work_read/);
   assert.match(guard.handoff(true), /lia_operation/);
 });
+
+test("a successful subset read does not consume the final repair attempt", () => {
+  const guard = new InvestigationRecovery(true, digest, undefined, true);
+  guard.observe("work_read", {}, { start_line: 1, line_count: 1 }, true);
+  assert.equal(guard.endRound(), false);
+  for (let i = 0; i < 3; i++) {
+    guard.observe("work_write", {});
+    assert.equal(guard.endRound(), false);
+  }
+  guard.observe("work_write", {}, saved);
+  assert.equal(guard.endRound(), false);
+  assert.equal(guard.limit(), undefined);
+});
