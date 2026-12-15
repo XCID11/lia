@@ -2,9 +2,10 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail, ensure};
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -13,8 +14,12 @@ use crate::{
     state::{MAX_REPORT_BYTES, State},
 };
 
+#[path = "report_assembly.rs"]
+mod assembly;
 #[path = "report_sections.rs"]
 mod report_sections;
+
+pub(crate) use assembly::WRITE_GUIDANCE;
 
 const DIRECTIVE_PREFIX: &str = "{{lia:";
 const MAX_INSERTS: usize = 20;
@@ -97,6 +102,7 @@ pub(crate) fn annotate_capture_rows(rows: &mut [Value]) {
 pub(crate) struct RenderedReport<'a> {
     pub(crate) markdown: Cow<'a, str>,
     pub(crate) section_numbers_corrected: usize,
+    pub(crate) answer_assembly: Option<assembly::Answers>,
     draft: &'a str,
     draft_lines: Vec<usize>,
     inserts: Vec<MeasurementInsert>,
@@ -186,15 +192,25 @@ impl RenderedReport<'_> {
 
 // The same expansion and position map serve citation edits, review and
 // publication. A changed range must produce a different reviewed hash.
+pub(crate) fn render_for_review<'a>(
+    conn: &duckdb::Connection,
+    state: &State,
+    draft: &'a str,
+    cancelled: &AtomicBool,
+) -> Result<RenderedReport<'a>> {
+    let period = crate::report_period::range_insert(conn, state, draft)?;
+    let mut report = expand(state, draft, period, Some((conn, cancelled)))?;
+    report.section_numbers_corrected = report_sections::correct_numbering(&mut report.markdown);
+    Ok(report)
+}
+
+#[cfg(test)]
 pub(crate) fn render_case<'a>(
     conn: &duckdb::Connection,
     state: &State,
     draft: &'a str,
 ) -> Result<RenderedReport<'a>> {
-    let period = crate::report_period::range_insert(conn, state, draft)?;
-    let mut report = expand(state, draft, period)?;
-    report.section_numbers_corrected = report_sections::correct_numbering(&mut report.markdown);
-    Ok(report)
+    render_for_review(conn, state, draft, &AtomicBool::new(false))
 }
 
 #[cfg(test)]
@@ -204,18 +220,20 @@ pub(crate) fn render<'a>(state: &State, draft: &'a str) -> Result<Cow<'a, str>> 
 
 #[cfg(test)]
 pub(crate) fn render_with_map<'a>(state: &State, draft: &'a str) -> Result<RenderedReport<'a>> {
-    expand(state, draft, None)
+    expand(state, draft, None, None)
 }
 
 fn expand<'a>(
     state: &State,
     draft: &'a str,
     period: Option<(Range<usize>, String)>,
+    case: Option<(&duckdb::Connection, &AtomicBool)>,
 ) -> Result<RenderedReport<'a>> {
     let body = draft.trim_end();
     let mut result = RenderedReport {
         markdown: Cow::Borrowed(body),
         section_numbers_corrected: 0,
+        answer_assembly: None,
         draft,
         // Work-file line edits split at LF (including CRLF). The Markdown parser
         // may also treat a bare CR as a rendered line break.
@@ -224,7 +242,8 @@ fn expand<'a>(
             .collect(),
         inserts: Vec::new(),
     };
-    if !body.contains(DIRECTIVE_PREFIX) {
+    let assemble = crate::architecture::enabled("assembly") && body.contains(assembly::MARKER);
+    if !body.contains(DIRECTIVE_PREFIX) && !assemble {
         return Ok(result);
     }
 
@@ -243,9 +262,28 @@ fn expand<'a>(
     }
     let mut nested = 0;
     for (event, range) in Parser::new(body).into_offset_iter() {
-        match event {
-            Event::Start(Tag::BlockQuote(_) | Tag::List(_)) => nested += 1,
-            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_)) => nested -= 1,
+        let (start, end, block) = match event {
+            Event::Start(Tag::BlockQuote(_) | Tag::List(_)) => {
+                nested += 1;
+                continue;
+            }
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::List(_)) => {
+                nested -= 1;
+                continue;
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(tag)))
+                if assemble && tag.trim() == assembly::MARKER =>
+            {
+                ensure!(
+                    nested == 0 && result.answer_assembly.is_none(),
+                    "Use one top-level lia-answers block per draft"
+                );
+                let (conn, cancelled) = case.context("Answer assembly needs the open case")?;
+                let source = body[range.clone()].trim_end();
+                let (block, answers) = assembly::render(conn, state, source, cancelled)?;
+                result.answer_assembly = Some(answers);
+                (range.start, range.start + source.len(), block)
+            }
             Event::Start(Tag::Paragraph) if nested == 0 => {
                 let paragraph = &body[range.clone()];
                 let leading = paragraph.len() - paragraph.trim_start().len();
@@ -262,21 +300,26 @@ fn expand<'a>(
                 let block = render_insert(state, directive).with_context(|| {
                     format!("Invalid saved measurement insert on draft line {line}")
                 })?;
-                rendered.push_str(&body[copied..start]);
-                let insert_start = rendered.len();
-                rendered.push_str(&block);
-                result.inserts.push(MeasurementInsert {
-                    draft: start..end,
-                    rendered: insert_start..rendered.len(),
-                });
-                copied = end;
-                ensure!(
-                    rendered.len() <= MAX_REPORT_BYTES,
-                    "Rendered report exceeds its size limit"
-                );
+                (start, end, block)
             }
-            _ => {}
-        }
+            _ => continue,
+        };
+        ensure!(
+            copied <= start,
+            "Place report inserts after the opening summary"
+        );
+        rendered.push_str(&body[copied..start]);
+        let insert_start = rendered.len();
+        rendered.push_str(&block);
+        result.inserts.push(MeasurementInsert {
+            draft: start..end,
+            rendered: insert_start..rendered.len(),
+        });
+        copied = end;
+        ensure!(
+            rendered.len() <= MAX_REPORT_BYTES,
+            "Rendered report exceeds its size limit"
+        );
     }
     if result.inserts.is_empty() {
         return Ok(result);
@@ -287,6 +330,9 @@ fn expand<'a>(
         "Rendered report exceeds its size limit"
     );
     result.markdown = Cow::Owned(rendered);
+    if let Some(answers) = &result.answer_assembly {
+        answers.validate(&result)?;
+    }
     Ok(result)
 }
 

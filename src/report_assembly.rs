@@ -1,0 +1,419 @@
+//! The draft declares where each answer comes from. Only the renderer supplies
+//! observed values. Never reuse a rendered answer or a previous draft as input.
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::Path,
+    sync::atomic::AtomicBool,
+};
+
+use anyhow::{Context, Result, ensure};
+use duckdb::Connection;
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error, MapAccess, Visitor},
+};
+use serde_json::{Value, json};
+
+use super::{RenderedReport, inline_literal, zero_for_selector};
+use crate::{
+    core_tools, coverage, ingest,
+    projection::{EvidenceProjection, MAX_DECODE_JSON_PATHS, Selection},
+    query, report, report_review, runtime,
+    state::State,
+};
+
+pub(super) const MARKER: &str = "lia-answers";
+pub(crate) const WRITE_GUIDANCE: &str = r#"Full text or append only. Omit for partial edits. For cited answers plus JSON, use one top-level ```lia-answers fence in the .md draft with this JSON inside, closing with ``` on its own line.
+{"tag":"verdict","fields":{"state":{"evidence_id":1,"field":"status"},"total":{"query_id":2},"decision":{"judgment":"unknown","evidence":[1,2]}}}
+Use the requested tag and keys. Select 1–8 scalars from originals (optional finding_id, top-level decode_json) or complete saved lia_count results without patterns. Additional judgments require evidence IDs and are labeled as interpretations. Review rendered_changes and run normal checks."#;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plan {
+    tag: String,
+    #[serde(deserialize_with = "ordered_fields")]
+    fields: Vec<(String, Binding)>,
+    #[serde(default)]
+    decode_json: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Binding {
+    Original {
+        evidence_id: i64,
+        field: String,
+        finding_id: Option<i64>,
+    },
+    Count {
+        query_id: i64,
+    },
+    Judgment {
+        judgment: Value,
+        evidence: Vec<i64>,
+    },
+}
+
+// Preserve the requested key order and fail on duplicates, including escaped
+// spellings of the same key. A JSON map would silently keep one binding.
+fn ordered_fields<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<(String, Binding)>, D::Error> {
+    struct Fields;
+    impl<'de> Visitor<'de> for Fields {
+        type Value = Vec<(String, Binding)>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object mapping answer keys to evidence or saved counts")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut result = Vec::new();
+            let mut names = BTreeSet::new();
+            while let Some((key, binding)) = map.next_entry::<String, Binding>()? {
+                if result.len() >= report_review::MAX_CHECKS
+                    || key.trim().is_empty()
+                    || key.len() > 128
+                    || !names.insert(key.clone())
+                {
+                    return Err(M::Error::custom(
+                        "Use 1–8 unique nonempty answer keys up to 128 bytes each",
+                    ));
+                }
+                result.push((key, binding));
+            }
+            Ok(result)
+        }
+    }
+    deserializer.deserialize_map(Fields)
+}
+
+pub(crate) struct Answers {
+    pub(crate) audit: Value,
+    records: BTreeSet<i64>,
+    citations: Vec<String>,
+}
+
+impl Answers {
+    // Markdown link definitions elsewhere can hide otherwise valid references.
+    pub(super) fn validate(&self, report: &RenderedReport<'_>) -> Result<()> {
+        let markdown = report.markdown.as_ref();
+        let visible = report::Citations::scan(markdown);
+        let labels = visible
+            .review_occurrences(markdown)
+            .filter(|(_, location)| {
+                report.inserts.iter().any(|insert| {
+                    insert.rendered.contains(&location.byte_start)
+                        && report.draft[insert.draft.clone()].starts_with("```lia-answers")
+                })
+            })
+            .map(|(label, _)| label);
+        ensure!(
+            labels.eq(self.citations.iter().cloned()),
+            "Remove Markdown that hides or changes assembled citations"
+        );
+        let matching = Parser::new(markdown)
+            .filter(|event| matches!(event, Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(name))) if self.audit["tag"] == name.trim()))
+            .count();
+        ensure!(
+            matching == 1,
+            "Use one lia-answers block and omit any duplicate output fence"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn validate_publication(&self, unchanged: &BTreeSet<i64>) -> Result<()> {
+        ensure!(
+            self.records.is_subset(unchanged),
+            "Assembled evidence changed or is no longer verified. Review the current originals again."
+        );
+        Ok(())
+    }
+}
+
+impl Plan {
+    fn parse(source: &str) -> Result<Self> {
+        let text = source
+            .strip_prefix("```lia-answers")
+            .and_then(|s| s.trim_start_matches([' ', '\t', '\r']).strip_prefix('\n'))
+            .and_then(|s| s.rsplit_once('\n'))
+            .filter(|(_, end)| end.trim() == "```")
+            .map(|(text, _)| text)
+            .context("Use a complete ```lia-answers block ending with ``` on its own line")?;
+        let plan: Plan = serde_json::from_str(text).context("Invalid lia-answers JSON. Use tag and fields with evidence_id + field, query_id, or judgment + evidence")?;
+        ensure!(
+            (1..=64).contains(&plan.tag.len())
+                && plan
+                    .tag
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.:+-".contains(&b))
+                && plan.tag != MARKER,
+            "Use a simple output fence tag of 1–64 characters"
+        );
+        ensure!(
+            plan.fields
+                .iter()
+                .any(|(_, binding)| !matches!(binding, Binding::Judgment { .. })),
+            "lia-answers needs at least one original field or complete saved count"
+        );
+        Ok(plan)
+    }
+
+    fn originals(&self, conn: &Connection, cancelled: &AtomicBool) -> Result<BTreeMap<i64, Value>> {
+        let mut records = BTreeMap::<i64, BTreeSet<String>>::new();
+        for (_, binding) in &self.fields {
+            match binding {
+                Binding::Original {
+                    evidence_id, field, ..
+                } => {
+                    records
+                        .entry(*evidence_id)
+                        .or_default()
+                        .insert(field.clone());
+                }
+                Binding::Judgment { evidence, .. } => {
+                    ensure!(
+                        (1..=ingest::MAX_EVIDENCE_IDS).contains(&evidence.len())
+                            && evidence.iter().collect::<BTreeSet<_>>().len() == evidence.len(),
+                        "A judgment requires 1–16 distinct cited originals"
+                    );
+                    for id in evidence {
+                        records.entry(*id).or_default();
+                    }
+                }
+                Binding::Count { .. } => {}
+            }
+        }
+        ensure!(
+            records.len() <= ingest::MAX_EVIDENCE_IDS && records.keys().all(|id| *id > 0),
+            "Use at most 16 distinct positive evidence IDs in lia-answers"
+        );
+        ensure!(
+            self.decode_json.len() <= MAX_DECODE_JSON_PATHS
+                && self.decode_json.iter().all(|path| records
+                    .values()
+                    .flatten()
+                    .any(|field| report_review::decoder_applies(field, path))),
+            "Use up to four decode_json paths, each selecting a field or its ancestor"
+        );
+        let mut values = BTreeMap::new();
+        let mut projector = EvidenceProjection::default();
+        let ids = records.keys().copied().collect::<Vec<_>>();
+        if ids.is_empty() {
+            return Ok(values);
+        }
+        for record in ingest::read_citation_review(conn, &ids, cancelled)? {
+            let id = record.record_id;
+            ensure!(
+                report_review::evidence_audit(&record).is_verified(),
+                "Answer E{id} requires a verified original. Read the record and check the source."
+            );
+            let names = records.remove(&id).context("Unexpected evidence ID")?;
+            let selected = if names.is_empty() {
+                Value::Null
+            } else {
+                // Only project the fields and decoding boundaries requested for
+                // this record. Other records can have an unrelated schema.
+                let decoders = self
+                    .decode_json
+                    .iter()
+                    .filter(|path| {
+                        names
+                            .iter()
+                            .any(|field| report_review::decoder_applies(field, path))
+                    })
+                    .cloned()
+                    .collect();
+                let selection = Selection::with_decode_json(names.into_iter().collect(), decoders)?;
+                let fields = projector.fields(conn, &record)?.map_err(|reason| {
+                    anyhow::anyhow!("Cannot read assembled fields on E{id} ({reason})")
+                })?;
+                selection.project_fields(&fields)?["parsed_fields"].take()
+            };
+            values.insert(id, selected);
+        }
+        ensure!(
+            values.len() == ids.len(),
+            "Missing answer evidence. Check the selected original IDs."
+        );
+        Ok(values)
+    }
+}
+
+// Replay the exact saved selector, including classification and bucket filters.
+// Re-authenticate each original once per render, even when the index can serve
+// the count without consulting file contents.
+fn count(
+    conn: &Connection,
+    state: &State,
+    id: i64,
+    verified_sources: &mut BTreeSet<i64>,
+    cancelled: &AtomicBool,
+) -> Result<(Value, Value)> {
+    let saved = report::saved_query_evidence(state, id)?;
+    let selector = &saved["selector"];
+    let value = &saved["measurement"]["records"];
+    ensure!(
+        id > 0
+            && saved["kind"] == "count"
+            && saved["complete"] == true
+            && saved["measurement"]["complete"] == true
+            && saved["measurement"]["patterns"].is_null()
+            && value.is_u64()
+            && saved["result_count"] == *value
+            && (*value != 0 || zero_for_selector(&saved)),
+        "Q{id} must be a complete saved lia_count without patterns. Check field coverage for zero matches."
+    );
+    let (mut search, _, patterns) = core_tools::count_args(selector.clone())?;
+    ensure!(
+        patterns.is_none()
+            && saved["revision"]
+                == core_tools::aggregate_revision(conn, state, search.classification.is_some())?,
+        "Q{id} has a stale index or unsuitable selector. Save a fresh lia_count."
+    );
+    let _filter = coverage::prepare_filter(conn, state, &mut search)?;
+    let current =
+        runtime::with_inventory_coverage(conn, &search, query::count_records(conn, &search)?)?;
+    ensure!(
+        current["complete"] == true
+            && current["records"] == *value
+            && current["source_scope"] == saved["source_scope"],
+        "Q{id} no longer matches the complete indexed scope. Check coverage and run lia_count again."
+    );
+    let mut sources = conn.prepare(&format!(
+        "SELECT id, path, byte_size, sha256 FROM sources WHERE {}
+          AND (? IS NULL OR id = ?)
+          AND (? IS NULL OR id = (SELECT source_id FROM records WHERE id = ?))",
+        query::CURRENT_SOURCE
+    ))?;
+    let mut rows = sources.query([search.source, search.source, search.id, search.id])?;
+    let mut found = 0;
+    while let Some(row) = rows.next()? {
+        found += 1;
+        let source_id: i64 = row.get(0)?;
+        if verified_sources.insert(source_id) {
+            ingest::verify_reference_source(
+                Path::new(&row.get::<_, String>(1)?),
+                row.get(2)?,
+                &row.get::<_, String>(3)?,
+                cancelled,
+            )
+            .with_context(|| format!("Q{id} requires unchanged indexed originals"))?;
+        }
+    }
+    ensure!(
+        found > 0 && current["source_scope"]["sources"] == found,
+        "Q{id} requires active original sources in the selected scope"
+    );
+    Ok((value.clone(), selector.clone()))
+}
+
+pub(super) fn render(
+    conn: &Connection,
+    state: &State,
+    source: &str,
+    cancelled: &AtomicBool,
+) -> Result<(String, Answers)> {
+    let plan = Plan::parse(source)?;
+    let originals = plan.originals(conn, cancelled)?;
+    let mut verified_sources = BTreeSet::new();
+    let mut citations = Vec::new();
+    let mut lines = Vec::new();
+    let mut members = Vec::new();
+    let mut audit = Vec::new();
+    for (key, binding) in &plan.fields {
+        let (value, origin, mut entry, refs) = match binding {
+            Binding::Original {
+                evidence_id: id,
+                field,
+                finding_id,
+            } => {
+                let value = originals[id].get(field).with_context(||
+                    format!("E{id} has no unique readable value for {field:?}. Check lia_read and decode_json."))?;
+                let mut refs = vec![format!("E{id}")];
+                let mut entry =
+                    json!({"origin":"verified_original","evidence_id":id,"field":field});
+                if let Some(f) = finding_id {
+                    let page = state.finding_page_by_id(*f)?;
+                    let finding = &page["items"][0];
+                    ensure!(
+                        matches!(
+                            finding["review_status"].as_str(),
+                            Some("reviewed" | "unreviewed")
+                        ) && finding["evidence"]
+                            .as_array()
+                            .is_some_and(|ids| ids.contains(&json!(id))),
+                        "F{f} must be a current, non-dismissed Finding linking E{id}"
+                    );
+                    refs.push(format!("F{f}"));
+                    entry["finding_id"] = json!(f);
+                }
+                (
+                    value.clone(),
+                    format!("from {}", inline_literal(&json!(field).to_string())),
+                    entry,
+                    refs,
+                )
+            }
+            Binding::Count { query_id: id } => {
+                let (value, selector) = count(conn, state, *id, &mut verified_sources, cancelled)?;
+                (
+                    value,
+                    format!(
+                        "matching records for {}",
+                        inline_literal(&selector.to_string())
+                    ),
+                    json!({"origin":"saved_count","query_id":id}),
+                    vec![format!("Q{id}")],
+                )
+            }
+            Binding::Judgment { judgment, evidence } => (
+                judgment.clone(),
+                "investigator judgment".to_owned(),
+                json!({"origin":"investigator_judgment","evidence":evidence}),
+                evidence.iter().map(|id| format!("E{id}")).collect(),
+            ),
+        };
+        ensure!(
+            !value.is_array()
+                && !value.is_object()
+                && !query::has_unsafe_json_integer(&value)
+                && serde_json::to_vec(&value)?.len() <= 256,
+            "Assemble only JSON scalars of at most 256 bytes with safe integers"
+        );
+        entry["key"] = json!(key);
+        entry["value"] = value.clone();
+        audit.push(entry);
+        let member = format!("{}: {}", json!(key), value);
+        let links = refs
+            .iter()
+            .map(|label| format!("[{label}]"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        lines.push(format!("- {} — {origin} {links}", inline_literal(&member)));
+        members.push(member);
+        citations.extend(refs);
+    }
+    let text = format!(
+        "{}\n\n```{}\n{{{}}}\n```",
+        lines.join("\n"),
+        plan.tag,
+        members.join(", ")
+    );
+    let audit = json!({"tag":plan.tag,"fields":audit,"decode_json":plan.decode_json,
+        "interpretations_verified":false});
+    Ok((
+        text,
+        Answers {
+            audit,
+            records: originals.into_keys().collect(),
+            citations,
+        },
+    ))
+}
+
+#[cfg(test)]
+#[path = "report_assembly_tests.rs"]
+mod tests;

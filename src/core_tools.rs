@@ -132,11 +132,16 @@ impl Context<'_> {
                 let input: FinalizeReportArgs = tool_arguments(args.clone())?;
                 let draft = self.files.read_report_draft(&input.path, &protected)?;
                 report::validate_summary_table(&draft)?;
-                let markdown =
-                    report_measurement::render_case(self.conn, self.state, &draft)?.markdown;
-                let citations = Citations::parse(&markdown)?;
+                let rendered = report_measurement::render_for_review(
+                    self.conn,
+                    self.state,
+                    &draft,
+                    self.cancelled,
+                )?;
+                let markdown = rendered.markdown.as_ref();
+                let citations = Citations::parse(markdown)?;
                 let draft_sha256 = crate::report_review::draft_sha256(&draft);
-                let rendered_sha256 = crate::report_review::draft_sha256(&markdown);
+                let rendered_sha256 = crate::report_review::draft_sha256(markdown);
                 let scope = ReviewScope::read(self.state, &citations)?;
                 let scope_sha256 = scope.sha256()?;
                 if let Some(expected) = input.expected_sha256.as_deref() {
@@ -153,12 +158,12 @@ impl Context<'_> {
                         draft_sha256: &draft_sha256,
                         scope_sha256: &scope_sha256,
                         rendered_sha256: &rendered_sha256,
-                        content_sha256: &citations.content_sha256(&markdown),
+                        content_sha256: &citations.content_sha256(markdown),
                     },
                 )?;
                 let path = input.path.clone();
                 let published =
-                    self.publish_report(input, &markdown, citations, scope, receipt, &protected)?;
+                    self.publish_report(input, &rendered, citations, scope, receipt, &protected)?;
                 checkpoint::partial(
                     self.files,
                     &path,
@@ -289,7 +294,8 @@ impl Context<'_> {
             crate::report_review::draft_sha256(&draft).eq_ignore_ascii_case(expected),
             WorkEditError::changed_revision(path)
         );
-        let rendered = report_measurement::render_case(self.conn, self.state, &draft)?;
+        let rendered =
+            report_measurement::render_for_review(self.conn, self.state, &draft, self.cancelled)?;
         let candidates = Citations::scan(&rendered.markdown);
         let spans: BTreeMap<usize, usize> = candidates
             .warnings()
@@ -465,7 +471,8 @@ impl Context<'_> {
         let draft_sha256 = crate::report_review::draft_sha256(&draft);
         request.validate_draft_sha256(&draft_sha256)?;
         report::validate_summary_table(&draft)?;
-        let rendered = report_measurement::render_case(self.conn, self.state, &draft)?;
+        let rendered =
+            report_measurement::render_for_review(self.conn, self.state, &draft, self.cancelled)?;
         let markdown = rendered.markdown.as_ref();
         let rendered_sha256 = crate::report_review::draft_sha256(markdown);
         let read = |request| {
@@ -532,6 +539,9 @@ impl Context<'_> {
         }
         if page["publishable"] == true {
             page["fenced_blocks"] = report_format::fences(markdown);
+        }
+        if let Some(answers) = &rendered.answer_assembly {
+            page["rendered_changes"]["answer_assembly"] = answers.audit.clone();
         }
         if let Some(path) = page["path"].as_str() {
             checkpoint::partial(
@@ -798,7 +808,7 @@ impl Context<'_> {
     fn publish_report(
         &self,
         args: FinalizeReportArgs,
-        draft: &str,
+        rendered: &report_measurement::RenderedReport<'_>,
         citations: Citations,
         scope: ReviewScope,
         review: Receipt<'_>,
@@ -808,11 +818,11 @@ impl Context<'_> {
             !args.title.trim().is_empty() && args.title.len() <= 512,
             "Report title must be 1–512 bytes"
         );
+        let markdown = rendered.markdown.as_ref();
         ensure!(
-            !draft.trim().is_empty() && draft.len() <= MAX_REPORT_BYTES,
+            !markdown.trim().is_empty() && markdown.len() <= MAX_REPORT_BYTES,
             "Report Markdown is empty or exceeds its size limit"
         );
-        let markdown = draft;
         citations.validate_publication(args.no_findings)?;
         let direct_evidence = &citations.ids.evidence;
         let search = args
@@ -895,6 +905,10 @@ impl Context<'_> {
             "direct_evidence":direct_evidence,"direct_queries":citations.ids.queries,"findings":findings,"evidence":evidence,
         });
         details["queries"] = Value::Array(queries);
+        if let Some(answers) = &rendered.answer_assembly {
+            answers.validate_publication(&unchanged_originals)?;
+            details["answer_assembly"] = answers.audit.clone();
+        }
         details["published_body_sha256"] = json!(crate::report_review::draft_sha256(markdown));
         let mut audit = serde_json::to_value(review)?;
         let mut matched = crate::report_receipt::FieldMatches::default();
@@ -2120,7 +2134,7 @@ struct FinalizeReportArgs {
     no_findings: bool,
 }
 
-fn count_args(mut input: Value) -> Result<(Search, bool, Option<Vec<String>>)> {
+pub(crate) fn count_args(mut input: Value) -> Result<(Search, bool, Option<Vec<String>>)> {
     let patterns = input
         .as_object_mut()
         .context("Count arguments must be an object")?

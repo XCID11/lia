@@ -151,6 +151,18 @@ def exercise(root, server):
     assert failed["failed_checks"][0]["failure_class"] == "value_mismatch", failed
     assert not list((case / "reports").glob("*.md"))
 
+    binding = {"tag": "response", "fields": {"observed": {"evidence_id": 1, "field": "action"}}}
+    content = "# Observation\n\n```lia-answers\n" + json.dumps(binding) + "\n```\n"
+    bound = ("binding", "lia_work_write", {"path": path, "content": content})
+    case, requests = run("assembly", [steps[0], bound, review, publish], True,
+                         "Include one fenced JSON block tagged response.", "assembly")
+    report = (case / "reports" / path).read_text()
+    assert "[E1]" in report and "lia-answers" not in report, report
+    assert json.loads(report.split("```response\n")[1].split("\n```")[0]) == {"observed": "ordinary"}
+    system = "\n".join(fixture["message_texts"](requests[0], "system"))
+    assert "lia-answers" in system, system
+    assert "lia-answers" not in "\n".join(fixture["message_texts"](payload, "system"))
+
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="lia recovery ") as temp, ThreadingHTTPServer(("127.0.0.1", 0), fixture["Provider"]) as server:
