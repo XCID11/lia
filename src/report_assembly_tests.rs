@@ -10,14 +10,21 @@ use crate::{
 use std::fs;
 
 fn fixture(run: impl FnOnce(&mut Tools<'_>, &Path, &Path) -> Result<()>) -> Result<()> {
+    let one = json!({"status":202, "message":"captured", "detail":"{\"ok\":true}",
+        "unsafe_id":9007199254740993u64, "empty":null, "choices":[{"k":"a"},{"k":"a"}]});
+    let two = json!({"status":403, "message":"a```b [E999]\n```\n# hidden [F999]"});
+    records_fixture(&format!("{one}\n{two}\n"), run)
+}
+
+fn records_fixture(
+    contents: &str,
+    run: impl FnOnce(&mut Tools<'_>, &Path, &Path) -> Result<()>,
+) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("case");
     fs::create_dir(&root)?;
     let input = tmp.path().join("records.jsonl");
-    let one = json!({"status":202, "message":"captured", "detail":"{\"ok\":true}",
-        "unsafe_id":9007199254740993u64, "empty":null, "choices":[{"k":"a"},{"k":"a"}]});
-    let two = json!({"status":403, "message":"a```b [E999]\n```\n# hidden [F999]"});
-    fs::write(&input, format!("{one}\n{two}\n"))?;
+    fs::write(&input, contents)?;
     let mut conn = Connection::open_in_memory()?;
     ingest::init(&conn)?;
     crate::reference::register(&conn)?;
@@ -34,6 +41,93 @@ fn fixture(run: impl FnOnce(&mut Tools<'_>, &Path, &Path) -> Result<()>) -> Resu
         case_id: "fixture",
     };
     with_features("assembly", || run(&mut ctx, &root, &input))
+}
+
+#[test]
+fn assembly_rejects_duplicate_keys_before_review_or_publication() -> Result<()> {
+    records_fixture(
+        concat!(
+            "{\"status\":403,\"status\":200}\n",
+            r#"{"events":[{"status":403,"\u0073tatus":200}]}"#,
+            "\n"
+        ),
+        |ctx, root, _| {
+            // Standard reads retain their existing behavior. Only assembly
+            // requires a unique JSON interpretation of the authenticated bytes.
+            let read = ctx.execute("read", &json!({"id":1, "fields":["status"]}))?;
+            assert_eq!(read["parsed_fields"]["status"], 200);
+            let draft = block(json!({"code":{"evidence_id":1,"field":"status"}}));
+            ctx.execute("work_write", &json!({"path":"report.md","content":draft}))?;
+            let review = ctx
+                .execute(
+                    "report_review",
+                    &json!({"path":"report.md","checks":[
+            {"evidence_id":1,"field":"status","equals":200}]}),
+                )
+                .unwrap_err();
+            assert!(
+                review.to_string().contains("duplicate JSON object key"),
+                "{review:#}"
+            );
+            assert!(
+                finalize(ctx)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("duplicate JSON object key")
+            );
+            assert!(!root.join("reports/report.md").exists());
+            let nested = block(json!({"code":{"evidence_id":2,"field":"/events/0/status"}}));
+            let error = render_case(ctx.conn, ctx.state, &nested).err().unwrap();
+            assert!(
+                error.to_string().contains("duplicate JSON object key"),
+                "{error:#}"
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn assembly_checks_only_explicit_decoding_boundaries_including_nested_aliases() -> Result<()> {
+    let duplicate = r#"{"status":403,"\u0073tatus":200}"#;
+    let good = r#"{"status":200,"arr":[{"x":1},{"x":2}]}"#;
+    let record = |detail: &str| json!({"items":[{"key":"chosen","body":json!({"inner":detail}).to_string()}],"detail":detail});
+    let contents = format!("{}\n{}\n", record(duplicate), record(good));
+    records_fixture(&contents, |ctx, _, _| {
+        let raw = block(json!({"raw":{"evidence_id":1,"field":"detail"}}));
+        let result = render_case(ctx.conn, ctx.state, &raw)?;
+        assert_eq!(
+            result.answer_assembly.unwrap().audit["fields"][0]["value"],
+            duplicate
+        );
+        for (field, paths) in [
+            ("/detail/status", json!(["/detail"])),
+            (
+                "/items/key=chosen/body/inner/status",
+                json!(["/items/key=chosen/body/inner", "/items/key=chosen/body"]),
+            ),
+        ] {
+            let draft = |id: i64| {
+                format!(
+                    "```lia-answers\n{}\n```",
+                    json!({
+                        "tag":"answer","fields":{"code":{"evidence_id":id,"field":field}},"decode_json":paths
+                    })
+                )
+            };
+            let error = render_case(ctx.conn, ctx.state, &draft(1)).err().unwrap();
+            assert!(
+                error.to_string().contains("duplicate JSON object key"),
+                "{error:#}"
+            );
+            assert!(
+                render_case(ctx.conn, ctx.state, &draft(2))?
+                    .markdown
+                    .contains("\"code\": 200")
+            );
+        }
+        Ok(())
+    })
 }
 
 fn block(fields: Value) -> String {

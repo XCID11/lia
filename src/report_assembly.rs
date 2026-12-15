@@ -12,7 +12,7 @@ use duckdb::Connection;
 use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
 use serde::{
     Deserialize, Deserializer,
-    de::{Error, MapAccess, Visitor},
+    de::{Error, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Value, json};
 
@@ -230,7 +230,23 @@ impl Plan {
                 let fields = projector.fields(conn, &record)?.map_err(|reason| {
                     anyhow::anyhow!("Cannot read assembled fields on E{id} ({reason})")
                 })?;
-                selection.project_fields(&fields)?["parsed_fields"].take()
+                let native_json: bool = conn.query_row(
+                    "SELECT format IN ('json', 'jsonl') FROM sources WHERE id = ?",
+                    [record.source_id],
+                    |row| row.get(0),
+                )?;
+                if native_json {
+                    unique_json(
+                        record
+                            .raw_message
+                            .strip_prefix('\u{feff}')
+                            .unwrap_or(&record.raw_message),
+                        id,
+                    )?;
+                }
+                let (mut projected, resolved) = selection.project_with_paths(&fields)?;
+                check_decoded_json(id, &fields, &projected, &resolved)?;
+                projected["parsed_fields"].take()
             };
             values.insert(id, selected);
         }
@@ -240,6 +256,123 @@ impl Plan {
         );
         Ok(values)
     }
+}
+
+// serde_json::Value keeps the last occurrence. Check each original object
+// before accepting a projection, including objects nested in arrays. The
+// input is bounded by citation review (128 KiB) or the smaller projection
+// decode budget. serde_json's default recursion limit remains enabled.
+struct UniqueJson(Value);
+
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Checked;
+        impl<'de> Visitor<'de> for Checked {
+            type Value = UniqueJson;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("JSON with unique object keys")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut object = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if object.contains_key(&key) {
+                        return Err(M::Error::custom("duplicate JSON object key"));
+                    }
+                    object.insert(key, map.next_value::<UniqueJson>()?.0);
+                }
+                Ok(UniqueJson(Value::Object(object)))
+            }
+            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<UniqueJson>()? {
+                    items.push(item.0);
+                }
+                Ok(UniqueJson(Value::Array(items)))
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(UniqueJson(v.into()))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(v.into()))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(v.into()))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(UniqueJson(v.into()))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(UniqueJson(v.into()))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueJson(Value::Null))
+            }
+        }
+        deserializer.deserialize_any(Checked)
+    }
+}
+
+fn unique_json(text: &str, id: i64) -> Result<Value> {
+    serde_json::from_str::<UniqueJson>(text)
+        .map(|v| v.0)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Cannot assemble an unambiguous field from E{id} ({e}). Inspect the original."
+            )
+        })
+}
+
+// Revisit only the strings actually decoded by Selection, once per boundary,
+// from outermost to innermost. Use its resolved numeric array paths so a
+// named member is authenticated at the exact same location as the projection.
+fn check_decoded_json(
+    id: i64,
+    fields: &Value,
+    projected: &Value,
+    resolved: &BTreeMap<String, String>,
+) -> Result<()> {
+    let Some(status) = projected["decode_json_status"].as_object() else {
+        return Ok(());
+    };
+    let mut paths: Vec<_> = status
+        .iter()
+        .filter(|(_, status)| *status == "decoded")
+        .map(|(path, _)| path.as_str())
+        .collect();
+    paths.sort_unstable_by_key(|path| path.len());
+    let mut checked: Vec<(&str, Value)> = Vec::new();
+    for path in paths {
+        let field = projected["parsed_fields"]
+            .as_object()
+            .and_then(|values| {
+                values
+                    .keys()
+                    .find(|key| report_review::decoder_applies(key, path))
+            })
+            .with_context(|| {
+                format!("Cannot verify a decoded answer field on E{id}. Inspect the selected path.")
+            })?;
+        let physical = resolved.get(field).map_or_else(
+            || report_review::field_pointer(field),
+            |s| s.as_str().into(),
+        );
+        let segments = crate::reference::parse_pointer(&physical)?;
+        let depth = path.matches('/').count();
+        let (parent, start) = checked
+            .iter()
+            .rev()
+            .find(|(ancestor, _)| report_review::decoder_applies(path, ancestor))
+            .map_or((fields, 0), |(ancestor, value)| {
+                (value, ancestor.matches('/').count())
+            });
+        let text = segments
+            .get(start..depth)
+            .and_then(|suffix| crate::projection::value_at(parent, suffix))
+            .and_then(Value::as_str)
+            .with_context(|| format!("Cannot verify the decoded JSON boundary on E{id}"))?;
+        checked.push((path, unique_json(text, id)?));
+    }
+    Ok(())
 }
 
 // Replay the exact saved selector, including classification and bucket filters.

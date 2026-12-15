@@ -192,6 +192,14 @@ def exercise(root, server):
     assert "lia-answers" in system, system
     assert "lia-answers" not in "\n".join(fixture["message_texts"](payload, "system"))
 
+    # Original JSON must have a unique meaning before binding an answer.
+    source.write_text('{"action":"cancelled","action":"ordinary"}\n')
+    case, requests = run("ambiguous-json", [steps[0], bound, review, publish],
+                         prompt="Include one fenced JSON block tagged response.", features="assembly")
+    rejected = fixture["read_tool_reply"](requests[-1], review[0])
+    assert rejected["status"] == "failed" and "duplicate" in rejected["error"].lower(), rejected
+    assert not list((case / "reports").rglob("*.md"))
+
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="lia recovery ") as temp, ThreadingHTTPServer(("127.0.0.1", 0), fixture["Provider"]) as server:
