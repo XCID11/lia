@@ -226,6 +226,8 @@ fn saved_counts_test_the_exact_selector_and_check_competing_results() -> Result<
     assert_eq!(claims[0]["status"], "unresolved", "{ledger}");
     assert_eq!(claims[1]["status"], "contradicted");
     assert_eq!(claims[2]["status"], "unresolved");
+    assert_eq!(claims[1]["blocking"], true);
+    assert_eq!(claims[0]["blocking"], false);
     assert_eq!(claims[2]["checks"][0]["competing_count"], "Q3");
     assert_eq!(claims[2]["checks"][0]["competing_count_cited"], false);
     assert_eq!(claims[3]["status"], "unresolved");
@@ -296,4 +298,33 @@ fn separated_inline_code_fields_remain_bound_to_their_own_statement() {
     assert_eq!(result["claims"][0]["status"], "supported", "{result}");
     assert_eq!(result["claims"][1]["status"], "supported");
     assert_eq!(result["claims"][2]["status"], "unresolved");
+}
+
+#[test]
+fn gate_distinguishes_explicit_conflicts_from_ambiguous_attribution() {
+    let inspect = || {
+        check(
+            concat!(
+                "/item/n=2 [E1].\n",
+                "/item/n=1 [E1].\n",
+                "status=denied [E1].\n",
+                "status=denied [E1] [Q1].\n",
+                "The example is n=2 records [E1].\n",
+                "The request may have failed [E1].\n",
+            ),
+            vec![json!({"item":{"n":1},"/item/n":2,"status":"ok","n":2})],
+        )
+    };
+    let old = crate::architecture::with_features("none", inspect);
+    assert_eq!(old["claims"][0]["blocking"], true);
+    let current = crate::architecture::with_features("gate", inspect);
+    let claims = current["claims"].as_array().unwrap();
+    assert_eq!(claims.len(), 6);
+    for (index, claim) in claims.iter().enumerate() {
+        assert_eq!(claim["blocking"], index == 2, "{claim}");
+    }
+    for claim in &claims[..2] {
+        assert_eq!(claim["status"], "unresolved");
+        assert_eq!(claim["checks"][0]["status"], "ambiguous_path");
+    }
 }

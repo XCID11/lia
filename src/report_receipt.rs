@@ -1379,9 +1379,11 @@ impl Capture {
             );
         }
         if self.claim_review["blocking"].as_u64().unwrap_or(0) > 0 {
-            return Some(
-                "A direct claim conflicts with its cited original or clock. Correct the statement or its citation and review the draft again.",
-            );
+            return Some(if crate::architecture::enabled("gate") {
+                "A direct claim conflicts with its cited evidence, clock or saved count. Correct the statement or its citation and review the draft again."
+            } else {
+                "A direct claim conflicts with its cited original or clock. Correct the statement or its citation and review the draft again."
+            });
         }
         if matched.is_empty()
             && self.evidence.values().any(EvidenceState::is_verified)

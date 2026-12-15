@@ -170,6 +170,22 @@ fn fields(claim: &mut Claim<'_>, originals: &Originals) {
             } else {
                 row.get(field)
             };
+            // A slash path in prose is not a typed selector. If the original
+            // also has that literal key, the two readings must agree before
+            // reporting a match or conflict.
+            if crate::architecture::enabled("gate")
+                && field.starts_with('/')
+                && row.get(field).is_some()
+                && row.get(field) != actual
+            {
+                unavailable += 1;
+                claim.reasons.push("The literal key and JSON Pointer have different meanings. Identify the intended value explicitly.");
+                claim
+                    .checks
+                    .push(json!({"test":"field","record":format!("E{id}"),
+                    "field":field,"status":"ambiguous_path"}));
+                continue;
+            }
             let found = actual.filter(|v| {
                 (v.is_string() || v.is_boolean() || v.is_number())
                     && v.as_str().is_none_or(|s| s.len() <= 256)
@@ -202,7 +218,10 @@ fn fields(claim: &mut Claim<'_>, originals: &Originals) {
             Contradicted,
             "The named field in the cited original differs from the stated value.",
         );
-        claim.blocking = exact && claim.direct.len() == 1 && claim.records.len() == 1;
+        claim.blocking = exact
+            && claim.direct.len() == 1
+            && claim.records.len() == 1
+            && (!crate::architecture::enabled("gate") || claim.citations.len() == 1);
     } else if conflicts > 0 {
         claim.issue(
             Unresolved,
@@ -267,7 +286,10 @@ fn order(claim: &mut Claim<'_>, originals: &Originals) {
             Contradicted,
             "Cited normalized timestamps have the opposite order.",
         );
-        claim.blocking = exact && left_basis == "source" && right_basis == "source";
+        claim.blocking = exact
+            && left_basis == "source"
+            && right_basis == "source"
+            && (!crate::architecture::enabled("gate") || claim.citations.len() == 2);
     } else if exact {
         claim.status = Supported;
     } else {

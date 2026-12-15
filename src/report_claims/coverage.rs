@@ -25,6 +25,10 @@ static GAP: LazyLock<Regex> = LazyLock::new(|| {
 )).unwrap()
 });
 
+static GAP_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(?:state|status|coverage|collection)["']?\s*[:=]\s*["']?(?:gap|outage|offline|unavailable)\b"#).unwrap()
+});
+
 #[derive(Default)]
 pub(super) struct Counts {
     measurements: BTreeMap<i64, Count>,
@@ -123,7 +127,8 @@ impl Counts {
             .take(64)
             .collect();
         let mut results = Self::default();
-        if !claims.iter().any(|c| c.kind == "negative") {
+        let gate = crate::architecture::enabled("gate");
+        if !gate && !claims.iter().any(|c| c.kind == "negative") {
             return Ok(results);
         }
         results.gap_lines = claims
@@ -138,7 +143,8 @@ impl Counts {
                 !r.truncated
                     && r.payload_available
                     && evidence_audit(r).is_verified()
-                    && GAP.is_match(&r.raw_message)
+                    && (GAP.is_match(&r.raw_message)
+                        || (gate && GAP_FIELD.is_match(&r.raw_message)))
             })
             .map(|r| format!("E{}", r.record_id))
             .take(5)
@@ -267,6 +273,10 @@ impl Counts {
         Ok(results)
     }
 
+    pub(super) fn gap_records(&self) -> &[String] {
+        &self.gap_records
+    }
+
     pub(super) fn assess(&self, claim: &mut Claim<'_>) {
         let mut gap = None;
         let mut exact = false;
@@ -292,6 +302,11 @@ impl Counts {
         if claim.queries.is_empty() {
             claim.issue(Unresolved,"Absence needs a complete saved zero count for the subject, event, sources and period. State coverage gaps.");
         } else if positive && exact && claim.queries.len() == 1 {
+            // This exact generated sentence names the selector and the
+            // single immutable capture. Never infer counts from prose digits.
+            claim.blocking = crate::architecture::enabled("gate")
+                && claim.citations.len() == 1
+                && claim.checks[0]["index_revision_matches"] == true;
             claim.issue(Contradicted,"The cited selector returned records. Narrow the claim or cite the exact zero count.");
         } else if let Some(reason) = gap {
             claim.issue(Unresolved, reason);
@@ -306,6 +321,28 @@ impl Counts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gap_signals_are_advisory_even_without_a_negative_claim() {
+        for row in [r#"{"coverage": "outage"}"#, "status=offline", "state=GAP"] {
+            assert!(GAP_FIELD.is_match(row));
+        }
+        assert!(!GAP_FIELD.is_match("state=GAPLESS"));
+        let counts = Counts {
+            gap_records: vec!["E7".into()],
+            ..Default::default()
+        };
+        let review =
+            || super::super::Ledger::evaluate(vec![], 0, &Default::default(), &counts).preview();
+        let current = crate::architecture::with_features("gate", review);
+        assert_eq!(current["coverage_advisory"]["possible_gaps"], json!(["E7"]));
+        assert_eq!(current["blocking"], 0);
+        assert!(
+            crate::architecture::with_features("none", review)
+                .get("coverage_advisory")
+                .is_none()
+        );
+    }
 
     #[test]
     fn source_extrema_cover_half_open_ranges_at_nanosecond_precision() {

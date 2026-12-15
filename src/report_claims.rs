@@ -96,6 +96,8 @@ pub(crate) struct Ledger<'a> {
     version: u8,
     summary: Summary,
     claims: Vec<Claim<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    possible_gap_records: Vec<String>,
     limitations: &'static str,
 }
 
@@ -298,6 +300,11 @@ impl<'a> Ledger<'a> {
                 ..Default::default()
             },
             claims: vec![],
+            possible_gap_records: if crate::architecture::enabled("gate") {
+                counts.gap_records().to_vec()
+            } else {
+                Vec::new()
+            },
             limitations: LIMITATIONS,
         };
         let mut remaining = LEDGER_BYTES;
@@ -337,8 +344,21 @@ impl<'a> Ledger<'a> {
                 "citations":c.citations.iter().take(3).collect::<Vec<_>>(),"reasons":c.reasons.iter().take(2).collect::<Vec<_>>(),
                 "conflict_field":c.checks.iter().find(|check|check["status"]=="conflict").and_then(|check|check["field"].as_str())})
         ).collect();
-        json!({"summary":self.summary,"blocking":issues.iter().filter(|c| c.blocking).count(),
+        let mut result = json!({"summary":self.summary,"blocking":issues.iter().filter(|c| c.blocking).count(),
             "issues":preview,"issues_omitted":issues.len()-preview.len(),
-            "guidance":"Correct direct contradictions. Check the cited values and competing explanations. Split combined claims, scope zero counts to the recorded selector and qualify unresolved links or effects. Supported applies only to tested predicates."})
+            "guidance":"Correct direct contradictions. Check the cited values and competing explanations. Split combined claims, scope zero counts to the recorded selector and qualify unresolved links or effects. Supported applies only to tested predicates."});
+        if crate::architecture::enabled("gate") {
+            result["guidance"] = json!(
+                "Only blocking conflicts require a claim repair. Qualify uncertain links and effects. A matching field verifies that value only. Once scoped, do not repeat reviews to clear advisories."
+            );
+            if !self.possible_gap_records.is_empty() {
+                result["coverage_advisory"] = json!({
+                    "possible_gaps":self.possible_gap_records,
+                    "blocking":false,
+                    "guidance":"Check entity and interval overlap. If an unobserved event could change the answer, distinguish first observed from first actual, and leave the conclusion unresolved. Update the verdict too."
+                });
+            }
+        }
+        result
     }
 }
