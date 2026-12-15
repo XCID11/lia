@@ -95,7 +95,7 @@ If an external runner limits the investigation time, set `LIA_INVESTIGATION_BUDG
 
 #### Recovery and controlled comparisons
 
-On this branch, `LIA_FEATURES` selects which changes run. Set it before starting LIA. Omit it for all six changes, use `none` for the earlier behavior, or specify one or more names separated by commas. Unknown names cause a startup error. Each investigation should use a fresh case when comparing settings.
+On this branch, `LIA_FEATURES` selects which changes run. Set it before starting LIA. Omit it for all nine changes, use `none` for the earlier behavior, or specify one or more names separated by commas. Unknown names cause a startup error. Each investigation should use a fresh case when comparing settings.
 
 ```sh
 LIA_FEATURES=none ./lia -w ./control investigate ./logs
@@ -113,6 +113,35 @@ LIA_FEATURES=partial,state ./lia -w ./recovery investigate ./logs
 | `bounds` | Stops automatic verification or repair after four stalled rounds of that kind. | Read the outstanding issues and any pending operation before resuming. Other loop and deadline limits still apply. |
 
 Only count entries in the report collection as published. A timeout before a successful Markdown write can leave only a status record. A failed checkpoint write produces a diagnostic and does not undo an acknowledged edit. Keep recovery files private along with the rest of the case.
+
+### Comparing evidence checks
+
+The default includes three more switches. To reproduce the preceding branch’s selection, set `LIA_FEATURES=partial,gate,finish,state,clock,bounds`. Append one of `timestamps`, `checks` or `assembly` to isolate its effect. Use separate case folders and the same inputs.
+
+**Timestamp integrity** (`timestamps`). Preview a parser and check `timestamp_validation` before importing. An import that loses usable UTC or local timestamps relative to native parsing or a comparable active index can fail with `timestamp_coverage_loss`. The transaction rolls back. Check the parser field name, format, time zone and filters, then verify `timestamp_coverage` on the successful index. Missing timestamps mean that neither file order nor an empty time filter can establish what happened.
+
+An operator who intentionally accepts reduced coverage for one inventory item can start that investigation with `LIA_ALLOW_TIMESTAMP_LOSS=42`, replacing 42 with the actual inventory ID. The choice applies to that process and item only. It leaves timestamp format conflict checks active. The model cannot set it through the import options.
+
+**Verification failures** (`checks`). Follow `failure_class` and `check_repair` on a failed review. A mismatch requires reconciling the compared values. For a missing field or parse failure, inspect the original and correct the extraction first. A unique, exact quote from eligible unstructured evidence can be acknowledged using the supplied review arguments. Read any omitted context before accepting. The acknowledgement verifies text only. The selected field remains unverified and the receipt carries a scope warning. Changed originals require review again.
+
+**Answer assembly** (`assembly`). For a JSON response, put one top-level `lia-answers` fenced block in the Markdown draft. Substitute the requested tag, output keys and actual evidence, query and finding IDs. For example, an investigator with a verified status on E3 linked to F1 and a complete saved count Q2 can write the following draft.
+
+````markdown
+# Import audit
+
+```lia-answers
+{
+  "tag": "result",
+  "fields": {
+    "status": {"evidence_id": 3, "field": "status", "finding_id": 1},
+    "record_count": {"query_id": 2},
+    "assessment": {"judgment": "undetermined", "evidence": [3]}
+  }
+}
+```
+````
+
+Core reads the original, replays the saved count, and renders cited values and the requested JSON before review. It repeats the checks at publication. A finding link is optional. Use `decode_json` at the top level for encoded fields. Select up to eight fields with at least one verified scalar or count. The investigator remains responsible for the selector’s meaning and any judgment. Check `rendered_changes.answer_assembly` before making a separate publication request. The evidence sidecar retains the origin of each field. Avoid a second copy of the output JSON in the draft.
 
 ### 4. Reviewing Reports
 
