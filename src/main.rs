@@ -279,6 +279,23 @@ async fn run() -> Result<()> {
         signal_event.notify_waiters();
     })?;
 
+    let previous_report = if automatic {
+        state.report_page(1, None)?["items"][0]["id"].as_i64()
+    } else {
+        None
+    };
+    let start_checkpoint = if automatic && architecture::enabled("partial") {
+        case_files::CaseFiles::new(&workspace.root, input.report_dir.as_deref())
+            .and_then(|files| {
+                files.start_checkpoint(previous_report, &|path, roots| {
+                    inventory::protected_path(&conn, path, roots)
+                })
+            })
+            .inspect_err(|error| eprintln!("Cannot save investigation start record: {error:?}"))
+            .ok()
+    } else {
+        None
+    };
     if !input.paths.is_empty() {
         let options = ImportOptions {
             excluded_paths,
@@ -293,11 +310,6 @@ async fn run() -> Result<()> {
         eprintln!("{}", terminal_text(&discovered?.to_string()));
     }
 
-    let previous_report = if automatic {
-        state.report_page(1, None)?["items"][0]["id"].as_i64()
-    } else {
-        None
-    };
     let api = case_api(
         workspace.clone(),
         conn.try_clone()?,
@@ -348,6 +360,11 @@ async fn run() -> Result<()> {
                 .filter(|id| Some(*id) != previous_report)
                 .ok_or(InvestigationExit::Incomplete)?;
             eprintln!("Saved report #{saved}");
+            if let Some(record) = start_checkpoint
+                && let Err(error) = record.published(saved)
+            {
+                eprintln!("Cannot update investigation start record: {error:?}");
+            }
         }
         Ok(())
     });

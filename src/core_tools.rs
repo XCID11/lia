@@ -46,6 +46,7 @@ const GROUP_CAPTURE_ROWS: usize = 40;
 const GROUP_CAPTURE_TTL: Duration = Duration::from_secs(300);
 
 mod catalog;
+mod checkpoint;
 mod import;
 mod read_guidance;
 mod report_format;
@@ -150,8 +151,17 @@ impl Context<'_> {
                         content_sha256: &citations.content_sha256(&markdown),
                     },
                 )?;
-                return self
-                    .publish_report(input, &markdown, citations, scope, receipt, &protected);
+                let path = input.path.clone();
+                let published =
+                    self.publish_report(input, &markdown, citations, scope, receipt, &protected)?;
+                checkpoint::partial(
+                    self.files,
+                    &path,
+                    &draft,
+                    checkpoint::Stage::Superseded,
+                    &protected,
+                );
+                return Ok(published);
             }
             "report_review" => return self.review_report(args, &protected),
             "export_records" => {
@@ -253,6 +263,7 @@ impl Context<'_> {
         if let Some(fixes) = input.citation_fixes {
             result["citation_fixes_applied"] = json!(fixes.len());
         }
+        checkpoint::after_write(self, &input.path, &mut result, protected);
         Ok(result)
     }
 
@@ -516,6 +527,15 @@ impl Context<'_> {
         }
         if page["publishable"] == true {
             page["fenced_blocks"] = report_format::fences(markdown);
+        }
+        if let Some(path) = page["path"].as_str() {
+            checkpoint::partial(
+                self.files,
+                path,
+                &draft,
+                checkpoint::Stage::Reviewed(&page),
+                protected,
+            );
         }
         Ok(page)
     }

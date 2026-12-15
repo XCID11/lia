@@ -200,6 +200,7 @@ impl std::error::Error for WorkEditError {}
 
 pub struct CaseFiles {
     case_root: PathBuf,
+    case: Dir,
     work: Area,
     reports: Area,
     external_reports: bool,
@@ -232,6 +233,7 @@ impl CaseFiles {
         };
         Ok(Self {
             case_root,
+            case,
             work,
             reports,
             external_reports: report_dir.is_some(),
@@ -240,6 +242,72 @@ impl CaseFiles {
 
     pub fn case_root(&self) -> &Path {
         &self.case_root
+    }
+
+    pub(crate) fn start_checkpoint(
+        &self,
+        previous_report: Option<i64>,
+        protected: &impl Fn(&Path, bool) -> Result<bool>,
+    ) -> Result<RunCheckpoint> {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).map_err(|error| anyhow!("Generate checkpoint ID: {error}"))?;
+        let name = format!("run-{:032x}.status.json", u128::from_ne_bytes(random));
+        let path = self.case_root.join("partials").join(&name);
+        ensure!(
+            !path.starts_with(&self.reports.path) && !protected(&path, false)?,
+            "Checkpoint overlaps report output or a registered original"
+        );
+        let directory = open_subdir(&self.case, "partials", true)?;
+        let start = json!({
+            "kind":"investigation_start", "started_at":chrono::Utc::now(),
+            "previous_report_id":previous_report,
+            "notice":"Launch record only. Check the case for later publications and unverified partials/*.md snapshots.",
+            "resume":"If interrupted, run lia chat with the same --workspace. Inspect saved findings and open tasks with lia_case_state, then check work files and review any draft again."
+        });
+        let bytes = serde_json::to_vec_pretty(&start)?;
+        persist(&directory, &name, &bytes, false)?;
+        eprintln!("Investigation start record in case workspace at partials/{name}");
+        Ok(RunCheckpoint {
+            directory,
+            name,
+            bytes,
+        })
+    }
+
+    // Keep recovery files outside both the editable work tree and publications.
+    // Use the same directory capability, link checks and atomic writes as drafts.
+    pub(crate) fn checkpoint(
+        &self,
+        path: &str,
+        kind: CheckpointKind,
+        create: bool,
+        protected: &impl Fn(&Path, bool) -> Result<bool>,
+    ) -> Result<CheckpointFile> {
+        let parts = relative_parts(path, false)?;
+        let (name, parents) = parts.split_last().context("Missing draft name")?;
+        name.strip_suffix(".md").context("Use a .md draft path")?;
+        let (folder, name) = match kind {
+            CheckpointKind::Partial => ("partials", name.to_string()),
+        };
+        ensure!(valid_part(&name), "Checkpoint file name is too long");
+        self.work.require_current()?;
+        let destination = self.case_root.join(folder).join(path).with_file_name(&name);
+        ensure!(
+            !destination.starts_with(&self.reports.path) && !protected(&destination, false)?,
+            "Checkpoint overlaps report output or a registered original"
+        );
+        let root = open_subdir(&self.case, folder, create)?;
+        let directory = walk(&root, parents, create)?;
+        let previous = match directory.symlink_metadata(&name) {
+            Ok(_) => Some(read_complete(&directory, &name, MAX_STORED_REPORT_BYTES)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(CheckpointFile {
+            directory,
+            name,
+            previous,
+        })
     }
 
     pub fn list_work(
@@ -664,6 +732,51 @@ impl CaseFiles {
             "path":destination,"bytes":markdown.len(),"sha256":sha256(markdown.as_bytes()),
             "evidence_path":evidence_path,"evidence_bytes":evidence.len(),
         }))
+    }
+}
+
+pub(crate) struct RunCheckpoint {
+    directory: Dir,
+    name: String,
+    bytes: Vec<u8>,
+}
+
+impl RunCheckpoint {
+    pub(crate) fn published(self, id: i64) -> Result<()> {
+        ensure!(
+            read_complete(&self.directory, &self.name, self.bytes.len())? == self.bytes,
+            "Launch record was modified"
+        );
+        let mut record: Value = serde_json::from_slice(&self.bytes)?;
+        record.as_object_mut().unwrap().remove("resume");
+        record["notice"] = json!("Superseded by a reviewed publication.");
+        record["published_report_id"] = json!(id);
+        persist(
+            &self.directory,
+            &self.name,
+            &serde_json::to_vec_pretty(&record)?,
+            true,
+        )
+    }
+}
+
+pub(crate) enum CheckpointKind {
+    Partial,
+}
+
+pub(crate) struct CheckpointFile {
+    directory: Dir,
+    name: String,
+    pub(crate) previous: Option<Vec<u8>>,
+}
+
+impl CheckpointFile {
+    pub(crate) fn save(&self, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            bytes.len() <= MAX_STORED_REPORT_BYTES,
+            "Checkpoint exceeds 2 MiB"
+        );
+        persist(&self.directory, &self.name, bytes, self.previous.is_some())
     }
 }
 
