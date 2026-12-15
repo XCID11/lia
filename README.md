@@ -93,6 +93,27 @@ Use `--prompt` to provide specific investigation instructions.
 
 If an external runner limits the investigation time, set `LIA_INVESTIGATION_BUDGET_SECONDS` to the time available for each automatic invocation. For example, `LIA_INVESTIGATION_BUDGET_SECONDS=300 ./lia -w ./case investigate ./logs` gives the agent a five-minute planning budget on macOS and Linux. LIA signals when to reserve time for review and publication. The runner still enforces the deadline. Repeated failures or identical results can pause an unproductive tool and eventually stop the investigation. Check whether a final report exists before relying on a run. Drafts can contain incomplete or incorrect conclusions.
 
+#### Recovery and controlled comparisons
+
+On this branch, `LIA_FEATURES` selects which changes run. Set it before starting LIA. Omit it for all six changes, use `none` for the earlier behavior, or specify one or more names separated by commas. Unknown names cause a startup error. Each investigation should use a fresh case when comparing settings.
+
+```sh
+LIA_FEATURES=none ./lia -w ./control investigate ./logs
+LIA_FEATURES=finish ./lia -w ./format-only investigate ./logs
+LIA_FEATURES=partial,state ./lia -w ./recovery investigate ./logs
+```
+
+| Switch | What it does | What to verify |
+| --- | --- | --- |
+| `partial` | Records automatic run status at startup and saves an unverified Markdown snapshot after a draft write or review. | Check the revision hash and capture time. Snapshots can survive a later publication. A start record alone contains no investigation findings. |
+| `gate` | Distinguishes a direct conflict with an original, source clock or exact saved zero claim from an ambiguous field path, attribution or possible coverage gap. | Match the entity and interval before relying on a negative inference. Review completeness, citation, timestamp and revision checks still apply. |
+| `finish` | Repairs unambiguous JSON fences in automatic investigations and supplies the reviewed hash and eligible missing title for an explicit finalization request. | Only Core can publish. It checks the revision again. JSON syntax does not establish answer correctness. |
+| `state` | Retains first and latest nonempty JSON and cited observations independently of later draft edits. | Ask the agent to read `lia_case_state` with `answers_for` set to the draft path. Check each source hash, field and citation before reuse. |
+| `clock` | Makes `lia_clock` available on clock arithmetic requests. Name it in the prompt to request it directly. | Verify the event, matching calibration and independence of errors. Offsets are local minus UTC. Each radius is inclusive, in whole seconds. Local timestamp precision can reach milliseconds. |
+| `bounds` | Stops automatic verification or repair after four stalled rounds of that kind. | Read the outstanding issues and any pending operation before resuming. Other loop and deadline limits still apply. |
+
+Only count entries in the report collection as published. A timeout before a successful Markdown write can leave only a status record. A failed checkpoint write produces a diagnostic and does not undo an acknowledged edit. Keep recovery files private along with the rest of the case.
+
 ### 4. Reviewing Reports
 
 Generated reports are saved to `./case/reports/`.
@@ -213,6 +234,8 @@ flowchart TD
 | `pi-sessions/` | Conversations, prompts, tool calls and results, and Skill loading history |
 | `traces.sqlite` | Provider processing times, token usage, stop reasons, compaction, and tool diagnostics |
 | `work/` | Working files and report drafts |
+| `partials/` | Run status and unverified Markdown snapshots |
+| `answers/` | Unverified structured answers and observations with revision hashes |
 | `reports/` | Markdown reports and evidence JSON files |
 
 The case directory stores references to the original logs rather than the original log files themselves. Keep the original log files if you need to verify the investigation results later.
