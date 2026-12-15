@@ -2,7 +2,17 @@
 use anyhow::{Result, ensure};
 use std::sync::OnceLock;
 
-const FEATURES: &[&str] = &["partial", "gate", "finish", "state", "clock", "bounds"];
+const FEATURES: &[&str] = &[
+    "partial",
+    "gate",
+    "finish",
+    "state",
+    "clock",
+    "bounds",
+    "timestamps",
+    "checks",
+    "assembly",
+];
 static CONFIG: OnceLock<String> = OnceLock::new();
 
 fn validate(selection: &str) -> Result<()> {
