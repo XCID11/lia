@@ -235,6 +235,13 @@ pub(crate) struct ResolveCheck {
     pub(crate) field: Option<String>,
     pub(crate) clock: Option<ReviewClock>,
     pub(crate) reason: String,
+    pub(crate) scope: Option<ResolutionScope>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ResolutionScope {
+    OriginalQuoteOnly,
 }
 
 struct RecordChecks {
@@ -249,6 +256,7 @@ struct CheckInput {
     decode_hints: BTreeMap<String, String>,
     encoded_retries: BTreeMap<String, Value>,
     verified_original: bool,
+    unparsed_text: Option<String>,
 }
 
 impl CheckInput {
@@ -1522,7 +1530,14 @@ fn scoped_selection(fields: Vec<String>, decode_json: &[String]) -> Result<Selec
         .filter(|path| fields.iter().any(|field| decoder_applies(field, path)))
         .cloned()
         .collect();
-    Selection::with_decode_json(fields, decoders)
+    let selection = Selection::with_decode_json(fields, decoders);
+    if crate::architecture::enabled("checks") {
+        selection.map_err(|error| anyhow::anyhow!(
+            "Review rejected the selector (invalid_selector). {error}. Inspect the exact key or JSON Pointer in lia_read before retrying."
+        ))
+    } else {
+        selection
+    }
 }
 
 fn plan_checks(
@@ -1722,6 +1737,7 @@ fn record_cards(
         let mut resolved_paths = BTreeMap::new();
         let mut decode_hints = BTreeMap::new();
         let mut encoded_retries = BTreeMap::new();
+        let mut unparsed_text = None;
         if show_preview || selection.is_some() {
             let parsed = if record.byte_length > ingest::MAX_CITATION_REVIEW_RECORD_BYTES {
                 Err("record_too_large_for_review_use_lia_read")
@@ -1737,6 +1753,20 @@ fn record_cards(
                 (Err(status), _) => projection::unavailable(status),
                 (Ok(_), None) => Value::Null,
             };
+            // A quote can acknowledge a limitation in extraction. Never use
+            // the preview, a cached excerpt, or lossy or partial record text.
+            if crate::architecture::enabled("checks")
+                && plan.is_some()
+                && content_origin == "verified_original"
+                && record.payload_available
+                && !record.truncated
+                && record.raw_message.len() <= MAX_EXPECTED_BYTES + QUOTE_CONTEXT_BYTES
+                && !record.raw_message.contains(char::REPLACEMENT_CHARACTER)
+                && (matches!(&parsed, Err("parse_failed"))
+                    || matches!(&parsed, Ok(Value::Object(map)) if map.is_empty()))
+            {
+                unparsed_text = Some(record.raw_message.clone());
+            }
             if plan.is_some()
                 && let Ok(fields) = &parsed
             {
@@ -1791,6 +1821,7 @@ fn record_cards(
                     decode_hints,
                     encoded_retries,
                     verified_original: content_origin == "verified_original",
+                    unparsed_text,
                 },
             );
         }
@@ -1952,6 +1983,43 @@ fn listed_field(selected: &Value, list: &str, field: &str) -> bool {
         .is_some_and(|names| names.iter().any(|name| name == field))
 }
 
+const QUOTE_CONTEXT_BYTES: usize = 96;
+
+// Accept a whole record or a unique sentence at a record boundary. Keep
+// every omitted byte visible, including any qualification after the quote.
+fn quote_span(text: &str, expected: &Value) -> Option<Value> {
+    let quote = expected.as_str()?;
+    if quote.trim().is_empty() || quote.trim() != quote {
+        return None;
+    }
+    let start = text.find(quote)?;
+    let end = start + quote.len();
+    if start != text.rfind(quote)? {
+        return None;
+    }
+    let mut span = json!({"record_byte_start":start,"record_byte_end_exclusive":end});
+    if text != quote {
+        if !quote.ends_with(['.', '!', '?']) || !quote.contains(char::is_whitespace) {
+            return None;
+        }
+        let (name, context) = if start == 0 && text[end..].starts_with(char::is_whitespace) {
+            ("omitted_suffix", &text[end..])
+        } else if end == text.len()
+            && text[..start].ends_with(char::is_whitespace)
+            && chrono::DateTime::parse_from_rfc3339(text[..start].trim()).is_ok()
+        {
+            ("omitted_prefix", &text[..start])
+        } else {
+            return None;
+        };
+        if serde_json::to_string(context).ok()?.len() > QUOTE_CONTEXT_BYTES {
+            return None;
+        }
+        span[name] = json!(context);
+    }
+    Some(span)
+}
+
 fn attach_checks(card: &mut Value, checks: &[FieldCheck], projections: &BTreeMap<i64, CheckInput>) {
     let missing = projection::unavailable("record_not_found");
     let mut results = Vec::with_capacity(checks.len());
@@ -2087,6 +2155,19 @@ fn attach_checks(card: &mut Value, checks: &[FieldCheck], projections: &BTreeMap
         }
         if status == "missing_field" || row["reason"] == "missing_field" {
             suggest_decoders(check, projections, &mut row);
+        }
+        if matches!(status, "missing_field" | "parse_failed")
+            && check.role.is_none()
+            && field.is_some_and(|s| {
+                !s.trim_start_matches('/').is_empty()
+                    && !s.strip_prefix('/').unwrap_or(s).contains('/')
+            })
+            && let Some(text) = projections
+                .get(&check.evidence_id)
+                .and_then(|p| p.unparsed_text.as_deref())
+            && let Some(span) = quote_span(text, &row["expected"])
+        {
+            row["original_quote"] = span;
         }
         if row.get("next_action").is_none()
             && let Some(action) =

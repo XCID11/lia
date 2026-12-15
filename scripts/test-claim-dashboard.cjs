@@ -31,6 +31,8 @@ async function check(browser, width) {
         id, title: "Test case", created_at: "2026-01-01", evidence_available: true, citations: [],
         markdown: "# Report\n\nfirst field [E9]\n\n- No other cases\n- Status ok\n\n| A | B |\n|---|---|\n|Inference|Log|",
         verification_scope: { cited_records: 1, originals_verified: 1, records_with_field_matches: 0,
+          quote_warning: id === 1 ? { check_ids: [1, 3], additional_checks: 2,
+            warning: "The selected fields remain unverified. <img src=x>" } : undefined,
           claims: id === 1 ? ledger.summary : undefined },
       } });
     }
@@ -44,6 +46,10 @@ async function check(browser, width) {
     return route.fulfill({ path: path.resolve(__dirname, "../web", file) });
   });
   await page.goto("http://localhost:20937/#reports/1");
+  const warning = page.locator(".quote-warning");
+  await warning.waitFor({ state: "visible" });
+  assert.match(await warning.textContent(), /Checks 1, 3 and 2 more\. The selected fields remain unverified/);
+  assert.equal(await warning.locator("img").count(), 0);
   await page.locator(".claim-review summary").click();
   await page.locator(".claim-review button", { hasText: "Retry" }).click();
   await page.locator(".claim-links").first().waitFor();
@@ -60,6 +66,7 @@ async function check(browser, width) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   await page.goto("http://localhost:20937/#reports/2");
   await page.locator(".claim-review").waitFor({ state: "detached" });
+  assert.equal(await warning.count(), 0);
   assert.deepEqual(errors, []);
   console.log("Claim review passed at width", width);
   await page.close();

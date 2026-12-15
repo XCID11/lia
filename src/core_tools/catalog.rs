@@ -394,6 +394,11 @@ pub(crate) fn tools() -> Vec<Tool> {
         } else {
             description
         };
+        if name == "report_review" && crate::architecture::enabled("checks") {
+            let resolve = &mut properties["resolve_checks"];
+            resolve["description"] = json!("Explain a withdrawn or qualified claim after reviewing the edit. For a unique original quote, copy offered next_args only after checking the text and scope.");
+            resolve["items"]["properties"]["scope"] = json!({"type":"string","enum":["original_quote_only"],"description":"Only in returned next_args. Accepts a literal quote, leaves the field unverified."});
+        }
         let mutating_if = (name == "query").then_some("save");
         let mutating_unless = matches!(name, "count" | "group").then_some("save");
         Tool {

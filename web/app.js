@@ -693,6 +693,14 @@ function reportView({ id, markdown, citations, title, created_at, evidence_avail
       "These checks cover only the compared values. The conclusions require analyst review."));
   }
   if (scope?.claims) article.firstElementChild.after(claimReview(id, scope.claims, article));
+  const quote = scope?.quote_warning;
+  if (typeof quote?.warning === "string") {
+    const ids = list(quote.check_ids).filter(Number.isSafeInteger);
+    const more = quote.additional_checks > 0 ? " and " + count(quote.additional_checks) + " more" : "";
+    const label = ids.length === 1 && !more ? "Check " : "Checks ";
+    article.firstElementChild.after(element("p", "query-notice quote-warning",
+      element("strong", "", label + ids.join(", ") + more + ". "), quote.warning));
+  }
   const aside = element("nav", "report-index", link("All reports", "reports"),
     element("p", "hint", String(created_at).replace("T", " ").replace(/\.\d+Z$/, " UTC")));
   // On narrow screens keep every column, including evidence links, in view.

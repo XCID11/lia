@@ -920,6 +920,12 @@ impl Context<'_> {
                     && (check["expected"]["evidence_id"].is_null()
                         || verified(&check["expected"]["evidence_id"]));
                 check["checked_current_original_at_publication"] = json!(at_publication);
+                if check["resolution"]["scope"] == "original_quote_only" {
+                    ensure!(
+                        at_publication,
+                        "Quoted original changed. Restart report_review and verify the quote again."
+                    );
+                }
                 if at_publication && matching {
                     matched.include(check);
                 }
@@ -947,6 +953,9 @@ impl Context<'_> {
         )?;
         details["claim_ledger"] = serde_json::to_value(claims)?;
         details["verification_scope"]["claims"] = details["claim_ledger"]["summary"].clone();
+        if let Some(warning) = audit.get("quote_warning") {
+            details["verification_scope"]["quote_warning"] = warning.clone();
+        }
         audit["unverified_at_publication"] = json!(unverified_evidence_ids.len());
         details["mechanical_review"] = audit;
         let evidence_json = report::encode_evidence(&details)?;

@@ -143,6 +143,14 @@ def exercise(root, server):
     coverage = fixture["read_result"](payload, "index")["timestamp_coverage"]
     assert coverage["utc"] == coverage["local"] == coverage["records"] == 1, coverage
 
+    conflict = ("conflict", "lia_report_review", {"path": path, "checks": [
+        {"evidence_id": 1, "field": "action", "equals": "different"}]})
+    case, requests = run("checks", [steps[0], create, conflict, publish], features="checks")
+    failed = fixture["read_result"](requests[-1], "conflict")
+    assert not failed["publishable"] and "resolve_checks" not in (failed.get("next_args") or {}), failed
+    assert failed["failed_checks"][0]["failure_class"] == "value_mismatch", failed
+    assert not list((case / "reports").glob("*.md"))
+
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="lia recovery ") as temp, ThreadingHTTPServer(("127.0.0.1", 0), fixture["Provider"]) as server:
