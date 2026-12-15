@@ -6,6 +6,7 @@ type Fields = Record<string, unknown>;
 // Quoted messages, fenced examples and conflicting requests are not policy.
 export function requestedJsonTag(prompt: string, finish = false) {
   const tags = new Set<string>();
+  const excluded = new Set<string>();
   let fence: string | undefined;
   let preceding = "";
   for (const line of prompt.split(/\r?\n/)) {
@@ -25,8 +26,9 @@ export function requestedJsonTag(prompt: string, finish = false) {
       if (finish && /(?:^|\s)['`]\s*(?:please\s+)?(?:include|append|add|end|finish|return|output|provide|emit|give|put|write|produce|use|place)\b/i.test(clause)) continue;
       if (!/\b(?:include|append|add|end|finish|return|output|provide|emit|give|put|write|produce|use|place|must|required)\b/i.test(clause)
         || /(?:["“‘]|\b(?:said|says|contains|stated|message|logged|wrote)\s*:?)\s*(?:please\s+)?(?:include|append|add|end|finish|return|output|provide|emit|give|put|write|produce|use|place)\b/i.test(clause)
-        || /\b(?:no|not|never|optional|optionally|example|ignore|avoid|sample|instead|without|if|may|could|can)\b|n't\b/i.test(clause)
         || !/\bjson\b/i.test(clause)) continue;
+      const avoid = /\b(?:no|not|never|optional|optionally|example|ignore|avoid|sample|instead|without|if|may|could|can)\b|n't\b/i.test(clause);
+      if (avoid && !finish) continue;
       const literal = /(?:`{3,}|~{3,})([\w.+:-]{1,64})(?=\s|`|$)/g;
       const named = /\b(?:fenced?|fencing)\b.{0,75}?\b(?:named|called|labelled|labeled|tagged|label|tag|language|info string)\s*(?:as\s+|is\s+|[:=]\s*)?[`'"]?([\w.+:-]{1,64})/gi;
       const inline = /\bfenced\s+`([\w.+:-]{1,64})`\s+(?:json\s+)?(?:code\s+)?block\b/gi;
@@ -34,12 +36,13 @@ export function requestedJsonTag(prompt: string, finish = false) {
       for (const pattern of finish ? [literal, named, inline, tagged] : [literal, named, inline]) {
         for (const match of clause.matchAll(pattern)) {
           const tag = match[1].replace(/[.:]$/, "");
-          if (/^[A-Za-z0-9_][\w.+:-]*$/.test(tag)) tags.add(tag);
+          if (/^[A-Za-z0-9_][\w.+:-]*$/.test(tag)) (avoid ? excluded : tags).add(tag);
         }
       }
     }
   }
-  return tags.size === 1 ? [...tags][0] : undefined;
+  const [tag] = tags;
+  return tags.size === 1 && !excluded.has(tag) ? tag : undefined;
 }
 
 function container(text: string) {
@@ -89,7 +92,7 @@ export class OutputFormat {
       || typeof args.content !== "string" || Buffer.byteLength(args.content) > 256 * 1024
       || Object.keys(args).some(k => k !== "path" && k !== "content" && !(replacement && k === "expected_sha256"))) return;
     const content = normalizeFence(args.content, this.#tag, this.#finish);
-    if (content !== undefined) return { ...args, content };
+    if (content !== undefined && (!this.#finish || Buffer.byteLength(content) <= 256 * 1024)) return { ...args, content };
   }
 
   invalidate() {

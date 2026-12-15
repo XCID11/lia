@@ -165,11 +165,14 @@ test("finish closes or wraps one complete JSON payload and never supplies an ans
   for (const extra of [{ append: true }, { expected_sha256: "old" }, { retry_content: "key" }]) {
     assert.equal(format.draft({ ...args, ...extra }), undefined);
   }
-  for (const other of ["Do not " + prompt, "The log said \"" + prompt + "\"", "> " + prompt,
+  for (const other of ["Do not " + prompt, prompt + " Do not " + prompt,
+    "The log said \"" + prompt + "\"", "The log said '" + prompt + "'", "> " + prompt,
     "Use plain JSON.", prompt + " Include a JSON block tagged other."]) {
     assert.equal(new OutputFormat(other, true).draft(args), undefined);
   }
   assert.equal(new OutputFormat(prompt, false).draft(args), undefined);
+  const atLimit = "[" + " ".repeat(256 * 1024 - 2) + "]";
+  assert.equal(format.draft({ ...args, content: atLimit }), undefined);
 });
 
 test("a wrapped operator instruction can retag a complete guarded replacement without changing the guard", () => {
