@@ -389,6 +389,11 @@ pub(crate) fn tools() -> Vec<Tool> {
             properties["answers_for"] = json!({"type":"string","description":"Supply a .md draft path alone to recover prior unverified JSON blocks and cited observations after edits. Recheck before reuse."});
             properties["expected_sha256"] = json!({"type":"string","description":"Only with answers_for. Copy next_args to read another page."});
         }
+        let description = if name == "index_source" && crate::architecture::enabled("timestamps") {
+            "Index a registered file. Start with native parsing unless a preview shows better results. A parser that loses usable timestamps can be rejected. Check timestamp_coverage before inferring order or absence."
+        } else {
+            description
+        };
         let mutating_if = (name == "query").then_some("save");
         let mutating_unless = matches!(name, "count" | "group").then_some("save");
         Tool {

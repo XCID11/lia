@@ -411,6 +411,7 @@ const RECEIPT_FIELDS = [
 const RESULT_FIELDS = [
   "id", "ref", "citation", "path", "query_id", "report_id", "finding_id", "todo_id", "inventory_id",
   "record_id", "record_ids", "source_id", "evidence", "query_ids", "sha256", "draft_sha256",
+  "timestamp_warning", "timestamp_coverage",
   "review_state", "review_notice", "before_publish", "rendered_changes", "snapshot", "next_tool", "next_args", "claim_review", "output_format", "next_page_scope", "pagination_limit", "next_offset", "next_after_id",
   "next_before", "open_todos_next_offset", "offset", "offset_unit", "citation_warning_next_args",
   "verification_scope", "recheck_args", "recheck_summary", "finding_link_review", "field_literal_review",

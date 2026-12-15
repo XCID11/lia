@@ -26,6 +26,7 @@ def exercise(root, server):
     (profile / "models.json").write_text(json.dumps({"providers": {"fixture": provider}}))
     env = dict(os.environ, LIA_PI_PROFILE=str(profile), LIA_PI_KEY_FIXTURE=fixture["TOKEN"])
     env.pop("LIA_INVESTIGATION_BUDGET_SECONDS", None)
+    env.pop("LIA_ALLOW_TIMESTAMP_LOSS", None)
 
     def run(name, steps, success=False, prompt=None, features="all"):
         case = root / name
@@ -125,6 +126,22 @@ def exercise(root, server):
     assert len(requests) == 7, len(requests)
     assert fixture["last_settlement"](case)["termination_reason"] == "verification_limit"
     assert (case / "work" / path).exists() and not (case / "reports" / path).exists()
+
+    # Exercise the real launcher, Pi schemas, review and Core publication in
+    # isolation. A rejected import must leave the original available to retry.
+    source.write_text('{"timestamp":"2024-01-01T00:00:00.1234567Z","action":"ordinary"}\n')
+    wrong = {"id": 1, "options": {"parser": {"type": "native", "timestamp_field": "/timestamp"}}}
+    case, requests = run("timestamps", [
+        ("preview-clock", "lia_preview_import", wrong),
+        ("bad-clock", "lia_index_source", wrong), steps[0], create, review, publish,
+    ], True, features="timestamps")
+    payload = requests[-1]
+    preview = fixture["read_result"](payload, "preview-clock")
+    assert preview["timestamp_validation"]["coverage_loss"] and "index_args" not in preview, preview
+    rejected = fixture["read_tool_reply"](payload, "bad-clock")
+    assert rejected["code"] == "timestamp_coverage_loss", rejected
+    coverage = fixture["read_result"](payload, "index")["timestamp_coverage"]
+    assert coverage["utc"] == coverage["local"] == coverage["records"] == 1, coverage
 
 
 if __name__ == "__main__":

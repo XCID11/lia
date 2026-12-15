@@ -2790,6 +2790,13 @@ fn with_completeness(
         response["time_basis"] = json!("source_local");
         response["omitted"]["unknown_local_timestamps"] = json!(unknown);
     }
+    if crate::architecture::enabled("timestamps")
+        && (omissions.unknown_timestamps > 0 || omissions.unknown_local_timestamps.unwrap_or(0) > 0)
+    {
+        response["timestamp_warning"] = json!(
+            "Some records lack the requested clock before filtering. File order cannot establish chronology, and time filters cannot rule out undated events. Check lia_sources with source and timeline=true."
+        );
+    }
     Ok(response)
 }
 
@@ -2953,6 +2960,13 @@ pub(crate) fn source_clock_stats(conn: &Connection, source: i64) -> Result<Value
             let mut result = json!({"source_id":source, "records":records, "record_order":"source_byte_offset",
                 "scope_basis":"indexed_source", "utc":utc,"local":local});
             flag_clock_edges(&mut result);
+            if crate::architecture::enabled("timestamps")
+                && records > 0 && result["utc"]["known"] == 0 && result["local"]["known"] == 0
+            {
+                result["timestamp_warning"] = json!(
+                    "No usable timestamp index. File order cannot establish chronology. Preview the clock field and format before reindexing."
+                );
+            }
             Ok(result)
         },
     ).optional()?.with_context(|| format!("Unknown indexed source {source}"))
@@ -4675,6 +4689,54 @@ mod tests {
         let pattern = count_literal_patterns(&conn, &scoped, &["alpha".into()])?;
         assert!(pattern.get("time_bounds").is_none());
         Ok(())
+    }
+
+    #[test]
+    fn timestamp_guard_warns_on_omitted_clocks_only_when_chronology_matters() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().join("events.log");
+        fs::write(&source, "no clock\n")?;
+        let conn = import(&source, Default::default())?;
+        let search = Search {
+            source: Some(1),
+            ..Default::default()
+        };
+        assert!(
+            count_records(&conn, &search)?
+                .get("timestamp_warning")
+                .is_none()
+        );
+        let timed = Search {
+            from: Some("2025-04-18T00:00:00Z".into()),
+            ..search.clone()
+        };
+        let local = Search {
+            local_from: Some("2025-04-18T00:00:00".into()),
+            ..search.clone()
+        };
+        for scope in [timed, local] {
+            let count = count_records(&conn, &scope)?;
+            assert_eq!(count["records"], 0);
+            assert_eq!(count["complete"], false);
+            assert!(
+                count["timestamp_warning"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cannot rule out")
+            );
+        }
+        let by_time = || records_page(&conn, &search, 10, 0, true, None);
+        assert!(by_time()?["timestamp_warning"].is_string());
+        assert!(source_clock_stats(&conn, 1)?["timestamp_warning"].is_string());
+        crate::architecture::with_features("none", || -> Result<()> {
+            assert!(by_time()?.get("timestamp_warning").is_none());
+            assert!(
+                source_clock_stats(&conn, 1)?
+                    .get("timestamp_warning")
+                    .is_none()
+            );
+            Ok(())
+        })
     }
 
     #[test]

@@ -318,9 +318,12 @@ pub(super) fn import_tool(
                 }
             }
             preview["inventory_id"] = json!(input.id);
+            let guarded = crate::architecture::enabled("timestamps")
+                && preview["timestamp_validation"]["blocking"] == true;
             // Echo only the validated, public options. Never propose a scope
             // replacement or copy stored clock provenance into a new request.
-            if preview["sampled_records"].as_u64().is_some_and(|n| n > 0)
+            if !guarded
+                && preview["sampled_records"].as_u64().is_some_and(|n| n > 0)
                 && preview["sampled_parse_failures"] == 0
                 && preview["sampled_oversized_records"] == 0
                 && preview.get("suggested_parser").is_none()
@@ -403,4 +406,56 @@ pub(super) fn source_schema(
     sample["fields"] = Value::Array(page);
     sample["next_offset"] = json!((next < total).then_some(next));
     Ok(sample)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::architecture::with_features;
+
+    #[test]
+    fn timestamp_guard_suppresses_unsafe_index_args_and_allows_native_recovery() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let source = folder.path().join("service.jsonl");
+        std::fs::write(
+            &source,
+            concat!(
+                "{\"timestamp\":\"2025-08-15T10:12:01.1911938Z UTC\"}\n",
+                "{\"timestamp\":\"2025-08-15T10:12:01.191193799Z UTC\"}\n",
+            ),
+        )?;
+        let conn = Connection::open_in_memory()?;
+        ingest::init(&conn)?;
+        let cancelled = AtomicBool::new(false);
+        inventory::refresh(&conn, &[source], &Default::default(), &cancelled)?;
+        let tool = |name, args: &Value| import_tool(&conn, name, args, "test", None, &cancelled);
+        let bad =
+            json!({"id":1,"options":{"parser":{"type":"native","timestamp_field":"/timestamp"}}});
+        let preview = with_features("timestamps", || tool("preview_import", &bad))?;
+        assert_eq!(preview["timestamp_validation"]["blocking"], true);
+        assert_eq!(
+            preview["timestamp_validation"]["coverage_loss"]["clock"],
+            "UTC"
+        );
+        assert!(preview.get("index_args").is_none());
+        let disabled = with_features("none", || tool("preview_import", &bad))?;
+        assert_eq!(disabled["timestamp_validation"]["blocking"], false);
+        assert_eq!(disabled["index_args"], bad);
+        assert!(
+            tool("index_source", &bad)
+                .unwrap_err()
+                .to_string()
+                .contains("literal key")
+        );
+        assert!(tool("index_source", &json!({"id":1,"allow_timestamp_loss":true})).is_err());
+        let indexed = tool("index_source", &json!({"id":1,"options":{}}))?;
+        assert_eq!(
+            indexed["timestamp_coverage"],
+            json!({"records":2,"utc":2,"local":2})
+        );
+        let timeline = crate::query::source_clock_stats(&conn, 1)?;
+        assert_eq!(timeline["utc"]["adjacent_inversions"], 1);
+        assert_eq!(timeline["local"]["adjacent_inversions"], 1);
+        Ok(())
+    }
 }

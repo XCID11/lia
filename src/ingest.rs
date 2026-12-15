@@ -20,6 +20,8 @@ use std::str::FromStr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod timestamp_guard;
+
 const INPUT_BUFFER: usize = 128 * 1024;
 const SAMPLE_RECORDS: usize = 5;
 const PREVIEW_INPUT_BYTES: usize = 64 * 1024;
@@ -377,6 +379,8 @@ pub struct ImportSummary {
     parse_recovery: Option<Value>,
     pub unknown_timestamps: i64,
     timestamp_status_counts: TimestampStatusCounts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamp_coverage: Option<Value>,
     pub oversized_records: i64,
 }
 
@@ -686,6 +690,18 @@ fn parser_sample(
                     &parsed,
                     matches!(message, Cow::Owned(_)),
                 );
+                if crate::architecture::enabled("timestamps")
+                    && timestamp_validation.coverage_loss.is_none()
+                {
+                    timestamp_validation.coverage_loss = timestamp_guard::native_loss(
+                        &parser,
+                        &message,
+                        &native,
+                        &parsed,
+                        frame.start_line,
+                    );
+                    timestamp_validation.blocking |= timestamp_validation.coverage_loss.is_some();
+                }
             }
             records += 1;
             matching += usize::from(matches);
@@ -1130,6 +1146,7 @@ struct InventorySelection<'a> {
     id: i64,
     path: &'a Path,
     persist_options: bool,
+    allow_timestamp_loss: bool,
 }
 
 pub(crate) fn import_inventory_entry(
@@ -1149,6 +1166,7 @@ pub(crate) fn import_inventory_entry(
             id,
             path,
             persist_options,
+            allow_timestamp_loss: timestamp_guard::operator_allows(id),
         }),
     )?;
     Ok((
@@ -1165,6 +1183,14 @@ fn import_selected(
     inventory_selection: Option<InventorySelection<'_>>,
 ) -> Result<(ImportSummary, Option<IndexedInventorySource>)> {
     let parser = Parser::new(options)?;
+    let guard_clocks = crate::architecture::enabled("timestamps")
+        && !inventory_selection
+            .as_ref()
+            .is_some_and(|s| s.allow_timestamp_loss);
+    let native = (guard_clocks && options.parser.is_some())
+        .then(|| Parser::new(&ImportOptions::default()))
+        .transpose()?;
+    let native = native.as_ref();
     let paths = match paths {
         #[cfg(test)]
         ImportPaths::Discover(paths) => discover(paths, options, cancelled)?,
@@ -1454,7 +1480,7 @@ fn import_selected(
                 ],
             )?;
             let counts = source
-                .visit(&parser, path_str, cancelled, |frame, message, parsed| {
+                .visit(&parser, native, cancelled, |frame, message, parsed| {
                     while prior_span.is_some_and(|(offset, _)| offset < frame.byte_offset) {
                         prior_span = next_indexed_span(prior_rows.as_mut())?;
                     }
@@ -1509,8 +1535,11 @@ fn import_selected(
                     next_record_id += 1;
                     Ok(())
                 })
-                .map_err(|error| {
-                    if error.is::<TimestampValidationError>() {
+                .map_err(|mut error| {
+                    if let Some(conflict) = error.downcast_mut::<TimestampValidationError>() {
+                        conflict.path = Some(path_str.chars().take(256).collect());
+                        error
+                    } else if error.is::<timestamp_guard::Loss>() {
                         error
                     } else {
                         error.context(format!("Reading records in {path_str}"))
@@ -1520,6 +1549,13 @@ fn import_selected(
             counts
         };
         counts.records -= overlapping;
+        if guard_clocks
+            && existing.is_none()
+            && counts.timestamp_status_counts.normalized == 0
+            && counts.timestamp_status_counts.timezone_unknown == 0
+        {
+            timestamp_guard::check_framing(path, options, cancelled)?;
+        }
         let format = source.frames.format;
         raw_text |= counts.records > 0 && format == LogFormat::Text && parser.rule.is_none();
         let indexed_lines = source.frames.line - 1;
@@ -1666,6 +1702,11 @@ fn import_selected(
         summary.oversized_records += counts.oversized_records;
     }
     summary.reference_records = summary.records;
+    if guard_clocks {
+        for replacement in &summary.scope_replacements {
+            timestamp_guard::check_replacement(&tx, replacement, options, cancelled)?;
+        }
+    }
     if summary.parse_failures > 0 {
         let mut recovery = json!({
             "newly_indexed_failures": new_failures,
@@ -1719,6 +1760,11 @@ fn import_selected(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )?;
         ensure!(source_options_match(&indexed_options, options)?, "Indexed source options do not match the requested inventory scope");
+        if crate::architecture::enabled("timestamps") {
+            summary.timestamp_coverage = Some(timestamp_guard::coverage(
+                &tx, source_id, records, selection.allow_timestamp_loss,
+            )?);
+        }
         Ok(IndexedInventorySource { source_id, active, records, filtered })
     }).transpose()?;
     check_cancelled(cancelled)?;
@@ -2237,7 +2283,7 @@ impl ParsedSource {
     fn visit(
         &mut self,
         parser: &Parser,
-        path: &str,
+        native: Option<&Parser>,
         cancelled: &AtomicBool,
         mut visit: impl FnMut(&Frame, &str, Parsed) -> Result<()>,
     ) -> Result<ImportSummary> {
@@ -2251,12 +2297,30 @@ impl ParsedSource {
                 self.headers.as_deref(),
                 frame.truncated || frame.malformed,
             );
-            if let Some(mut conflict) = parser
+            if let Some(conflict) = parser
                 .compare_timestamp(&parsed)
                 .and_then(|comparison| comparison.conflict(&parsed, frame.start_line))
             {
-                conflict.path = Some(path.chars().take(256).collect());
                 return Err(conflict.into());
+            }
+            if let Some(native) = native
+                && (parsed.normalized_timestamp.is_none() || parsed.local_timestamp.is_none())
+            {
+                let original = native.parse(
+                    &message,
+                    self.frames.format,
+                    self.headers.as_deref(),
+                    frame.truncated || frame.malformed,
+                );
+                if let Some(loss) = timestamp_guard::native_loss(
+                    parser,
+                    &message,
+                    &original,
+                    &parsed,
+                    frame.start_line,
+                ) {
+                    return Err(loss.into());
+                }
             }
             parsed.failed |= matches!(message, Cow::Owned(_));
             counts.parse_failures += i64::from(parsed.failed);
@@ -4060,6 +4124,8 @@ struct TimestampValidation {
     native_timestamp_status_counts: TimestampStatusCounts,
     native_sampled_parse_failures: usize,
     native_sufficient_records: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    coverage_loss: Option<timestamp_guard::Loss>,
     examples: Vec<TimestampValidationError>,
 }
 
