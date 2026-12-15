@@ -306,6 +306,8 @@ def verify_archive(archive, root):
     assert (app / "pi" / "node" / "LICENSE").is_file()
     assert (app / "pi" / "PI.LICENSE").is_file()
     assert (app / "pi" / "extension" / "lia.ts").is_file()
+    assert (app / "pi" / "extension" / "clock.ts").is_file()
+    assert (app / "pi" / "extension" / "architecture.ts").is_file()
     assert (app / "pi" / "extension" / "compaction.ts").is_file()
     assert (app / "pi" / "extension" / "leads.ts").is_file()
     assert (app / "pi" / "extension" / "comparisons.ts").is_file()
