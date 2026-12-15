@@ -2,6 +2,21 @@ use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
 use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
+pub(super) fn json_fence(block: &str) -> bool {
+    let marker = block.chars().next().unwrap_or_default();
+    let width = block.chars().take_while(|c| *c == marker).count();
+    block.split_once('\n').is_some_and(|(_, text)| {
+        text.trim_end()
+            .rsplit_once('\n')
+            .is_some_and(|(body, close)| {
+                let close = close.trim();
+                close.len() >= width
+                    && close.chars().all(|c| c == marker)
+                    && serde_json::from_str::<IgnoredAny>(body).is_ok()
+            })
+    })
+}
+
 // Syntax metadata for the Pi format reminder. Keep the operator requirement
 // outside the report. Never send tag text or JSON values as instructions.
 pub(super) fn fences(markdown: &str) -> Value {
@@ -15,22 +30,9 @@ pub(super) fn fences(markdown: &str) -> Value {
             omitted = true;
             break;
         }
-        let block = &markdown[span];
-        let marker = block.chars().next().unwrap_or_default();
-        let width = block.chars().take_while(|c| *c == marker).count();
-        let valid = block.split_once('\n').is_some_and(|(_, text)| {
-            text.trim_end()
-                .rsplit_once('\n')
-                .is_some_and(|(body, close)| {
-                    let close = close.trim();
-                    close.len() >= width
-                        && close.chars().all(|c| c == marker)
-                        && serde_json::from_str::<IgnoredAny>(body).is_ok()
-                })
-        });
         entries.push(json!({
             "tag_sha256": crate::report_review::draft_sha256(tag.trim()),
-            "valid_json": valid
+            "valid_json": json_fence(&markdown[span])
         }));
     }
     json!({"items":entries,"omitted":omitted})

@@ -384,7 +384,11 @@ pub(crate) fn tools() -> Vec<Tool> {
             "expected_sha256":{"type":"string","description":"Optional additional check against the current draft hash."},
             "no_findings":{"type":"boolean","description":"Required for a report without E, F or Q citations. Omit when citing Findings."}
         }), json!(["path","title"])),
-    ].into_iter().map(|(name, description, properties, required)| {
+    ].into_iter().map(|(name, description, mut properties, required)| {
+        if name == "case_state" && crate::architecture::enabled("state") {
+            properties["answers_for"] = json!({"type":"string","description":"Supply a .md draft path alone to recover prior unverified JSON blocks and cited observations after edits. Recheck before reuse."});
+            properties["expected_sha256"] = json!({"type":"string","description":"Only with answers_for. Copy next_args to read another page."});
+        }
         let mutating_if = (name == "query").then_some("save");
         let mutating_unless = matches!(name, "count" | "group").then_some("save");
         Tool {

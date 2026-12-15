@@ -80,6 +80,11 @@ impl Context<'_> {
         let protected =
             |path: &Path, include_roots| inventory::protected_path(self.conn, path, include_roots);
         match name {
+            "case_state"
+                if crate::architecture::enabled("state") && args.get("answers_for").is_some() =>
+            {
+                return checkpoint::recover(self, args, &protected);
+            }
             "work_list" => {
                 let input: WorkListArgs = tool_arguments(args.clone())?;
                 let limit = input.limit.unwrap_or(15);

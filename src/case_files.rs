@@ -285,9 +285,10 @@ impl CaseFiles {
     ) -> Result<CheckpointFile> {
         let parts = relative_parts(path, false)?;
         let (name, parents) = parts.split_last().context("Missing draft name")?;
-        name.strip_suffix(".md").context("Use a .md draft path")?;
+        let stem = name.strip_suffix(".md").context("Use a .md draft path")?;
         let (folder, name) = match kind {
             CheckpointKind::Partial => ("partials", name.to_string()),
+            CheckpointKind::Answers => ("answers", format!("{stem}.json")),
         };
         ensure!(valid_part(&name), "Checkpoint file name is too long");
         self.work.require_current()?;
@@ -762,6 +763,7 @@ impl RunCheckpoint {
 
 pub(crate) enum CheckpointKind {
     Partial,
+    Answers,
 }
 
 pub(crate) struct CheckpointFile {
