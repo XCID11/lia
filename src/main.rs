@@ -1,4 +1,5 @@
 mod access_log;
+mod architecture;
 mod case_files;
 mod core;
 mod core_tools;
@@ -182,6 +183,7 @@ impl std::fmt::Display for InvestigationExit {
 impl std::error::Error for InvestigationExit {}
 
 async fn run() -> Result<()> {
+    architecture::init()?;
     let Cli {
         workspace,
         skill_dir,

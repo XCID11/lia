@@ -198,6 +198,7 @@ impl Launch {
             .env("PI_CODING_AGENT_SESSION_DIR", self.sessions_dir())
             .env("PI_OFFLINE", "1")
             .env("LIA_CORE_URL", &self.core_url)
+            .env("LIA_FEATURES", crate::architecture::selection())
             .env("LIA_CORE_TOKEN", &self.core_token)
             .env("LIA_USER_SKILLS_DIR", &self.user_skills)
             .env("LIA_BUILTIN_SKILLS_DIR", &self.bundle.skills)
