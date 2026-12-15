@@ -143,6 +143,35 @@ def exercise(root, server):
     coverage = fixture["read_result"](payload, "index")["timestamp_coverage"]
     assert coverage["utc"] == coverage["local"] == coverage["records"] == 1, coverage
 
+    # A missing clock can disappear behind the time filter. Neither the
+    # first index nor a replacement may silently lose the selected row.
+    bound_time = "2023-12-31T00:00:00Z"
+    source.write_text('{"ts_a":"2024-01-01T00:00:00Z","v":"t"}\n')
+    initial = {"parser": {"type": "native", "timestamp_field": "ts_a"}}
+    changed = {"parser": {"type": "native", "timestamp_field": "ts_b"},
+               "contains": "ts_a", "since": bound_time}
+    case, requests = run("replace-clock", [
+        ("first", "lia_index_source", {"id": 1, "options": initial}),
+        ("replace", "lia_index_source", {"id": 1, "replace_scope": True, "options": changed}),
+        ("retained", "lia_read", {"id": "E1"}),
+    ], features="timestamps")
+    payload = requests[-1]
+    assert fixture["read_result"](payload, "first")["timestamp_coverage"]["utc"] == 1
+    lost = fixture["read_tool_reply"](payload, "replace")
+    assert lost["code"] == "timestamp_coverage_loss", lost
+    assert "ts_a" in fixture["read_result"](payload, "retained")["raw_message"]
+    source.write_text('{"time":"2024-01-01T00:00:00Z"}\n'
+                      '{"time":"2024-01-01T00:00:00Z","v":"' + "x" * 90 + '"}\n')
+    limits = {"max_record_bytes": 48, "contains": "xxxx", "since": bound_time}
+    case, requests = run("short-clock", [
+        ("truncated", "lia_index_source", {"id": 1, "options": limits}),
+        ("native-clock", "lia_index_source", {"id": 1}),
+    ], features="timestamps")
+    lost = fixture["read_tool_reply"](requests[-1], "truncated")
+    assert lost["code"] == "timestamp_coverage_loss", lost
+    assert fixture["read_result"](requests[-1], "native-clock")["timestamp_coverage"]["utc"] == 2
+
+    source.write_text('{"action":"ordinary"}\n')
     conflict = ("conflict", "lia_report_review", {"path": path, "checks": [
         {"evidence_id": 1, "field": "action", "equals": "different"}]})
     case, requests = run("checks", [steps[0], create, conflict, publish], features="checks")

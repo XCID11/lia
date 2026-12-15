@@ -1549,12 +1549,8 @@ fn import_selected(
             counts
         };
         counts.records -= overlapping;
-        if guard_clocks
-            && existing.is_none()
-            && counts.timestamp_status_counts.normalized == 0
-            && counts.timestamp_status_counts.timezone_unknown == 0
-        {
-            timestamp_guard::check_framing(path, options, cancelled)?;
+        if guard_clocks {
+            timestamp_guard::check_framing(&tx, target_id, path, options, cancelled)?;
         }
         let format = source.frames.format;
         raw_text |= counts.records > 0 && format == LogFormat::Text && parser.rule.is_none();

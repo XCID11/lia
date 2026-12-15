@@ -69,21 +69,22 @@ pub(super) fn native_loss(
 }
 
 // A format or record boundary override can hide clocks from both parsers
-// when they inspect the same frames. If no clocks survived, try the normal
-// framing with the same selection before accepting an undated source.
+// when they inspect the same frames. Replay default framing against the
+// staged index, including records omitted by a failed time filter.
 pub(super) fn check_framing(
+    conn: &Connection,
+    target: i64,
     path: &Path,
     options: &ImportOptions,
     cancelled: &AtomicBool,
 ) -> Result<()> {
     let defaults = ImportOptions::default();
-    if options.format.is_none()
-        && !options
-            .parser
-            .as_ref()
-            .is_some_and(|p| p.record_start.is_some())
-        && options.max_record_bytes >= defaults.max_record_bytes
-    {
+    let changed_boundaries = options
+        .parser
+        .as_ref()
+        .is_some_and(|p| p.record_start.is_some())
+        || options.max_record_bytes < defaults.max_record_bytes;
+    if options.format.is_none() && !changed_boundaries {
         return Ok(());
     }
     let native = Parser::new(&ImportOptions {
@@ -97,6 +98,21 @@ pub(super) fn check_framing(
     // fails. Only a successfully decoded clock proves a loss.
     let file = File::open(path)?;
     if let Ok(mut source) = ParsedSource::open(file, path, &native, cancelled) {
+        if !changed_boundaries && options.format == Some(source.frames.format) {
+            return Ok(());
+        }
+        let mut statement = conn.prepare(
+            "SELECT byte_offset, normalized_timestamp IS NOT NULL, local_timestamp IS NOT NULL
+             FROM records WHERE source_id=? ORDER BY byte_offset",
+        )?;
+        let mut indexed = statement.query_map([target], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })?;
+        let mut next = indexed.next().transpose()?;
         let mut frame = super::Frame::default();
         while let Ok(true) = source.frames.next(&mut frame, cancelled) {
             if frame.malformed || frame.truncated {
@@ -109,15 +125,26 @@ pub(super) fn check_framing(
                 source.headers.as_deref(),
                 false,
             );
-            if (parsed.normalized_timestamp.is_some() || parsed.local_timestamp.is_some())
-                && native.matches(&message, parsed.normalized_timestamp)
-            {
-                return Err(Loss {
-                    start_line: frame.start_line,
-                    clock: if parsed.normalized_timestamp.is_some() { "UTC" } else { "local time" },
-                    guidance: "Default framing reads this clock. Preview with the same filters and omit format, parser and max_record_bytes.",
-                }.into());
+            if !native.matches(&message, parsed.normalized_timestamp) {
+                continue;
             }
+            while next.is_some_and(|(offset, _, _)| offset < frame.byte_offset) {
+                next = indexed.next().transpose()?;
+            }
+            let (_, utc, local) = next
+                .filter(|(offset, _, _)| *offset == frame.byte_offset)
+                .unwrap_or_default();
+            let clock = if parsed.normalized_timestamp.is_some() && !utc {
+                "UTC"
+            } else if parsed.local_timestamp.is_some() && !local {
+                "local time"
+            } else {
+                continue;
+            };
+            return Err(Loss {
+                start_line: frame.start_line, clock,
+                guidance: "Default framing reads this clock. Preview with the same filters and omit format, parser and max_record_bytes.",
+            }.into());
         }
     }
     super::check_cancelled(cancelled)
@@ -161,6 +188,9 @@ pub(super) fn check_replacement(
     // bounds against prior clocks so a failed parse cannot hide the loss.
     let same_content = (options.contains.is_none() || options.contains == prior.contains)
         && (options.regex.is_none() || options.regex == prior.regex);
+    // When both filters change, an absent staged row might have failed
+    // either test. Do not credit its absence to a narrower text selector.
+    let timed = options.since.is_some() || options.until.is_some();
     let mut scope = vec!["source_id=?".to_owned()];
     let mut args = vec![Param::BigInt(replacement.previous_source_id)];
     crate::query::append_time_bounds(
@@ -171,7 +201,7 @@ pub(super) fn check_replacement(
     );
     args.extend([
         Param::BigInt(replacement.source_id),
-        Param::Boolean(same_content),
+        Param::Boolean(same_content || timed),
     ]);
     let lost = conn.query_row(
         &format!("SELECT old.start_line, old.normalized_timestamp IS NOT NULL AND proposed.normalized_timestamp IS NULL
@@ -204,7 +234,11 @@ pub(super) fn check_replacement(
         return Err(Loss {
             start_line,
             clock: if utc { "UTC" } else { "local time" },
-            guidance: "The previous index was retained. Preview its registered parser by omitting options. Preserve its clock settings and verify coverage with lia_sources timeline=true.",
+            guidance: if timed && !same_content {
+                "The previous index was retained. The text filter and missing clock cannot be distinguished. Change the parser with the original filters, verify the timeline, then apply the new filters."
+            } else {
+                "The previous index was retained. Preview its registered parser by omitting options. Preserve its clock settings and verify coverage with lia_sources timeline=true."
+            },
         }.into());
     }
     Ok(())
@@ -279,6 +313,42 @@ mod tests {
     }
 
     #[test]
+    fn default_frames_compare_each_selected_record_including_truncations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.jsonl");
+        let inputs = std::slice::from_ref(&path);
+        let stamp = "2024-01-01T00:00:00Z";
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                json!({"time":stamp}),
+                json!({"time":stamp,"v":"x".repeat(90)})
+            ),
+        )?;
+        let mut db = Connection::open_in_memory()?;
+        ingest::init(&db)?;
+        let mut options = ImportOptions {
+            max_record_bytes: 48,
+            contains: Some("xxxx".to_owned()),
+            since: Some("2023-12-31T00:00:00Z".parse()?),
+            ..Default::default()
+        };
+        for filtered in [true, false] {
+            if !filtered {
+                options.contains = None;
+                options.since = None;
+            }
+            let error = ingest::import(&mut db, inputs, &options).unwrap_err();
+            assert_eq!(error.downcast_ref::<Loss>().unwrap().start_line, 2);
+        }
+        let summary = ingest::import(&mut db, inputs, &Default::default())?;
+        assert_eq!(summary.batch_id, Some(1));
+        assert_eq!(summary.records, 2);
+        Ok(())
+    }
+
+    #[test]
     fn changing_parser_on_an_append_protects_only_verified_original_bytes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("events.jsonl");
@@ -334,6 +404,31 @@ mod tests {
             assert_eq!(result.records, PREVIEW_CHECKED_RECORDS as i64);
             Ok(())
         })
+    }
+
+    #[test]
+    fn simultaneous_text_and_time_filters_cannot_hide_a_lost_custom_clock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("events.jsonl");
+        fs::write(&path, r#"{"ts_a":"2024-01-01T00:00:00Z","v":"t"}"#)?;
+        let db = Connection::open_in_memory()?;
+        ingest::init(&db)?;
+        let cancelled = AtomicBool::new(false);
+        inventory::refresh(&db, &[path], &Default::default(), &cancelled)?;
+        let index =
+            |options| inventory::index_with_options(&db, 1, Some(options), false, &cancelled);
+        let indexed = index(field("ts_a")?)?;
+        let stored = inventory::file_entry(&db, 1)?.1;
+        let mut options = field("ts_b")?;
+        options.contains = Some("ts_a".into());
+        options.since = Some("2023-12-31T00:00:00Z".parse()?);
+        assert!(index(options.clone()).unwrap_err().is::<Loss>());
+        assert_eq!(inventory::file_entry(&db, 1)?.1, stored);
+        options.parser = field("ts_a")?.parser;
+        let kept = index(options)?;
+        assert_eq!(kept["source_id"], indexed["source_id"]);
+        assert_eq!(kept["timestamp_coverage"]["utc"], 1);
+        Ok(())
     }
 
     #[test]
