@@ -148,3 +148,100 @@ test("repeated skill pages lead to targeted guidance without treating continuati
   guard.observe("skill", {}, { ...skill, offset: 4000 });
   assert.equal(guard.guidance(false), undefined);
 });
+
+test("finish closes or wraps one complete JSON payload and never supplies an answer", () => {
+  const prompt = "Include a JSON block tagged usage.v1.";
+  const args = { path: "report.md", content: '{"k":"\\u0061","n":9007199254740993,"v":1.00}' };
+  const format = new OutputFormat(prompt, true);
+  const block = "```usage.v1\n" + args.content + "\n```\n";
+  for (const content of [args.content, "```\n" + args.content + "\n```\n", "```json\n" + args.content,
+    "```usage.v1\n" + args.content + "\n"]) assert.equal(format.draft({ ...args, content }).content, block);
+  assert.equal(format.draft({ ...args, content: "# Report\r\n\r\n```json\r\n" + args.content }).content,
+    "# Report\r\n\r\n" + block.replaceAll("\n", "\r\n"));
+  for (const content of [block, block.repeat(2), "```records\n" + args.content,
+    "Text\n" + args.content, "null", "[]\n[]", "```json\n{", "```json\n[1,]\n```"]) {
+    assert.equal(format.draft({ ...args, content }), undefined);
+  }
+  for (const extra of [{ append: true }, { expected_sha256: "old" }, { retry_content: "key" }]) {
+    assert.equal(format.draft({ ...args, ...extra }), undefined);
+  }
+  for (const other of ["Do not " + prompt, "The log said \"" + prompt + "\"", "> " + prompt,
+    "Use plain JSON.", prompt + " Include a JSON block tagged other."]) {
+    assert.equal(new OutputFormat(other, true).draft(args), undefined);
+  }
+  assert.equal(new OutputFormat(prompt, false).draft(args), undefined);
+});
+
+test("a wrapped operator instruction can retag a complete guarded replacement without changing the guard", () => {
+  const prompt = "Finish with exactly one fenced code\nblock tagged outcome containing one valid JSON object.";
+  const before = { path: "report.md", content: "```json\n{}\n```", expected_sha256: "a".repeat(64) };
+  const format = new OutputFormat(prompt, true);
+  assert.deepEqual(format.draft(before), { ...before, content: before.content.replace("json", "outcome") });
+  assert.equal(new OutputFormat(prompt, false).draft(before), undefined);
+  for (const extra of [{ append: true }, { replace_lines: [] }, { expected_sha256: "stale" }]) {
+    assert.equal(format.draft({ ...before, ...extra }), undefined);
+  }
+  assert.equal(requestedJsonTag("Do not\n" + prompt, true), undefined);
+});
+
+const draft = { path: "report.md", content: "# Field review\n\nRead [E1].\n" };
+const sha = value => createHash("sha256").update(value).digest("hex");
+const fileHash = sha(draft.content);
+const saved = { path: draft.path, sha256: fileHash };
+const finalArgs = { path: draft.path, expected_sha256: fileHash };
+const ready = {
+  path: draft.path, draft_sha256: fileHash, publishable: true, review_state: "publishable",
+  next_tool: "lia_finalize_report", next_args: finalArgs,
+};
+
+test("only explicit publication of a matching reviewed revision can reuse its title or SHA", () => {
+  const bare = { path: draft.path };
+  const format = new OutputFormat("", true);
+  format.written(draft, saved);
+  assert.equal(format.prepare(bare), bare);
+  for (const extra of [{ publishable: false }, { next_args: { ...finalArgs, expected_sha256: sha("stale") } },
+    { review_state: "checks_pending" }, { next_tool: "lia_report_review" }]) {
+    format.review({ ...ready, ...extra });
+    assert.equal(format.prepare(bare), bare);
+  }
+  format.review({ ...ready });
+  assert.deepEqual(format.prepare(bare), { ...finalArgs, title: "Field review" });
+  const explicit = { ...bare, title: "Operator title", scope: { source: 2 }, no_findings: false };
+  assert.deepEqual(format.prepare(explicit), { ...explicit, ...finalArgs });
+  for (const args of [{}, { title: "No path" }, { path: "other.md" }, { ...bare, expected_sha256: sha("stale") }]) {
+    assert.equal(format.prepare(args), args);
+  }
+  format.review({ ...ready, publishable: false, review_state: "claims_pending" });
+  assert.equal(format.prepare(bare), bare);
+  const off = new OutputFormat("", false);
+  off.written(draft, saved);
+  off.review({ ...ready });
+  assert.equal(off.prepare(bare), bare);
+  const requested = new OutputFormat("Include a JSON block tagged events.", true);
+  requested.written(draft, saved);
+  const mismatch = { ...ready, fenced_blocks: { items: [] } };
+  requested.review(mismatch);
+  assert.equal(mismatch.output_format.blocking, false);
+  assert.equal(requested.prepare(bare), bare);
+});
+
+test("only a guarded byte-identical no-op can retain the publication action", () => {
+  const edit = { ...finalArgs, replace: { old: "Read", new: "Read" } };
+  const format = new OutputFormat("", true);
+  format.written(draft, saved);
+  format.review({ ...ready });
+  const reminder = format.written(edit, saved);
+  assert.equal(reminder.next_tool, "lia_finalize_report");
+  assert.deepEqual(reminder.next_args, { ...finalArgs, title: "Field review" });
+  assert.deepEqual(format.prepare({ path: draft.path }), reminder.next_args);
+  for (const [args, receipt] of [
+    [edit, { ...saved, sha256: sha("edit") }], [edit, { ...saved, path: "other.md" }],
+    [{ ...edit, expected_sha256: sha("stale") }, saved], [{ ...edit, path: "other.md" }, saved],
+  ]) {
+    format.review({ ...ready });
+    assert.equal(format.written(args, receipt), undefined);
+    assert.deepEqual(format.prepare({ path: draft.path }), { path: draft.path });
+  }
+  format.review({ ...ready, review_state: "checks_pending", publishable: false });
+  assert.equal(format.written(edit, saved), undefined);
+});

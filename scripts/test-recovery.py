@@ -2,6 +2,7 @@
 
 import json
 import os
+from hashlib import sha256
 from pathlib import Path
 import runpy
 import sys
@@ -26,14 +27,14 @@ def exercise(root, server):
     env = dict(os.environ, LIA_PI_PROFILE=str(profile), LIA_PI_KEY_FIXTURE=fixture["TOKEN"])
     env.pop("LIA_INVESTIGATION_BUDGET_SECONDS", None)
 
-    def run(name, steps, success=False, prompt=None):
+    def run(name, steps, success=False, prompt=None, features="all"):
         case = root / name
         server.fixture_requests = []
         server.tool_steps = steps
         args = [str(binary), "-w", str(case), "investigate", str(source)]
         if prompt:
             args.extend(["--prompt", prompt])
-        result = fixture["invoke"](args, env, check=False)
+        result = fixture["invoke"](args, dict(env, LIA_FEATURES=features), check=False)
         assert (result.returncode == 0) == success, result
         return case, [item[2] for item in server.fixture_requests]
 
@@ -96,6 +97,28 @@ def exercise(root, server):
     assert checked["publishable"] and checked["output_format"]["blocking"] is False
     assert (case / "work" / path).read_text() == create[2]["content"]
 
+    wrapped = "Finish with exactly one fenced code\nblock tagged event-list containing a valid JSON array."
+    saved = create[2]["content"] + block
+    unlabeled = ("unlabeled", "lia_work_write", {"path": path, "content": saved.replace("event-list", "")})
+    final = ("bare-final", "lia_finalize_report", {"path": path})
+    unchanged = ("same-revision", "lia_work_write", {
+        "path": path, "content": saved, "expected_sha256": sha256(saved.encode()).hexdigest(),
+    })
+    case, requests = run("finish", [steps[0], unlabeled, review, unchanged, final], True, wrapped, "finish")
+    reminder = fixture["read_result"](requests[-1], unchanged[0])
+    assert reminder["unchanged_since_review"] and reminder["next_args"]["title"] == "Default objective"
+    assert (case / "work" / path).read_text() == saved
+    assert block in (case / "reports" / path).read_text()
+    assert fixture["published_result"](case, final[0])["verified_evidence"] == 1
+    receipt = next(entry["data"] for entry in fixture["session_entries"](case)
+                   if entry.get("customType") == "lia.tool.status" and entry["data"]["tool"] == "finalize_report")
+    assert receipt["supplied_review_revision"] and receipt["supplied_draft_heading"], receipt
+
+    case, requests = run("off", [steps[0], unlabeled, review, final], prompt=wrapped, features="none")
+    assert (case / "work" / path).read_text() == unlabeled[2]["content"]
+    assert fixture["read_tool_reply"](requests[-1], final[0])["missing"] == ["title"]
+    assert not (case / "reports" / path).exists()
+
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="lia recovery ") as temp, ThreadingHTTPServer(("127.0.0.1", 0), fixture["Provider"]) as server:
@@ -111,4 +134,4 @@ if __name__ == "__main__":
             exercise(Path(temp), server)
         finally:
             server.shutdown()
-    print("Recovery handled malformed calls, repeated searches, review refresh, revision guards and JSON format advisories.")
+    print("Recovery handled malformed calls, repeated searches, revision guards, JSON formatting and publication limits.")

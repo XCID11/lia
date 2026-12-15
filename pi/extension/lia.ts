@@ -817,7 +817,7 @@ function repetitionTrace(advisory?: ObjectValue): ObjectValue | undefined {
     failure_code: advisory.failure_code, query_id: advisory.query_id };
 }
 
-function rejectedCallArguments(ctx: ExtensionContext, callId: string): ObjectValue | undefined {
+function callArguments(ctx: ExtensionContext, callId: string): ObjectValue | undefined {
   const session = ctx.sessionManager;
   let entry = session.getLeafEntry();
   while (entry) {
@@ -1131,6 +1131,7 @@ export default async function lia(pi: ExtensionAPI) {
   const provider = process.env.LIA_EXPECTED_PROVIDER;
   const model = process.env.LIA_EXPECTED_MODEL;
   const automatic = provider !== undefined || model !== undefined;
+  const finish = automatic && enabled("finish");
   pi.on("session_start", (_event, ctx) => {
     if (automatic) {
       // Pi catches extension errors and continues. Stop before it sends any
@@ -1370,7 +1371,7 @@ export default async function lia(pi: ExtensionAPI) {
     }
     if (trace) await finishTurn("cancelled");
     recovery = new InvestigationRecovery(automatic, canonicalDigest, process.env.LIA_INVESTIGATION_BUDGET_SECONDS);
-    outputFormat = new OutputFormat(event.messageType === "user" ? credentials.text(event.prompt) : "");
+    outputFormat = new OutputFormat(event.messageType === "user" ? credentials.text(event.prompt) : "", finish);
     lastSkillPage = undefined;
     loopStopped = false;
     const session = ctx.sessionManager.getSessionId();
@@ -1560,12 +1561,15 @@ export default async function lia(pi: ExtensionAPI) {
     toolReceipts.delete(event.toolCallId);
     const tool = names.has(event.toolName) ? event.toolName.slice("lia_".length) : "unavailable";
     // Also includes arguments rejected by Pi before our execute hook.
-    if (event.isError) recovery.observe(tool, {});
+    if (event.isError) {
+      recovery.observe(tool, {});
+      if (finish && (tool === "report_review" || tool === "work_write" || tool === "finalize_report")) outputFormat.invalidate();
+    }
     const error = event.isError && event.durationMs === undefined && object(event.result)
       ? validationReply(event.toolName, event.result.content) : undefined;
     let advisory: ObjectValue | undefined;
     if (error) {
-      const args = rejectedCallArguments(ctx, event.toolCallId);
+      const args = callArguments(ctx, event.toolCallId);
       // Pi coerces a boolean to a single array item before checking the
       // pointer pattern. Diagnose the supplied flag, never echo its siblings.
       if (typeof args?.decode_json === "boolean" && Array.isArray(error.invalid)) {
@@ -1656,7 +1660,11 @@ export default async function lia(pi: ExtensionAPI) {
       label: `LIA ${tool.name.replaceAll("_", " ")}`,
       description: tool.description,
       parameters: Type.Unsafe<ObjectValue>(parameters),
-      prepareArguments: tool.name === "edit_node" ? prepareEditNodeArguments : undefined,
+      prepareArguments: tool.name === "edit_node" ? prepareEditNodeArguments
+        : finish && tool.name === "finalize_report" ? (input) =>
+          !possible.size && lastResponse?.stop_reason === "toolUse" && lastResponse.structured_tool_calls === 1
+            ? outputFormat.prepare(input) : input as ObjectValue
+        : undefined,
       annotations: { readOnlyHint: !tool.mutating && !tool.mutatingIf && !tool.mutatingUnless },
       executionMode: "sequential",
       async execute(toolCallId, args, signal, _onUpdate, ctx) {
@@ -1667,6 +1675,12 @@ export default async function lia(pi: ExtensionAPI) {
           toolReceipts.set(toolCallId, { status: "not_executed", code });
           return modelResult({ code, error: "Report not published. Check the other results, then call lia_finalize_report alone." }, true);
         }
+        if (finish && tool.name === "finalize_report" && possible.size) {
+          const code = "unsettled_operation";
+          toolReceipts.set(toolCallId, { status: "not_executed", code });
+          return modelResult({ code, error: "Check unfinished writes with lia_operation before publication." }, true);
+        }
+        const original = finish && tool.name === "finalize_report" ? callArguments(ctx, toolCallId) : undefined;
         const refresh = tool.name === "report_review" ? reviewRefresh(args) : undefined;
         const formatted = tool.name === "work_write" ? outputFormat.draft(args) : undefined;
         args = refresh ?? formatted ?? args;
@@ -1730,6 +1744,12 @@ export default async function lia(pi: ExtensionAPI) {
         const value: ObjectValue = { ...reply, status, operation_id: id };
         if (tool.name === "work_write" && status === "failed") editAdvice(args, value);
         if (formatted && status === "completed") value.format_notice = "Used the operator's requested fence tag for the single JSON block. The JSON bytes are unchanged.";
+        if (finish && DraftProgress.affectsPublication(tool.name, args)) outputFormat.invalidate();
+        if (finish && tool.name === "work_write") {
+          if (status === "completed" && !value.replayed && object(value.result)) {
+            Object.assign(value.result, outputFormat.written(args, value.result));
+          } else outputFormat.invalidate();
+        }
         if (tool.name === "report_review" && status === "completed" && object(value.result)) {
           reviewAdvice(value.result, !!refresh);
           outputFormat.review(value.result);
@@ -1811,6 +1831,8 @@ export default async function lia(pi: ExtensionAPI) {
           operation_id: id, status, code: reply.code, repetition: repetitionTrace(advisory),
           refreshed_empty_checks: refresh ? true : undefined,
           normalized_json_tag: formatted ? true : undefined,
+          supplied_review_revision: original && !("expected_sha256" in original) && "expected_sha256" in args || undefined,
+          supplied_draft_heading: original && !("title" in original) && "title" in args || undefined,
           ...(published && { ends_turn: true, report_id: published.id }),
           investigation_leads: leadCounts(leads),
           comparison_candidates: presented.comparison_candidates ? pairs?.checks.length : undefined,
