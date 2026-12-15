@@ -45,6 +45,15 @@ export function requestedJsonTag(prompt: string, finish = false) {
   return tags.size === 1 && !excluded.has(tag) ? tag : undefined;
 }
 
+// The binding adapter builds one object. Ordinary formatting still supports
+// arrays and uses requestedJsonTag directly.
+export function requestedObjectTag(prompt: string) {
+  const tag = requestedJsonTag(prompt, true);
+  if (!tag || tag === "lia-answers") return;
+  if (/\b(?:json\s+(?:top[- ]level\s+)?array|(?:return|output|emit|include|provide|containing|contain|contains|must be|as)\s+(?:(?:an?|one|single|valid|top[- ]level)\s+)*array)\b/i.test(prompt)) return;
+  return tag;
+}
+
 function container(text: string) {
   try {
     const value: unknown = JSON.parse(text);
@@ -165,4 +174,145 @@ export class OutputFormat {
         : "Format advisory only. Preserve supported answers. If time permits, correct the requested JSON block and review the edit. Otherwise publish the reviewed draft now.",
     };
   }
+}
+
+// Expose this schema only for a unique, explicit operator JSON tag. The
+// provider describes sources separately from ordinary Markdown, never a
+// literal specimen of the requested answer.
+export function answerParameters(parameters: Fields) {
+  const id = { type: "integer", minimum: 1 };
+  return {
+    ...parameters,
+    properties: {
+      ...(parameters.properties as Fields),
+      answer_fields: {
+        type: "array", minItems: 1, maxItems: 8,
+        description: "Optional. One requested key per entry. Use evidence_id + field, query_id for a saved count, or judgment + evidence for an interpretation. Include at least one field or count.",
+        items: {
+          type: "object", required: ["key"], additionalProperties: false,
+          properties: {
+            key: { type: "string", minLength: 1, maxLength: 128 },
+            evidence_id: id, field: { type: "string", minLength: 1, maxLength: 256 },
+            finding_id: { ...id, description: "Optional Finding linking this evidence_id." },
+            query_id: { ...id, description: "Complete saved lia_count without patterns." },
+            judgment: { description: "Investigator-supplied JSON scalar. Cite originals in evidence." },
+            evidence: { type: "array", minItems: 1, maxItems: 16, uniqueItems: true, items: id },
+          },
+        },
+      },
+      answer_decode_json: {
+        type: "array", minItems: 1, maxItems: 4, uniqueItems: true,
+        description: "Optional paths to encoded JSON strings used in answer_fields.",
+        items: { type: "string", pattern: "^/", maxLength: 256 },
+      },
+    },
+  };
+}
+
+function record(value: unknown): value is Fields {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function positiveId(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function scalar(value: unknown) {
+  return value === null || typeof value === "boolean" || typeof value === "string"
+    || (typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER);
+}
+
+const fieldHelp = "Give each answer_fields entry a distinct requested key and exactly one source. Use evidence_id with field, query_id alone, or a scalar judgment with evidence IDs. Omit answer_fields for direct Markdown.";
+
+// Run on the supplied fields, without letting a schema conversion change
+// literal types, drop null judgments, or invent a structured answer.
+export function answerDraft(args: Fields, tag: string | undefined): { write: Fields; count: number } | { error: string } | undefined {
+  if (!Object.hasOwn(args, "answer_fields") && !Object.hasOwn(args, "answer_decode_json")) return;
+  const { path, expected_sha256, content = "", answer_fields: fields, answer_decode_json: decode } = args;
+  if (!tag || tag === "lia-answers" || !/^[A-Za-z0-9_][\w.+:-]{0,63}$/.test(tag)
+    || typeof path !== "string" || !path.endsWith(".md") || typeof content !== "string"
+    || Object.keys(args).some(k => !["path", "content", "answer_fields", "answer_decode_json", "expected_sha256"].includes(k))) {
+    return { error: "Use answer_fields only on a full .md write for a requested tagged JSON object. Supply path, optional prose in content, and the current expected_sha256 for replacement. Keep edits separate." };
+  }
+  if (/^[ \t]*(?:`{3,}|~{3,})/m.test(content) || container(content)) {
+    return { error: "Use Markdown prose only in content with answer_fields. LIA adds the requested JSON block. For a hand-written block omit answer_fields." };
+  }
+  if (!Array.isArray(fields) || fields.length < 1 || fields.length > 8) return { error: fieldHelp };
+  if (decode !== undefined && (!Array.isArray(decode) || !decode.length || decode.length > 4
+    || decode.some(path => typeof path !== "string" || !path.startsWith("/") || Buffer.byteLength(path) > 256)
+    || new Set(decode).size !== decode.length)) return { error: "Use 1–4 unique JSON Pointers in answer_decode_json, or omit it." };
+  let observed = false;
+  const names = new Set<string>();
+  const entries: string[] = [];
+  for (const item of fields) {
+    if (!record(item)) return { error: fieldHelp };
+    const { key, ...binding } = item;
+    if (typeof key !== "string" || !key.trim() || Buffer.byteLength(key) > 128 || names.has(key)) return { error: fieldHelp };
+    names.add(key);
+    const { evidence_id, field, finding_id, query_id, judgment, evidence } = binding;
+    const keys = Object.keys(binding).sort().join(",");
+    if ((keys === "evidence_id,field" || keys === "evidence_id,field,finding_id")
+      && positiveId(evidence_id) && typeof field === "string" && field.length && Buffer.byteLength(field) <= 256
+      && (finding_id === undefined || positiveId(finding_id))) {
+      observed = true;
+    } else if (keys === "query_id" && positiveId(query_id)) {
+      observed = true;
+    } else if (keys !== "evidence,judgment" || !scalar(judgment) || !Array.isArray(evidence)
+      || !evidence.length || evidence.length > 16 || !evidence.every(positiveId) || new Set(evidence).size !== evidence.length) {
+      return { error: fieldHelp };
+    }
+    // Numeric-looking keys must keep the operator's order, too.
+    entries.push(JSON.stringify(key) + ":" + JSON.stringify(binding));
+  }
+  if (!observed) return { error: "Include an original field or saved count. If all answers are interpretations, write the supported answer directly in content and omit answer_fields." };
+  const decoders = decode === undefined ? "" : ',"decode_json":' + JSON.stringify(decode);
+  const plan = '{"tag":' + JSON.stringify(tag) + ',"fields":{' + entries.join(",") + "}" + decoders + "}";
+  const newline = content.includes("\r\n") ? "\r\n" : "\n";
+  const draft = (content && content + newline + newline) + "```lia-answers" + newline + plan + newline + "```" + newline;
+  if (Buffer.byteLength(draft) > 256 * 1024) return { error: "Assembled draft exceeds 256 KiB. Shorten the report and try again." };
+  return { write: { path, ...(expected_sha256 !== undefined && { expected_sha256 }), content: draft }, count: entries.length };
+}
+
+// A legacy plan in a generic answer block must not be treated as the
+// operator's JSON. Reserve only binding shapes, not ordinary tag/fields
+// objects or single evidence references. Core checks the entire edited draft.
+function planPayload(text: string) {
+  if (!/^\s*[\[{]/.test(text)) return false;
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { return false; }
+  const complete = (entry: unknown) => {
+    if (!record(entry)) return false;
+    const keys = Object.keys(entry).sort().join(",");
+    return keys === "evidence_id,field" || keys === "evidence_id,field,finding_id"
+      || keys === "query_id" || keys === "evidence,judgment";
+  };
+  if (Array.isArray(value)) return value.length > 0 && value.every(item => {
+    if (!record(item)) return false;
+    const { key, ...binding } = item;
+    return typeof key === "string" && complete(binding);
+  });
+  if (!record(value)) return false;
+  const binding = (item: unknown) => record(item) &&
+    Object.keys(item).every(k => ["key", "field", "evidence_id", "finding_id", "query_id", "judgment", "evidence"].includes(k)) &&
+    ["evidence_id", "query_id", "judgment"].some(key => Object.hasOwn(item, key));
+  if (Object.hasOwn(value, "tag") && record(value.fields) && Object.keys(value).every(k => ["tag", "fields", "decode_json"].includes(k))) {
+    const fields = Object.values(value.fields);
+    return fields.length > 0 && fields.every(binding);
+  }
+  if (Array.isArray(value.answer_fields) && Object.keys(value).every(k => ["answer_fields", "answer_decode_json", "path", "content"].includes(k))) {
+    return value.answer_fields.length > 0 && value.answer_fields.every(item => binding(item) && Object.hasOwn(item, "key"));
+  }
+  const entries = Object.values(value);
+  return entries.length >= 2 && entries.every(complete);
+}
+
+export function misplacedPlan(args: Fields) {
+  if (typeof args.path !== "string" || !args.path.endsWith(".md") || typeof args.content !== "string"
+    || Buffer.byteLength(args.content) > 256 * 1024) return false;
+  const text = args.content;
+  if (planPayload(text)) return true;
+  const fences = [...text.matchAll(/^[ \t]*(`{3,}|~{3,})([^\r\n]*)/gm)];
+  if (fences.length < 1 || fences.length > 2 || fences[0][2].trim() === "lia-answers") return false;
+  const [open, close] = fences;
+  return planPayload(text.slice(open.index + open[0].length, close?.index));
 }

@@ -289,9 +289,10 @@ fn assembly_is_opt_in_and_keeps_evidence_text_inert() -> Result<()> {
                 .parameters["properties"]["content"]["description"]
                 .to_string()
         };
-        assert!(description().contains(MARKER));
+        let ordinary_schema = description();
+        assert!(!ordinary_schema.contains(MARKER));
         with_features("none", || {
-            assert!(!description().contains(MARKER));
+            assert_eq!(description(), ordinary_schema);
             assert_eq!(
                 render_case(ctx.conn, ctx.state, &draft).unwrap().markdown,
                 draft
@@ -364,6 +365,96 @@ fn assembly_never_substitutes_missing_values_or_bypasses_pending_checks() -> Res
         assert_eq!(failed["publishable"], false);
         assert!(finalize(ctx).is_err());
         assert!(!root.join("reports/report.md").exists());
+        Ok(())
+    })
+}
+
+#[test]
+fn assembly_blocks_misplaced_bindings_on_final_draft_and_keeps_ordinary_json() -> Result<()> {
+    fixture(|ctx, root, _| {
+        let binding =
+            json!({"tag":"outcome","fields":{"observed":{"evidence_id":1,"field":"status"}}});
+        for payload in [
+            binding.clone(),
+            json!({"tag":"outcome","fields":{"observed":{"evidence_id":1}}}),
+            json!({"tag":"outcome","fields":{"observed":{"evidence_id":1,"field":"status"},"matches":{"query_id":null}}}),
+            json!({"action":{"evidence_id":1,"field":"action"},"state":{"evidence_id":1,"field":"status"}}),
+            json!([{"key":"result","evidence_id":1,"field":"status"}]),
+            json!([{"key":"result","query_id":1},{"key":"reason","judgment":false,"evidence":[1]}]),
+            json!({"answer_fields":[{"key":"observed","evidence_id":1,"field":"status"}]}),
+            json!({"observed":{"evidence_id":1,"field":"status"},"amount":{"query_id":3}}),
+        ] {
+            for wrong in [
+                payload.to_string(),
+                format!("```json\r\n{payload}\r\n```\r\n"),
+                format!("# Report\n\n```outcome\n{payload}\n```"),
+                format!("```json\n{payload}"),
+                format!("~~~json\n{payload}\n~~~"),
+            ] {
+                let error = render_case(ctx.conn, ctx.state, &wrong).err().unwrap();
+                assert!(error.to_string().contains("source bindings"), "{error:#}");
+                with_features("none", || {
+                    assert_eq!(
+                        render_case(ctx.conn, ctx.state, &wrong).unwrap().markdown,
+                        wrong.trim_end()
+                    );
+                });
+            }
+        }
+        for payload in [
+            json!({"tag":"release","fields":{"observed":202}}),
+            json!({"tag":"response","fields":{"status":"done","reference":{"evidence_id":1}}}),
+            json!({"tag":"response","fields":{}}),
+            json!([{"key":"answer","value":"yes"},{"key":"reference","evidence_id":1}]),
+            json!([]),
+            json!({"tag":"release","fields":{"source":{"evidence_id":1,"label":"original"}}}),
+            json!({"answer_fields":["one","two"]}),
+            json!({"reference":{"evidence_id":1,"field":"status"}}),
+            json!({"observed":202,"source":{"query_id":1}}),
+        ] {
+            let draft = format!("```outcome\n{payload}\n```");
+            assert_eq!(render_case(ctx.conn, ctx.state, &draft)?.markdown, draft);
+        }
+        let valid = block(json!({"status":{"evidence_id":1,"field":"status"}}));
+        for hidden in [
+            format!("Original [E1].\n\n<!-- Here is the answer\n\n{valid}"),
+            format!("{valid}\n\n<!-- second\n\n{valid}"),
+        ] {
+            let error = render_case(ctx.conn, ctx.state, &hidden).err().unwrap();
+            assert!(
+                error.to_string().contains("Unexpanded lia-answers"),
+                "{error:#}"
+            );
+        }
+        render_case(ctx.conn, ctx.state, &format!("<!-- closed -->\n\n{valid}"))?;
+        // Existing drafts and edits go through the same publication guard
+        // even if the original file came from a different Pi session.
+        let draft = format!("# Report\n\nResponse [E1].\n\n```json\n{binding}\n```");
+        let written = ctx.execute("work_write", &json!({"path":"report.md","content":draft}))?;
+        for tool in ["report_review", "finalize_report"] {
+            let mut args = json!({"path":"report.md"});
+            if tool == "finalize_report" {
+                args["title"] = json!("Review");
+            }
+            let error = ctx.execute(tool, &args).unwrap_err();
+            assert!(error.to_string().contains("source bindings"), "{error:#}");
+        }
+        assert!(!root.join("reports/report.md").exists());
+        ctx.execute(
+            "work_write",
+            &json!({"path":"report.md","expected_sha256":written["sha256"],
+            "replace":{"old":"```json","new":"```lia-answers"}}),
+        )?;
+        let review = ctx.execute(
+            "report_review",
+            &json!({"path":"report.md","checks":[
+            {"evidence_id":1,"field":"status","equals":202}]}),
+        )?;
+        assert_eq!(review["publishable"], true, "{review}");
+        finalize(ctx)?;
+        let body = fs::read_to_string(root.join("reports/report.md"))?;
+        assert!(body.contains("```outcome\n{\"observed\": 202}\n```"));
+        assert!(!body.contains("lia-answers"));
         Ok(())
     })
 }

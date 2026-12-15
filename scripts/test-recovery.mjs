@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 
 const file = pathToFileURL(resolve(process.argv[2] ?? "pi/extension/recovery.ts"));
 const { InvestigationRecovery, editAdvice, reviewAdvice, reviewRefresh } = await import(file);
-const { requestedJsonTag, OutputFormat } = await import(new URL("report-format.ts", file));
+const { requestedJsonTag, requestedObjectTag, OutputFormat, answerParameters, answerDraft, misplacedPlan } = await import(new URL("report-format.ts", file));
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 test("changing invalid arguments or switching between unproductive tools cannot loop forever", () => {
@@ -326,4 +326,80 @@ test("a successful subset read does not consume the final repair attempt", () =>
   guard.observe("work_write", {}, saved);
   assert.equal(guard.endRound(), false);
   assert.equal(guard.limit(), undefined);
+});
+
+test("optional answer_fields prepare a single Core plan and preserve prose, types, order and revision", () => {
+  assert.equal(requestedObjectTag("Return a fenced JSON object tagged output."), "output");
+  for (const prompt of ["Return a fenced JSON array tagged output.", "Include a JSON block tagged output containing an array.",
+    "Provide an array in a fenced JSON block tagged output."]) {
+    assert.equal(requestedJsonTag(prompt, true), "output");
+    assert.equal(requestedObjectTag(prompt), undefined);
+  }
+  const base = { properties: { path: { type: "string" } }, required: ["path"] };
+  const schema = answerParameters(base);
+  assert.equal(base.properties.answer_fields, undefined);
+  assert.deepEqual(schema.required, ["path"]);
+  assert.equal(schema.properties.answer_fields.maxItems, 8);
+  assert.doesNotMatch(JSON.stringify(schema), /lia-answers|"tag":|"examples":/);
+  const fields = [
+    { key: "9", evidence_id: 7, field: "/item/object", finding_id: 8 },
+    { key: "1", query_id: 1 },
+    ...[false, null, 0, "0", "```\n[E123]"].map((judgment, n) => ({ key: "z" + n, judgment, evidence: [1, 3] })),
+  ];
+  const args = { path: "report.md", content: "# Investigation\r\n\r\nNotes [E1].", expected_sha256: "a".repeat(64),
+    answer_fields: fields, answer_decode_json: ["/item"] };
+  const { write, count } = answerDraft(args, "output.v1");
+  assert.equal(count, fields.length);
+  assert.deepEqual(Object.keys(write).sort(), ["content", "expected_sha256", "path"]);
+  assert.equal(write.expected_sha256, args.expected_sha256);
+  assert.ok(write.content.startsWith(args.content + "\r\n\r\n```lia-answers\r\n"));
+  const payload = write.content.split("```lia-answers\r\n")[1].split("\r\n```")[0];
+  assert.ok(payload.indexOf('"9"') < payload.indexOf('"1"'));
+  const plan = JSON.parse(payload);
+  assert.deepEqual(plan, { tag: "output.v1", fields: Object.fromEntries(fields.map(({ key, ...rest }) => [key, rest])), decode_json: ["/item"] });
+  assert.equal(misplacedPlan(write), false);
+  assert.equal(answerDraft({ path: "r.md", content: "Simple report" }, "outcome"), undefined);
+  assert.equal(answerDraft({ path: "r.md", answer_fields: fields }, "outcome").write.content.startsWith("```lia-answers\n"), true);
+});
+
+test("answer_fields reject ambiguous sources, invented keys, unsupported edits and unsafe numbers", () => {
+  const src = { key: "count", query_id: 1 };
+  const args = { path: "draft.md", answer_fields: [src] };
+  for (const extra of [
+    { answer_fields: [] }, { answer_fields: [src, src] }, { answer_fields: [{ ...src, key: "" }] },
+    { answer_fields: [{ ...src, evidence_id: 1, field: "a" }] }, { answer_fields: [{ ...src, query_id: "1" }] },
+    { answer_fields: [{ key: "x", judgment: true, evidence: [1] }] },
+    { answer_fields: [src, { key: "x", judgment: Number.MAX_SAFE_INTEGER + 1, evidence: [1] }] },
+    { answer_fields: [src, { key: "x", judgment: false, evidence: [] }] },
+    { answer_fields: [src, { key: "x", judgment: true, evidence: [1, 1] }] },
+    { answer_decode_json: ["missingSlash"] }, { append: true }, { replace_lines: [] }, { retry_content: "id" },
+    { content: "```json\n{}\n```" }, { content: "{}" }, { path: "notes.txt" }, { content: "x".repeat(262144) },
+  ]) assert.ok(answerDraft({ ...args, ...extra }, "answer").error);
+  for (const tag of [undefined, "lia-answers", "invalid\n```"]) assert.ok(answerDraft(args, tag).error);
+});
+
+test("internal binding envelopes stay out of generic JSON and ordinary answers remain byte-preserving", () => {
+  const plan = { tag: "summary", fields: { result: { evidence_id: 2, field: "message" } } };
+  const blocked = value => misplacedPlan({ path: "r.md", content: value });
+  for (const payload of [plan, { ...plan, fields: { result: { evidence_id: 2 } } },
+    { ...plan, fields: { result: { evidence_id: 2, field: "message" }, amount: { query_id: null } } },
+    { first: { evidence_id: 1, field: "a" }, second: { evidence_id: 1, field: "b" } },
+    [{ key: "result", evidence_id: 2, field: "message" }], [{ key: "one", query_id: 1 }, { key: "two", query_id: 2 }],
+    { answer_fields: [{ key: "result", evidence_id: 2, field: "message" }] },
+    { result: { evidence_id: 2, field: "message" }, amount: { query_id: 1 } }]) {
+    const bytes = JSON.stringify(payload);
+    for (const content of [bytes, "```json\n" + bytes + "\n```", "```summary\r\n" + bytes + "\r\n```\r\n",
+      "# Heading\n\n```json\n" + bytes, "~~~json\n" + bytes + "\n~~~"]) assert.equal(blocked(content), true);
+  }
+  for (const payload of [{ tag: "summary", fields: { ordinary: "0", count: 11 } },
+    { tag: "response", fields: { status: "done", reference: { evidence_id: 1 } } },
+    { tag: "summary", fields: {} }, [], [{ key: "x", value: "1" }, { key: "ref", evidence_id: 1 }],
+    { tag: "summary", fields: { source: { evidence_id: 1, label: "observed" } } }, { answer_fields: ["one", "two"] },
+    { tag: "summary", fields: { ordinary: { value: 1 } } }, { field: "message", evidence_id: 2 },
+    { result: { evidence_id: 3, field: "name" } }, { response: false, record: { query_id: 1 } }]) {
+    const args = { path: "r.md", content: "```json\n" + JSON.stringify(payload) + "\n```" };
+    assert.equal(misplacedPlan(args), false);
+    const format = new OutputFormat("Include a fenced JSON block named summary.", true);
+    assert.equal(format.draft(args).content, args.content.replace("```json", "```summary"));
+  }
 });

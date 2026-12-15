@@ -25,9 +25,84 @@ use crate::{
 };
 
 pub(super) const MARKER: &str = "lia-answers";
-pub(crate) const WRITE_GUIDANCE: &str = r#"Full text or append only. Omit for partial edits. For cited answers plus JSON, use one top-level ```lia-answers fence in the .md draft with this JSON inside, closing with ``` on its own line.
-{"tag":"verdict","fields":{"state":{"evidence_id":1,"field":"status"},"total":{"query_id":2},"decision":{"judgment":"unknown","evidence":[1,2]}}}
-Use the requested tag and keys. Select 1–8 scalars from originals (optional finding_id, top-level decode_json) or complete saved lia_count results without patterns. Additional judgments require evidence IDs and are labeled as interpretations. Review rendered_changes and run normal checks."#;
+
+// A quoted tool schema must not become an answer after a fence correction
+// or a partial draft edit. Match binding shapes, not specific answer keys.
+pub(super) fn reject_exposed_plan(text: &str) -> Result<()> {
+    if !text.trim_start().starts_with(['{', '[']) {
+        return Ok(());
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(text) else {
+        return Ok(());
+    };
+    let resembles_binding = |entry: &Value| {
+        entry.as_object().is_some_and(|binding| {
+            binding.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "key"
+                        | "field"
+                        | "evidence_id"
+                        | "finding_id"
+                        | "query_id"
+                        | "judgment"
+                        | "evidence"
+                )
+            }) && binding
+                .keys()
+                .any(|k| matches!(k.as_str(), "evidence_id" | "query_id" | "judgment"))
+        })
+    };
+    let complete = |mut item: Value| {
+        let Some(object) = item.as_object_mut() else {
+            return false;
+        };
+        if payload.is_array() && !object.remove("key").is_some_and(|key| key.is_string()) {
+            return false;
+        }
+        serde_json::from_value::<Binding>(item).is_ok()
+    };
+    let reserved = if let Some(items) = payload.as_array() {
+        !items.is_empty() && items.iter().cloned().all(complete)
+    } else if let Some(root) = payload.as_object() {
+        if root.contains_key("tag")
+            && root
+                .keys()
+                .all(|k| matches!(k.as_str(), "tag" | "fields" | "decode_json"))
+        {
+            root.get("fields")
+                .and_then(Value::as_object)
+                .is_some_and(|fields| !fields.is_empty() && fields.values().all(resembles_binding))
+        } else if root.contains_key("answer_fields")
+            && root.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "answer_fields" | "answer_decode_json" | "path" | "content"
+                )
+            })
+        {
+            root.get("answer_fields")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    !items.is_empty()
+                        && items
+                            .iter()
+                            .all(|item| item.get("key").is_some() && resembles_binding(item))
+                })
+        } else {
+            // An ordinary JSON object may itself describe one saved record.
+            // Two or more complete bindings can all select the same source type.
+            root.len() >= 2 && root.values().cloned().all(complete)
+        }
+    } else {
+        false
+    };
+    ensure!(
+        !reserved,
+        "The JSON contains source bindings instead of answers. Use one lia-answers block for an internal plan, or write the requested values directly. Review the corrected draft."
+    );
+    Ok(())
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -39,6 +39,9 @@ def exercise(root, server):
         assert (result.returncode == 0) == success, result
         return case, [item[2] for item in server.fixture_requests]
 
+    def write_schema(request):
+        return next(t["function"] for t in request["tools"] if t["function"]["name"] == "lia_work_write")
+
     case, requests = run("malformed", [
         (f"broken-{n}", "lia_query", {"limit": 1000 + n}) for n in range(24)
     ])
@@ -54,6 +57,9 @@ def exercise(root, server):
         fixture["LOAD_REPORTING"], *fixture["DEFAULT_REPORT_STEPS"],
     ]
     case, requests = run("recovered", steps, True)
+    plain = write_schema(requests[0])
+    assert "answer_fields" not in plain["parameters"]["properties"]
+    assert "answer_fields" not in "\n".join(fixture["message_texts"](requests[0], "system"))
     assert len(requests) == len(steps)
     assert fixture["read_tool_reply"](requests[-1], "empty-5")["code"] == "recovery_paused"
     def notes(i):
@@ -116,6 +122,8 @@ def exercise(root, server):
     assert receipt["supplied_review_revision"] and receipt["supplied_draft_heading"], receipt
 
     case, requests = run("off", [steps[0], unlabeled, review, final], prompt=wrapped, features="none")
+    assert write_schema(requests[0]) == plain
+    assert "answer_fields" not in "\n".join(fixture["message_texts"](requests[0], "system"))
     assert (case / "work" / path).read_text() == unlabeled[2]["content"]
     assert fixture["read_tool_reply"](requests[-1], final[0])["missing"] == ["title"]
     assert not (case / "reports" / path).exists()
@@ -189,8 +197,72 @@ def exercise(root, server):
     assert "[E1]" in report and "lia-answers" not in report, report
     assert json.loads(report.split("```response\n")[1].split("\n```")[0]) == {"observed": "ordinary"}
     system = "\n".join(fixture["message_texts"](requests[0], "system"))
-    assert "lia-answers" in system, system
-    assert "lia-answers" not in "\n".join(fixture["message_texts"](payload, "system"))
+    assert "answer_fields" in system, system
+    assert "answer_fields" not in "\n".join(fixture["message_texts"](payload, "system"))
+
+    # A real provider sees the new schema before its first response. Use
+    # both independent and combined flags and exercise the live validator.
+    prompt = "Include one fenced JSON block tagged response."
+    fields = [
+        {"key": "observed", "evidence_id": 1, "field": "action"},
+        {"key": "records", "query_id": 1},
+        {"key": "assessment", "judgment": None, "evidence": [1]},
+    ]
+    for flags in ("assembly", "assembly,finish"):
+        typed = {"path": path, "answer_fields": fields}
+        if flags == "assembly,finish":
+            typed["content"] = "# Observation\n\nThe original is [E1]."
+        misplaced = ("misplaced", "lia_work_write", {"path": path, "content": content.replace("lia-answers", "json")})
+        case, requests = run("typed-" + flags, [
+            steps[0], ("measure", "lia_count", {"source": 1}), misplaced,
+            ("typed", "lia_work_write", typed), review, publish,
+        ], True, prompt, flags)
+        schema = write_schema(requests[0])
+        assert "answer_fields" in schema["parameters"]["properties"], schema
+        assert "lia-answers" not in json.dumps(schema)
+        assert fixture["read_tool_reply"](requests[-1], "misplaced")["code"] == "misplaced_answer_plan"
+        assert fixture["read_tool_reply"](requests[-1], "typed")["status"] == "completed"
+        result = fixture["read_result"](requests[-1], review[0])
+        assert result["rendered_changes"]["answer_assembly"]["tag"] == "response"
+        markdown = (case / "reports" / path).read_text()
+        assert "lia-answers" not in markdown and markdown.count("```response\n") == 1
+        assert json.loads(markdown.split("```response\n")[1].split("\n```")[0]) == {
+            "observed": "ordinary", "records": 1, "assessment": None,
+        }
+        assert "[Q1]" in markdown and "[E1]" in markdown and "investigator judgment" in markdown
+        assert (case / "work" / path).read_text().count("```lia-answers") == 1
+
+    # A keyed binding array is an internal instruction. The operator's
+    # requested array must remain an ordinary, byte-preserving JSON answer.
+    def fenced_write(name, payload):
+        body = create[2]["content"] + "\n```json\n" + json.dumps(payload) + "\n```\n"
+        return (name, "lia_work_write", {"path": path, "content": body})
+
+    ordinary_array = [{"observed": "ordinary", "evidence_id": 1}]
+    repeated = {"first": {"evidence_id": 1, "field": "action"},
+                "second": {"evidence_id": 1, "field": "action"}}
+    case, requests = run("typed-array", [
+        steps[0], fenced_write("same-kind", repeated), fenced_write("keyed-list", fields),
+        fenced_write("ordinary-array", ordinary_array), review, publish,
+    ], True, "Include a fenced JSON array tagged response.", "assembly,finish")
+    assert write_schema(requests[0]) == plain
+    assert "answer_fields" not in "\n".join(fixture["message_texts"](requests[0], "system"))
+    for call in ("same-kind", "keyed-list"):
+        assert fixture["read_tool_reply"](requests[-1], call)["code"] == "misplaced_answer_plan"
+    assert "```response\n" + json.dumps(ordinary_array) + "\n```" in (case / "reports" / path).read_text()
+
+    reference = {"tag": "response", "fields": {"status": "done", "reference": {"evidence_id": 1}}}
+    case, requests = run("ordinary-reference", [
+        steps[0], fenced_write("with-reference", reference), review, publish,
+    ], True, "Write a brief report.", "assembly")
+    assert json.dumps(reference) in (case / "reports" / path).read_text()
+
+    hidden = ("hidden", "lia_work_write", {"path": path, "answer_fields": fields[:1],
+                                          "content": "Observed in [E1].\n\n<!-- Here is the answer"})
+    case, requests = run("hidden", [steps[0], hidden, review, publish], prompt=prompt, features="assembly")
+    rejected = fixture["read_tool_reply"](requests[-1], review[0])
+    assert rejected["status"] == "failed" and "Unexpanded lia-answers" in rejected["error"], rejected
+    assert not list((case / "reports").rglob("*.md"))
 
     # Original JSON must have a unique meaning before binding an answer.
     source.write_text('{"action":"cancelled","action":"ordinary"}\n')

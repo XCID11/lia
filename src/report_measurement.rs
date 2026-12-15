@@ -19,8 +19,6 @@ mod assembly;
 #[path = "report_sections.rs"]
 mod report_sections;
 
-pub(crate) use assembly::WRITE_GUIDANCE;
-
 const DIRECTIVE_PREFIX: &str = "{{lia:";
 const MAX_INSERTS: usize = 20;
 const MAX_TABLE_ROWS: usize = 20;
@@ -201,6 +199,18 @@ pub(crate) fn render_for_review<'a>(
     let period = crate::report_period::range_insert(conn, state, draft)?;
     let mut report = expand(state, draft, period, Some((conn, cancelled)))?;
     report.section_numbers_corrected = report_sections::correct_numbering(&mut report.markdown);
+    // HTML comments and other opaque Markdown can hide an opening marker
+    // from the parser. No standalone directive may survive into publication.
+    if crate::architecture::enabled("assembly") && report.markdown.contains(assembly::MARKER) {
+        ensure!(
+            !report.markdown.split(['\r', '\n']).any(|line| {
+                let line = line.trim();
+                (line.starts_with("```") || line.starts_with("~~~"))
+                    && line.trim_start_matches(['`', '~']).trim() == assembly::MARKER
+            }),
+            "Unexpanded lia-answers block. Close any HTML comments or code blocks and use one top-level answer block."
+        );
+    }
     Ok(report)
 }
 
@@ -242,7 +252,11 @@ fn expand<'a>(
             .collect(),
         inserts: Vec::new(),
     };
-    let assemble = crate::architecture::enabled("assembly") && body.contains(assembly::MARKER);
+    let assemble = crate::architecture::enabled("assembly")
+        && (body.contains(assembly::MARKER) || body.contains('{'));
+    if assemble && body.trim_start().starts_with(['{', '[']) {
+        assembly::reject_exposed_plan(body)?;
+    }
     if !body.contains(DIRECTIVE_PREFIX) && !assemble {
         return Ok(result);
     }
@@ -283,6 +297,19 @@ fn expand<'a>(
                 let (block, answers) = assembly::render(conn, state, source, cancelled)?;
                 result.answer_assembly = Some(answers);
                 (range.start, range.start + source.len(), block)
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) if assemble && nested == 0 => {
+                // Recheck the complete draft even when it came from a partial
+                // edit, an older session or a direct Core client.
+                if let Some((_, text)) = body[range].split_once('\n') {
+                    let text = text.trim_end();
+                    let payload = text
+                        .rsplit_once('\n')
+                        .filter(|(_, close)| close.trim().chars().all(|c| matches!(c, '`' | '~')))
+                        .map_or(text, |(payload, _)| payload);
+                    assembly::reject_exposed_plan(payload)?;
+                }
+                continue;
             }
             Event::Start(Tag::Paragraph) if nested == 0 => {
                 let paragraph = &body[range.clone()];

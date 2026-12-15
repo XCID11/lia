@@ -385,9 +385,6 @@ pub(crate) fn tools() -> Vec<Tool> {
             "no_findings":{"type":"boolean","description":"Required for a report without E, F or Q citations. Omit when citing Findings."}
         }), json!(["path","title"])),
     ].into_iter().map(|(name, description, mut properties, required)| {
-        if name == "work_write" && crate::architecture::enabled("assembly") {
-            properties["content"]["description"] = json!(crate::report_measurement::WRITE_GUIDANCE);
-        }
         if name == "case_state" && crate::architecture::enabled("state") {
             properties["answers_for"] = json!({"type":"string","description":"Supply a .md draft path alone to recover prior unverified JSON blocks and cited observations after edits. Recheck before reuse."});
             properties["expected_sha256"] = json!({"type":"string","description":"Only with answers_for. Copy next_args to read another page."});

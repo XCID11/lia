@@ -124,7 +124,9 @@ An operator who intentionally accepts reduced coverage for one inventory item ca
 
 **Verification failures** (`checks`). Follow `failure_class` and `check_repair` on a failed review. A mismatch requires reconciling the compared values. For a missing field or parse failure, inspect the original and correct the extraction first. A unique, exact quote from eligible unstructured evidence can be acknowledged using the supplied review arguments. Read any omitted context before accepting. The acknowledgement verifies text only. The selected field remains unverified and the receipt carries a scope warning. Changed originals require review again.
 
-**Answer assembly** (`assembly`). For a JSON response, put one top-level `lia-answers` fenced block in the Markdown draft. Substitute the requested tag, output keys and actual evidence, query and finding IDs. For example, an investigator with a verified status on E3 linked to F1 and a complete saved count Q2 can write the following draft.
+**Answer assembly** (`assembly`). When the operator requests a named JSON object, Pi can offer an optional `answer_fields` list on `lia_work_write`. Supply the exact requested key and one source per entry. The agent can select an original field, a complete saved count, or an explicitly cited judgment. Supply any prose separately in `content`. Use `answer_decode_json` for encoded paths. Pi supplies the operator’s tag and generates the internal directive for Core. A normal handwritten report remains available. Explicit English requests for arrays use the handwritten path. Objects and lists shaped exactly like internal binding plans are reserved and may be rejected as misplaced instructions.
+
+For a direct Core draft, put one top-level `lia-answers` fenced block in the Markdown draft. Substitute the requested tag, output keys and actual evidence, query and finding IDs. For example, an investigator with a verified status on E3 linked to F1 and a complete saved count Q2 can write the following draft.
 
 ````markdown
 # Import audit
